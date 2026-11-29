@@ -1867,6 +1867,26 @@ try:
             f"raised={raised} {_abspath(first)} {_abspath(second)}",
         )
 
+        # One undo step: each image's own repath step collapses into repoint's.
+        reset()
+        for name in ("undo_one", "undo_two"):
+            bpy.data.images.load(source, check_existing=False).name = name
+        bpy.ops.ed.undo_push(message="baseline")
+        bpy.data.images["undo_one"]["prev"] = 1
+        bpy.ops.ed.undo_push(message="previous op")
+        btk.TexturePathEditor().repoint(source, result)
+
+        def _reading(path):
+            return all(samepath(_abspath(bpy.data.images[n]), path) for n in ("undo_one", "undo_two"))
+
+        changed = _reading(result)
+        bpy.ops.ed.undo()
+        check(
+            "repoint: one undo puts every reader back and keeps the edit before it",
+            changed and _reading(source) and "prev" in bpy.data.images["undo_one"].keys(),
+            f"changed={changed} back={_reading(source)} prev={'prev' in bpy.data.images['undo_one'].keys()}",
+        )
+
     for _name, _body in (
         ("repoint takes every reader", _repoint_takes_every_reader),
         ("rename repoints every reader", _rename_repoints_every_reader),
