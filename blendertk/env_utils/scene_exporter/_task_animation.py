@@ -531,10 +531,11 @@ class _AnimationTasksMixin(_TaskDataMixin):
         )
 
     def apply_declared_takes(self, enabled: bool = True):
-        """Split the write into one take per shot (mirror of mayatk's).
+        """Split the write into the takes the shots hold (mirror of mayatk's).
 
-        One form: every FBX export of a scene with shots ships one take per
-        shot, named after it and spanning its range, and no whole-timeline
+        One form: every FBX export of a scene with shots ships the takes they
+        hold -- a shot's own takes, else one named after it -- each spanning
+        its range, and no whole-timeline
         take; a scene with none ships its one scene-range take
         (``ExportRun.from_tasks`` arms this task on every FBX write, so
         *enabled* is the dispatcher's ``True``). Publishes the scene records
@@ -593,14 +594,14 @@ class _AnimationTasksMixin(_TaskDataMixin):
                 max(e for _n, _s, e in takes),
             )
             self.logger.info(
-                f"Animation takes: {count} take(s) armed, one per shot; shot "
+                f"Animation takes: {count} take(s) armed, the ones the shots hold; shot "
                 "metadata embedded on data_export."
             )
         else:
             self.logger.debug("No shots declared: one scene-range take ships.")
 
     def ship_declared_takes(self, fbx_path: str) -> Optional[dict]:
-        """Hold the written FBX to one take per shot (mirror of mayatk's).
+        """Hold the written FBX to the shots' takes (mirror of mayatk's).
 
         Every take the shot store does not declare is dropped from the file
         (``ptk.FbxMedia.keep_takes``, the rule both hosts share) whenever the

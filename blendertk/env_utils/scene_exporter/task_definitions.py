@@ -108,6 +108,9 @@ class _TaskDefinitionsMixin:
                         "(system, scale_length) pair that makes one scene unit "
                         "equal one of the named unit — the scale the receiving "
                         "engine reads.",
+                        "The FBX preset's scale acts as well: its Scale multiplies "
+                        "this row's (a Scale of 0.01 with Centimeters ships 0.01 x "
+                        "0.01), and Apply Unit off ignores this row.",
                         "<b>OFF</b> writes with the scene's current unit settings.",
                     ],
                 ),
@@ -736,7 +739,7 @@ class _TaskDefinitionsMixin:
                     notes=[
                         "Runs last, so it measures the final state of the "
                         "curves — and every mode is widened to cover the "
-                        "shots, one take each, so no choice here can ship a "
+                        "takes the shots hold, so no choice here can ship a "
                         "take the file does not contain.",
                         "The original frame range is restored after the write.",
                     ],

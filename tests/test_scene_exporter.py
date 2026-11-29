@@ -84,6 +84,23 @@ try:
     from unittest.mock import patch as _patch
 
     _exp = SceneExporter()
+    # ---- fbx_preset_summary (mirror of mayatk's): the panel's FBX Preset tooltip
+    # lists what the chosen preset sets. Added: 2026-11-27
+    _summary = _exp.fbx_preset_summary("game_asset")
+    check(
+        "a preset's summary lists what it sets, in the dialog's words",
+        "Baked Animation: on" in _summary and "Object Types: EMPTY, ARMATURE, MESH" in _summary,
+        _summary,
+    )
+    check(
+        "...never what every export sets itself (the deliverable carries its media)",
+        not any(line.startswith(("Embed Textures", "Path Mode")) for line in _summary),
+        _summary,
+    )
+    check(
+        "no preset, or one that does not exist, says nothing",
+        _exp.fbx_preset_summary(None) == [] and _exp.fbx_preset_summary("no_such_preset") == [],
+    )
     _exp._saved_scene_path = lambda: os.path.join(tmp, "shot1", "hero.blend")
     _log = _exp.log_file_path()
     check(

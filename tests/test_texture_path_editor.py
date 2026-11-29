@@ -1822,7 +1822,73 @@ try:
             f"n={n} {_abspath(outside)}",
         )
 
+    def _repoint_takes_every_reader():
+        """``repoint``: a texture-file tool's result takes the source's place (the Color Swap's Use the Result in the
+        Scene): every image reading the source reads the result, the rest keep theirs (mayatk's twin)."""
+        reset()
+        source = write_png(os.path.join(tmp, "repoint", "tools_BaseColor.png"), size=4)
+        result = write_png(os.path.join(tmp, "repoint", "tools_BaseColor_swapped.png"), size=6)
+        other = write_png(os.path.join(tmp, "repoint", "other.png"), size=8)
+        one = bpy.data.images.load(source)
+        two = bpy.data.images.load(source, check_existing=False)
+        keep = bpy.data.images.load(other)
+        editor = btk.TexturePathEditor()
+        n = editor.repoint(source, result)
+        check(
+            "repoint: every image that read the source reads the result",
+            n == 2 and samepath(_abspath(one), result) and samepath(_abspath(two), result),
+            f"n={n} {_abspath(one)} {_abspath(two)}",
+        )
+        check("...another image keeps its own", samepath(_abspath(keep), other), _abspath(keep))
+        check("...a path nothing reads changes nothing", editor.repoint(os.path.join(tmp, "repoint", "none.png"), result) == 0)
+
+        # All or none (mayatk's twin): an image that refuses leaves every reader on the source.
+        reset()
+        first = bpy.data.images.load(source)
+        second = bpy.data.images.load(source, check_existing=False)
+        editor = btk.TexturePathEditor()
+        repath, refused = editor.set_texture_path, []
+
+        def _refusing(node, path, relative=False):
+            if not refused and samepath(path, result) and samepath(_abspath(first), result):
+                refused.append(node)  # the second image, once the first has changed
+                raise RuntimeError("refused")
+            return repath(node, path, relative=relative)
+
+        raised = False
+        with _mock.patch.object(editor, "set_texture_path", _refusing):
+            try:
+                editor.repoint(source, result)
+            except RuntimeError:
+                raised = True
+        check(
+            "repoint: a refusal is raised and every reader still reads the source",
+            raised and samepath(_abspath(first), source) and samepath(_abspath(second), source),
+            f"raised={raised} {_abspath(first)} {_abspath(second)}",
+        )
+
+        # One undo step: each image's own repath step collapses into repoint's.
+        reset()
+        for name in ("undo_one", "undo_two"):
+            bpy.data.images.load(source, check_existing=False).name = name
+        bpy.ops.ed.undo_push(message="baseline")
+        bpy.data.images["undo_one"]["prev"] = 1
+        bpy.ops.ed.undo_push(message="previous op")
+        btk.TexturePathEditor().repoint(source, result)
+
+        def _reading(path):
+            return all(samepath(_abspath(bpy.data.images[n]), path) for n in ("undo_one", "undo_two"))
+
+        changed = _reading(result)
+        bpy.ops.ed.undo()
+        check(
+            "repoint: one undo puts every reader back and keeps the edit before it",
+            changed and _reading(source) and "prev" in bpy.data.images["undo_one"].keys(),
+            f"changed={changed} back={_reading(source)} prev={'prev' in bpy.data.images['undo_one'].keys()}",
+        )
+
     for _name, _body in (
+        ("repoint takes every reader", _repoint_takes_every_reader),
         ("rename repoints every reader", _rename_repoints_every_reader),
         ("rename keeps the spelling", _rename_keeps_the_spelling),
         ("rename a tile set", _rename_a_tile_set),

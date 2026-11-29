@@ -259,6 +259,7 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
         anchor_override: Optional[str] = None,
         recipe: Optional[Any] = None,
         fps: Optional[float] = None,
+        settings: Optional[Dict[str, Any]] = None,
     ) -> List[Tuple[str, float]]:
         """Apply a named behavior template to an object over a time range.
 
@@ -281,7 +282,7 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
 
         Parameters:
             obj: Blender object name.
-            behavior_name: Template stem name (e.g. ``"fade_in"``).
+            behavior_name: Template stem name (e.g. ``"show"``).
             start: First frame of the range.
             end: Last frame of the range.
             attrs: If given, only key these attributes. Otherwise key all
@@ -297,6 +298,8 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
                 relying on hardcoded template anchors.
             recipe: The scene's ``ptk.EffectRecipe``; queried when omitted.
             fps: The scene's rate; queried when omitted.
+            settings: The sheet row's own settings (``fade``, ``opacity``) over
+                *recipe* for an ``effect`` template (``ptk.EffectRecipe.for_row``).
 
         Raises:
             RuntimeError: Blender (``bpy``) unavailable, or *obj* not in the
@@ -330,6 +333,7 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
                 place=Behaviors.place_of(template),
                 anchor=anchor_override,
                 curve_key=BlenderShotsHost.curve_key,
+                settings=settings,
             )
 
         written: List[Tuple[str, float]] = []
@@ -419,7 +423,7 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
 
         Parameters:
             obj: Blender object name (or strip name for ``audio_clip``).
-            behavior_name: Template stem name (e.g. ``"fade_in"``).
+            behavior_name: Template stem name (e.g. ``"show"``).
             start: First frame of the scene range.
             end: Last frame of the scene range.
             search_path: Optional custom behaviors directory.

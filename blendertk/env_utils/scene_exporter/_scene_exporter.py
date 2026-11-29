@@ -599,7 +599,7 @@ class SceneExporter(ptk.SceneExporterBase):
                     objects=export_objects,
                     **fbx_options,
                 )
-                # One take per shot, held right after the write and BEFORE any
+                # The shots' takes only, held right after the write and BEFORE any
                 # GLB conversion, which converts this file's takes as its
                 # clips -- a GLB-only run's intermediate too (mirror of mayatk).
                 self.task_manager.ship_declared_takes(fbx_write_path)
@@ -1072,6 +1072,44 @@ class SceneExporter(ptk.SceneExporterBase):
         ``PresetStore.list()`` globs both tiers on every call, so here the read
         is the whole refresh."""
         return self.presets
+
+    #: What :meth:`fbx_preset_summary` reads of a preset: ``(export_scene.fbx
+    #: keyword, label)``, in the FBX export dialog's own words. No Path Mode or
+    #: Embed Textures: every export sets them (:attr:`_SELF_CONTAINED_FBX_OPTIONS`).
+    _PRESET_SUMMARY = (
+        ("global_scale", "Scale"),
+        ("apply_unit_scale", "Apply Unit"),
+        ("axis_up", "Up"),
+        ("mesh_smooth_type", "Smoothing"),
+        ("use_tspace", "Tangent Space"),
+        ("use_mesh_modifiers", "Apply Modifiers"),
+        ("bake_anim", "Baked Animation"),
+        ("object_types", "Object Types"),
+        ("use_custom_props", "Custom Properties"),
+    )
+
+    def fbx_preset_summary(self, preset: Optional[str]) -> List[str]:
+        """``"<label>: <value>"`` for what *preset* (a value of :attr:`presets`,
+        its name) sets, in Blender's FBX export dialog's words: the panel's FBX
+        Preset tooltip. ``[]`` for no preset, or one that cannot be read. Twin
+        of mayatk's."""
+        if not preset:
+            return []
+        try:
+            options = self._preset_store().load(preset)
+        except Exception:  # noqa: BLE001 -- a missing or unreadable preset: nothing to say
+            return []
+        lines = []
+        for key, label in self._PRESET_SUMMARY:
+            if key not in options:
+                continue
+            value = options[key]
+            if isinstance(value, bool):
+                value = "on" if value else "off"
+            elif isinstance(value, (list, tuple, set)):
+                value = ", ".join(str(v) for v in value)
+            lines.append(f"{label}: {value}")
+        return lines
 
     def fbx_preset_metadata(self, preset: Optional[str]) -> Dict[str, str]:
         """*preset* -- a value of :attr:`presets`, its name -- as metadata an export

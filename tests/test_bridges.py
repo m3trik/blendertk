@@ -1309,6 +1309,47 @@ try:
             f"{sorted(_models)} mats={_mats}",
         )
 
+        # The panel's Update answer rides ``send(adopt_recorded_mesh=True)``: a
+        # keyword ``send`` does not name falls into its catch-all and is dropped
+        # with a warning, and the send is refused again (found in review).
+        from unittest import mock as _adopt_mock
+
+        with _adopt_mock.patch.object(_sub_bridge, "_run") as _adopt_run, _adopt_mock.patch.object(
+            _sub_bridge.logger, "warning"
+        ) as _adopt_warned:
+            _sub_bridge.send(objects=[gs_grp], template="update_mesh", adopt_recorded_mesh=True)
+            _adopted = _adopt_run.call_args.args[1].get("adopt_recorded_mesh")
+            _sub_bridge.send(objects=[gs_grp], template="update_mesh")
+            _unasked = _adopt_run.call_args.args[1].get("adopt_recorded_mesh")
+        check(
+            "a confirmed update of another scene's mesh reaches the send",
+            _adopted is True and not _unasked and not _adopt_warned.called,
+            f"adopted={_adopted} unasked={_unasked} warned={_adopt_warned.called}",
+        )
+
+        # The record's Blender half: the mesh and the .blend that sent it ride
+        # the scene (mayatk's test covers the shared engine, never this binding).
+        _Sub = type(_sub_bridge)
+        _here = (bpy.data.filepath or "").replace("\\", "/")
+        _Sub._record_export_path("C:\\cache\\a.fbx")
+        check(
+            "the record names its mesh and the .blend that sent it",
+            _Sub._recorded_export_path() == "C:/cache/a.fbx" and _Sub._recorded_export_scene() == _here,
+            f"{_Sub._recorded_export_path()} from {_Sub._recorded_export_scene()!r}",
+        )
+        check(
+            "the scene that sent its mesh is no conflict",
+            _sub_bridge.recorded_mesh_conflict() is None,
+            repr(_sub_bridge.recorded_mesh_conflict()),
+        )
+        del bpy.context.scene[_Sub.EXPORT_SCENE_KEY]
+        check(
+            "a record from before the sender was kept names no scene: asked once",
+            _Sub._recorded_export_scene() is None and _sub_bridge.recorded_mesh_conflict() == "",
+            f"{_Sub._recorded_export_scene()!r} {_sub_bridge.recorded_mesh_conflict()!r}",
+        )
+        del bpy.context.scene[_Sub.EXPORT_RECORD_KEY]
+
         # Visible Only ships no hidden child, and the pairs sidecar must agree
         # with the file: it classified the group's HIDDEN `_source` child (which
         # never shipped) while the export left it out.

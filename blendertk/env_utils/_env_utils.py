@@ -1071,8 +1071,8 @@ class EnvUtils(_EnvUtilsInternal):
         A never-saved file therefore only counts when it actually holds something
         (:meth:`scene_has_content`); a file that exists on disk trusts the flag.
 
-        Maya's counterpart needs no such correction — ``cmds.file(q=True, modified=True)``
-        tracks real edits — so this is a Blender-only helper, not a parity gap.
+        Twin of mayatk's, which needs no such correction:
+        ``cmds.file(q=True, modified=True)`` tracks real edits.
         """
         import bpy
 
@@ -1081,6 +1081,29 @@ class EnvUtils(_EnvUtilsInternal):
             bool(getattr(bpy.data, "is_saved", False)),
             EnvUtils.scene_has_content(),
         )
+
+    @staticmethod
+    def save_open_scene():
+        """Save the open file to its own path, so its unsaved edits reach disk.
+
+        Twin of mayatk's ``EnvUtils.save_open_scene``.
+
+        Returns:
+            (bool | None): True when the file on disk is up to date (nothing to
+                save, or saved); None when the file has never been saved.
+
+        Raises:
+            RuntimeError: The save failed.
+        """
+        import bpy
+
+        if not bpy.data.filepath:
+            return None
+        if not EnvUtils.scene_has_unsaved_changes():
+            return True
+        if not EnvUtils._save_open_file():
+            raise RuntimeError("The open file could not be saved.")
+        return True
 
     # ------------------------------------------------------------------ scene settings
     # The DCC-agnostic ``scene`` record the bridges carry beside a converted scene — the

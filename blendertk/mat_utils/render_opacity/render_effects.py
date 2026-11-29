@@ -455,6 +455,7 @@ class RenderEffects(ptk.LoggingMixin):
         delete_visibility_keys=False,
         whole_frames=True,
         recipe=None,
+        cycles=None,
     ):
         """Key a repeating bright/dim pulse on *channel*'s prop over ``start..end``.
 
@@ -486,6 +487,10 @@ class RenderEffects(ptk.LoggingMixin):
         still advances by the exact *period*, so the cadence is kept. Mirror of
         mayatk's twin.
 
+        *cycles* is how many times it beats before it holds bright to the
+        trail-out, -1 as long as the window holds; the recipe's count
+        (``pulse_count``) when omitted.
+
         Returns the keyed objects' names.
         """
         objects = cls._resolve(objects)
@@ -497,6 +502,7 @@ class RenderEffects(ptk.LoggingMixin):
             "ramp_fraction": ramp_fraction,
             "lead_in": lead_in,
             "lead_out": lead_out,
+            "cycles": cycles,
         }
         if period is not None or ramp_fraction is not None:
             # A caller's own cycle: a lead it does not state is that cycle's
@@ -1244,13 +1250,6 @@ class RenderEffects(ptk.LoggingMixin):
         except Exception:
             return ptk.EffectRecipe()
 
-    #: The channel each recipe effect keys (mirror of mayatk's).
-    EFFECT_CHANNELS = {
-        "fade_in": "opacity",
-        "fade_out": "opacity",
-        "pulse": "highlight",
-    }
-
     @classmethod
     def apply_effect(
         cls,
@@ -1263,6 +1262,7 @@ class RenderEffects(ptk.LoggingMixin):
         place=None,
         anchor=None,
         curve_key=None,
+        settings=None,
     ):
         """Key one recipe effect on *obj*, placed in the range ``start..end``.
 
@@ -1272,28 +1272,35 @@ class RenderEffects(ptk.LoggingMixin):
         (``EffectRecipe.window``), written by :meth:`write_keys`. It deletes
         nothing, and writes the recipe's colours only on a channel it creates.
         *curve_key* spells the returned keys' curves (:meth:`write_keys`; the
-        manifest passes ``BlenderShotsHost.curve_key``).
+        manifest passes ``BlenderShotsHost.curve_key``). The effect is declared
+        once, in ``ptk.EffectRecipe.EFFECTS``: the channel it keys
+        (``EffectRecipe.channel_of``, one of :attr:`CHANNELS`) and where it goes
+        in the range when *place* is omitted (``EffectRecipe.place_of``).
+        *settings* are the sheet row's own (``fade``, ``opacity``) over *recipe*
+        (``ptk.EffectRecipe.for_row``).
 
         Returns:
             ``(ledger curve key, frame)`` for every key written; ``[]`` without
             *curve_key*.
 
         Raises:
-            ValueError: An effect with no channel (``"clip"`` places audio).
+            ValueError: An effect the recipe does not know, or one with no
+                render channel (``"clip"`` places audio).
             RuntimeError: *obj* not in the scene.
         """
         import bpy
 
-        channel = cls.EFFECT_CHANNELS.get(effect)
-        if channel is None:
+        channel = ptk.EffectRecipe.channel_of(effect)
+        if channel not in cls.CHANNELS:
             raise ValueError(f"The {effect!r} effect keys no render channel.")
         node = bpy.data.objects.get(obj) if isinstance(obj, str) else obj
         if node is None:
             raise RuntimeError(f"Object '{obj}' not found in the scene")
         recipe = recipe or cls.scene_recipe()
         fps = float(fps or cls._scene_fps() or recipe.REFERENCE_FPS)
+        recipe = recipe.for_row(settings, fps)  # the row's own fade and opacity over the scene's
         if place is None:
-            place = "end" if effect == "fade_out" else "start"
+            place = ptk.EffectRecipe.place_of(effect)
         plan = recipe.plan(
             effect, *recipe.window(effect, start, end, place, anchor), fps
         )

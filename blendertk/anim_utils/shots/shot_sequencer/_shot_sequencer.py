@@ -371,7 +371,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 f"Split frame {at:g} is not inside {shot.name} "
                 f"[{shot.start:g}-{shot.end:g}]"
             )
-        tail_name = name or self.store.unique_name(f"{shot.name}_2")
+        tail_name = name or self._tail_name(shot)  # its family's next (pythontk)
         return self._split_at(shot, at, tail_name, shot.end, gap)
 
     # ---- helpers ---------------------------------------------------------
