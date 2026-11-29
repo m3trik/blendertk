@@ -105,6 +105,46 @@ class ManifestHost:
         return []
 
     @staticmethod
+    def frame(nodes: List[str], frame: Optional[float] = None) -> List[str]:
+        """Select *nodes* (revealed in the Outliner), bring the playhead to
+        *frame* (``None``: where it is) and frame them in the 3D View
+        (``view3d.view_selected``) -- mirror of mayatk's.  Returns notes on
+        what could not be."""
+        import bpy
+
+        found = [n for n in nodes if n in bpy.data.objects]
+        if not found:
+            return ["Nothing of it is in the scene to frame."]
+        if frame is not None:
+            bpy.context.scene.frame_set(int(round(frame)))
+        notes = ManifestHost.reveal(found)
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        ctx = CoreUtils.get_view3d_context()
+        if ctx and ctx.get("region"):
+            try:
+                with bpy.context.temp_override(**ctx):
+                    bpy.ops.view3d.view_selected()
+            except RuntimeError:
+                pass
+        return notes
+
+    @staticmethod
+    def selected_names() -> List[str]:
+        """The selected objects of the window's view layer, by name (a Blender
+        name is the scene's alone) -- mirror of mayatk's."""
+        try:
+            import bpy  # noqa: F401 -- availability check
+        except ImportError:
+            return []
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        layer = CoreUtils.active_view_layer()
+        if layer is None:
+            return []
+        return [o.name for o in layer.objects if o.select_get(view_layer=layer)]
+
+    @staticmethod
     def leaf_name(name: str) -> str:
         """*name* as shown: Blender object names are flat, so effectively
         itself -- a Maya-style ``|`` path handed in is stripped."""

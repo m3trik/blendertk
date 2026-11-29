@@ -455,6 +455,7 @@ class RenderEffects(ptk.LoggingMixin):
         delete_visibility_keys=False,
         whole_frames=True,
         recipe=None,
+        cycles=None,
     ):
         """Key a repeating bright/dim pulse on *channel*'s prop over ``start..end``.
 
@@ -486,6 +487,10 @@ class RenderEffects(ptk.LoggingMixin):
         still advances by the exact *period*, so the cadence is kept. Mirror of
         mayatk's twin.
 
+        *cycles* is how many times it beats before it holds bright to the
+        trail-out, -1 as long as the window holds; the recipe's count
+        (``pulse_count``) when omitted.
+
         Returns the keyed objects' names.
         """
         objects = cls._resolve(objects)
@@ -497,6 +502,7 @@ class RenderEffects(ptk.LoggingMixin):
             "ramp_fraction": ramp_fraction,
             "lead_in": lead_in,
             "lead_out": lead_out,
+            "cycles": cycles,
         }
         if period is not None or ramp_fraction is not None:
             # A caller's own cycle: a lead it does not state is that cycle's
@@ -1244,11 +1250,13 @@ class RenderEffects(ptk.LoggingMixin):
         except Exception:
             return ptk.EffectRecipe()
 
-    #: The channel each recipe effect keys (mirror of mayatk's).
+    #: The channel each recipe effect keys (mirror of mayatk's: a ghost keys the
+    #: presence channel, never reaching 0, so its part stays shown).
     EFFECT_CHANNELS = {
         "fade_in": "opacity",
         "fade_out": "opacity",
         "pulse": "highlight",
+        "ghost": "opacity",
     }
 
     @classmethod
@@ -1263,6 +1271,7 @@ class RenderEffects(ptk.LoggingMixin):
         place=None,
         anchor=None,
         curve_key=None,
+        settings=None,
     ):
         """Key one recipe effect on *obj*, placed in the range ``start..end``.
 
@@ -1272,7 +1281,8 @@ class RenderEffects(ptk.LoggingMixin):
         (``EffectRecipe.window``), written by :meth:`write_keys`. It deletes
         nothing, and writes the recipe's colours only on a channel it creates.
         *curve_key* spells the returned keys' curves (:meth:`write_keys`; the
-        manifest passes ``BlenderShotsHost.curve_key``).
+        manifest passes ``BlenderShotsHost.curve_key``). *settings* are the sheet
+        row's own (``fade``, ``opacity``) over *recipe* (``ptk.EffectRecipe.for_row``).
 
         Returns:
             ``(ledger curve key, frame)`` for every key written; ``[]`` without
@@ -1292,6 +1302,7 @@ class RenderEffects(ptk.LoggingMixin):
             raise RuntimeError(f"Object '{obj}' not found in the scene")
         recipe = recipe or cls.scene_recipe()
         fps = float(fps or cls._scene_fps() or recipe.REFERENCE_FPS)
+        recipe = recipe.for_row(settings, fps)  # the row's own fade and opacity over the scene's
         if place is None:
             place = "end" if effect == "fade_out" else "start"
         plan = recipe.plan(

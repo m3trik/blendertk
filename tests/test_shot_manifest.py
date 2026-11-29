@@ -870,6 +870,7 @@ def _insert_in_sheet_order_checks(check, _BS, _BO):
             and cam.data.sensor_fit == "VERTICAL" and abs(angle - ManifestPlacement.VIEW_ANGLE) < 0.01,
             f"type={cam.type} parent={cam.parent} dot={look.dot(to.normalized()):.4f} far={to.length:.3f} angle={angle:.2f}",
         )
+        placed_eye = Vector(eye)
         cam.matrix_world.translation = Vector((0.6, -0.9, 1.2))
         bpy.context.view_layer.update()
         again = mani3.place_helpers([_BS("P01", "A", "t", "", rows=rows)])
@@ -879,6 +880,33 @@ def _insert_in_sheet_order_checks(check, _BS, _BO):
             and (cam.matrix_world.translation - Vector((0.6, -0.9, 1.2))).length < 1e-5,
             f"{again} {tuple(cam.matrix_world.translation)}",
         )
+        state = lambda: {r.name: r.state for r in mani3.helper_rows([_BS("P01", "A", "t", "", rows=rows)])}
+        check(
+            "place: what a build placed is to check until a person moves it (the moved camera) or accepts it",
+            state().get("VIEW_A01") == "to_check" and state().get("CAM_A01") == "placed",
+            f"{state()}",
+        )
+        mani3.accept_helpers(["VIEW_A01"])
+        back = mani3.place_again([_BS("P01", "A", "t", "", rows=rows)], ["CAM_A01"])
+        bpy.context.view_layer.update()
+        check(
+            "place: Place Again puts a moved helper back where Placement places it, to check again; Accept is a look",
+            back["placed"] == ["CAM_A01"] and (cam.matrix_world.translation - placed_eye).length < 1e-4
+            and cam.parent is latch and state().get("CAM_A01") == "to_check" and state().get("VIEW_A01") == "placed",
+            f"{back} {tuple(cam.matrix_world.translation)} {state()}",
+        )
+        # The panel's Select: the helper selected, the scene at its step's frame (mayatk's twin).
+        from blendertk.anim_utils.shots.shot_manifest.manifest_host import ManifestHost
+
+        was_frame = bpy.context.scene.frame_current
+        notes = ManifestHost.frame(["CAM_A01"], frame=was_frame + 7)
+        check(
+            "host: frame selects a helper and brings the scene to its step's frame; what is not there is said",
+            ManifestHost.selected_names() == ["CAM_A01"] and bpy.context.scene.frame_current == was_frame + 7
+            and ManifestHost.frame(["NO_SUCH_HELPER"]) == ["Nothing of it is in the scene to frame."],
+            f"notes={notes} selected={ManifestHost.selected_names()} frame={bpy.context.scene.frame_current}",
+        )
+        bpy.context.scene.frame_set(was_frame)
 
     # Dials on the back of a panel behind a door, the delivery reaching out behind them (-Y): by bounds alone the
     # outer side for the dials is the door's, where the panel and the door hide them. Clear of the cubes above (+50 X).
@@ -927,11 +955,11 @@ def _insert_in_sheet_order_checks(check, _BS, _BO):
         f"made={made} eye={tuple(eye)}",
     )
 
-    # A helper it could not finish is removed (mayatk's mirror): a failure after it is made, before it is parented.
+    # A helper it could not finish is removed (mayatk's mirror): a failure after it is made, before it is posed.
     from unittest import mock
 
     fail_rows = [{"word": "pip", "places": "view", "assets": ["BODY"], "settings": {"where": "CAM_FAIL"}}]
-    with mock.patch.object(ptk.ManifestPlacement, "RIDES", {}):
+    with mock.patch.object(BlenderShotManifest, "_world", side_effect=KeyError("posed")):
         try:
             mani3.place_helpers([_BS("F01", "F", "t", "", rows=fail_rows)])
             raised = False
