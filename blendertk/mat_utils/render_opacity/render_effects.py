@@ -1244,11 +1244,13 @@ class RenderEffects(ptk.LoggingMixin):
         except Exception:
             return ptk.EffectRecipe()
 
-    #: The channel each recipe effect keys (mirror of mayatk's).
+    #: The channel each recipe effect keys (mirror of mayatk's: a ghost keys the
+    #: presence channel, never reaching 0, so its part stays shown).
     EFFECT_CHANNELS = {
         "fade_in": "opacity",
         "fade_out": "opacity",
         "pulse": "highlight",
+        "ghost": "opacity",
     }
 
     @classmethod

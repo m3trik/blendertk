@@ -172,6 +172,35 @@ try:
         bpy.ops.wm.read_factory_settings(use_empty=True)
         shutil.rmtree(_art_dir, ignore_errors=True)
 
+    # ---- save_open_scene (mirror of mayatk's): the panels' one unsaved-changes
+    # guard saves through it (Slots.confirm_discard_unsaved). Added: 2026-11-27
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.mesh.primitive_cube_add()
+    check("save_open_scene: a never-saved file is None", btk.EnvUtils.save_open_scene() is None)
+    _save_dir = tempfile.mkdtemp(prefix="btk_env_save_")
+    try:
+        _kept = os.path.join(_save_dir, "kept.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=_kept)
+        check("save_open_scene: a clean file is up to date", btk.EnvUtils.save_open_scene() is True)
+        bpy.ops.mesh.primitive_uv_sphere_add()
+        bpy.context.active_object.name = "unsavedWork"
+        # background Blender never sets is_dirty (an undo push needs a context),
+        # so the unsaved answer is forced and the save itself is real
+        from unittest import mock as _mock
+        with _mock.patch.object(btk.EnvUtils, "scene_has_unsaved_changes", return_value=True):
+            _dirty = btk.EnvUtils.scene_has_unsaved_changes()
+            _saved = btk.EnvUtils.save_open_scene()
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.wm.open_mainfile(filepath=_kept)
+        check(
+            "save_open_scene: a modified file is saved to its own path",
+            _saved is True and "unsavedWork" in bpy.data.objects,
+            f"dirty={_dirty} saved={_saved} objects={list(bpy.data.objects.keys())}",
+        )
+    finally:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        shutil.rmtree(_save_dir, ignore_errors=True)
+
     # scene_workspace / scene_source_images_dir: the file project's folders
     # (mayatk's twin) -- sourceimages by default in both DCCs, none (never
     # temp) for an unsaved file with no workspace. Added: 2026-10-13

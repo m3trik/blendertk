@@ -724,6 +724,20 @@ class TexturePathEditor(ptk.LoggingMixin):
         self._log(f"{img.name}: '{old_path}' -> '{img.filepath}'")
         return img.filepath
 
+    def repoint(self, old: str, new: str) -> int:
+        """Point every image that reads *old* (as its stored path resolves) at *new*, ``//``-relative inside the
+        project, in one undo step: how a texture-file tool's result takes the source's place (the Color Swap's *Use
+        the Result in the Scene*). Returns how many images changed. Twin of mayatk's."""
+        key = os.path.normcase(os.path.normpath(os.path.abspath(old)))
+        same = lambda path: bool(path) and os.path.normcase(os.path.normpath(path)) == key  # noqa: E731
+        reading = [n for n in self.file_nodes() if same(self.resolve_path(self.stored_path(n), n)[1])]
+        with CoreUtils.undo_chunk("Use Texture") as step:
+            for node in reading:
+                self.set_texture_path(node, new, relative=True)
+            if not reading:
+                step.cancel()  # nothing changed: no empty undo step
+        return len(reading)
+
     def is_file_rename(self, stored: str, typed: str, file_node=None) -> bool:
         """Whether a typed path renames *stored*'s file rather than repointing.
 

@@ -560,22 +560,20 @@ class ReferenceManager(ptk.LoggingMixin, _ReferenceManagerInternal):
         return EnvUtils.scene_has_unsaved_changes()
 
     def save_open_scene(self) -> Optional[bool]:
-        """Flush the open file to its own path so its unsaved edits reach disk.
-
-        Returns True when the file on disk is up to date, and None when the file has
-        never been saved (a browser then saves it under a new name instead).
+        """Flush the open file to its own path so its unsaved edits reach disk
+        (``EnvUtils.save_open_scene``), logged. None when the file has never been
+        saved -- a browser then saves it under a new name instead.
 
         Raises:
             RuntimeError: The save failed.
         """
-        if not self.current_scene():
+        if _bpy() is None:
             return None
-        if not self.scene_modified():
-            return True
-        if not EnvUtils._save_open_file():
-            raise RuntimeError("The open file could not be saved.")
-        self.logger.info(f"Saved the open file: {self.current_scene()}")
-        return True
+        unsaved = self.scene_modified()
+        saved = EnvUtils.save_open_scene()
+        if saved and unsaved:
+            self.logger.info(f"Saved the open file: {self.current_scene()}")
+        return saved
 
     def save_scene(self, path: str) -> str:
         """Save the open file as *path* (``wm.save_as_mainfile``); the session follows

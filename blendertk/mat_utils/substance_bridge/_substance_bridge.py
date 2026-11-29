@@ -265,13 +265,27 @@ class SubstanceBridge(SubstanceEngine):
 
     @classmethod
     def _record_export_path(cls, fbx_path: str) -> None:
-        """Persist *fbx_path* on the scene (custom property, forward slashes)."""
+        """Persist *fbx_path* on the scene (custom property, forward slashes),
+        and the .blend that sent it (:attr:`EXPORT_SCENE_KEY`)."""
         try:
             import bpy
 
             bpy.context.scene[cls.EXPORT_RECORD_KEY] = fbx_path.replace("\\", "/")
+            bpy.context.scene[cls.EXPORT_SCENE_KEY] = (cls._scene_path() or "").replace("\\", "/")
         except Exception as e:  # noqa: BLE001 -- recording is best-effort
             logger.debug("Could not record export path on the scene: %s", e)
+
+    @classmethod
+    def _recorded_export_scene(cls) -> Optional[str]:
+        """The .blend the recorded mesh was sent from (``""`` while it was
+        unsaved), or ``None`` when the record names none."""
+        try:
+            import bpy
+
+            value = bpy.context.scene.get(cls.EXPORT_SCENE_KEY)
+        except Exception:  # noqa: BLE001 -- no bpy / no scene
+            return None
+        return None if value is None else str(value).replace("\\", "/")
 
     @classmethod
     def source_model_path_for(cls, fbx_path: str) -> str:

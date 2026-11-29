@@ -1822,7 +1822,28 @@ try:
             f"n={n} {_abspath(outside)}",
         )
 
+    def _repoint_takes_every_reader():
+        """``repoint``: a texture-file tool's result takes the source's place (the Color Swap's Use the Result in the
+        Scene): every image reading the source reads the result, the rest keep theirs (mayatk's twin)."""
+        reset()
+        source = write_png(os.path.join(tmp, "repoint", "tools_BaseColor.png"), size=4)
+        result = write_png(os.path.join(tmp, "repoint", "tools_BaseColor_swapped.png"), size=6)
+        other = write_png(os.path.join(tmp, "repoint", "other.png"), size=8)
+        one = bpy.data.images.load(source)
+        two = bpy.data.images.load(source, check_existing=False)
+        keep = bpy.data.images.load(other)
+        editor = btk.TexturePathEditor()
+        n = editor.repoint(source, result)
+        check(
+            "repoint: every image that read the source reads the result",
+            n == 2 and samepath(_abspath(one), result) and samepath(_abspath(two), result),
+            f"n={n} {_abspath(one)} {_abspath(two)}",
+        )
+        check("...another image keeps its own", samepath(_abspath(keep), other), _abspath(keep))
+        check("...a path nothing reads changes nothing", editor.repoint(os.path.join(tmp, "repoint", "none.png"), result) == 0)
+
     for _name, _body in (
+        ("repoint takes every reader", _repoint_takes_every_reader),
         ("rename repoints every reader", _rename_repoints_every_reader),
         ("rename keeps the spelling", _rename_keeps_the_spelling),
         ("rename a tile set", _rename_a_tile_set),

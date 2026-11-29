@@ -258,7 +258,7 @@ class TaskManager(
         live NOW (:meth:`_lightmap_search_dirs`), the GLB's half of the panel's
         texture rows (:meth:`pythontk.ExportRun.glb_texture_params`, the method
         the preview resolves the same rows with). Its clips are the FBX's
-        takes, one per shot (``apply_declared_takes``). Everything else the GLB states --
+        takes, the ones the shots hold (``apply_declared_takes``). Everything else the GLB states --
         every material, the handoff, the lighting choices -- it reads off the
         FBX's own records, so it says what its FBX says. A failed conversion or
         texture pass fails it (the deliverable must not lie).

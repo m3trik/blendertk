@@ -1550,6 +1550,25 @@ try:
     except ValueError:
         _raised = True
     check("apply_effect: an effect without a channel says so", _raised)
+    # A ghost (added 2026-11-27): the opacity channel down to the recipe's level
+    # and back, the hide_render mirror shown throughout (a ghosted part is present).
+    ghost = cube("GhostBox")
+    RenderEffects.apply_effect(
+        ghost, "ghost", 10, 100, _ptk.EffectRecipe(fade_frames=12, ghost_opacity=0.3),
+        fps=24, place="span",
+    )
+    _g = _pts(ghost, _op_path)
+    check(
+        "apply_effect: a ghost dips opacity to the recipe's level and back",
+        [t for t, _v in _g] == [10.0, 22.0, 88.0, 100.0]
+        and all(abs(v - w) < 1e-5 for (_t, v), w in zip(_g, (1.0, 0.3, 0.3, 1.0))),
+        detail=f"{_g}",
+    )
+    check(
+        "apply_effect: a ghosted part stays present (never hidden)",
+        {v for _t, v in _pts(ghost, RenderEffects.VIS_PATH)} == {0.0},
+        detail=f"{_pts(ghost, RenderEffects.VIS_PATH)}",
+    )
 
     # The panel's Key and the manifest's build key one recipe: the scene's.
     _store = RenderEffects.scene_store().active()
