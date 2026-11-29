@@ -1,6 +1,8 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-11-29 -- Fixed: Bake Lighting's own save refuses inside a job's undo entry, as the save ops do (`mat_utils/substance_bridge/substance_rpc/plugin_src/substance_rpc/ops/bake_ops.py`, the vendored copy of mayatk's).** It saves through `project_ops.project_save`, so the refusal is one rule.
+  - Test(s): mayatk's `test_substance_rpc_plugin.py` (red first); the vendor sync holds the copy.
 - **2026-11-28 -- New: `TexturePathEditor.repoint(old, new)` (`mat_utils/texture_path_editor.py`, twin of mayatk's).** Every image that reads *old* (as its stored path resolves) reads *new*, `//`-relative inside the project, in one undo step (none when nothing reads it): how a texture-file tool's result takes the source's place (the Color Swap's Use the Result in the Scene, through tentacle's Materials tools).
   - Test(s): `test_texture_path_editor.py` new section "repoint takes every reader" (3 checks); the suite 165 passed.
 - **2026-11-28 -- `ShotSequencer.split_shot` names its tail as pythontk's does (`anim_utils/shots/shot_sequencer/_shot_sequencer.py`).** Its family's next (`B01_3`), never `B01_2_2`.
