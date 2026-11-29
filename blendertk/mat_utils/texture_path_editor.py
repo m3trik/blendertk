@@ -725,15 +725,25 @@ class TexturePathEditor(ptk.LoggingMixin):
         return img.filepath
 
     def repoint(self, old: str, new: str) -> int:
-        """Point every image that reads *old* (as its stored path resolves) at *new*, ``//``-relative inside the
-        project, in one undo step: how a texture-file tool's result takes the source's place (the Color Swap's *Use
-        the Result in the Scene*). Returns how many images changed. Twin of mayatk's."""
+        """Point every image that reads *old* (an absolute path, matched as each stored path resolves) at *new*,
+        ``//``-relative inside the project, in one undo step: how a texture-file tool's result takes the source's
+        place (the Color Swap's *Use the Result in the Scene*). All or none: an image that refuses
+        (:meth:`set_texture_path`) puts back the ones already changed, and its error is raised. Returns how many
+        images changed. Twin of mayatk's."""
         key = os.path.normcase(os.path.normpath(os.path.abspath(old)))
         same = lambda path: bool(path) and os.path.normcase(os.path.normpath(path)) == key  # noqa: E731
         reading = [n for n in self.file_nodes() if same(self.resolve_path(self.stored_path(n), n)[1])]
+        was = {}
         with CoreUtils.undo_chunk("Use Texture") as step:
-            for node in reading:
-                self.set_texture_path(node, new, relative=True)
+            try:
+                for node in reading:
+                    was[node] = self.stored_path(node)
+                    self.set_texture_path(node, new, relative=True)
+            except Exception:
+                for node, path in was.items():
+                    if self.stored_path(node) != path:
+                        self.set_texture_path(node, path)
+                raise
             if not reading:
                 step.cancel()  # nothing changed: no empty undo step
         return len(reading)

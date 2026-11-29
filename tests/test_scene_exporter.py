@@ -89,8 +89,12 @@ try:
     _summary = _exp.fbx_preset_summary("game_asset")
     check(
         "a preset's summary lists what it sets, in the dialog's words",
-        "Embed Textures: on" in _summary and "Baked Animation: on" in _summary
-        and "Object Types: EMPTY, ARMATURE, MESH" in _summary,
+        "Baked Animation: on" in _summary and "Object Types: EMPTY, ARMATURE, MESH" in _summary,
+        _summary,
+    )
+    check(
+        "...never what every export sets itself (the deliverable carries its media)",
+        not any(line.startswith(("Embed Textures", "Path Mode")) for line in _summary),
         _summary,
     )
     check(

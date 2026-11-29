@@ -1074,7 +1074,8 @@ class SceneExporter(ptk.SceneExporterBase):
         return self.presets
 
     #: What :meth:`fbx_preset_summary` reads of a preset: ``(export_scene.fbx
-    #: keyword, label)``, in the FBX export dialog's own words.
+    #: keyword, label)``, in the FBX export dialog's own words. No Path Mode or
+    #: Embed Textures: every export sets them (:attr:`_SELF_CONTAINED_FBX_OPTIONS`).
     _PRESET_SUMMARY = (
         ("global_scale", "Scale"),
         ("apply_unit_scale", "Apply Unit"),
@@ -1084,8 +1085,6 @@ class SceneExporter(ptk.SceneExporterBase):
         ("use_mesh_modifiers", "Apply Modifiers"),
         ("bake_anim", "Baked Animation"),
         ("object_types", "Object Types"),
-        ("path_mode", "Path Mode"),
-        ("embed_textures", "Embed Textures"),
         ("use_custom_props", "Custom Properties"),
     )
 

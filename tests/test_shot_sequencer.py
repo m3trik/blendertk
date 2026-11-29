@@ -3473,6 +3473,16 @@ def _run_sequencer_checks():
         f"{[(s.name, s.start, s.end) for s in sq.sorted_shots()]}",
     )
     check("split_shot: keys untouched", times_of(obs["spA"]) == [1.0, 30.0, 60.0])
+    _st2, _sq2, _obs2 = fresh({"spB": {1: 0, 30: 5, 60: 9}})
+    _sb = _sq2.define_shot("B01", 1, 60, objects=["spB"])
+    _sq2.split_shot(_sb.shot_id, 30)
+    _tail = next(s for s in _sq2.sorted_shots() if s.name == "B01_2")
+    _sq2.split_shot(_tail.shot_id, 45)
+    check(
+        "split_shot: a tail's own tail takes the next number, never a suffix on a suffix",
+        [s.name for s in _sq2.sorted_shots()] == ["B01", "B01_2", "B01_3"],
+        f"{[s.name for s in _sq2.sorted_shots()]}",
+    )
     refused = False
     try:
         sq.split_shot(sa.shot_id, 1)

@@ -1842,6 +1842,31 @@ try:
         check("...another image keeps its own", samepath(_abspath(keep), other), _abspath(keep))
         check("...a path nothing reads changes nothing", editor.repoint(os.path.join(tmp, "repoint", "none.png"), result) == 0)
 
+        # All or none (mayatk's twin): an image that refuses leaves every reader on the source.
+        reset()
+        first = bpy.data.images.load(source)
+        second = bpy.data.images.load(source, check_existing=False)
+        editor = btk.TexturePathEditor()
+        repath, refused = editor.set_texture_path, []
+
+        def _refusing(node, path, relative=False):
+            if not refused and samepath(path, result) and samepath(_abspath(first), result):
+                refused.append(node)  # the second image, once the first has changed
+                raise RuntimeError("refused")
+            return repath(node, path, relative=relative)
+
+        raised = False
+        with _mock.patch.object(editor, "set_texture_path", _refusing):
+            try:
+                editor.repoint(source, result)
+            except RuntimeError:
+                raised = True
+        check(
+            "repoint: a refusal is raised and every reader still reads the source",
+            raised and samepath(_abspath(first), source) and samepath(_abspath(second), source),
+            f"raised={raised} {_abspath(first)} {_abspath(second)}",
+        )
+
     for _name, _body in (
         ("repoint takes every reader", _repoint_takes_every_reader),
         ("rename repoints every reader", _rename_repoints_every_reader),
