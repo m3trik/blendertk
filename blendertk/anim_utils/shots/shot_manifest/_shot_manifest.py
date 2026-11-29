@@ -27,6 +27,11 @@ scene hooks:
 - ``_key_samples`` / ``_delete_keys`` → a behavior's fcurve keys, named by
   :meth:`BlenderShotsHost.curve_key` -- what a build claims as its own and
   releases;
+- the placing hooks (``_placement_scene`` / ``_placement_target`` measure the
+  scene, ``_make_helper`` / ``_pose_helper`` make or move what
+  ``ptk.ManifestPlacement.plan`` says, ``_helper_pose`` reads one back) → the
+  camera (a picture's) or empty (a viewpoint's, an arrow's) a placing row
+  happens at, made where the scene has none, as mayatk's;
 - ``rewire_audio`` → no-op (a VSE strip is its own playback node; Maya needs
   the compositor to materialise DG audio nodes from keyed tracks);
 - ``_sequencer`` → Blender's ``ShotSequencer``, which ``insert_planned``
@@ -43,6 +48,7 @@ whose release deletes the strip -- and the strip is where the clip's source
 path lives, which a re-apply that cannot re-create it would lose.
 """
 
+import contextlib
 import functools
 import logging
 from typing import Dict, List, Optional, Tuple
@@ -318,37 +324,67 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
         under = [part.name] + [o.name for o in part.children_recursive]
         return EmissiveGroups.ensure_state(EmissiveGroups.groups_on(under), state)
 
-    def _make_helper(self, name: str, purpose: str, target: str, frame: Optional[float]) -> Optional[str]:
-        """A camera (a picture's) or an empty (a viewpoint's, an arrow's) named
-        *name*, made by *target* as the scene stands at *frame* -- mirror of
-        mayatk's (name + behavior).
+    @contextlib.contextmanager
+    def _placing(self):
+        """The frame as it was, once the helpers are placed (they are made through
+        ``bpy.data``: the selection is never touched)."""
+        try:
+            import bpy
+        except ImportError:
+            yield
+            return
+        scene = bpy.context.scene
+        was = scene.frame_current
+        try:
+            yield
+        finally:
+            scene.frame_set(was)
 
-        Its first pose is ``ptk.ManifestPlacement.first_pose`` of the target's
-        and its delivery's (its topmost parent's) world bounds, ``Z`` up -- a
-        target with no shape under it (an empty) a point where it stands --
-        over rays through every mesh the scene shows at *frame*
-        (``ptk.SpotPlacement``: a picture stands where its part is seen, never
-        behind what hides it); its forward -- an empty's ``+Z``, a camera's
-        view -- is turned to the pose's aim; it is parented with that pose
-        kept, under what ``ManifestPlacement.RIDES`` says.  A camera's lens
-        gives ``ManifestPlacement.VIEW_ANGLE`` over its sensor's height.  The
-        frame is left as it was, and a helper it could not finish is removed.
+    @staticmethod
+    def _shown_bounds(obj) -> Optional[Tuple[Tuple[float, ...], Tuple[float, ...]]]:
+        """The world box ``(low, high)`` of what *obj* and what is under it show,
+        or ``None`` where nothing there has a shape."""
+        from blendertk.xform_utils._xform_utils import XformUtils
 
-        Returns:
-            The helper's name, or ``None`` where *target* is no object of the
-            scene.
-        """
+        shaped = [o for o in [obj] + list(obj.children_recursive) if o.type in ("MESH", "CURVE", "SURFACE", "FONT", "META")]
+        box = XformUtils.get_bounding_box(shaped) if shaped else None
+        return None if box is None else (tuple(box["min"]), tuple(box["max"]))
+
+    def _placement_scene(self, frame: Optional[float]) -> Optional["ptk.PlacementScene"]:
+        """The scene at *frame*, ``Z`` up, in its own unit: its floor (the lowest point
+        of everything it shows: a part's own group may start above it) and rays
+        through every mesh the window's view layer shows then (``ptk.SpotPlacement``:
+        a picture stands where its part is seen, never behind what hides it) --
+        mirror of mayatk's."""
         try:
             import bpy
         except ImportError:
             return None
-        from mathutils import Matrix, Vector
-
         from blendertk.core_utils._core_utils import CoreUtils
         from blendertk.core_utils.units import Units
         from blendertk.core_utils.mesh_rays import MeshRays
-        from blendertk.rig_utils._rig_utils import RigUtils
         from blendertk.xform_utils._xform_utils import XformUtils
+
+        scene = bpy.context.scene
+        if frame is not None:
+            scene.frame_set(int(round(frame)))
+        shown = [o for o in scene.objects if o.type in ("MESH", "CURVE", "SURFACE", "FONT", "META")]
+        # The layer on screen: the window's (windowless, a bare visible_get reads the scene's default layer).
+        layer = CoreUtils._active_view_layer()
+        meshes = [o.name for o in scene.objects if o.type == "MESH" and o.visible_get(view_layer=layer)]
+        return ptk.PlacementScene(
+            up=2,
+            unit=1.0 / Units.metres_per("working"),
+            floor=XformUtils.get_bounding_box(shown, "zmin") if shown else None,
+            rays=MeshRays().rays(meshes) if meshes else None,
+        )
+
+    def _placement_target(self, target: str, scene: "ptk.PlacementScene") -> Optional["ptk.PlacementTarget"]:
+        """*target* and its delivery (its topmost parent) by their world bounds -- a
+        target with no shape under it (an empty) a point where it stands -- with
+        the meshes under it as the rays' owners that are it; ``None`` where it is
+        no object of the scene."""
+        import bpy
 
         node, reason = self._resolve_object(target)
         part = bpy.data.objects.get(node) if reason == "found" else None
@@ -357,73 +393,95 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
         delivery = part
         while delivery.parent is not None:
             delivery = delivery.parent
+        here = tuple(part.matrix_world.translation)
+        box = self._shown_bounds(part) or (here, here)
+        whole = self._shown_bounds(delivery) or box
+        mine = {part.name} | {o.name for o in part.children_recursive}
+        owners = [m for m in getattr(scene.rays, "owners", None) or () if m in mine]
+        return ptk.PlacementTarget(part.name, delivery.name, box, whole, owners)
 
-        def bounds(obj):
-            shaped = [o for o in [obj] + list(obj.children_recursive) if o.type in ("MESH", "CURVE", "SURFACE", "FONT", "META")]
-            box = XformUtils.get_bounding_box(shaped) if shaped else None
-            return None if box is None else (tuple(box["min"]), tuple(box["max"]))
+    def _target_problem(self, target: str) -> str:
+        """Why no helper is placed by *target*: it is not one object of the scene --
+        mirror of mayatk's."""
+        _node, reason = self._resolve_object(target)
+        if reason == "ambiguous":
+            return "several objects of the scene answer to '%s': name it by the end of its path that tells it apart" % target
+        return "" if reason == "found" else "'%s' is not in the scene" % target
 
-        scene = bpy.context.scene
-        was = scene.frame_current
+    @staticmethod
+    def _world(plan: "ptk.HelperPlan"):
+        """*plan*'s world matrix as Blender holds one: an axis a column."""
+        from mathutils import Matrix
+
+        (x, y, z), p = plan.axes, plan.position
+        return Matrix(((x[0], y[0], z[0], p[0]), (x[1], y[1], z[1], p[1]), (x[2], y[2], z[2], p[2]), (0.0, 0.0, 0.0, 1.0)))
+
+    def _make_helper(self, name: str, plan: "ptk.HelperPlan") -> Optional[str]:
+        """A camera (a picture's) or an empty (a viewpoint's, an arrow's) named
+        *name*, as *plan* says, in the collection of what it rides: its world
+        matrix, a child of what it rides with that pose kept.  A camera's lens
+        gives ``ManifestPlacement.VIEW_ANGLE`` over its sensor's height.  A helper
+        it could not finish is removed -- mirror of mayatk's (name + behavior).
+
+        Returns:
+            The helper's name, or ``None`` where what it rides is no object.
+        """
+        try:
+            import bpy
+        except ImportError:
+            return None
+        from blendertk.rig_utils._rig_utils import RigUtils
+
+        parent = bpy.data.objects.get(plan.rides)
+        if parent is None:
+            return None
+        home = parent.users_collection[0] if parent.users_collection else bpy.context.scene.collection
         made = lens = None
         try:
-            if frame is not None:
-                scene.frame_set(int(round(frame)))
-            here = tuple(part.matrix_world.translation)
-            box = bounds(part) or (here, here)
-            whole = bounds(delivery) or box
-            unit = 1.0 / Units.metres_per("working")
-            # The floor is the scene's: the lowest point of everything it shows (a part's own group may start above it).
-            shown = [o for o in scene.objects if o.type in ("MESH", "CURVE", "SURFACE", "FONT", "META")]
-            floor = XformUtils.get_bounding_box(shown, "zmin") if shown else None
-            # What the scene shows at its step blocks a line of sight; the part's own meshes are what is looked at.
-            # The layer on screen: the window's (windowless, a bare visible_get reads the scene's default layer).
-            layer = CoreUtils._active_view_layer()
-            meshes = [o.name for o in scene.objects if o.type == "MESH" and o.visible_get(view_layer=layer)]
-            mine = {part.name} | {o.name for o in part.children_recursive}
-            position, aim = ptk.ManifestPlacement.first_pose(
-                purpose,
-                box,
-                whole,
-                up=2,
-                unit=unit,
-                floor=floor,
-                rays=MeshRays().rays(meshes) if meshes else None,
-                owners=[m for m in meshes if m in mine],
-            )
-            home = part.users_collection[0] if part.users_collection else scene.collection
-            if ptk.ManifestPlacement.KINDS[purpose] == "camera":
+            if plan.kind == "camera":
                 lens = bpy.data.cameras.new(name)
                 lens.sensor_fit = "VERTICAL"
                 lens.lens = ptk.ManifestPlacement.focal_length(lens.sensor_height)
-                made, forward = bpy.data.objects.new(name, lens), "-Z"
+                made = bpy.data.objects.new(name, lens)
                 home.objects.link(made)
             else:
-                made = RigUtils.create_locator(name, display_type="ARROWS", size=0.1 * unit, collection=home)
-                forward = "Z"
-            # Its forward to the aim; where that is straight up or down (an arrow over its part), its up lies level.
-            way = Vector(aim) - Vector(position)
-            turned = way.to_track_quat(forward, "Y")
-            if way.to_2d().length < 1e-9:
-                level = Vector(ptk.ManifestPlacement.outer(box, whole, 2))
-                side = level.cross(way.normalized() if forward == "Z" else -way.normalized())
-                axes = Matrix((side, level, way.normalized() if forward == "Z" else -way.normalized())).transposed()
-                turned = axes.to_quaternion()
-            world = Matrix.LocRotScale(Vector(position), turned, None)
+                made = RigUtils.create_locator(name, display_type="ARROWS", size=plan.size, collection=home)
             # Parented as the scene stands at its step: it rides its part from there.
-            parent = part if ptk.ManifestPlacement.RIDES[purpose] == "target" else delivery
             made.parent = parent
             made.matrix_parent_inverse = parent.matrix_world.inverted()
-            made.matrix_world = world
+            made.matrix_world = self._world(plan)
         except Exception:
             if made is not None:
                 bpy.data.objects.remove(made, do_unlink=True)
             if lens is not None:
                 bpy.data.cameras.remove(lens)
             raise
-        finally:
-            scene.frame_set(was)
         return made.name
+
+    def _pose_helper(self, name: str, plan: "ptk.HelperPlan") -> bool:
+        """Helper *name* put where *plan* says, under the parent it has now."""
+        try:
+            import bpy
+        except ImportError:
+            return False
+        obj = bpy.data.objects.get(name)
+        if obj is None:
+            return False
+        obj.matrix_world = self._world(plan)
+        return True
+
+    def _helper_pose(self, name: str) -> Optional[List[float]]:
+        """Helper *name*'s matrix under its parent (``matrix_local``), an axis a row
+        and its position last, as mayatk's reads one."""
+        try:
+            import bpy
+        except ImportError:
+            return None
+        obj = bpy.data.objects.get(name)
+        if obj is None:
+            return None
+        m = obj.matrix_local
+        return [float(m[row][col]) for col in range(4) for row in range(4)]
 
     # ---- scene walks (fcurve acquisition) ---------------------------------
 

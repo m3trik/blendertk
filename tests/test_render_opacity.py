@@ -1544,6 +1544,27 @@ try:
         (500.0, 0.5) in _pts(fx, _hl_path),
         detail=f"{_pts(fx, _hl_path)[-3:]}",
     )
+    # A pulse count (USER 2026-11-28: how many times a highlight pulses, -1 no
+    # limit): a row's own, then held lit to the trail-out; by hand, the recipe's
+    # or the caller's.
+    counted = cube("CountedBox")
+    RenderEffects.apply_effect(counted, "pulse", 0, 240, _pulse, fps=24, settings={"pulses": "1"})
+    _once = _pulse.replace(pulse_count=1).plan("pulse", 0, 240, 24)
+    check(
+        "apply_effect: a highlight's row keys its own pulse count",
+        _pts(counted, _hl_path) == _once and [v for _t, v in _once[-3:]] == [1.0, 1.0, 0.0],
+        detail=f"{_pts(counted, _hl_path)}",
+    )
+    by_hand = cube("ByHandBox")
+    _twice = _pulse.replace(pulse_count=2)
+    RenderEffects.key_pulse([by_hand], start=0, end=240, recipe=_twice)
+    _recipes = _pts(by_hand, _hl_path) == _twice.plan("pulse", 0, 240, 24)
+    RenderEffects.key_pulse([by_hand], start=0, end=240, recipe=_twice, cycles=-1)
+    check(
+        "key_pulse: the recipe's count, or the caller's (-1: no limit)",
+        _recipes and _pts(by_hand, _hl_path) == _twice.replace(pulse_count=-1).plan("pulse", 0, 240, 24),
+        detail=f"{_pts(by_hand, _hl_path)}",
+    )
     try:
         RenderEffects.apply_effect(fx, "clip", 0, 10)
         _raised = False
@@ -1568,6 +1589,19 @@ try:
         "apply_effect: a ghosted part stays present (never hidden)",
         {v for _t, v in _pts(ghost, RenderEffects.VIS_PATH)} == {0.0},
         detail=f"{_pts(ghost, RenderEffects.VIS_PATH)}",
+    )
+    # A ghost's row keys its own level and fade over the recipe's (EffectRecipe.for_row; added 2026-11-27).
+    own = cube("GhostOwnBox")
+    RenderEffects.apply_effect(
+        own, "ghost", 10, 100, _ptk.EffectRecipe(fade_frames=12, ghost_opacity=0.3),
+        fps=24, place="span", settings={"opacity": "0.6", "fade": "0.25"},
+    )
+    _o = _pts(own, _op_path)
+    check(
+        "apply_effect: a ghost's row keys its own opacity and fade",
+        [t for t, _v in _o] == [10.0, 16.0, 94.0, 100.0]
+        and all(abs(v - w) < 1e-5 for (_t, v), w in zip(_o, (1.0, 0.6, 0.6, 1.0))),
+        detail=f"{_o}",
     )
 
     # The panel's Key and the manifest's build key one recipe: the scene's.
