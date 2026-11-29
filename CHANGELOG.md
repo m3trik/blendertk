@@ -1,6 +1,8 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-11-29 -- Build sheets, revision 5: `indicate` is `point` (tests).** The words are pythontk's.
+  - Test(s): the 16 suites pythontk's change reaches, 2,031 checks passed.
 - **2026-11-29 -- Fixed in review, before their release: the Substance Bridge's confirmed update, `repoint`, the FBX preset summary (`mat_utils/substance_bridge/_substance_bridge.py` `SubstanceBridge.send` new `adopt_recorded_mesh`; `mat_utils/texture_path_editor.py` `repoint`; `env_utils/scene_exporter/_scene_exporter.py` `fbx_preset_summary`), mayatk's twins.** The panel's Update answer reaches the send; `repoint` is all or none; the summary leaves out Path Mode and Embed Textures, which every export sets.
   - Test(s): `test_bridges.py` 3 new checks (the confirmed update, red first; the record's Blender half: its mesh and sender, an older record) 95 passed; `test_texture_path_editor.py` 2 new (a refusal, red first; one undo puts every reader back) 167 passed; `test_scene_exporter.py` 1 new (red first) 394 passed; `test_shot_sequencer.py` 1 new (a tail's own tail is `B01_3`) 337 passed.
 - **2026-11-29 -- Fixed: Bake Lighting's own save refuses inside a job's undo entry, as the save ops do (`mat_utils/substance_bridge/substance_rpc/plugin_src/substance_rpc/ops/bake_ops.py`, the vendored copy of mayatk's).** It saves through `project_ops.project_save`, so the refusal is one rule.

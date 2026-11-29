@@ -826,7 +826,7 @@ def _insert_in_sheet_order_checks(check, _BS, _BO):
     bpy.context.view_layer.update()
     rows = [
         {"word": "travel", "places": "stand", "assets": ["BODY"], "settings": {"where": "VIEW_A01"}},
-        {"word": "indicate", "places": "point", "assets": ["PLACE_LATCH"], "settings": {"where": "POINT_LATCH"}},
+        {"word": "point", "places": "point", "assets": ["PLACE_LATCH"], "settings": {"where": "POINT_LATCH"}},
         {"word": "picture", "places": "view", "assets": ["PLACE_LATCH"], "settings": {"where": "CAM_A01"}},
         {"word": "picture", "places": "view", "assets": ["NO_SUCH_PART"], "settings": {"where": "CAM_NONE"}},
     ]
