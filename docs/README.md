@@ -72,7 +72,7 @@ The tools themselves are described once, in [mayatk's README](https://github.com
 | `render_utils` | Render engines, render settings + presets, render cameras, a rendered frame (mayatk's names; no IPR) |
 | `rig_utils` | Constraints/drivers/armature primitives; tube / wheel / telescope / shadow / [articulated](https://github.com/m3trik/mayatk/blob/main/docs/articulated_rig.md) rigs |
 | `ui_utils` | `BlenderUiHandler`, the marking-menu host adapter (Qt running inside Blender, the activation key in Blender's own keymap), native-menu wrapper, Qt dock container, calculator, style setter |
-| `uv_utils` | UV utilities, [Texture Combine](https://github.com/m3trik/mayatk/blob/main/docs/texture_combine.md) (material atlas combine + UV / texture transfer), Rizom bridge |
+| `uv_utils` | UV utilities, [Texture Combine](https://github.com/m3trik/tentacle/blob/main/docs/tools/texture_combine.md) (material atlas combine + UV / texture transfer), Rizom bridge |
 | `xform_utils` | Transforms and matrix IO |
 
 What corresponds, and what is deliberately absent on each side and why: [`STRUCTURE.md`](STRUCTURE.md). The whole public surface, searched live from the installed source: `python -m pythontk ops run api.search "query=<words>"`.
