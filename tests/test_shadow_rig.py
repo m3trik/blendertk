@@ -23,7 +23,8 @@ the material to the atlas, keeps each plane's own PNG, rewrites one tile in plac
 touching the other's bytes; horizon maps pack into their own atlas; unpack restores unit UVs).
 
 Reference geometry: a 2x2x2 cube at the origin -> contact (0, 0, -1), objectHeight 2,
-footprintRadius = hypot(2, 2) / 2 = 1.4142, ground 0. Default source (5, 5, 10).
+footprintRadius = hypot(2, 2) / 2 = 1.4142, ground 0. A source the tests create stands where they say
+(``light_pos``), else above its targets (``ShadowRig.source_position``).
 """
 
 import sys
@@ -263,6 +264,27 @@ try:
         px = np.empty(len(image.pixels), dtype=np.float32)
         image.pixels.foreach_get(px)
         return px.reshape(image.size[1], image.size[0], 4)[:, :, 3]
+
+    # ======================= SOURCE POSITION =======================
+    # A new source stands above what it shadows (2026-11-30): a fixed spot sat under a tall object's top.
+    reset()
+    tall = cube("Tall", loc=(1.0, 2.0, 1.0))
+    bpy.context.view_layer.update()
+    sx, sy, sz = ShadowRig.source_position([tall])
+    check("a new source stands above its object", sz >= 2.0 + 2.0 - 1e-6, f"{(sx, sy, sz)}")
+    rise, run = sz - 2.0, math.hypot(sx - 1.0, sy - 2.0)
+    check("at a key light's elevation", 40.0 <= math.degrees(math.atan2(rise, run)) <= 70.0, f"{(sx, sy, sz)}")
+    check("nothing casts: the default", tuple(ShadowRig.source_position([])) == ShadowRig.DEFAULT_SOURCE_POSITION)
+    # A group's Empty parent measures by its meshes; names resolve (the second review, 2026-11-30).
+    group = bpy.data.objects.new("Group", None)
+    bpy.context.collection.objects.link(group)
+    tall.parent = group
+    bpy.context.view_layer.update()
+    check("a group measures by its meshes", ShadowRig.source_position([group]) == (sx, sy, sz),
+          f"{ShadowRig.source_position([group])} vs {(sx, sy, sz)}")
+    check("a name resolves", ShadowRig.source_position(["Tall"]) == (sx, sy, sz))
+    made = ShadowRig.ensure_source("placedSource", targets=[tall])
+    check("a source made for targets stands above them", abs(made.location.z - sz) < 1e-4, f"{tuple(made.location)}")
 
     # ============================ BUILD ============================
     reset()
