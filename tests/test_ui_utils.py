@@ -116,6 +116,14 @@ try:
     check("NodeIcons.icon_name_for_node CAMERA -> camera", NodeIcons.icon_name_for_node("RevealCam") == "camera")
     check("NodeIcons.icon_name_for_node missing -> None", NodeIcons.icon_name_for_node("nope") is None)
     check("btk.NodeIcons registered", getattr(btk, "NodeIcons", None) is NodeIcons)
+    # Every name the table maps to is a file in uitk's set: a name that left it draws a blank row (2026-11-29).
+    import importlib.util as _util
+    from blendertk.ui_utils.node_icons import _TYPE_ICONS
+
+    _uitk = _util.find_spec("uitk")
+    _icons = os.path.join(os.path.dirname(_uitk.origin), "icons") if _uitk and _uitk.origin else ""
+    _missing = sorted({n for n in _TYPE_ICONS.values() if not os.path.isfile(os.path.join(_icons, f"{n}.svg"))})
+    check("NodeIcons maps only to icons uitk ships", bool(_icons) and not _missing, _missing or _icons)
 
     # ---- get_operator / invoke_operator_dialog: registration proven, not assumed ----
     import bpy
