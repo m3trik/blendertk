@@ -88,6 +88,8 @@ class ShadowRig(ptk.LoggingMixin):
 
     MODES = ("orbit",)
     DEFAULT_SOURCE_NAME = "shadow_source"
+    #: Where a new source stands when there is nothing to measure (:meth:`source_position`).
+    DEFAULT_SOURCE_POSITION = (5.0, 5.0, 10.0)
     # Lift above the ground plane to avoid z-fighting (build + drivers; Maya parity).
     GROUND_OFFSET = 0.01
     # The plane's fade channel — Maya's RenderOpacity attr of the same name.
@@ -364,8 +366,10 @@ class ShadowRig(ptk.LoggingMixin):
         return movers
 
     @classmethod
-    def ensure_source(cls, source_name=DEFAULT_SOURCE_NAME, position=(5.0, 5.0, 10.0)):
-        """The object named *source_name*, created as an Empty if absent.
+    def ensure_source(cls, source_name=DEFAULT_SOURCE_NAME, position=None, targets=None):
+        """The object named *source_name*, created as an Empty if absent: at
+        *position*, else above *targets* (:meth:`source_position`), else at
+        :attr:`DEFAULT_SOURCE_POSITION`. An existing source is never moved.
 
         Any object is a valid source — the drivers read its world position —
         so a light (e.g. one built by ``LightUtils.lights_from_geometry``)
@@ -383,33 +387,40 @@ class ShadowRig(ptk.LoggingMixin):
         existing = bpy.data.objects.get(source_name)
         if existing is not None:
             return existing
+        if position is None:
+            position = cls.source_position(targets) if targets else cls.DEFAULT_SOURCE_POSITION
         return RigUtils.create_locator(
             source_name, location=position, display_type="SPHERE", size=1.0
         )
 
     @classmethod
-    def source_position(cls, objects) -> tuple:
-        """Where a new source stands for *objects*: above them at a key light's
-        angle, as far out as they are large (Z up;
-        ``ptk.ShadowProjection.default_source``). :meth:`ensure_source`'s own
-        default where there is nothing to measure.
+    def source_position(cls, objects, sources=None, recursive=True) -> tuple:
+        """Where a new source stands for *objects*: above the shadow casters
+        among them (:meth:`shadow_targets`, as Preview builds from: names
+        resolved, a light or Empty left out), measured as a rig measures them
+        (:meth:`_mesh_bounds`: a group by its meshes), at a key light's angle
+        and as far out as they are large (Z up;
+        ``ptk.ShadowProjection.default_source``). :attr:`DEFAULT_SOURCE_POSITION`
+        where nothing casts.
 
         Parameters:
-            objects: The objects the shadow is cast by.
+            objects: A selection: objects or their names.
+            sources: The source names a selection may hold (never casters).
+            recursive: Whether a group's descendants cast (Include Children).
         """
-        from blendertk.xform_utils._xform_utils import XformUtils
-
-        objects = [o for o in ptk.make_iterable(objects or []) if o is not None]
-        box = XformUtils.get_bounding_box(objects) if objects else None
-        if not box:
-            return (5.0, 5.0, 10.0)
-        return ptk.ShadowProjection.default_source(tuple(box["min"]), tuple(box["max"]), up=2)
+        try:
+            targets = cls.shadow_targets(list(ptk.make_iterable(objects or [])), sources, recursive)
+            low, high = cls._mesh_bounds(targets)
+            return ptk.ShadowProjection.default_source(low, high, up=2)
+        except ValueError:
+            return cls.DEFAULT_SOURCE_POSITION
 
     def get_or_create_shadow_source(
-        self, position=(5.0, 5.0, 10.0), source_name=DEFAULT_SOURCE_NAME
+        self, position=None, source_name=DEFAULT_SOURCE_NAME
     ):
-        """Bind this rig to :meth:`ensure_source`'s object for *source_name*."""
-        self.light = self.ensure_source(source_name, position)
+        """Bind this rig to :meth:`ensure_source`'s object for *source_name*
+        (*position* ``None``: above the rig's targets)."""
+        self.light = self.ensure_source(source_name, position, targets=self.targets)
         return self.light
 
     @staticmethod
@@ -624,13 +635,19 @@ class ShadowRig(ptk.LoggingMixin):
         bbox is post-deformation and the silhouette gather already reads evaluated meshes, so a
         modifier (array/mirror/subsurf) must widen the footprint and contact the same way it
         widens the silhouette."""
+        return self._mesh_bounds(self.targets)
+
+    @staticmethod
+    def _mesh_bounds(targets):
+        """:meth:`_world_bounds` for *targets*: ``(min_xyz, max_xyz)`` over them
+        and their descendant geometry, evaluated, empties left out."""
         from mathutils import Vector
 
         from blendertk.core_utils._core_utils import CoreUtils
 
         deps = CoreUtils._evaluated_depsgraph()  # the window layer's
         objs = []
-        for o in self.targets:
+        for o in targets:
             objs.append(o)
             objs.extend(o.children_recursive)
         pts = []
@@ -2597,7 +2614,7 @@ class ShadowRig(ptk.LoggingMixin):
         rig.horizon_path = cls._plane_horizon_path(plane)
         return rig
 
-    def set_source(self, source_name, position=(5.0, 5.0, 10.0), size=None):
+    def set_source(self, source_name, position=None, size=None):
         """Re-point this rig at another source — an existing object or light, or an empty to
         create at *position* — and re-render its silhouette from there. A baked plane has its
         drivers restored first (its keys described the old source).
@@ -2605,7 +2622,7 @@ class ShadowRig(ptk.LoggingMixin):
         Returns:
             The source object now linked.
         """
-        self.light = self.ensure_source(source_name, position)
+        self.light = self.ensure_source(source_name, position, targets=self.targets)
         if self.shadow_plane is not None and self.plane_is_baked(self.shadow_plane):
             self._clear_baked_keys(self.shadow_plane)
         self._stamp_rig_links()
@@ -3679,7 +3696,7 @@ class ShadowRig(ptk.LoggingMixin):
     def create(
         cls,
         targets,
-        light_pos=(5.0, 5.0, 10.0),
+        light_pos=None,
         texture_res=512,
         *,
         source_name=DEFAULT_SOURCE_NAME,
