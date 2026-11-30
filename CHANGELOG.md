@@ -1,6 +1,12 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-11-29 -- Docs: the front page is about and design, in the shape of mayatk's (`docs/README.md`).** What blendertk is, then eight design choices as a table, each with what it gives and a fact from the code (Qt run inside Blender from its own timers, one undo step where Blender has no undo group, a Maya scene opened through a headless Maya, keys landed in 0.33 s instead of 59 s), then the package map shown open, each tool's name linked to its guide, the API search with the line that says how an agent reaches it over MCP, and one example: the script on mayatk's front page, run here with only the import changed. The Highlights list, the Guides and Links sections and the folded map are gone; nothing is said twice.
+  - Test(s): the example run in a Blender and a Maya the tooling launched, the same result in both (two groups frozen and restored, the selection as it was); `check_docs.py --workspace .` and `generate_readme_diagrams.py --check` pass.
+- **2026-11-29 -- Docs: Texture Combine links its guide in tentacle (`docs/README.md`).** The `uv_utils` row linked mayatk's reference page; the guide both hosts share is tentacle's `docs/tools/texture_combine.md`.
+  - Test(s): docs only; `check_docs.py --workspace .` passes.
+- **2026-11-29 -- Curve objects draw uitk's new `curve` icon (`ui_utils/node_icons.py`).** `CURVE`, `SURFACE` and `CURVES` borrowed `edge_loop`, a mesh-selection icon that is now tentacle's.
+  - Test(s): `test_ui_utils.py` and `test_blender_ui_handler.py`, 105 checks passed.
 - **2026-11-29 -- Build sheets, revision 5: `indicate` is `point` (tests).** The words are pythontk's.
   - Test(s): the 16 suites pythontk's change reaches, 2,031 checks passed.
 - **2026-11-29 -- Fixed in review, before their release: the Substance Bridge's confirmed update, `repoint`, the FBX preset summary (`mat_utils/substance_bridge/_substance_bridge.py` `SubstanceBridge.send` new `adopt_recorded_mesh`; `mat_utils/texture_path_editor.py` `repoint`; `env_utils/scene_exporter/_scene_exporter.py` `fbx_preset_summary`), mayatk's twins.** The panel's Update answer reaches the send; `repoint` is all or none; the summary leaves out Path Mode and Embed Textures, which every export sets.
