@@ -1,6 +1,8 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-11-29 -- Docs: Texture Combine links its guide in tentacle (`docs/README.md`).** The `uv_utils` row linked mayatk's reference page; the guide both hosts share is tentacle's `docs/tools/texture_combine.md`.
+  - Test(s): docs only; `check_docs.py --workspace .` passes.
 - **2026-11-29 -- Build sheets, revision 5: `indicate` is `point` (tests).** The words are pythontk's.
   - Test(s): the 16 suites pythontk's change reaches, 2,031 checks passed.
 - **2026-11-29 -- Fixed in review, before their release: the Substance Bridge's confirmed update, `repoint`, the FBX preset summary (`mat_utils/substance_bridge/_substance_bridge.py` `SubstanceBridge.send` new `adopt_recorded_mesh`; `mat_utils/texture_path_editor.py` `repoint`; `env_utils/scene_exporter/_scene_exporter.py` `fbx_preset_summary`), mayatk's twins.** The panel's Update answer reaches the send; `repoint` is all or none; the summary leaves out Path Mode and Embed Textures, which every export sets.
