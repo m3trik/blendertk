@@ -27,8 +27,8 @@ _TYPE_ICONS = {
     "LIGHT": "light",
     "EMPTY": "target",
     "ARMATURE": "branch",
-    "CURVE": "edge_loop",
-    "SURFACE": "edge_loop",
+    "CURVE": "curve",
+    "SURFACE": "curve",
     "FONT": "font",
     "SPEAKER": "activity",
     "LATTICE": "grid",
@@ -37,7 +37,7 @@ _TYPE_ICONS = {
     "GPENCIL": "edit",
     "GREASEPENCIL": "edit",
     "POINTCLOUD": "asterisk",
-    "CURVES": "edge_loop",
+    "CURVES": "curve",
     "META": "circle_add",
 }
 
