@@ -23,7 +23,8 @@ the material to the atlas, keeps each plane's own PNG, rewrites one tile in plac
 touching the other's bytes; horizon maps pack into their own atlas; unpack restores unit UVs).
 
 Reference geometry: a 2x2x2 cube at the origin -> contact (0, 0, -1), objectHeight 2,
-footprintRadius = hypot(2, 2) / 2 = 1.4142, ground 0. Default source (5, 5, 10).
+footprintRadius = hypot(2, 2) / 2 = 1.4142, ground 0. A source the tests create stands where they say
+(``light_pos``), else above its targets (``ShadowRig.source_position``).
 """
 
 import sys
