@@ -264,6 +264,17 @@ try:
         image.pixels.foreach_get(px)
         return px.reshape(image.size[1], image.size[0], 4)[:, :, 3]
 
+    # ======================= SOURCE POSITION =======================
+    # A new source stands above what it shadows (2026-11-30): a fixed spot sat under a tall object's top.
+    reset()
+    tall = cube("Tall", loc=(1.0, 2.0, 1.0))
+    bpy.context.view_layer.update()
+    sx, sy, sz = ShadowRig.source_position([tall])
+    check("a new source stands above its object", sz >= 2.0 + 2.0 - 1e-6, f"{(sx, sy, sz)}")
+    rise, run = sz - 2.0, math.hypot(sx - 1.0, sy - 2.0)
+    check("at a key light's elevation", 40.0 <= math.degrees(math.atan2(rise, run)) <= 70.0, f"{(sx, sy, sz)}")
+    check("nothing to measure: the default", tuple(ShadowRig.source_position([])) == (5.0, 5.0, 10.0))
+
     # ============================ BUILD ============================
     reset()
     c = cube("Box")

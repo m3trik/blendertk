@@ -387,6 +387,24 @@ class ShadowRig(ptk.LoggingMixin):
             source_name, location=position, display_type="SPHERE", size=1.0
         )
 
+    @classmethod
+    def source_position(cls, objects) -> tuple:
+        """Where a new source stands for *objects*: above them at a key light's
+        angle, as far out as they are large (Z up;
+        ``ptk.ShadowProjection.default_source``). :meth:`ensure_source`'s own
+        default where there is nothing to measure.
+
+        Parameters:
+            objects: The objects the shadow is cast by.
+        """
+        from blendertk.xform_utils._xform_utils import XformUtils
+
+        objects = [o for o in ptk.make_iterable(objects or []) if o is not None]
+        box = XformUtils.get_bounding_box(objects) if objects else None
+        if not box:
+            return (5.0, 5.0, 10.0)
+        return ptk.ShadowProjection.default_source(tuple(box["min"]), tuple(box["max"]), up=2)
+
     def get_or_create_shadow_source(
         self, position=(5.0, 5.0, 10.0), source_name=DEFAULT_SOURCE_NAME
     ):
