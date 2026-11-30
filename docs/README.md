@@ -53,7 +53,7 @@ The subpackages, modules and class names are mayatk's; [STRUCTURE.md](STRUCTURE.
 | `uv_utils` | Move, scale and pin UVs, texel density, UV set cleanup, [Texture Combine](https://github.com/m3trik/tentacle/blob/main/docs/tools/texture_combine.md), Rizom bridge |
 | `xform_utils` | Freeze and restore transforms, pivots, alignment and placement, matrices |
 
-To find any public name, search the installed source: `python -m pythontk ops run api.search "query=<words>"`. See also: [changelog](../CHANGELOG.md) · [tests](../tests/README.md) · [contributing](../AGENTS.md) · [issues](https://github.com/m3trik/blendertk/issues).
+To find any public name, search the installed source: `python -m pythontk ops run api.search "query=<words>"`. Over MCP, an agent gets the same search and runs its calls in a Blender started for it ([setup](https://github.com/m3trik/m3trik/blob/main/docs/AGENT_INSTRUCTIONS.md#elsewhere)). See also: [changelog](../CHANGELOG.md) · [tests](../tests/README.md) · [contributing](../AGENTS.md) · [issues](https://github.com/m3trik/blendertk/issues).
 
 ## Install
 
