@@ -800,6 +800,23 @@ class SceneExporter(ptk.SceneExporterBase):
             )
         self.logger.info(f"USD written: {written}")
         self._author_lod_variants(written, export_objects)
+        from blendertk.env_utils.fbx_utils import FbxUtils
+
+        # The record's materials over Blender's own conversion (which drops a
+        # map read through Separate Color); its render-active UV map is ``st``.
+        from blendertk.env_utils._env_utils import EnvUtils
+        from blendertk.env_utils.material_records import MaterialRecords
+
+        # A USD names every map (an FBX embeds its material maps itself): each
+        # found as the file the scene uses, else where the delivery looks.
+        search_dirs, walk_root, _ = FbxUtils._dependency_inputs(written, None, None, (), self.logger)
+        self._state_usd_materials(
+            written,
+            MaterialRecords.entries(export_objects),
+            ("st",),
+            list(search_dirs) + EnvUtils.texture_search_dirs(),
+            walk_root,
+        )
         return written
 
     def _author_lod_variants(self, written: str, export_objects: List) -> None:

@@ -1,6 +1,7 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-02 -- Changed: the Scene Exporter's USD format writes the run's `materials` record as its materials (`env_utils/scene_exporter/_scene_exporter.py` `_write_usd` -> `ptk.SceneExporterBase._state_usd_materials`), each map in `textures/` beside the layer.** The FBX's and the GLB's statement, where Blender's exporter drops a map read through Separate Color. Its UV set: `st` (the render-active map).
 - **2026-12-02 -- Moved: `UsdUtils.author_lod_variants`, `expand_lod_variants` and `skinning_methods` to pythontk's `UsdLayers` (`env_utils/usd.py`; `MOVED_NAMES` rows).** Pure `pxr`, identical in blendertk and mayatk: written once there, over the host's own USD (`ptk.UsdLayers.author_lod_variants`). The Scene Exporter's USD write and `UsdUtils.import_scene` call it; nothing else changes.
   - Test(s): `test_usd`, `test_lods`, `test_scene_exporter`, `test_scene_import`, `test_maya_bridge`: 965 checks passed.
 - **2026-11-30 -- Fixed: a new Shadow Rig source stands above what it casts (`rig_utils/shadow_rig/_shadow_rig.py` `ShadowRig.ensure_source(name, position=None, targets=None)`, new `source_position`, `DEFAULT_SOURCE_POSITION`; `create(light_pos=None)`, `get_or_create_shadow_source`, `set_source`).** The twin of mayatk's: above the casters among its targets (`shadow_targets`: names resolved, a light or Empty no caster), a group measured by its meshes (`_mesh_bounds`, as `_world_bounds` measures a rig's), Z up; it was created at a fixed (5, 5, 10).
