@@ -121,6 +121,12 @@ class MatManifest(ptk.HelpMixin):
         if src.type == "TEX_IMAGE":
             return src
         if src.type in ("SEPARATE_COLOR", "SEPRGB"):
+            # Only the packed (ORM) layout the record's packer reads: G to
+            # Roughness, B to Metallic, split in RGB (a channel wired otherwise
+            # would be read as the wrong one, so it states no map).
+            wanted = {"Roughness": ("Green", "G"), "Metallic": ("Blue", "B")}.get(socket.name)
+            if not wanted or getattr(src, "mode", "RGB") != "RGB" or socket.links[0].from_socket.name not in wanted:
+                return None
             inner = src.inputs.get("Color") or src.inputs.get("Image")
             if inner is not None and inner.is_linked and inner.links[0].from_node.type == "TEX_IMAGE":
                 return inner.links[0].from_node

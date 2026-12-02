@@ -153,6 +153,20 @@ try:
         (entry.get("roughnessTexture"), entry.get("metallicTexture")) == ("OrmSplit_ORM.png", "OrmSplit_ORM.png"),
         entry,
     )
+    # Another channel order would be read as the packer's G and B: no map.
+    swapped = fresh("OrmSwapped")
+    tree = swapped.node_tree
+    orm = tree.nodes.new("ShaderNodeTexImage")
+    orm.image = image("OrmSwapped_ORM", (1.0, 0.6, 0.1, 1.0))
+    split = tree.nodes.new("ShaderNodeSeparateColor")
+    tree.links.new(orm.outputs["Color"], split.inputs["Color"])
+    tree.links.new(split.outputs["Red"], principled(swapped).inputs["Roughness"])
+    entry = entries([worn(swapped, "OrmSwappedCube")])["OrmSwapped"]
+    check(
+        "a channel the packer would read as another states no map",
+        entry.get("roughnessTexture") is None,
+        entry,
+    )
 
     # --- opacity and its mode -------------------------------------------------
     glass = fresh("Glass")
