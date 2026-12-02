@@ -1641,7 +1641,7 @@ try:
                     str(_skinned.parent.name if _skinned and _skinned.parent else None),
                 )
                 # Skinning method: Blender binds the skin but never reads the method.
-                _methods = UsdUtils.skinning_methods(_rx_usd)
+                _methods = ptk.UsdLayers.skinning_methods(_rx_usd)
                 check(
                     "skinning_methods: the authored UsdSkel method, by prim path",
                     _methods.get("/rx_root/rx_skelroot/rx_skinned") == "dualQuaternion",

@@ -1512,7 +1512,7 @@ class MayaSceneImport(ptk.LoggingMixin):
 
         Both importers bind a skin and deform it linearly regardless of what the
         file says. A USD payload authors the method per prim
-        (:meth:`UsdUtils.skinning_methods`, keyed by prim path -- exact even under
+        (``ptk.UsdLayers.skinning_methods``, keyed by prim path -- exact even under
         duplicate leaf names); FBX has no readable form, so the Maya-side template
         records it in the manifest's ``skins`` section by mesh name (the FBX
         sections' convention), tolerant of Blender's rename-on-collision suffix
@@ -1523,7 +1523,7 @@ class MayaSceneImport(ptk.LoggingMixin):
         if os.path.splitext(payload_path)[1].lower() in USD_EXTENSIONS:
             from blendertk.env_utils.usd import UsdUtils
 
-            methods = UsdUtils.skinning_methods(payload_path)
+            methods = ptk.UsdLayers.skinning_methods(payload_path)
             key = UsdUtils.prim_path
         else:
             methods = manifest.get(self.SKINS_SECTION) or {}

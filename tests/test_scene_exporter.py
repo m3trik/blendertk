@@ -2901,7 +2901,7 @@ try:
             _ld_v["names"] = list(_ld_vset.GetVariantNames())
             _ld_v["selected"] = _ld_vset.GetVariantSelection()
             _ld_v["children"] = [c.GetName() for c in _ld_chair.GetChildren()]
-        _ld_flat_path = _LdUsdUtils.expand_lod_variants(_ld_v_files[0], os.path.join(_ld_dir, "lods_flat.usda"))
+        _ld_flat_path = ptk.UsdLayers.expand_lod_variants(_ld_v_files[0], os.path.join(_ld_dir, "lods_flat.usda"))
         _ld_flat = _LdUsd2.Stage.Open(_ld_flat_path) if _ld_flat_path else None
         _ld_fchair = next((p for p in _ld_flat.Traverse() if p.GetName() == "chair"), None) if _ld_flat else None
         _ld_v["expanded"] = sorted(c.GetName() for c in _ld_fchair.GetChildren()) if _ld_fchair else None

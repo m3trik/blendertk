@@ -687,16 +687,16 @@ try:
     )
     check(
         "skinning_methods reads back what export stamped",
-        set(UsdUtils.skinning_methods(fixed_path).values()) == {"dualQuaternion"},
-        str(UsdUtils.skinning_methods(fixed_path)),
+        set(ptk.UsdLayers.skinning_methods(fixed_path).values()) == {"dualQuaternion"},
+        str(ptk.UsdLayers.skinning_methods(fixed_path)),
     )
     skin_mod.use_deform_preserve_volume = False
     linear_path = os.path.join(tmp, "skin_linear.usd")
     UsdUtils.export(filepath=linear_path, selection_only=False, **skin_opts)
     check(
         "a linear skin is stamped classicLinear, not left to a default",
-        set(UsdUtils.skinning_methods(linear_path).values()) == {"classicLinear"},
-        str(UsdUtils.skinning_methods(linear_path)),
+        set(ptk.UsdLayers.skinning_methods(linear_path).values()) == {"classicLinear"},
+        str(ptk.UsdLayers.skinning_methods(linear_path)),
     )
     check(
         "pinning is idempotent -- a repaired layer reports nothing left to do",

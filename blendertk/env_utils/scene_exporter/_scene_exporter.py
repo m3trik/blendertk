@@ -804,7 +804,7 @@ class SceneExporter(ptk.SceneExporterBase):
 
     def _author_lod_variants(self, written: str, export_objects: List) -> None:
         """State the written LOD groups as USD variant sets ``LOD`` -- mirror of
-        mayatk's (``UsdUtils.author_lod_variants``); a ``.usdz`` is said and
+        mayatk's (``ptk.UsdLayers.author_lod_variants``); a ``.usdz`` is said and
         left as is."""
         from blendertk.edit_utils.lods import LodUtils
 
@@ -818,7 +818,7 @@ class SceneExporter(ptk.SceneExporterBase):
             for g in LodUtils.groups(roots)
         ]
         plan = ptk.LodChain.variant_plan(groups)
-        self._state_lod_variants(written, plan, UsdUtils.author_lod_variants)
+        self._state_lod_variants(written, plan, ptk.UsdLayers.author_lod_variants)
 
     #: Token -> meaning for every placeholder the Output Filename accepts, in
     #: tooltip order (meanings are tooltip markup). A subclass extends the
