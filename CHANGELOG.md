@@ -1,6 +1,8 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-02 -- Fixed: a map read through Separate Color (or the legacy Separate RGB) is the map of the channels it feeds (`mat_utils/mat_manifest.py` `_trace_image_node`).** An ORM wired G to Roughness and B to Metallic, the common game-asset setup, stated metal 0 and roughness 0.5 and no map in the `materials` record, so the FBX, the GLB, Unity and the USD all shipped the constants; the record's packer reads a packed source by its channels, and the Maya bridge's replay classifies it by name (`MapFactory`) and splits its channels.
+  - Test(s): `tests/test_material_records.py` new check "a map read through Separate Color is the map of the channels it feeds" (red before); `test_material_records`, `test_mat_utils`, `test_scene_exporter`, `test_usd`: 602 checks passed.
 - **2026-12-02 -- Changed: the Scene Exporter's USD format writes the run's `materials` record as its materials (`env_utils/scene_exporter/_scene_exporter.py` `_write_usd` -> `ptk.SceneExporterBase._state_usd_materials`), each map in `textures/` beside the layer.** The FBX's and the GLB's statement, where Blender's exporter drops a map read through Separate Color. Its UV set: `st` (the render-active map).
 - **2026-12-02 -- Moved: `UsdUtils.author_lod_variants`, `expand_lod_variants` and `skinning_methods` to pythontk's `UsdLayers` (`env_utils/usd.py`; `MOVED_NAMES` rows).** Pure `pxr`, identical in blendertk and mayatk: written once there, over the host's own USD (`ptk.UsdLayers.author_lod_variants`). The Scene Exporter's USD write and `UsdUtils.import_scene` call it; nothing else changes.
   - Test(s): `test_usd`, `test_lods`, `test_scene_exporter`, `test_scene_import`, `test_maya_bridge`: 965 checks passed.

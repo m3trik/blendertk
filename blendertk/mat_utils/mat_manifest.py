@@ -107,7 +107,10 @@ class MatManifest(ptk.HelpMixin):
         Texture node, if any.
 
         Handles a direct Image Texture link, or one hop through a Normal Map / Bump node
-        (the usual Normal-input shape).
+        (the usual Normal-input shape), or through a Separate Color (or the
+        legacy Separate RGB) node: a packed map -- an ORM wired G to Roughness,
+        B to Metallic -- is the map of each channel it feeds, and the record's
+        packer reads a packed source by its channels.
         """
         socket = next(
             (node.inputs[name] for name in socket_names if name in node.inputs), None
@@ -117,6 +120,11 @@ class MatManifest(ptk.HelpMixin):
         src = socket.links[0].from_node
         if src.type == "TEX_IMAGE":
             return src
+        if src.type in ("SEPARATE_COLOR", "SEPRGB"):
+            inner = src.inputs.get("Color") or src.inputs.get("Image")
+            if inner is not None and inner.is_linked and inner.links[0].from_node.type == "TEX_IMAGE":
+                return inner.links[0].from_node
+            return None
         if src.type in ("NORMAL_MAP", "BUMP"):
             inner = src.inputs.get("Color") or src.inputs.get("Height")
             if inner is not None and inner.is_linked:

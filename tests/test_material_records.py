@@ -136,6 +136,24 @@ try:
         entry,
     )
 
+    # --- a packed map read through Separate Color: its channels' maps --------
+    # (2026-12-02: the record stated metal 0 / roughness 0.5 and no map for an
+    # ORM wired G -> Roughness, B -> Metallic, the common game-asset setup.)
+    split_mat = fresh("OrmSplit")
+    tree = split_mat.node_tree
+    orm = tree.nodes.new("ShaderNodeTexImage")
+    orm.image = image("OrmSplit_ORM", (1.0, 0.6, 0.1, 1.0))
+    split = tree.nodes.new("ShaderNodeSeparateColor")
+    tree.links.new(orm.outputs["Color"], split.inputs["Color"])
+    tree.links.new(split.outputs["Green"], principled(split_mat).inputs["Roughness"])
+    tree.links.new(split.outputs["Blue"], principled(split_mat).inputs["Metallic"])
+    entry = entries([worn(split_mat, "OrmSplitCube")])["OrmSplit"]
+    check(
+        "a map read through Separate Color is the map of the channels it feeds",
+        (entry.get("roughnessTexture"), entry.get("metallicTexture")) == ("OrmSplit_ORM.png", "OrmSplit_ORM.png"),
+        entry,
+    )
+
     # --- opacity and its mode -------------------------------------------------
     glass = fresh("Glass")
     principled(glass).inputs["Alpha"].default_value = 0.25
