@@ -620,7 +620,9 @@ class MayaSceneImport(ptk.LoggingMixin):
                 uitk's ``progress_adapter`` gives a footer bar. Fed by
                 :class:`pythontk.ProgressRelay` over both stages; returning
                 ``False`` stops the conversion (the child is killed) or the import
-                between steps, with :class:`pythontk.OperationCancelled`.
+                before its payload lands, with :class:`pythontk.OperationCancelled`;
+                once it has landed, the import finishes and the request is logged
+                (:meth:`import_payload`).
             **script_opts: Maya-side knobs (``embed_textures`` /
                 ``include_animation``; ``embed_textures`` is FBX-route only).
         """
@@ -831,9 +833,9 @@ class MayaSceneImport(ptk.LoggingMixin):
         Raises:
             FileNotFoundError: *payload_path* does not exist.
             RuntimeError: The manifest is of a version this reader does not read
-                (``ptk.HandoffManifest.refused``, naming both numbers; nothing was
-                imported), or a USD instance replay failed (the import was rolled
-                back).
+                (``ptk.HandoffManifest.refused``, naming both numbers) or a USD's
+                sidecar is unreadable (nothing was imported either way), or a USD
+                instance replay failed (the import was rolled back).
             pythontk.OperationCancelled: *progress* returned ``False`` before the
                 payload landed; nothing was imported.
         """
@@ -851,6 +853,15 @@ class MayaSceneImport(ptk.LoggingMixin):
             # A hand-off from a toolkit newer than this one: a setup to fix,
             # never a scene landed without what its manifest held.
             raise RuntimeError(manifest.refused)
+        if is_usd and manifest.unreadable:
+            # A USD flattens its instancing and the sidecar replays it: a damaged
+            # one is refused as a missing one is (mirror of mayatk's), never a
+            # scene landed flat.
+            raise RuntimeError(
+                f"Unreadable USD sidecar: {manifest.path}. Nothing was imported "
+                "(a flat import could silently lose instancing); clear the "
+                "conversion cache or re-pull via FBX."
+            )
         manifest_path = manifest.path
         if manifest.unreadable:
             # Not fatal -- the payload's geometry landed -- but every section the
@@ -1112,7 +1123,7 @@ class MayaSceneImport(ptk.LoggingMixin):
             answer = progress(done, total, text) if progress is not None else None
             if answer is not False or not landed:
                 return answer
-            if not stop_asked:
+            if not stop_asked and done < total:  # the last tick has nothing left
                 stop_asked = True
                 self.logger.warning(
                     "Asked to stop after the payload landed; finishing the import "

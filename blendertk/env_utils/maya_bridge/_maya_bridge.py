@@ -442,6 +442,15 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         return empties
 
     @staticmethod
+    def _has_active_modifier(ob) -> bool:
+        """Whether *ob* carries an active modifier, which leaves it out of its
+        linked duplicates' instance set. One that reshapes it (an Array, a Mirror)
+        makes the exporter write it a mesh of its own; an Armature deforms it per
+        object, and one shared Maya shape carries one deformation under every
+        instance. mayatk's pull templates carry a copy, held to this by a test."""
+        return any(mod.show_viewport or mod.show_render for mod in ob.modifiers)
+
+    @staticmethod
     def _manifest_instances(objects) -> List[List[str]]:
         """``[[names sharing one mesh], ...]``: the export set's linked duplicates.
 
@@ -449,9 +458,8 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         breaks the rest, and duplicates whose material slots are linked to the
         object land as separate shapes (measured): mayatk's
         ``BlenderSceneImport`` rebuilds the instances from this section, as it
-        does from the pull's. An object with an active modifier is left out:
-        the exporter writes a mesh of its own for it, which the rebuild must
-        not fold into a shared one. Names as Blender spells them, as in every
+        does from the pull's. An object with an active modifier is left out
+        (:meth:`_has_active_modifier`). Names as Blender spells them, as in every
         other section; each group sorted, and the groups, so one scene sent
         twice writes one sidecar.
         """
@@ -462,7 +470,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
             obj = bpy.data.objects.get(obj) if isinstance(obj, str) else obj
             if obj is None or obj.type != "MESH" or obj.data is None:
                 continue
-            if any(mod.show_viewport or mod.show_render for mod in obj.modifiers):
+            if MayaBridge._has_active_modifier(obj):
                 continue
             names = by_mesh.setdefault(obj.data.as_pointer(), [])
             if obj.name not in names:

@@ -79,14 +79,21 @@ def media_home():
     the saved scene's project's ``<sourceimages>/<scene stem>``, the one home of a
     source's media (``BlenderSceneImport._media_home``). A file saved naming the
     payload's ``.fbm`` -- what the FBX's own materials read when the sidecar's did
-    not land (measured) -- lost its textures to the temp sweep."""
-    import pythontk as ptk
-    from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+    not land (measured) -- lost its textures to the temp sweep. Best-effort, as the
+    import's repairs are: a home it cannot find leaves the textures where the import
+    reads them, never the save undone."""
+    try:
+        import pythontk as ptk
 
-    workspace = ptk.Workspace.for_path(ARTIFACT_FILE)
-    if workspace is None:
+        workspace = ptk.Workspace.for_path(ARTIFACT_FILE)
+        if workspace is None:
+            return None
+        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+
+        return BlenderSceneImport._media_home(ARTIFACT_FILE, workspace.root)
+    except Exception as error:  # noqa: BLE001 -- the repair is best-effort
+        print("No media home for {} ({}).".format(ARTIFACT_FILE, error))
         return None
-    return BlenderSceneImport._media_home(ARTIFACT_FILE, workspace.root)
 
 
 def import_payload(cmds, mel):

@@ -2669,6 +2669,26 @@ try:
             and any("Unreadable manifest" in w for w in _warned),
             str(_reports_bad) + " | " + str(_warned),
         )
+        # A USD flattens its instancing and its sidecar replays it, so there a
+        # damaged sidecar is refused before anything lands, as a missing one is
+        # (mirror of mayatk's). It warned and landed the USD flat.
+        _pl_usd = os.path.join(_pl_dir, "payload_damaged.usda")
+        with open(_pl_usd, "w", encoding="utf-8") as fh:
+            fh.write("#usda 1.0\n")
+        with open(_pl_usd + ".manifest.json", "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        _objects_before = set(bpy.data.objects)
+        try:
+            MayaSceneImport().import_payload(_pl_usd, reduce_keys=False)
+            _usd_refusal = ""
+        except RuntimeError as e:
+            _usd_refusal = str(e)
+        check(
+            "import_payload: an unreadable USD sidecar is refused, nothing landed",
+            "Unreadable USD sidecar" in _usd_refusal
+            and set(bpy.data.objects) == _objects_before,
+            _usd_refusal,
+        )
         # A hand-off written by a newer toolkit is a setup to fix, said with both
         # numbers, never a scene landed without what its manifest held: the
         # import stops before the carrier is opened (mirror of mayatk's).
@@ -2983,6 +3003,22 @@ try:
             and _reports_late
             == ["Importing the FBX", "Tagging groups and locators", "Imported"],
             f"{_late} | {_reports_late}",
+        )
+        # A stop asked on the last tick, with nothing left to finish, says nothing:
+        # it was logged as "finishing the import" there too.
+        _warned_last = []
+        _eng_last = MayaSceneImport()
+        _eng_last.logger.warning = lambda msg, *a, **k: _warned_last.append(str(msg))
+        try:
+            _eng_last.import_payload(
+                _pl_fbx, reduce_keys=False, progress=lambda d, t, m: m != "Imported"
+            )
+        finally:
+            del _eng_last.logger.warning  # the class's one logger
+        check(
+            "import_payload: a stop asked on the last tick says nothing",
+            not any("Asked to stop" in w for w in _warned_last),
+            str(_warned_last),
         )
         # A step that fails after the landing is said and skipped: only the import
         # itself and the USD instance replay raise (the method's own contract).

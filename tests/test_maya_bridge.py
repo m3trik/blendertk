@@ -347,6 +347,34 @@ try:
         f"save={_returned(save_txt, 'media_home')} "
         f"send={_returned(import_txt, 'media_home')}",
     )
+    # A repair, so best-effort as the import's are: a home it cannot find leaves
+    # the textures where the import reads them; raised, it undid the whole save.
+    from unittest import mock as _home_mock
+
+    _home_fn = next(
+        n
+        for n in _take_ast.parse(save_txt).body
+        if isinstance(n, _take_ast.FunctionDef) and n.name == "media_home"
+    )
+    _home_ns = {"ARTIFACT_FILE": "C:/no/such/project/scenes/shot.ma"}
+    exec(
+        compile(
+            _take_ast.Module(body=[_home_fn], type_ignores=[]), "media_home", "exec"
+        ),
+        _home_ns,
+    )
+    with _home_mock.patch.object(
+        ptk.Workspace, "for_path", side_effect=OSError("access denied")
+    ):
+        try:
+            _home = _home_ns["media_home"]()
+        except Exception as error:  # noqa: BLE001 -- the failure under test
+            _home = f"raised {error!r}"
+    check(
+        "save template: a media home it cannot find leaves the save going",
+        _home is None,
+        repr(_home),
+    )
     check(
         "save template: .mb only when asked for, else mayaAscii",
         'mayaBinary" if OUT_FILE.lower().endswith(".mb")' in save_txt,
@@ -1116,13 +1144,16 @@ try:
     dup_b = bpy.data.objects.new("MB_dup.001", dup_a.data)
     dup_c = bpy.data.objects.new("MB_dup.002", dup_a.data)
     dup_mod = bpy.data.objects.new("MB_dup.003", dup_a.data)
-    for _dup in (dup_b, dup_c, dup_mod):
+    dup_arm = bpy.data.objects.new("MB_dup.004", dup_a.data)
+    for _dup in (dup_b, dup_c, dup_mod, dup_arm):
         bpy.context.scene.collection.objects.link(_dup)
-    # An active modifier makes the exporter write the object a mesh of its own,
-    # which the rebuild must not fold into the shared one.
+    # An active modifier leaves the object out of the set: an Array makes the
+    # exporter write it a mesh of its own, and an Armature deforms it per object,
+    # which one shared Maya shape cannot carry.
     dup_mod.modifiers.new("MB_array", "ARRAY")
+    dup_arm.modifiers.new("MB_skin", "ARMATURE")
     MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest(
-        [dup_c, dup_a, dup_mod, dup_b, cube_a], manifest_fbx
+        [dup_c, dup_a, dup_mod, dup_b, dup_arm, cube_a], manifest_fbx
     )
     with open(manifest_path, "r", encoding="utf-8") as fh:
         manifest = json.load(fh)
@@ -1145,7 +1176,7 @@ try:
     )
     os.remove(manifest_path)
     _dup_mesh = dup_a.data
-    for _dup in (dup_a, dup_b, dup_c, dup_mod):
+    for _dup in (dup_a, dup_b, dup_c, dup_mod, dup_arm):
         bpy.data.objects.remove(_dup)
     bpy.data.meshes.remove(_dup_mesh)
     os.remove(tex_path)
