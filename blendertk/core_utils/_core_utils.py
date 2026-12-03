@@ -818,7 +818,7 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
                     pass
 
     @staticmethod
-    def undoable(fn):
+    def undoable(fn=None, *, name: str = ""):
         """Wrap ``fn`` so its changes collapse into a single Blender undo step.
 
         Decorator form of :func:`undo_chunk` — an operator, or an explicit
@@ -828,14 +828,23 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         So ``fn`` mixing raw edits with operator calls would otherwise leave several
         separate undo-stack entries instead of one.  Delegates to :func:`undo_chunk`
         so the toggle-and-push technique has a single definition.
+
+        The step is named *name* -- what Edit > Undo History reads, the phrase
+        mayatk's twin gives Maya's Edit menu (``@CoreUtils.undoable(name="Bake
+        Lightmaps")``) -- else for ``fn``.
         """
 
-        @wraps(fn)
-        def wrapper(*args, **kwargs):
-            with CoreUtils.undo_chunk(getattr(fn, "__name__", "blendertk op")):
-                return fn(*args, **kwargs)
+        def decorate(func):
+            @wraps(func)
+            def wrapper(*args, **kwargs):
+                with CoreUtils.undo_chunk(
+                    name or getattr(func, "__name__", "blendertk op")
+                ):
+                    return func(*args, **kwargs)
 
-        return wrapper
+            return wrapper
+
+        return decorate(fn) if fn is not None else decorate
 
     @staticmethod
     def undo_checkpoint(fn):

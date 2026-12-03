@@ -5697,6 +5697,71 @@ try:
             rc_undone_reads == rc_pair and rc_disk() == rc_before,
             (rc_undone_reads, sorted(rc_disk()), sorted(rc_before)),
         )
+        # One action, one undo step (CODE_STANDARD §15), as mayatk's: each
+        # operator a bake ran pushed a step of its own, so one Undo took back
+        # a piece of it, and Redo had no bake to bring back. Added: 2026-12-03
+        rc_reset()
+        a, b, c = rc_crates()
+        bpy.ops.ed.undo_push(message="baseline")
+        bpy.data.objects[a]["rc_prev"] = 1
+        bpy.ops.ed.undo_push(message="previous op")
+        rc_baker().bake([a, b, c], packing="atlas", output_dir=rc_out)
+        rc_baked = sorted(LightmapRecords.baked_objects())
+        bpy.ops.ed.undo()
+        rc_undone = (
+            sorted(LightmapRecords.baked_objects()),
+            bpy.data.objects[a].get("rc_prev"),
+        )
+        bpy.ops.ed.redo()
+        rc_redone = sorted(LightmapRecords.baked_objects())
+        check(
+            "a bake is one undo step: one Undo takes it back and keeps the "
+            "step before it, and Redo brings it back",
+            rc_baked == [a, b, c] and rc_undone == ([], 1) and rc_redone == [a, b, c],
+            (rc_baked, rc_undone, rc_redone),
+        )
+        rc_reset()
+        a, b, c = rc_crates()
+        rc_bake([a, b, c])
+        bpy.data.objects[a].location.z += 0.5
+        bpy.ops.ed.undo_push(message="moved")
+        rc_state = LightmapRecords.bake_state()
+        rc_baker().rebake_changed(output_dir=rc_out)
+        rc_rebaked = LightmapRecords.bake_state()
+        bpy.ops.ed.undo()
+        rc_undone = LightmapRecords.bake_state()
+        rc_moved = round(bpy.data.objects[a].location.z, 6)
+        bpy.ops.ed.redo()
+        check(
+            "a Re-bake Changed is one undo step, as a bake is",
+            rc_rebaked != rc_state
+            and rc_undone == rc_state
+            and rc_moved == 0.5
+            and LightmapRecords.bake_state() == rc_rebaked,
+            (rc_rebaked != rc_state, rc_undone == rc_state, rc_moved),
+        )
+        # Each map's finish after the renders is reported, as a render is,
+        # and a cancel there finishes every map rendered: its render may stand
+        # where the map its object reads stood. Added: 2026-12-03
+        rc_reset()
+        a, b, c = rc_crates()
+        rc_named = []
+        rc_result = rc_baker().bake(
+            [a, b, c],
+            packing="per_object",
+            output_dir=rc_out,
+            on_progress=lambda _d, _t, n: rc_named.append(n)
+            or not n.endswith("(finishing)"),
+        )
+        check(
+            "each map's finish is reported, and a cancel there finishes every "
+            "rendered map",
+            sorted(n for n in rc_named if n.endswith("(finishing)"))
+            == [f"{n} (finishing)" for n in (a, b, c)]
+            and rc_result.cancelled
+            and sorted(rc_result.maps) == [a, b, c],
+            (rc_named, rc_result.cancelled, sorted(rc_result.maps)),
+        )
         # Production: Start Tracking two rows turned every row "up to date" --
         # the commit took every other untracked object in as tracked, and the
         # split-off map, recorded now, no longer read as split.

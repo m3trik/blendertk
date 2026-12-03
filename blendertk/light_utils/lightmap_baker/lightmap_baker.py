@@ -52,6 +52,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 import pythontk as ptk
 
+from blendertk.core_utils._core_utils import CoreUtils
 from blendertk.light_utils._light_utils import LightUtils
 from blendertk.mat_utils.bake_sets import LightmapExcludeSet, LightmapIsolateSet
 from blendertk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
@@ -597,6 +598,7 @@ class LightmapBaker(ptk.LoggingMixin):
     # The workflow -- what the panel runs, and what a script should
     # ------------------------------------------------------------------
 
+    @CoreUtils.undoable(name="Bake Lightmaps")
     def bake(
         self,
         objects=None,
@@ -653,6 +655,14 @@ class LightmapBaker(ptk.LoggingMixin):
         read (:meth:`LightmapRecords.claims`), or writes the cells those
         objects own in an atlas they share -- and the only files it sets aside
         are ones no object reads any more.
+
+        One undo step (``CoreUtils.undoable``), as mayatk's: one Undo takes back
+        every change it made to the scene -- the markers, the records, the
+        lights preflight upgraded. The files it wrote are not the scene's to
+        undo: a map waits in the session until the save, so one the scene no
+        longer reads goes nowhere (:meth:`LightmapRecords._commit_pending`),
+        but a map an unsaved bake had written there already keeps what this
+        one wrote over it.
 
         Parameters:
             objects: Mesh objects; ``None`` for the selection. Anything without
@@ -957,6 +967,7 @@ class LightmapBaker(ptk.LoggingMixin):
             names = [n for n in names if n in wanted]
         return sorted(names)
 
+    @CoreUtils.undoable(name="Re-bake Changed Lightmaps")
     def rebake_changed(
         self,
         packing: Optional[str] = None,
@@ -979,7 +990,7 @@ class LightmapBaker(ptk.LoggingMixin):
         material keeps ONE atlas and every other cell keeps its texels; each
         way of baking is one :meth:`bake` call, the reflection probe captured
         after the last. A lighting change stales everything lit by it, said
-        before anything renders.
+        before anything renders. One undo step, as :meth:`bake` is.
 
         Parameters:
             packing: ``"atlas"`` or ``"per_object"`` for every target;
@@ -1046,6 +1057,7 @@ class LightmapBaker(ptk.LoggingMixin):
                 output_dir,
             )
 
+    @CoreUtils.undoable(name="Re-bake Lightmaps")
     def rebake(
         self,
         objects=None,
@@ -1060,7 +1072,7 @@ class LightmapBaker(ptk.LoggingMixin):
         :meth:`rebake_changed` redoes what it can see: each packed, lit and
         placed as recorded (:meth:`_rebake`), an atlas member written back
         into its own cell where it fits. Objects with no lightmap yet are left
-        out: :meth:`bake` bakes them.
+        out: :meth:`bake` bakes them. One undo step, as :meth:`bake` is.
 
         Parameters:
             objects: Default: the selection (:meth:`rebake_report`).
@@ -2219,8 +2231,15 @@ class LightmapBaker(ptk.LoggingMixin):
         # twin heals every separated map; here only the atlas path did, so the
         # default Per-Object bake -- the panel's own default -- shipped the halo,
         # and the same object came back different depending on the packing mode.
+        # Each reported, as a render is -- a load, a fill and a write a map,
+        # seconds across a room's. Not stopped there: a render can already
+        # stand where the map its object reads stood (an unsaved bake's session
+        # copy), so a map rendered is a map finished; a cancel then stops only
+        # what would follow (the reflection probe). mayatk's twin.
         if heal:
-            for path in result.values():
+            for i, (name, path) in enumerate(list(result.items())):
+                if on_progress is not None:
+                    on_progress(i, len(result), f"{name} (finishing)")
                 self._heal_dead_texels(path)
         return result
 
