@@ -578,8 +578,11 @@ class LightmapBaker(ptk.LoggingMixin):
         return names - set(cls._moving(sorted(names)))
 
     def _drop_moving(self, moving) -> List[str]:
-        """Drop the maps the objects among *moving* were baked with before -- mirror of mayatk's (every
-        bake here records itself: there is no measuring bake). Returns those dropped."""
+        """Drop the maps the objects among *moving* were baked with before.
+
+        Mirror of mayatk's (every bake here records itself: there is no measuring
+        bake). Returns those dropped.
+        """
         if not moving:
             return []
         baked = set(LightmapRecords.baked_objects())
@@ -1119,7 +1122,8 @@ class LightmapBaker(ptk.LoggingMixin):
 
         One :meth:`bake` per way of baking -- packed (atlases first; *packing*
         forces one way) and lit (the recorded rule, :meth:`_lit_as`; ``None``:
-        none recorded) -- the reflection probe after the last. A way refused
+        none recorded) -- the reflection probe after the last (that way
+        refused, once after the ways, lit as the last that baked). A way refused
         (its lights all off, say) costs only its own objects: they are
         reported unbaked and the rest still bake; ``refused`` only when every
         way was. The shared body of :meth:`rebake_changed` and :meth:`rebake`;
@@ -1159,6 +1163,8 @@ class LightmapBaker(ptk.LoggingMixin):
 
         probe = self.reflection_probe
         not_baked: List[str] = []
+        part = None
+        lit_last = None  # the rule of the last way that baked
         try:
             for i, (chosen, rule, targets) in enumerate(passes):
                 # One probe, of the room as the LAST bake leaves it.
@@ -1171,6 +1177,8 @@ class LightmapBaker(ptk.LoggingMixin):
                         **bake_kwargs,
                     )
                 self._merge_result(result, part)
+                if part.maps:
+                    lit_last = rule
                 if cancelled:
                     break
                 if part.refused and not part.maps:
@@ -1185,6 +1193,16 @@ class LightmapBaker(ptk.LoggingMixin):
                     not_baked.extend(missed)
         finally:
             self.reflection_probe = probe
+        last_refused = part is not None and not part.maps
+        if probe and not cancelled and result.maps and last_refused:
+            # The probe was the last way's to take, and that way was refused:
+            # taken once, lit as the last way that baked (bake's own guard).
+            try:
+                with self._lit_as(lit_last), self._lighting(list(result.maps)):
+                    with self._staged():
+                        result.probe = self.bake_probe(result.maps)
+            except Exception as e:
+                self.logger.warning("Reflection probe not captured: %s", e)
         if result.maps:
             result.refused = None
             result.unbaked.extend(o for o in not_baked if o not in result.unbaked)
@@ -1894,9 +1912,10 @@ class LightmapBaker(ptk.LoggingMixin):
         each failure is a *successful* render of a wrong scene: nothing
         upstream errors, and the artist otherwise finds out in the web preview,
         where it reads as a pipeline bug. The unlit half catches a room no
-        light reached (the default world alone bakes ~0.05); the blown half was missing until a Maya-bridge send crossed at 5.4e8 W
-        per fixture, saturated every atlas at the half-float ceiling and
-        reported success (mayatk CHANGELOG 2026-08-29). Measured by
+        light reached (the default world alone bakes ~0.05); the blown half was
+        missing until a Maya-bridge send crossed at 5.4e8 W per fixture,
+        saturated every atlas at the half-float ceiling and reported success
+        (mayatk CHANGELOG 2026-08-29). Measured by
         :meth:`peak_level`; logged with a light audit, so a bad result carries
         its own diagnosis. Mirror of mayatk's, its lines and words included.
         """

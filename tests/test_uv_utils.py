@@ -376,6 +376,7 @@ try:
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8, size=1.0)
     grid = bpy.context.active_object
     before = uv_point_set(grid)
+    _loops_before = [tuple(d.uv) for d in grid.data.uv_layers.active.data]
     _sizes = []
     _real = ptk.MathUtils.linear_sum_assignment
 
@@ -396,6 +397,20 @@ try:
         "mirror_uvs keeps a symmetric island's footprint",
         uv_point_set(grid) == before,
         f"{uv_point_set(grid)[:4]} vs {before[:4]}",
+    )
+    # The island's distinct points are matched, so every loop of one point lands
+    # on one point, its mirror (the CHANGELOG's claim, untested until now).
+    _loops_after = [tuple(d.uv) for d in grid.data.uv_layers.active.data]
+    _mid = sum(f(u for u, _ in _loops_before) for f in (min, max)) / 2.0
+    _strays = [
+        (round(u0, 4), round(v0, 4), round(u1, 4), round(v1, 4))
+        for (u0, v0), (u1, v1) in zip(_loops_before, _loops_after)
+        if abs(u1 - (2.0 * _mid - u0)) > 1e-6 or abs(v1 - v0) > 1e-6
+    ]
+    check(
+        "mirror_uvs moves every loop of a UV point onto that point's mirror",
+        len(_loops_after) == len(_loops_before) and not _strays,
+        _strays[:4],
     )
 
     # mirror_uvs per_shell=False on a multi-island object: still preserves the combined
@@ -1147,12 +1162,14 @@ try:
         [layer.name for layer in detailed.data.uv_layers],
     )
 
-    # ---- an unwrap that fails leaves the mesh as it was found (mirror of
-    # mayatk's). Bug: the layers made for it stayed, the lightmap one empty
-    # under the lightmap's name, where the next bake and every export read
-    # it. Fixed: 2026-12-03. The unwrap's own entry stands in for any
-    # failure past the layers' creation (bpy.ops cannot be patched: each
-    # access builds a new operator object).
+    # ---- a mesh whose unwrap fails is skipped and the batch goes on, the mesh
+    # holding no layer made for it (mirror of mayatk's: rejections are per
+    # object). Bugs: the layers made for it stayed, the lightmap one empty
+    # under the lightmap's name, where the next bake and every export read it;
+    # and the call raised, so every mesh after it went without lightmap UVs.
+    # Fixed: 2026-12-03. The unwrap's own entry stands in for any failure past
+    # the layers' creation (bpy.ops cannot be patched: each access builds a new
+    # operator object).
     from unittest import mock
     from blendertk.core_utils._core_utils import CoreUtils as _CoreUtils
 
@@ -1160,19 +1177,37 @@ try:
     refused = bpy.context.object
     while refused.data.uv_layers:  # no layers: the base one is made too
         refused.data.uv_layers.remove(refused.data.uv_layers[0])
+    bpy.ops.mesh.primitive_cube_add(location=(4.0, 0.0, 0.0))
+    unwrapped = bpy.context.object
+    _real_override = _CoreUtils.visible_override
+
+    def _refuse_one(obj):
+        if obj == refused:
+            raise RuntimeError("refused")
+        return _real_override(obj)
+
+    _skipped = []
     with mock.patch.object(
-        _CoreUtils, "visible_override", side_effect=RuntimeError("refused")
+        _CoreUtils, "visible_override", side_effect=_refuse_one
+    ), mock.patch.object(
+        _UvUtils.logger,
+        "warning",
+        side_effect=lambda msg, *a, **k: _skipped.append(str(msg)),
     ):
         try:
-            _UvUtils.create_lightmap_uvs([refused], quiet=True)
-            raised = False
-        except RuntimeError:
-            raised = True
+            _done = _UvUtils.create_lightmap_uvs([refused, unwrapped], quiet=True)
+        except RuntimeError as error:
+            _done = f"raised {error}"
     check(
-        "lightmap: a failed unwrap raises and keeps no layer made for it",
-        raised and len(refused.data.uv_layers) == 0,
-        [layer.name for layer in refused.data.uv_layers],
+        "lightmap: a failed unwrap skips its mesh alone and keeps no layer made for it",
+        _done == [unwrapped.name]
+        and len(refused.data.uv_layers) == 0
+        and _UvUtils.find_lightmap_uv_set(unwrapped) is not None
+        and any(f"{refused.name}: skipped (refused)" in w for w in _skipped),
+        f"{_done} | {[layer.name for layer in refused.data.uv_layers]} | {_skipped}",
     )
+    for _obj in (refused, unwrapped):
+        bpy.data.objects.remove(_obj, do_unlink=True)
 
     # ---- the UV reads behind every lightmap bake take bpy's float32 path. A
     # float64 buffer makes foreach_get convert per element -- measured 3-4x

@@ -1634,14 +1634,18 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
             expected = [int(c) for c in layout.get("poly_counts") or []]
             if counts != expected or len(me.vertices) != layout.get("num_verts"):
                 # Loud even when quiet, as mayatk's: a silent skip is worse.
-                UvUtils.logger.warning(f"[uv-layout] {obj.name}: topology differs; skipped.")
+                UvUtils.logger.warning(
+                    f"[uv-layout] {obj.name}: topology differs; skipped."
+                )
                 continue
             buf = array.array("f")
             buf.frombytes(base64.b64decode(layout["uvs"]))
             if sys.byteorder != "little":  # the wire format is pinned little-endian
                 buf.byteswap()
             if len(buf) != len(me.loops) * 2:
-                UvUtils.logger.warning(f"[uv-layout] {obj.name}: wrong UV count; skipped.")
+                UvUtils.logger.warning(
+                    f"[uv-layout] {obj.name}: wrong UV count; skipped."
+                )
                 continue
             name = (
                 uv_set
@@ -1654,7 +1658,9 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
                 active = me.uv_layers.active
                 layer = me.uv_layers.new(name=name, do_init=False)
                 if layer is None:  # Blender's per-mesh UV layer limit
-                    UvUtils.logger.warning(f"[uv-layout] {obj.name}: no room for {name!r}; skipped.")
+                    UvUtils.logger.warning(
+                        f"[uv-layout] {obj.name}: no room for {name!r}; skipped."
+                    )
                     continue
                 if active is not None:
                     me.uv_layers.active = active
@@ -1696,7 +1702,11 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
         Cycles bakes through the ACTIVE layer, not ``active_render``).
 
         Native-op based (smart_project runs headless from edit mode), so this needs no UV editor.
-        Returns the names of the meshes processed.
+        A mesh that cannot take its layout (its unwrap fails, or it already holds
+        eight layers) is skipped with a warning and the batch goes on (mirror of
+        mayatk's: rejections are per object), the mesh back on its active layer and
+        holding no layer made for it. Returns the names of the meshes processed, a
+        skipped one not among them.
         """
         import bpy
         from blendertk.core_utils._core_utils import CoreUtils
@@ -1725,27 +1735,29 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
                         done.append(o.name)
                         continue
                     made = []  # the layers this call adds to the mesh
-                    if name is None:
-                        if len(me.uv_layers) == 0:
-                            # A lightmap is the *second* channel — keep an empty base (texture) layer
-                            # so the lightmap lands on index 1 (Unity uv2), matching the manifest.
-                            made.append(me.uv_layers.new(name="UVMap").name)
-                        layer = me.uv_layers.new(name=uv_set)
-                        if layer is None:
-                            raise RuntimeError(
-                                f"{o.name!r} already has the maximum 8 UV layers; "
-                                "cannot add a lightmap layer"
-                            )
-                        name = layer.name
-                        made.append(name)
+                    active = me.uv_layers.active.name if me.uv_layers.active else None
                     try:
+                        if name is None:
+                            if len(me.uv_layers) == 0:
+                                # A lightmap is the *second* channel: keep an empty
+                                # base (texture) layer so the lightmap lands on index
+                                # 1 (Unity uv2), matching the manifest.
+                                made.append(me.uv_layers.new(name="UVMap").name)
+                            layer = me.uv_layers.new(name=uv_set)
+                            if layer is None:
+                                raise RuntimeError(
+                                    "it already holds the maximum 8 UV layers"
+                                )
+                            name = layer.name
+                            made.append(name)
                         # A new layer lands last: the second UV map is its slot.
                         UvUtils._to_second_uv_map(o, name)
                         me.uv_layers[name].active = True
 
-                        # Linked duplicates share one mesh datablock and therefore ONE
-                        # lightmap layer -- unwrap it once per call, not once per instance
-                        # (identical result, N-1 redundant smart_projects saved).
+                        # Linked duplicates share one mesh datablock and therefore
+                        # ONE lightmap layer -- unwrap it once per call, not once per
+                        # instance (identical result, N-1 redundant smart_projects
+                        # saved).
                         if me.name_full in seen_data:
                             done.append(o.name)
                             continue
@@ -1773,16 +1785,26 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
                         # Marked as made here (mayatk's ``lightmapUVSet`` tag, its
                         # key): the baker may re-lay it to fill its atlas cell.
                         me[LIGHTMAP_UV_TAG] = name
-                    except BaseException:
-                        # An unwrap that fails leaves the mesh as it was found
-                        # (mirror of mayatk's): a layer made for it would sit
-                        # empty under the lightmap's name, where the next bake
-                        # and every export read it.
+                    except BaseException as error:
+                        # A mesh whose unwrap fails is skipped, the rest still
+                        # unwrapped (mirror of mayatk's). A layer made for it
+                        # would sit empty under the lightmap's name, where the
+                        # next bake and every export read it.
                         for made_name in reversed(made):
                             made_layer = me.uv_layers.get(made_name)
                             if made_layer is not None:
                                 me.uv_layers.remove(made_layer)
-                        raise
+                        restore = me.uv_layers.get(active) if active else None
+                        if restore is not None:
+                            restore.active = True
+                        # A linked duplicate after it tries its own unwrap.
+                        seen_data.discard(me.name_full)
+                        if not isinstance(error, Exception):
+                            raise  # a cancel or an exit stops the batch
+                        UvUtils.logger.warning(
+                            f"[lightmap-uv] {o.name}: skipped ({error})."
+                        )
+                        continue
                     # The regenerated layout answers to the check that sent it
                     # here (mirror of mayatk's): an unwrap can still overlap, and
                     # faces sharing texels mix each other's light. Named loudly.

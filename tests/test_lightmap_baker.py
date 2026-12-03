@@ -6214,7 +6214,8 @@ try:
         with _mock.patch.object(LightmapBaker, "bake", rc_refusing("per_object")):
             beside_one = rc_baker().rebake([a, b, c], output_dir=rc_out)
         check(
-            "a refused bake: the re-bake's other bakes still run, its objects not baked",
+            "a refused bake: the re-bake's other bakes still run, "
+            "its objects not baked",
             bool(own.maps)
             and list(after_one.maps) == [c]
             and after_one.refused is None
@@ -6226,6 +6227,21 @@ try:
                 list(after_one.maps), after_one.unbaked, after_one.refused,
                 list(beside_one.maps), beside_one.unbaked, beside_one.refused,
             ),
+        )
+        # The last way's bake takes the reflection probe, so a refused last way
+        # took none (mirror of mayatk's). Taken once after the ways now.
+        rc_probed = rc_baker()
+        rc_probed.reflection_probe = True
+        rc_probes = []
+        rc_probed.bake_probe = lambda maps=None: rc_probes.append(1) or "probe.hdr"
+        with _mock.patch.object(LightmapBaker, "bake", rc_refusing("per_object")):
+            probed = rc_probed.rebake([a, b, c], output_dir=rc_out)
+        check(
+            "a refused last way: the re-bake still takes the reflection probe, once",
+            probed.probe == "probe.hdr"
+            and rc_probes == [1]
+            and sorted(probed.maps) == sorted([a, b]),
+            (probed.probe, rc_probes, list(probed.maps)),
         )
 
         # A map waiting in the file's session for the save is in its home

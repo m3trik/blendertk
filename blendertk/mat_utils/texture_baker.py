@@ -272,6 +272,27 @@ class TextureBaker(ptk.LoggingMixin):
             )
         return result
 
+    def _target_uv_layer(self, obj, uv_set) -> None:
+        """Make *uv_set* (a name, or ``callable(obj) -> name``; ``None`` skips)
+        *obj*'s active UV layer, which Cycles bakes through (measured). A name the
+        mesh lacks is warned about, as mayatk's ``TextureBaker`` warns, and the bake
+        reads the layer already active: a mesh ``create_lightmap_uvs`` skipped
+        otherwise baked through its texture layout without a word."""
+        if uv_set is None:
+            return
+        name = uv_set(obj) if callable(uv_set) else uv_set
+        if not name:
+            return
+        layer = obj.data.uv_layers.get(name)
+        if layer is None:
+            self.logger.warning(
+                "UV layer %r not found on %s; baking the active layer instead.",
+                name,
+                obj.name,
+            )
+            return
+        layer.active = True
+
     def _bake_one(
         self,
         obj,
@@ -294,10 +315,7 @@ class TextureBaker(ptk.LoggingMixin):
         import bpy
         from blendertk.core_utils._core_utils import CoreUtils
 
-        if uv_set is not None:  # optional UV-set targeting (e.g. a lightmap UV channel)
-            name = uv_set(obj) if callable(uv_set) else uv_set
-            if name and name in obj.data.uv_layers:
-                obj.data.uv_layers[name].active = True
+        self._target_uv_layer(obj, uv_set)
 
         materials, temp_material = self._ensure_materials(obj)
         base = self._resolve_stem(obj, stem) or obj.name

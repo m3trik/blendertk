@@ -517,6 +517,38 @@ try:
         lines.append("OK   (skipped) video output scene: no media_type before 5.0")
     reset()
 
+    # ---- a UV layer the mesh lacks is said, the bake reading the active one
+    # (mirror of mayatk's warning). Bug: a mesh create_lightmap_uvs skipped
+    # baked through its texture layout without a word. Fixed: 2026-12-03
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    _uv_cube = bpy.context.active_object
+    _uv_cube.data.uv_layers.new(name="UV2")
+    _uv_cube.data.uv_layers[0].active = True
+    _uv_said = []
+    _uv_baker = TextureBaker(resolution=32, samples=1)
+    _uv_baker.logger.warning = lambda msg, *a, **k: _uv_said.append(msg % a)
+    try:
+        _uv_baker._target_uv_layer(_uv_cube, lambda o: "lightmapUV")
+        _uv_missing = (_uv_cube.data.uv_layers.active.name, list(_uv_said))
+        _uv_said.clear()
+        _uv_baker._target_uv_layer(_uv_cube, "UV2")
+        _uv_found = (_uv_cube.data.uv_layers.active.name, list(_uv_said))
+    finally:
+        del _uv_baker.logger.warning  # the class's one logger
+    check(
+        "a UV layer the mesh lacks is said, the active layer left to bake",
+        _uv_missing[0] == "UVMap"
+        and any("'lightmapUV' not found on" in m for m in _uv_missing[1]),
+        _uv_missing,
+    )
+    check(
+        "...and a layer it has is made active, with nothing said",
+        _uv_found == ("UV2", []),
+        _uv_found,
+    )
+    reset()
+
     import shutil
     shutil.rmtree(tmp, ignore_errors=True)
 
