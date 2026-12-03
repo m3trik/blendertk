@@ -284,7 +284,11 @@ class WheelRig(ptk.LoggingMixin):
                 captured — the analog of Maya's optional ``decomposeMatrix`` node.  When
                 ``False`` (default), the driver reads the control's own translate channel directly
                 (``transform_space="TRANSFORM_SPACE"``) — simpler and sufficient when the control
-                itself is being animated.
+                itself is being animated. The world travel is read in each wheel's parent's
+                units (that parent's world scale along *movement_axis* divided out, a uniform
+                scale exactly), the units *wheel_height* is measured in (:meth:`wheel_size`), so
+                a scaled hierarchy rolls each wheel by its own size. The parent is the one the
+                wheel has when rigged; a re-run reads a new one.
 
         Returns:
             The wheel objects that were rigged.
@@ -406,11 +410,18 @@ class WheelRig(ptk.LoggingMixin):
             RigUtils.add_prop_var(
                 fcurve, "direction", self.control, '["spinDirection"]'
             )
+            # World Space: the travel in the wheel's parent's units, those of height.
+            size = "height"
+            if use_world_space and wheel.parent is not None:
+                RigUtils.add_transform_var(
+                    fcurve, "scale", wheel.parent, f"SCALE_{movement_axis[-1]}"
+                )
+                size = "(height * max(abs(scale), 1e-6))"
             # radians = 2*travel/height (== Maya's distance/(pi*height)*360deg). Pure arithmetic
             # (no ternary -> stays on Blender's fast driver parser, no full-Python security gate);
             # height can't hit 0 (custom-prop min=0.001).
             fcurve.driver.expression = (
-                f"enable * direction * {auto_flip} * 2.0 * travel / height"
+                f"enable * direction * {auto_flip} * 2.0 * travel / {size}"
             )
 
             self.logger.debug(

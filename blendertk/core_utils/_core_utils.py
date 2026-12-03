@@ -131,6 +131,18 @@ class _CoreUtilsInternal(object):
 
         if objects is None:
             objects = [o for o in bpy.data.objects if o.animation_data]
+        # A target's evaluated copy holds what it had at its last update, and
+        # a custom property set from Python tags nothing: a driver reading one
+        # a rig just added read it as missing, divided by zero and stayed
+        # invalid (measured: a wheel rig's height). Tagged, the update below
+        # brings each target's copy current.
+        for obj in objects:
+            ad = getattr(obj, "animation_data", None)
+            for d in ad.drivers if ad else ():
+                for var in d.driver.variables:
+                    for target in var.targets:
+                        if target.id is not None:
+                            target.id.update_tag()
         bpy.context.view_layer.update()  # settle new drivers + relations first
         for obj in objects:
             ad = getattr(obj, "animation_data", None)
