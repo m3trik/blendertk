@@ -335,6 +335,26 @@ def _run_engine_round_trip_checks():
             f"{fallback} vs scene ({scene.frame_start}, {scene.frame_end})",
         )
 
+        # An animated parent carries a target past its own keys (mayatk's
+        # TestTimeRangeFromAnimatedAncestor): the range covers the parent's.
+        carrier = spawn_empty("Carrier", (0.0, 0.0, 0.0))
+        key_loc(carrier, 1, (0.0, 0.0, 0.0))
+        key_loc(carrier, 60, (40.0, 0.0, 0.0))
+        carried = spawn_empty("CarriedTarget", (0.0, 0.0, 0.0))
+        carried.parent = carrier
+        key_loc(carried, 1, (0.0, 0.0, 0.0))
+        key_loc(carried, 20, (5.0, 0.0, 0.0))
+        follower = cube("Follower")
+        follow = follower.constraints.new("COPY_LOCATION")
+        follow.target = carried
+        follower_baker = SmartBake(objects=[follower], bake_blend_shapes=False)
+        carried_range = follower_baker.get_time_range(follower_baker.analyze())
+        check(
+            "get_time_range() covers the target's animated parent (1, 60)",
+            carried_range == (1, 60),
+            f"{carried_range}",
+        )
+
         # ==================== bake() + restore(): full round trip ====================
         reset()
         scene = bpy.context.scene

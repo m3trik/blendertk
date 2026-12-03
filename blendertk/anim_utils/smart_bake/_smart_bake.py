@@ -249,6 +249,21 @@ class _SmartBakeInternal(object):
         return AnimUtils._key_range(AnimUtils.get_fcurves([obj]))
 
     @staticmethod
+    def _lineage_key_frames(obj) -> List[float]:
+        """The key ranges of ``obj`` and of every parent above it: an animated
+        parent carries a target past its own keys, so the bake range has to
+        cover the parent's too (mayatk reads the same lineage)."""
+        frames: List[float] = []
+        seen = set()
+        while obj is not None and id(obj) not in seen:
+            seen.add(id(obj))
+            rng = _SmartBakeInternal._object_key_range(obj)
+            if rng:
+                frames.extend(rng)
+            obj = getattr(obj, "parent", None)
+        return frames
+
+    @staticmethod
     def _driver_variable_target_frames(ad, data_paths: List[str]) -> List[float]:
         """Keyframe frames from every object a driver on ``ad`` (matching one of ``data_paths``)
         reads through its variables — the driver's own "source animation" range."""
@@ -261,9 +276,9 @@ class _SmartBakeInternal(object):
             for var in fc.driver.variables:
                 for target in var.targets:
                     if target.id is not None:
-                        rng = _SmartBakeInternal._object_key_range(target.id)
-                        if rng:
-                            frames.extend(rng)
+                        frames.extend(
+                            _SmartBakeInternal._lineage_key_frames(target.id)
+                        )
         return frames
 
     @staticmethod
@@ -612,7 +627,8 @@ class SmartBake(_SmartBakeInternal):
 
         Walks each driven source's own animation: a constraint's ``.target`` object, or a
         driver's variable targets (directly, or — for ``"blend_shape"`` — via the shape-keys
-        datablock). Falls back to the scene's playback range when no driving animation is found.
+        datablock), each with the parents above it, whose animation carries it. Falls back to
+        the scene's playback range when no driving animation is found.
 
         Parameters:
             analysis: Pre-computed analysis dict. If None, runs :func:`analyze`.
@@ -637,9 +653,9 @@ class SmartBake(_SmartBakeInternal):
                         c = constraints.get(name)
                         target = getattr(c, "target", None) if c is not None else None
                         if target is not None:
-                            rng = _SmartBakeInternal._object_key_range(target)
-                            if rng:
-                                all_frames.extend(rng)
+                            all_frames.extend(
+                                _SmartBakeInternal._lineage_key_frames(target)
+                            )
                 elif source_type == "driver":
                     ad = getattr(obj, "animation_data", None)
                     all_frames.extend(
