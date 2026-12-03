@@ -1143,6 +1143,13 @@ try:
         and not [n for n in _n2.notes if "no horizon map" in n],
         f"{_n1.notes} / {_n2.notes}",
     )
+    # Bug: the bake's error was dropped, and the note guessed the cause.
+    # Fixed: 2026-12-03
+    check(
+        "the left-out note carries the bake's own error",
+        any("none could be baked: its targets are gone" in n for n in _n1.notes),
+        f"{_n1.notes}",
+    )
 
     # ---- detach bakes a baked plane's fade where it stands ----
     # Bug: a bake holds the plane's opacity at its intensity, so detaching a

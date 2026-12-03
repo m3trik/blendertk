@@ -2594,6 +2594,15 @@ class ShadowRig(ptk.LoggingMixin):
         return targets, source
 
     @classmethod
+    def _unlinked_reason(cls, plane):
+        """Why :meth:`from_plane` finds no rig for *plane*: it was built before
+        the links were stamped, or what they link is gone."""
+        if plane.get(cls._TARGETS_PROP) is None:
+            return "it was built before the target/source stamps"
+        targets, _source = cls._rig_links(plane)
+        return "its targets are gone" if not targets else "its source is gone"
+
+    @classmethod
     def from_plane(cls, plane):
         """A rig instance re-attached to an existing *plane* via its stamps, or None when the
         plane predates them. Resolves what the Utility actions need: targets, source, contact,
@@ -2658,9 +2667,7 @@ class ShadowRig(ptk.LoggingMixin):
         """
         rig = cls.from_plane(plane)
         if rig is None:
-            cls.logger.warning(
-                f"{plane.name}: built before the stamps; cannot rebuild."
-            )
+            cls.logger.warning(f"{plane.name}: {cls._unlinked_reason(plane)}; cannot rebuild.")
             return None
         if recursive is None:
             recursive = bool(plane.get(cls._RECURSIVE_PROP, True))
@@ -2905,8 +2912,8 @@ class ShadowRig(ptk.LoggingMixin):
             rig = cls.from_plane(plane)
             if rig is None:
                 cls.logger.warning(
-                    f"{plane.name}: built before the target/source stamps; re-create "
-                    "the rig to recalculate its silhouette."
+                    f"{plane.name}: {cls._unlinked_reason(plane)}, so its silhouette "
+                    "is not recalculated."
                 )
                 continue
             # The plane's OWN tile, never the atlas its image node names while
@@ -3014,19 +3021,7 @@ class ShadowRig(ptk.LoggingMixin):
         for plane in planes:
             record = cls.plane_record(plane)
             if "horizon" not in record:
-                cls._note_once(
-                    ctx,
-                    "left_out",
-                    plane,
-                    f"Left out of the shadows record, with no horizon map: {plane.name} "
-                    + (
-                        "(it is linked, and none can be baked here). Bake its map "
-                        "in its library file."
-                        if plane.library or plane.override_library
-                        else "(its targets are gone, so none could be baked). "
-                        "Rebuild the rig, or Detach it into a plain plane."
-                    ),
-                )
+                cls._note_once(ctx, "left_out", plane, cls._left_out_note(plane))
                 continue
             records.append(record)
             if cls.silhouette_is_stale(plane):
@@ -3042,6 +3037,24 @@ class ShadowRig(ptk.LoggingMixin):
         return ptk.SceneRecords.SHADOWS.make(
             {"unit_scale": ctx.unit(cls.unit_scale), "planes": records}
         )
+
+    @classmethod
+    def _left_out_note(cls, plane, cause=None):
+        """What an export says of *plane*, left out of the shadows record with
+        no horizon map: why none was baked (*cause*, the bake's own error)
+        and what to do."""
+        failed = f": {cause}" if cause else ""
+        if plane.library or plane.override_library:
+            why = (
+                f"(it is linked, and none can be baked here{failed}). Bake its "
+                "map in its library file."
+            )
+        else:
+            why = (
+                f"(none could be baked{failed}). Rebuild the rig, or Detach it "
+                "into a plain plane."
+            )
+        return f"Left out of the shadows record, with no horizon map: {plane.name} {why}"
 
     @classmethod
     def refresh_export_metadata(cls):
@@ -3384,7 +3397,7 @@ class ShadowRig(ptk.LoggingMixin):
             before = cls._plane_prop(plane, cls._HORIZON_HASH_PROP, "")
             try:
                 if rig is None:
-                    raise ValueError("its target/source stamps predate the rig links")
+                    raise ValueError(cls._unlinked_reason(plane))
                 rig.bake_horizon(
                     size=params.get("size"),
                     spans=params.get("spans"),
@@ -3402,6 +3415,10 @@ class ShadowRig(ptk.LoggingMixin):
                     )
                 elif ctx is None:
                     cls.logger.warning(f"{plane.name}: no horizon map baked: {error}")
+                else:
+                    # Said here, with its cause: the record leaves the plane
+                    # out, and its own note (once a session) could only guess.
+                    cls._note_once(ctx, "left_out", plane, cls._left_out_note(plane, error))
                 continue
             if not has_map or cls._plane_prop(plane, cls._HORIZON_HASH_PROP, "") != before:
                 if cls._packed_in(plane, "horizon"):
