@@ -11,25 +11,29 @@ The single Maya-side recipe for the bridge. Two booleans pick the variant the ar
 
 With both off this is a plain additive import into the current scene; both on clears then frames.
 
-Post-import repairs (both best-effort -- a repair must never cost the user the import):
+The landing is mayatk's, not this script's: the payload goes to
+``mayatk.BlenderSceneImport.import_payload``, the ONE consumer every Blender payload passes
+through in Maya (this send, ``_save_scene.py``, and mayatk's own pull), so the sidecar
+``.manifest.json`` replays the same way wherever a Blender scene enters Maya. What that
+covers here:
 
 - **Empties -> correct Maya node types.** Blender Empties travel as FBX nulls and Maya's
   importer gives every null a locator shape, so a sent group hierarchy arrived as locators
-  (live production report). An Empty WITH children is a Maya group (locator shape dropped); a
-  childless Empty stays a locator (it marks a point); the manifest's ``empties`` section
-  overrides the heuristic where the author marked intent (non-default display type, or the
-  ``maya_node_type`` tag a round-tripped scene carries). Delegated to the pull direction's
-  engine, ``mayatk.BlenderSceneImport._restore_empty_groups``, with the children heuristic as
-  the dependency-free fallback (the same loop ``_save_scene.py`` carries, guarded by mayatk's
-  suite).
+  (live production report); off a USD layer every Empty arrives shapeless instead. An Empty
+  WITH children is a Maya group, a childless one a locator (it marks a point); the
+  sidecar's ``empties`` section overrides the heuristic where the author marked intent.
 - **Native material rebuild.** Blender's FBX exporter only carries images wired (almost)
-  directly into Principled sockets -- packed ORM/MSAO through SeparateColor, AO multiplies and
-  node-group plumbing export as NOTHING, so real production materials arrived gray. MayaBridge
-  now writes the same ``.manifest.json`` sidecar the pull direction uses (each material's
-  ORIGINAL image files), and this script replays it through the ONE existing applier,
-  ``mayatk.BlenderSceneImport._apply_texture_manifest`` (the established template->paired-engine
-  contract; see both ``_bake_scene.py`` templates). Without mayatk on the target Maya the FBX's
-  classic-model materials are kept, with a console line saying so.
+  directly into Principled sockets -- packed ORM/MSAO through SeparateColor, AO multiplies
+  and node-group plumbing export as NOTHING, so real production materials arrived gray.
+  The sidecar carries each material's ORIGINAL image files, rebuilt as ``SHADER_TYPE``.
+- **The scene records** -- its shots, its emissive groups -- landed 1:1 in Maya's Shot
+  Sequencer and Emissive Groups.
+- **The importer's residue.** Blender's duplicate suffix is a dot, which Maya's FBX
+  importer escapes: ``Cube.001`` arrived as ``CubeFBXASC046001``, and lands ``Cube_001``.
+
+Without mayatk on the target Maya the bare importer runs and the Empties get the children
+heuristic; the FBX-carried materials are kept and the records are not landed, with a
+console line saying so.
 """
 
 # Bridge metadata -- consumed by MayaBridge before substitution.
@@ -42,7 +46,6 @@ BRIDGE_MODES = ("send_to",)
 # manifest and mayatk rebuilds them 1:1 in its Shot Sequencer.
 import os
 import sys
-import traceback
 
 import maya.cmds as cmds
 import maya.mel as mel
@@ -68,6 +71,89 @@ SHADER_TYPE = __SHADER_TYPE__
 # measured) and Blender's ``st`` (its exporter's name for the render-active UV
 # map) landing as Maya's ``map1``, the FBX route's spelling.
 USD_IMPORT_OPTIONS = "readAnimData=1;remapUVSetsTo=[[st,map1]]"
+
+
+def _extend_sys_path():
+    """Make mayatk/pythontk importable here: the roots the parent Blender resolved."""
+    for entry in reversed(EXTRA_SYS_PATH or []):
+        if entry and entry not in sys.path:
+            sys.path.insert(0, entry)
+
+
+def import_payload(cmds, mel):
+    """Import the payload (FBX or USD) and replay its sidecar; return the transforms
+    it created.
+
+    Through ``mayatk.BlenderSceneImport.import_payload``, the ONE consumer every
+    Blender payload passes through in Maya -- this script, its twin and mayatk's own
+    pull (the scene import and the Reference Manager's bake) -- so each sidecar
+    section, and each repair of what the importer leaves behind, lands the same way
+    through every door. Without mayatk here the bare importer runs and the Empties
+    get the children heuristic; the sidecar's materials and scene records are not
+    landed. ``import.py`` and ``_save_scene.py`` carry this function and the
+    fallback it runs token for token (blendertk's ``test_maya_bridge`` holds them
+    so).
+    """
+    _extend_sys_path()
+    try:
+        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+    except Exception as error:
+        print(
+            "mayatk unavailable ({}); importing the payload bare, without the "
+            "sidecar's materials and scene data.".format(error)
+        )
+    else:
+        return BlenderSceneImport(log_level="WARNING").import_payload(
+            FBX_PATH, via=CARRIER, shader_type=SHADER_TYPE
+        )
+    if CARRIER == "usd":
+        new_nodes = import_usd(cmds)
+        restore_usd_locators(cmds, new_nodes)
+    else:
+        new_nodes = import_fbx(cmds, mel)
+        restore_empty_groups(cmds, new_nodes)
+    return cmds.ls(new_nodes, type="transform") or []
+
+
+def import_usd(cmds):
+    """The bare USD import, through mayaUsd's file translator; return the nodes it
+    created. The translator honors the active namespace like the FBX path and needs
+    no sticky-option reset: USD import options travel on the call.
+    """
+    if not cmds.pluginInfo("mayaUsdPlugin", query=True, loaded=True):
+        cmds.loadPlugin("mayaUsdPlugin")
+    return (
+        cmds.file(
+            FBX_PATH.replace("\\", "/"),
+            i=True,
+            type="USD Import",
+            ignoreVersion=True,
+            returnNewNodes=True,
+            options=USD_IMPORT_OPTIONS,
+        )
+        or []
+    )
+
+
+def restore_usd_locators(cmds, new_nodes):
+    """Give the point-marker Empties their locator shapes back (a USD payload, without
+    mayatk): every Empty arrives SHAPELESS off a USD layer. The children heuristic;
+    mayatk's repair, which ``import_payload`` runs, honors the sidecar's ``empties``.
+    Dependency-free copy of ``BlenderSceneImport._restore_usd_locators``; its loop is
+    held token-identical across the three templates that carry it by
+    ``mayatk/tests/test_scene_import.py::TestUsdPullRouteContracts::
+    test_locator_fallback_loops_are_one_copy_across_the_three_templates``."""
+    # exactType: a joint IS a transform, and a shapeless leaf joint is a
+    # skeleton tip, not a point marker.
+    for transform in cmds.ls(new_nodes, exactType="transform", long=True) or []:
+        if cmds.listRelatives(transform, shapes=True, fullPath=True):
+            continue
+        if cmds.listRelatives(
+            transform, children=True, type="transform", fullPath=True
+        ):
+            continue
+        short = transform.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
+        cmds.createNode("locator", name=short + "Shape", parent=transform)
 
 
 def covering_take(mel, path):
@@ -98,8 +184,7 @@ def fallback_take(mel, path, warn):
     """The take the bare import plays (``FBXImportSetTake -ti``): :func:`covering_take`'s,
     warning when the file's takes cannot be read or none covers the rest. The fallback
     cannot merge takes, so a file whose animation is split across them (a per-shot
-    export) needs mayatk for all of it. Held token-identical in ``import.py`` and
-    ``_save_scene.py`` by blendertk's ``test_maya_bridge``.
+    export) needs mayatk for all of it.
     """
     try:
         take, names = covering_take(mel, path)
@@ -116,31 +201,21 @@ def fallback_take(mel, path, warn):
     return take
 
 
-def import_fbx():
-    """Import the payload deterministically; return the nodes it created.
+def import_fbx(cmds, mel):
+    """The bare FBX import; return the nodes it created.
 
-    Through the paired engine when mayatk imports here, as ``_save_scene.py``
-    does: ``mayatk.BlenderSceneImport._import_fbx`` imports EVERY take's
-    animation -- the push writes one whole-timeline take, but a multi-take
-    file (an older push, a per-shot export) plays its last take alone in a
-    plain import.
-
-    The dependency-free fallback: the FBX plugin's import options are global and
-    sticky (the user's last interactive import shapes this one), and the factory
-    "merge" mode can RETARGET animation onto same-named nodes already in the
-    scene -- reset, then pin "add"; best-effort per command so a plugin build
-    missing one can't block the import. ``FBXResetImport`` restores Maya 2025's
-    "No Animation" take selector, so the take is re-selected: the one
-    :func:`covering_take` names (``-1``, the last, where none covers -- a FIXED
-    index would abort a takeless import). See mayatk ``FbxUtils.reset_import``.
+    mayatk's import plays EVERY take's animation; a plain one plays the take it is
+    told. The FBX plugin's import options are global and sticky (the user's last
+    interactive import shapes this one), and the factory "merge" mode can RETARGET
+    animation onto same-named nodes already in the scene -- reset, then pin "add";
+    best-effort per command so a plugin build missing one can't block the import.
+    ``FBXResetImport`` restores Maya 2025's "No Animation" take selector, so the take
+    is re-selected: the one :func:`covering_take` names (``-1``, the last, where none
+    covers -- a FIXED index would abort a takeless import). See mayatk
+    ``FbxUtils.reset_import``.
     """
-    _extend_sys_path()
-    try:
-        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
-    except Exception as error:
-        print("mayatk unavailable ({}); using the plain FBX import path.".format(error))
-    else:
-        return BlenderSceneImport(log_level="WARNING")._import_fbx(FBX_PATH)
+    if not cmds.pluginInfo("fbxmaya", query=True, loaded=True):
+        cmds.loadPlugin("fbxmaya")
     take = fallback_take(mel, FBX_PATH, cmds.warning)
     for command in (
         "FBXResetImport",
@@ -157,93 +232,14 @@ def import_fbx():
     )
 
 
-def import_usd():
-    """Import a USD payload through mayaUsd's file translator; return the new nodes.
-
-    The translator honors the active namespace like the FBX path and needs no
-    sticky-option reset -- USD import options travel on the call.
+def restore_empty_groups(cmds, new_nodes):
+    """Strip the locator shape from the imported Empties that are groups (an FBX
+    payload, without mayatk): Maya's FBX importer gives every null a locator shape, so
+    a sent group hierarchy arrived as locators. The children heuristic; mayatk's
+    repair, which ``import_payload`` runs, honors the sidecar's ``empties`` (an
+    author-marked locator survives even with children). Executed against
+    ``BlenderSceneImport._restore_empty_groups`` by mayatk's ``test_blender_bridge``.
     """
-    if not cmds.pluginInfo("mayaUsdPlugin", query=True, loaded=True):
-        cmds.loadPlugin("mayaUsdPlugin")
-    return (
-        cmds.file(
-            FBX_PATH.replace("\\", "/"),
-            i=True,
-            type="USD Import",
-            ignoreVersion=True,
-            returnNewNodes=True,
-            options=USD_IMPORT_OPTIONS,
-        )
-        or []
-    )
-
-
-def import_payload():
-    """Run the importer the payload's extension names (FBX or USD)."""
-    if CARRIER == "usd":
-        return import_usd()
-    if not cmds.pluginInfo("fbxmaya", query=True, loaded=True):
-        cmds.loadPlugin("fbxmaya")
-    return import_fbx()
-
-
-def restore_usd_locators(new_nodes):
-    """Give the Empties that mark a point their locator shape back (USD carrier).
-
-    Off a USD layer every Blender Empty arrives as a SHAPELESS transform --
-    groups are already right, point markers are invisible and unpickable. The
-    engine path honors the manifest's ``empties`` section; the dependency-free
-    fallback keeps the children heuristic (childless -> locator). Kept in step
-    by hand with ``mayatk.BlenderSceneImport._restore_usd_locators``.
-    """
-    _extend_sys_path()
-    try:
-        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
-
-        BlenderSceneImport._restore_usd_locators(new_nodes, FBX_PATH + ".manifest.json")
-        return
-    except Exception as error:
-        print(
-            "Locator repair via mayatk unavailable ({}); using the heuristic.".format(
-                error
-            )
-        )
-    # exactType: a joint IS a transform, and a shapeless leaf joint is a
-    # skeleton tip, not a point marker.
-    for transform in cmds.ls(new_nodes, exactType="transform", long=True) or []:
-        if cmds.listRelatives(transform, shapes=True, fullPath=True):
-            continue
-        if cmds.listRelatives(
-            transform, children=True, type="transform", fullPath=True
-        ):
-            continue
-        short = transform.rsplit("|", 1)[-1].rsplit(":", 1)[-1]
-        cmds.createNode("locator", name=short + "Shape", parent=transform)
-
-
-def restore_empty_groups(new_nodes):
-    """Strip the locator shape from imported Empties that are groups (FBX carrier).
-
-    Maya's FBX importer gives every null a locator shape, so a sent group
-    hierarchy arrived as locators. The engine path --
-    ``mayatk.BlenderSceneImport._restore_empty_groups`` -- honors the manifest's
-    ``empties`` section (an author-marked locator survives even with children);
-    the dependency-free fallback keeps the children heuristic. That loop is held
-    token-identical to ``_save_scene.py``'s and executed against the engine by
-    mayatk's suite.
-    """
-    _extend_sys_path()
-    try:
-        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
-
-        BlenderSceneImport._restore_empty_groups(new_nodes, FBX_PATH + ".manifest.json")
-        return
-    except Exception as error:
-        print(
-            "Empty-group repair via mayatk unavailable ({}); using the heuristic.".format(
-                error
-            )
-        )
     for shape in cmds.ls(new_nodes, exactType="locator", long=True) or []:
         transform = (cmds.listRelatives(shape, parent=True, fullPath=True) or [None])[0]
         if not transform:
@@ -256,80 +252,16 @@ def restore_empty_groups(new_nodes):
             cmds.delete(shape)
 
 
-def _extend_sys_path():
-    """Make mayatk/pythontk importable here (mirror of mtk's import template)."""
-    for entry in reversed(EXTRA_SYS_PATH or []):
-        if entry and entry not in sys.path:
-            sys.path.insert(0, entry)
-
-
-def rebuild_materials(new_nodes):
-    """Replay the sidecar manifest through mayatk's applier (see module docstring)."""
-    manifest = FBX_PATH + ".manifest.json"
-    if not os.path.isfile(manifest):
-        return
-    _extend_sys_path()
-    try:
-        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
-    except Exception as error:
-        print(
-            "mayatk unavailable ({}); keeping the FBX-carried materials.".format(error)
-        )
-        return
-    try:
-        BlenderSceneImport(log_level="WARNING")._apply_texture_manifest(
-            manifest, new_nodes, shader_type=SHADER_TYPE, carrier=CARRIER
-        )
-    except Exception:
-        print("Texture-manifest rebuild failed; keeping the carried materials:")
-        traceback.print_exc()
-
-
-def rebuild_scene_data(new_nodes):
-    """Land the sent scene's records -- its shots, its emissive groups -- from the
-    sidecar's ``shots`` / ``records`` sections through mayatk's applier (mirror of
-    ``rebuild_materials``): 1:1 in Maya's Shot Sequencer and Emissive Groups,
-    memberships scoped to what arrived. Best-effort by contract.
-    """
-    manifest = FBX_PATH + ".manifest.json"
-    if not os.path.isfile(manifest):
-        return
-    _extend_sys_path()
-    try:
-        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
-    except Exception as error:
-        print(
-            "mayatk unavailable ({}); the sent scene data is not landed.".format(error)
-        )
-        return
-    try:
-        BlenderSceneImport(log_level="WARNING")._apply_scene_data(
-            manifest, new_nodes, carrier=CARRIER
-        )
-    except Exception:
-        print("Scene-data landing failed; the scene keeps its own:")
-        traceback.print_exc()
-
-
 def main():
     if CLEAR_SCENE:
         cmds.file(new=True, force=True)
 
-    new_nodes = import_payload()
-    # Each carrier gets the Empties wrong in its own way: FBX makes every null a
-    # locator (strip the groups' shapes), USD makes every Empty shapeless (give
-    # the point markers theirs back). Same manifest rules decide both.
-    if CARRIER == "usd":
-        restore_usd_locators(new_nodes)
-    else:
-        restore_empty_groups(new_nodes)
-    rebuild_materials(new_nodes)
-    rebuild_scene_data(new_nodes)
+    imported = import_payload(cmds, mel)
 
     if not FRAME_VIEW:
         return
 
-    tops = [n for n in (cmds.ls(new_nodes, assemblies=True) or []) if cmds.objExists(n)]
+    tops = [n for n in (cmds.ls(imported, assemblies=True) or []) if cmds.objExists(n)]
     if tops:
         cmds.select(tops, replace=True)
     try:

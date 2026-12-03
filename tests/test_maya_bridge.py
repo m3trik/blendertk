@@ -112,10 +112,9 @@ try:
         "restore_empty_groups" in import_txt and 'exactType="locator"' in import_txt,
     )
     check(
-        "import template: manifest rebuild through mayatk's paired applier",
-        "_apply_texture_manifest" in import_txt
-        and ".manifest.json" in import_txt
-        and "keeping the FBX-carried materials" in import_txt,
+        "import template: the payload lands through mayatk's one consumer",
+        'BlenderSceneImport(log_level="WARNING").import_payload(' in import_txt
+        and "FBX_PATH, via=CARRIER, shader_type=SHADER_TYPE" in import_txt,
     )
     check(
         "import template: deterministic import (reset + add mode, new-node diff)",
@@ -128,10 +127,6 @@ try:
     # writes the whole timeline first and a take per shot after it (2026-10-11), so
     # the engine imports every take, and the bare fallback the take covering the
     # rest (else -1) -- pin the recipe, never a literal index.
-    check(
-        "import template: the FBX import runs through the paired engine first",
-        'BlenderSceneImport(log_level="WARNING")._import_fbx(FBX_PATH)' in import_txt,
-    )
     check(
         "import template: the fallback re-selects the covering take (else -1)",
         "fallback_take(mel, FBX_PATH, cmds.warning)" in import_txt
@@ -225,19 +220,17 @@ try:
         and save_txt.count("os._exit(") == 1,
     )
     check(
-        "save template: same paired-engine repairs as the interactive import",
-        "_apply_texture_manifest" in save_txt and "restore_empty_groups" in save_txt,
-    )
-    check(
         "save template: bare-mayapy fallback re-selects the covering take (see import twin)",
         "fallback_take(mel, FBX_PATH, cmds.warning)" in save_txt
         and '"FBXImportSetTake -ti {}".format(take)' in save_txt
         and "FBXImportSetTake -ti -1" not in save_txt,
     )
-    # One rule, two copies: the fallback cannot import mayatk (that is what makes it
-    # the fallback), so each template carries the covering-take rule -- held
-    # token-identical here, docstring aside (the precedent: mayatk's
-    # test_scene_import holds the locator / empty-group fallback loops the same way).
+    # One import path, two copies: each template runs in its own Maya, and the
+    # fallback cannot import mayatk (that is what makes it the fallback), so each
+    # carries the whole path -- the consumer call and the bare import it falls
+    # back to -- held token for token below. The interactive template once kept a
+    # hand-made copy of the engine's Empty repair, whose rename-on-clash match had
+    # already diverged from the engine's.
     import ast as _take_ast
 
     def _covering(text, name="covering_take"):
@@ -257,17 +250,6 @@ try:
             fn.name, fn.decorator_list = "covering_take", []
         return _take_ast.dump(fn)
 
-    check(
-        "covering_take is one rule: token-identical in the import and save templates",
-        _covering(import_txt) is not None
-        and _covering(import_txt) == _covering(save_txt),
-    )
-    check(
-        "fallback_take is one rule: token-identical in the import and save templates",
-        _covering(import_txt, "fallback_take") is not None
-        and _covering(import_txt, "fallback_take")
-        == _covering(save_txt, "fallback_take"),
-    )
     # mayatk is the reference: the vendored covering_take is its
     # FbxUtils._covering_take, docstring aside (mayatk's own bake template is held
     # to the same body by its test_scene_import). Read from the sibling checkout;
@@ -280,49 +262,59 @@ try:
             "covering_take is mayatk's FbxUtils._covering_take, token for token",
             _mtk_rule is not None and _covering(import_txt) == _mtk_rule,
         )
-    # The two Maya-side scripts share ONE recipe -- the same repairs, in the same
-    # order -- and each says so in prose; this is what holds them to it. Only the
-    # calls to the scripts' own recipe steps are compared: the setup around them
-    # (a new scene, a save, a view fit) is each mode's own business.
-    import ast as _recipe_ast
-
-    _RECIPE = {
+    # Every name the two Maya-side scripts need to land a payload, compared as
+    # source: a fix made in one and not the other fails here. The setup around the
+    # landing (a new scene, a save, a view fit) is each mode's own business.
+    _SHARED = (
+        "USD_EXTENSIONS",
+        "USD_IMPORT_OPTIONS",
+        "_extend_sys_path",
         "import_payload",
+        "import_usd",
         "restore_usd_locators",
+        "covering_take",
+        "fallback_take",
+        "import_fbx",
         "restore_empty_groups",
-        "rebuild_materials",
-        "rebuild_scene_data",
-    }
+    )
 
-    def _recipe(text):
+    def _top_level(text):
+        out = {}
+        for node in _take_ast.parse(text).body:
+            if isinstance(node, _take_ast.FunctionDef):
+                out[node.name] = _take_ast.get_source_segment(text, node)
+            elif isinstance(node, _take_ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, _take_ast.Name):
+                        out[target.id] = _take_ast.get_source_segment(text, node)
+        return out
+
+    _send, _save = _top_level(import_txt), _top_level(save_txt)
+    _drifted = [n for n in _SHARED if _send.get(n) is None or _send[n] != _save.get(n)]
+    check(
+        "import + save templates land one way: the import path, token for token",
+        not _drifted,
+        f"drifted: {_drifted}",
+    )
+
+    def _lands(text):
         main = next(
             n
-            for n in _recipe_ast.parse(text).body
-            if isinstance(n, _recipe_ast.FunctionDef) and n.name == "main"
+            for n in _take_ast.parse(text).body
+            if isinstance(n, _take_ast.FunctionDef) and n.name == "main"
         )
-        calls = [
-            n
-            for n in _recipe_ast.walk(main)
-            if isinstance(n, _recipe_ast.Call)
-            and isinstance(n.func, _recipe_ast.Name)
-            and n.func.id in _RECIPE
-        ]
         return [
-            c.func.id for c in sorted(calls, key=lambda c: (c.lineno, c.col_offset))
+            _take_ast.unparse(n)
+            for n in _take_ast.walk(main)
+            if isinstance(n, _take_ast.Call)
+            and isinstance(n.func, _take_ast.Name)
+            and n.func.id == "import_payload"
         ]
 
     check(
-        "import + save templates run one recipe: the same repairs, same order",
-        _recipe(import_txt) == _recipe(save_txt)
-        and _recipe(save_txt)
-        == [
-            "import_payload",
-            "restore_usd_locators",
-            "restore_empty_groups",
-            "rebuild_materials",
-            "rebuild_scene_data",
-        ],
-        f"import={_recipe(import_txt)} save={_recipe(save_txt)}",
+        "import + save templates: main lands the payload once, through import_payload",
+        _lands(import_txt) == _lands(save_txt) == ["import_payload(cmds, mel)"],
+        f"import={_lands(import_txt)} save={_lands(save_txt)}",
     )
     check(
         "save template: .mb only when asked for, else mayaAscii",
