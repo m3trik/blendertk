@@ -966,6 +966,73 @@ try:
         survived,
     )
 
+    # ========================== FAILED BUILD ===========================
+    # A build that cannot finish raises, and takes down what it made: its root,
+    # armature and curve were left behind with no bind, a half rig. The tube is
+    # kept. Mirror of mayatk's.
+    reset()
+    t = tube("HalfHose", depth=8.0)
+    real_attach = TubeRig.attach_spline_rig
+
+    def _fail(*_a, **_k):
+        raise RuntimeError("controls failed")
+
+    TubeRig.attach_spline_rig = _fail
+    try:
+        TubeRig(t, rig_name="halfhose").build("spline", num_joints=8, num_controls=3)
+        raised = False
+    except RuntimeError:
+        raised = True
+    finally:
+        TubeRig.attach_spline_rig = real_attach
+    leftover = [o.name for o in bpy.data.objects if "halfhose" in o.name]
+    check(
+        "failed build: raises and leaves no half rig, the tube kept",
+        raised and not leftover and bpy.data.objects.get("HalfHose") is not None,
+        f"raised {raised}, leftover {leftover[:4]}",
+    )
+
+    # A step that fails once the bind has put the tube under the armature: the tube stays
+    # where it stood, unbound (no parent, no Armature modifier, no bone weight groups).
+    reset()
+    t = tube("HalfBound", depth=8.0)
+    world_before = [list(row) for row in t.matrix_world]
+    groups_before = {g.name for g in t.vertex_groups}
+    real_bind = RigUtils.__dict__["bind_armature"]
+
+    def _bind_then_fail(mesh, armature, auto_weights=True):
+        real_bind.__func__(mesh, armature, auto_weights=auto_weights)
+        raise RuntimeError("bound, then failed")
+
+    RigUtils.bind_armature = staticmethod(_bind_then_fail)
+    try:
+        TubeRig(t, rig_name="halfbound").build("fk", num_joints=6)
+        raised = False
+    except RuntimeError:
+        raised = True
+    finally:
+        RigUtils.bind_armature = real_bind
+    t = bpy.data.objects.get("HalfBound")
+    leftover = [o.name for o in bpy.data.objects if "halfbound" in o.name]
+    moved = t is None or any(
+        abs(a - b) > 1e-5
+        for row_a, row_b in zip(world_before, t.matrix_world)
+        for a, b in zip(row_a, row_b)
+    )
+    check(
+        "failed build after the bind: the tube kept where it stood, unbound",
+        raised
+        and not leftover
+        and not moved
+        and t.parent is None
+        and not any(m.type == "ARMATURE" for m in t.modifiers)
+        and {g.name for g in t.vertex_groups} == groups_before,
+        f"raised {raised}, leftover {leftover[:4]}, moved {moved}, "
+        f"parent {getattr(t, 'parent', None)}, "
+        f"modifiers {[m.type for m in t.modifiers] if t else None}, "
+        f"groups {sorted(g.name for g in t.vertex_groups)[:4] if t else None}",
+    )
+
     # ============================ UNDO =================================
     # A rig build is one gesture and must be one Ctrl+Z. Before 2026-09-10
     # nothing here pushed a step at all: the armature, curve, hooks, vertex

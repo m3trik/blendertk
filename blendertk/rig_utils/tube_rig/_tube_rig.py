@@ -1052,6 +1052,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         """Build the rig with the named *strategy* (``"spline"`` / ``"anchor"`` / ``"fk"`` or a
         registered custom one); *opts* override the strategy's declared option defaults.
 
+        A build that cannot finish takes down what it made before its error is raised, so no
+        half rig is left behind (mayatk's does the same).
+
         Parameters:
             progress: Optional ``callable(current, total, message)``. The build
                 runs with global undo suspended and no per-step redraw, so
@@ -1065,4 +1068,38 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 f"Unknown tube rig strategy '{strategy}'. Available: {sorted(TUBE_STRATEGIES)}"
             )
         with self._reporting(progress):
-            return cls().build(self, **opts)
+            try:
+                return cls().build(self, **opts)
+            except BaseException:
+                self._remove_partial_build()
+                raise
+
+    def _remove_partial_build(self) -> None:
+        """Delete what a failed :meth:`build` made: the rig root and everything under it. The
+        tube is kept where it stands, unbound: out from under the armature, without the bind's
+        modifier or the weight groups named for its bones. A failure here is logged, never raised
+        over the build's own error."""
+        import bpy
+
+        root, mesh = self._root, self.mesh
+        self._root = self.armature = self.joints = None
+        if root is None:
+            return
+        try:
+            doomed = {root, *root.children_recursive}
+            if mesh in doomed:  # an auto-weights bind parents it under the armature
+                world = mesh.matrix_world.copy()
+                mesh.parent = None
+                mesh.matrix_world = world
+            arms = [o for o in doomed if o.type == "ARMATURE"]
+            bones = {b.name for arm in arms for b in arm.data.bones}
+            for mod in [m for m in mesh.modifiers if m.type == "ARMATURE" and m.object in arms]:
+                mesh.modifiers.remove(mod)
+            for group in [g for g in mesh.vertex_groups if g.name in bones]:
+                mesh.vertex_groups.remove(group)
+            # Read again once the tube is out: whatever it carries goes with it. A plain
+            # objects.remove re-roots children, so the whole subtree is named.
+            for obj in {root, *root.children_recursive}:
+                bpy.data.objects.remove(obj, do_unlink=True)
+        except Exception as error:  # noqa: BLE001
+            self.logger.warning(f"Could not remove the partial rig {self.rig_name}: {error}")
