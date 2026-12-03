@@ -2542,7 +2542,7 @@ class MayaSceneImport(ptk.LoggingMixin):
         hand-offs wrote before is read too, ``MaterialReading.from_entry``):
         its maps, and the values its shader holds beside them (``props``),
         which are set on the rebuilt Principled BSDF wherever no map placed
-        here drives the channel (``MatManifest.set_values``). A material of
+        here feeds the socket (``MatManifest.set_values``). A material of
         values alone is rebuilt from them.
         Each map goes one of two ways (``MaterialReading.placement``). A map
         the Principled BSDF takes through nodes (``MatManifest.builds``) is
@@ -2678,10 +2678,8 @@ class MayaSceneImport(ptk.LoggingMixin):
                     self.logger.warning(f"{name}: {why}")
                 if props:
                     # After the maps: a value is the shader's wherever none of
-                    # them drives its channel.
-                    MatManifest.set_values(
-                        material, props, driven=ptk.MaterialReading.driven(maps, files)
-                    )
+                    # them feeds its socket.
+                    MatManifest.set_values(material, props)
                 count = len(files) + len({m["file"] for m in maps})
                 # What it was rebuilt from, for the log.
                 built = " and ".join(

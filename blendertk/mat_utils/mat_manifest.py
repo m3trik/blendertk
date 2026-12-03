@@ -355,7 +355,7 @@ class MatManifest(ptk.HelpMixin):
     # ------------------------------------------------------------------
 
     @classmethod
-    def set_values(cls, mat, props, driven=()) -> List[str]:
+    def set_values(cls, mat, props) -> List[str]:
         """Set *mat* to a reading's values: each on the socket of its
         Principled BSDF that holds it, by the row of :attr:`NODE_TABLE`
         :meth:`reading` reads it by (``ptk.MaterialWalk.inputs``), so a value
@@ -365,14 +365,13 @@ class MatManifest(ptk.HelpMixin):
             mat: A Blender material.
             props: A ``ptk.MaterialReading``'s ``props``, in the ``pbr``
                 family's vocabulary.
-            driven: The channels a map of the reading drives: a value of one
-                is not set.
 
         A value the shader has no socket for is not set; the Principled BSDF
         has no base weight, so one goes into the base color. A socket a node
-        feeds is left as it is. A color keeps its socket's alpha; a color into
-        a number is its mean, and a number into a color fills it. An opacity
-        under 1 sets the blend mode a map's does (:meth:`wire`).
+        feeds is left as it is: a map wired first keeps its channel. A color
+        keeps its socket's alpha; a color into a number is its mean, and a
+        number into a color fills it. An opacity under 1 sets the blend mode
+        a map's does (:meth:`wire`).
 
         Returns:
             The sockets set, by name.
@@ -383,7 +382,7 @@ class MatManifest(ptk.HelpMixin):
         if shader is None:
             return []
         fitted: Dict[str, Any] = {}
-        for name, number in ptk.MaterialWalk.inputs(cls.NODE_TABLE[shader.bl_idname], props, driven).items():
+        for name, number in ptk.MaterialWalk.inputs(cls.NODE_TABLE[shader.bl_idname], props).items():
             socket = shader.inputs.get(name)
             if socket is None or socket.is_linked or not hasattr(socket, "default_value"):
                 continue

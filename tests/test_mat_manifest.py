@@ -475,7 +475,7 @@ try:
             "base_color" not in props and "roughness" not in props and "emission_weight" in props,
             props,
         )
-        set_ = MatManifest.set_values(mapped, PROPS, driven=("baseColor", "roughness"))
+        set_ = MatManifest.set_values(mapped, PROPS)
         check(
             "values: one a map drives is not set",
             "Base Color" not in set_ and "Roughness" not in set_ and shader.inputs["Base Color"].is_linked,

@@ -2988,10 +2988,7 @@ try:
     _routed = {}
     _warned = []
     _mm.MatManifest.set_values = classmethod(
-        lambda cls, mat, props, driven=(): _routed.setdefault("values", []).append(
-            (mat.name, dict(props), sorted(driven))
-        )
-        or []
+        lambda cls, mat, props: _routed.setdefault("values", []).append((mat.name, dict(props))) or []
     )
     _mu.MatUtils.create_pbr_material = staticmethod(
         lambda files, name=None, **kw: _routed.setdefault("named", []).append((tuple(files), name))
@@ -3173,7 +3170,7 @@ try:
         check(
             "values: an entry of values alone is built on a bare material and set",
             routed.get("bare") == ["M_entry"]
-            and routed.get("values") == [("M_entry", _VALUES, [])]
+            and routed.get("values") == [("M_entry", _VALUES)]
             and not routed.get("named")
             and not routed.get("stated")
             and worn == "M_entry",
@@ -3188,8 +3185,8 @@ try:
             _valued(maps=[{"channel": "baseColor", "file": _silent}], files=[_loose])
         )
         check(
-            "values: beside maps they are set after them, less each channel a map placed here drives",
-            routed.get("values") == [("M_entry", _VALUES, ["baseColor", "roughness"])]
+            "values: beside maps they are set after them",
+            routed.get("values") == [("M_entry", _VALUES)]
             and routed.get("named") == [((_loose,), "M_entry")]
             and routed.get("stated") == [("M_entry", [{"channel": "baseColor", "file": _silent}])]
             and "1 file(s)" not in said
@@ -3202,7 +3199,7 @@ try:
         check(
             "values: an entry whose images could not be placed is built from its values, and warned of by name",
             routed.get("bare") == ["M_entry"]
-            and routed.get("values") == [("M_entry", _VALUES, [])]
+            and routed.get("values") == [("M_entry", _VALUES)]
             and any("M_entry" in line and "X:/gone/crate.png" in line and "its values" in line for line in _warned),
             str(_warned),
         )

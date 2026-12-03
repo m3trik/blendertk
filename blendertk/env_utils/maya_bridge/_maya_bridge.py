@@ -363,21 +363,12 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                         entry["objects"].append(obj.name)
                     continue
                 files, image_nodes = self._material_files(mat)
-                entry = self._material_entry(mat, [obj.name], files)
+                entry = self._material_entry(mat, [obj.name], files, images=image_nodes)
                 if image_nodes == 0 and not entry.get("props"):
                     # Nothing to state (no image, and no Principled BSDF to
                     # read a value from): the carrier's material stands. A
                     # material of values alone is an entry of them.
                     continue
-                if image_nodes and not (
-                    entry["maps"] or entry.get("files") or entry.get("unread")
-                ):
-                    # Images, none on disk and none a map states: said, or its
-                    # values would build the material with no word of them (a
-                    # stated map's is said by ``MaterialReading.entry``).
-                    entry["unread"] = [
-                        f"its {image_nodes} image(s) are not there to open"
-                    ]
                 by_material[mat.name] = entry
                 # File-less entries are written too: a textured material whose
                 # image paths never resolved (packed-only / broken links) must
@@ -480,7 +471,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         return files, node_count
 
     @classmethod
-    def _material_entry(cls, mat, objects=(), files=None) -> Dict[str, Any]:
+    def _material_entry(cls, mat, objects=(), files=None, images=None) -> Dict[str, Any]:
         """*mat*'s manifest entry: its reading (``MatManifest.reading``: one
         walk of the graph, shared with the delivery) and what binds it
         (``ptk.MaterialReading.entry``).
@@ -496,7 +487,9 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         page holds, which the filename classification reads, is kept). A map
         whose image is not on disk is left out, and said in ``unread``.
         *files* (every image file of the material; read where not given) no
-        map states are the entry's ``files``, placed Maya-side by name.
+        map states are the entry's ``files``, placed Maya-side by name; images
+        the entry states none of (*images*, the count of its image nodes) are
+        said there too.
         """
         from blendertk.mat_utils.mat_manifest import MatManifest
 
@@ -514,6 +507,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
             spell=spell,
             objects=objects,
             shader_type="principled_bsdf",
+            images=images,
         )
 
     @classmethod
