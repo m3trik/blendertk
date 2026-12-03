@@ -1992,7 +1992,7 @@ class ShadowRig(ptk.LoggingMixin):
         mayatk's ``delete_rigs``).
 
         Removes, per plane: the plane and its enclosing ``*_shadow_grp``
-        empty (when it holds nothing else), the contact empty (via the
+        empty (when it holds nothing but the plane and its contact), the contact empty (via the
         ``shadowContact`` ID-pointer prop stamped at create, with a
         name-based fallback for rigs built before it), and the material +
         silhouette image datablocks once nothing else uses them — drivers
@@ -2043,10 +2043,11 @@ class ShadowRig(ptk.LoggingMixin):
             atlased = any(cls._packed_in(p, kind) for kind in cls.RIG_TYPES)
             contact = cls._plane_contact(p)
             group = p.parent
+            # The contact of targets sharing no parent hangs in the group too.
             if group is not None and not (
                 group.type == "EMPTY"
                 and group.name.endswith("_shadow_grp")
-                and len(group.children) == 1
+                and all(child in (p, contact) for child in group.children)
             ):
                 group = None  # never a user's own parent
 

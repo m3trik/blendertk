@@ -1938,7 +1938,17 @@ try:
     )
     check("combined: the map re-baked", os.path.getmtime(loose.horizon_path) > baked)
     check("combined: fresh after", not ShadowRig.silhouette_is_stale(plane))
-    ShadowRig.delete_rigs(None, delete_textures=True)
+    # The group held the contact too, so it was kept, empty (mirror of Maya's).
+    plane_name = plane.name
+    deleted = ShadowRig.delete_rigs([plane], delete_textures=True)
+    left = [o.name for o in bpy.data.objects]
+    check(
+        "combined: deleting it over targets sharing no parent leaves no group",
+        deleted == [plane_name]
+        and not [n for n in left if n.endswith(("_shadow_grp", "_contact_loc"))]
+        and {"Left", "Right"} <= set(left),
+        left,
+    )
 
     reset()
     import logging as _combined_logging
