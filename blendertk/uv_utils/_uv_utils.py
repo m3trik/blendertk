@@ -686,7 +686,7 @@ class _UvUtilsInternal(object):
         return (volume_similarity + vertex_similarity) / 2
 
 
-class UvUtils(_UvUtilsInternal):
+class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
     """Namespace mirror of mayatk's ``UvUtils`` (helpers also exposed module-level)."""
 
     #: The :meth:`pack_uvs` options each packer honors beyond the shared ones
@@ -1642,16 +1642,15 @@ class UvUtils(_UvUtilsInternal):
             counts = [len(p.vertices) for p in me.polygons]
             expected = [int(c) for c in layout.get("poly_counts") or []]
             if counts != expected or len(me.vertices) != layout.get("num_verts"):
-                if not quiet:
-                    print(f"[uv-layout] {obj.name}: topology differs; skipped.")
+                # Loud even when quiet, as mayatk's: a silent skip is worse.
+                UvUtils.logger.warning(f"[uv-layout] {obj.name}: topology differs; skipped.")
                 continue
             buf = array.array("f")
             buf.frombytes(base64.b64decode(layout["uvs"]))
             if sys.byteorder != "little":  # the wire format is pinned little-endian
                 buf.byteswap()
             if len(buf) != len(me.loops) * 2:
-                if not quiet:
-                    print(f"[uv-layout] {obj.name}: wrong UV count; skipped.")
+                UvUtils.logger.warning(f"[uv-layout] {obj.name}: wrong UV count; skipped.")
                 continue
             name = (
                 uv_set
@@ -1664,8 +1663,7 @@ class UvUtils(_UvUtilsInternal):
                 active = me.uv_layers.active
                 layer = me.uv_layers.new(name=name, do_init=False)
                 if layer is None:  # Blender's per-mesh UV layer limit
-                    if not quiet:
-                        print(f"[uv-layout] {obj.name}: no room for {name!r}.")
+                    UvUtils.logger.warning(f"[uv-layout] {obj.name}: no room for {name!r}; skipped.")
                     continue
                 if active is not None:
                     me.uv_layers.active = active
@@ -1677,7 +1675,7 @@ class UvUtils(_UvUtilsInternal):
                 me[LIGHTMAP_UV_TAG] = layer.name
             applied[key] = layer.name
             if not quiet:
-                print(
+                UvUtils.logger.info(
                     f"[uv-layout] {obj.name}: wrote {len(me.loops)} UVs into "
                     f"'{layer.name}'."
                 )
@@ -1785,7 +1783,7 @@ class UvUtils(_UvUtilsInternal):
                     # here (mirror of mayatk's): an unwrap can still overlap, and
                     # faces sharing texels mix each other's light. Named loudly.
                     if not UvUtils._is_bakeable_lightmap(o, name):
-                        print(
+                        UvUtils.logger.warning(
                             f"[lightmap-uv] {o.name}: the generated lightmap UVs "
                             "still overlap or leave the 0-1 square; faces sharing "
                             "texels mix each other's light. Unwrap it by hand (or "

@@ -6,6 +6,7 @@ Exercises the engine end-to-end (create_lightmap_uvs → Cycles bake → commit 
 Unity bridge (DataNodes manifest). Tiny resolution / samples so the real bake stays fast.
 """
 
+import contextlib
 import json
 import math
 import os
@@ -222,20 +223,18 @@ try:
     check("create_lightmap_uvs is idempotent", len(cube.data.uv_layers) == n)
     # A regenerated layout that still overlaps is named (mirror of mayatk;
     # a 9544-face production door kept 375 overlapping faces, 2026-10-08).
-    import contextlib as _ctx
-    import io as _io
     from blendertk.uv_utils._uv_utils import UvUtils as _UvUtils
 
-    _overlap_out = _io.StringIO()
     with (
         _mock.patch.object(_UvUtils, "_is_bakeable_lightmap", return_value=False),
-        _ctx.redirect_stdout(_overlap_out),
+        _mock.patch.object(_UvUtils.logger, "warning") as _overlap_warn,
     ):
         btk.create_lightmap_uvs([cube], force=True)
+    _overlap_said = " ".join(str(c.args[0]) for c in _overlap_warn.call_args_list)
     check(
-        "a regenerated lightmap layout that still overlaps is named",
-        "overlap" in _overlap_out.getvalue() and cube.name in _overlap_out.getvalue(),
-        _overlap_out.getvalue()[-200:],
+        "a regenerated lightmap layout that still overlaps is named (a warning)",
+        "overlap" in _overlap_said and cube.name in _overlap_said,
+        _overlap_said[-200:],
     )
 
     # --- lighting-only bake + commit (the default path) -------------------
@@ -2888,6 +2887,18 @@ try:
         f"{mv_targets}",
     )
     check("what moves is no room", LightmapBaker._staying({"ex_a", "mv_door"}) == {"ex_a"})
+    # A bake handed only what moves bakes nothing and says so. Bug: dropping
+    # its old map read self.record, which the Blender baker never had
+    # (AttributeError on any bake with a moving mesh). Added: 2026-12-02
+    try:
+        mv_said = LightmapBaker(resolution=32).bake([mv_door]).refused or ""
+    except AttributeError as e:
+        mv_said = f"raised {e}"
+    check(
+        "a bake of only what moves refuses, naming why",
+        mv_said.startswith("Nothing to bake"),
+        mv_said,
+    )
     ex_col = LightmapExcludeSet.collection()
     check(
         "the set is a stamped collection, disabled in viewports and renders",
@@ -5328,7 +5339,7 @@ try:
             bpy.data.objects[c].location.x = 20.0
             bpy.context.view_layer.update()
             raw = {n: bpy.data.objects[n].material_slots[0].material.name for n in (a, b, c)}
-            with _ctx.ExitStack() as stack:
+            with contextlib.ExitStack() as stack:
                 if legacy:
                     stack.enter_context(
                         _mock.patch.object(

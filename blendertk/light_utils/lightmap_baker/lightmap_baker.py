@@ -575,9 +575,9 @@ class LightmapBaker(ptk.LoggingMixin):
         return names - set(cls._moving(sorted(names)))
 
     def _drop_moving(self, moving) -> List[str]:
-        """Drop the maps the objects among *moving* were baked with before (a recording bake only) -- mirror of
-        mayatk's. Returns those dropped."""
-        if not moving or not self.record:
+        """Drop the maps the objects among *moving* were baked with before -- mirror of mayatk's (every
+        bake here records itself: there is no measuring bake). Returns those dropped."""
+        if not moving:
             return []
         baked = set(LightmapRecords.baked_objects())
         dropped = [n for n in moving if n in baked]
