@@ -742,6 +742,8 @@ try:
 
     # Build a real multi-node graph (base color + roughness + normal) to capture.
     src_set = [st_png(m) for m in ("BaseColor", "Roughness", "Normal")]
+    import json as _json
+
     src_mat = btk.create_pbr_material(src_set, name="STSource")
     snap = btk.serialize_material(src_mat)
     check(
@@ -751,12 +753,10 @@ try:
     )
     check(
         "serialize_material records image map types (not paths)",
-        any(nd.get("map_type") == "Base_Color" for nd in snap["nodes"])
-        and not any("STAsset" in str(nd.get("inputs")) for nd in snap["nodes"]),
+        any((nd.get("image") or {}).get("map_type") == "Base_Color" for nd in snap["nodes"])
+        and "STAsset" not in _json.dumps(snap),
     )
     # JSON round-trip (the on-disk preset form)
-    import json as _json
-
     snap = _json.loads(_json.dumps(snap))
 
     # Restore with FRESH textures (different set) -> rebound by map type, structure preserved.

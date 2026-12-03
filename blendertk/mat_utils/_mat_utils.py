@@ -823,19 +823,6 @@ class _MatUtilsInternal:
         return applied
 
     @staticmethod
-    def _json_socket_value(value):
-        """Coerce a socket ``default_value`` (float / int / bool / Color / Vector) to a JSON-safe form."""
-        if hasattr(value, "__len__") and not isinstance(value, str):
-            return [float(x) for x in value]  # Color / Vector → list
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, int):
-            return value
-        if isinstance(value, float):
-            return float(value)
-        return value  # str / enum
-
-    @staticmethod
     def _norm(p):
         """Case/sep-insensitive key for filesystem path comparison."""
         return os.path.normcase(os.path.normpath(os.path.abspath(p)))
@@ -1426,25 +1413,6 @@ SHADER_TEMPLATES = {
     "Emission": {"Emission Strength": 2.0},
     "Skin (SSS)": {"Roughness": 0.4, "Subsurface Weight": 0.2},
 }
-
-
-# Curated, JSON-safe node properties captured by serialize_material (only those a node actually has
-# are stored). Enum/bool/int — all round-trip cleanly; left unset, the node keeps its created default.
-_GRAPH_NODE_PROPS = (
-    "blend_type",
-    "operation",
-    "data_type",
-    "space",
-    "invert",
-    "mode",
-    "vector_type",
-    "projection",
-    "extension",
-    "interpolation",
-    "use_clamp",
-    "clamp",
-    "distribution",
-)
 
 
 # Map-type key (``ptk.MapFactory.resolve_map_type``) → (Principled input, is_color) for the
@@ -3452,162 +3420,39 @@ class MatUtils(_MatUtilsInternal):
         return mat
 
     @staticmethod
-    def serialize_material(material):
-        """Capture a material's shader node graph as a portable, JSON-safe dict — the Blender analogue of
-        mayatk's ``GraphSaver``. Records each node's type, location, curated props and *unlinked* input
-        values, plus the links by node-name + socket index. Image nodes store their resolved **map type**
-        (via the shared ``ptk.MapFactory``) rather than the absolute path, so :func:`restore_material` can
-        rebind **fresh** textures by map type. Returns ``{"nodes": [...], "links": [...]}`` (empty when the
-        material has no node tree).
-
-        Socket links use positional indices (stable within a Blender version) — see
-        :func:`restore_material` for the round-trip.
+    def serialize_material(material, files=False):
+        """Capture a material's shader node graph as a ``ptk.MaterialGraph`` document -- the Blender
+        analogue of mayatk's ``GraphCollector``: every node with its settings, its unlinked values by socket
+        identifier, a ramp's stops, a curve's points, a group's tree, and the links by named sockets
+        (:class:`~blendertk.mat_utils.shader_templates.graph_collector.GraphCollector`). An image is
+        stated by its **map type** (via the shared ``ptk.MapFactory``), so :func:`restore_material` can
+        rebind **fresh** textures by map type; with *files* its file is kept too. Returns ``{}`` when the
+        material has no node tree.
         """
-        nt = MatUtils.get_node_tree(material)
-        if nt is None:
-            return {"nodes": [], "links": []}
+        from blendertk.mat_utils.shader_templates.graph_collector import GraphCollector
 
-        # The graph's images are one set, read together (a set named for a lobe,
-        # ``Hero_Coat``, records its roughness as Roughness) -- the reading
-        # :func:`restore_material` gives the textures it rebinds by type.
-        image_types = ptk.MapFactory.resolve_map_types(
-            [
-                n.image.name
-                for n in nt.nodes
-                if n.bl_idname == "ShaderNodeTexImage" and getattr(n, "image", None)
-            ]
-        )
-
-        nodes = []
-        for n in nt.nodes:
-            entry = {
-                "name": n.name,
-                "bl_idname": n.bl_idname,
-                "location": [round(n.location.x, 1), round(n.location.y, 1)],
-                "inputs": {},
-                "props": {},
-            }
-            for idx, sock in enumerate(n.inputs):
-                if sock.is_linked or not hasattr(sock, "default_value"):
-                    continue
-                entry["inputs"][str(idx)] = _MatUtilsInternal._json_socket_value(
-                    sock.default_value
-                )
-            for prop in _GRAPH_NODE_PROPS:
-                if hasattr(n, prop):
-                    entry["props"][prop] = getattr(n, prop)
-            if n.bl_idname == "ShaderNodeTexImage" and getattr(n, "image", None):
-                entry["map_type"] = image_types[n.image.name]
-                entry["colorspace"] = n.image.colorspace_settings.name
-            nodes.append(entry)
-
-        links = []
-        for lk in nt.links:
-            try:
-                fi = list(lk.from_node.outputs).index(lk.from_socket)
-                ti = list(lk.to_node.inputs).index(lk.to_socket)
-            except ValueError:
-                continue
-            links.append(
-                {
-                    "from_node": lk.from_node.name,
-                    "from_socket": fi,
-                    "to_node": lk.to_node.name,
-                    "to_socket": ti,
-                }
-            )
-        return {"nodes": nodes, "links": links}
+        return GraphCollector.collect(material, files=files)
 
     @staticmethod
     def restore_material(data, name=None, textures=None):
-        """Rebuild a material from a :func:`serialize_material` dict — the Blender analogue of mayatk's
-        ``GraphRestorer``. Recreates the nodes (type, location, props, unlinked input values) and links,
-        and **rebinds fresh textures by map type**: each ``ShaderNodeTexImage`` is matched against
-        ``textures`` (first file per map type wins, via the shared ``ptk.MapFactory``) and loaded with its
-        saved color space; an image node with no matching texture is left unbound (mirrors Maya's "missing
-        texture for X").
-
-        A parameter-preset shorthand ``{"params": {input: value, …}}`` (no ``"nodes"``) builds a plain
-        Principled material with those inputs set — so the fixed built-in presets and full saved graphs
-        share one restore path.
+        """Rebuild a material from a :func:`serialize_material` document -- the Blender analogue of
+        mayatk's ``GraphRestorer``
+        (:class:`~blendertk.mat_utils.shader_templates.graph_restorer.GraphRestorer`). Each image takes
+        the fresh file of its map type from *textures* (two images of one type take two files), else the
+        file the document kept. A template saved in the older form (links by socket position) and the
+        ``{"params": {...}}`` shorthand are still built.
 
         Args:
-            data: a ``serialize_material`` dict, or a ``{"params": {...}}`` shorthand.
-            name: material name (defaults to ``"ShaderTemplate"``).
-            textures: texture file paths to rebind by map type (graph templates only).
+            data: a ``serialize_material`` document, an older-form dict, or ``{"params": {...}}``.
+            name: material name (defaults to the document's, else ``"ShaderTemplate"``).
+            textures: texture file paths to rebind by map type.
 
         Returns:
             the created material.
         """
-        import bpy
+        from blendertk.mat_utils.shader_templates.graph_restorer import GraphRestorer
 
-        nodes_data = data.get("nodes") or []
-        if not nodes_data and isinstance(data.get("params"), dict):
-            mat = MatUtils.create_mat("standard", name=name or "ShaderTemplate")
-            _MatUtilsInternal._set_principled_inputs(
-                _MatUtilsInternal._principled_node(mat), data["params"]
-            )
-            return mat
-
-        mat = bpy.data.materials.new(name or "ShaderTemplate")
-        nt = MatUtils.get_node_tree(mat, create=True)
-        nt.nodes.clear()  # drop the default Principled + Output; the snapshot is authoritative
-
-        by_type = {}  # map type -> texture path (first wins) for image rebinding
-        files = [tex for tex in textures or [] if tex and os.path.isfile(tex)]
-        # One set, read together: a set named for a lobe (``Hero_Coat``) rebinds
-        # its roughness to the template's Roughness image.
-        file_types = ptk.MapFactory.resolve_map_types(files)
-        for tex in files:
-            mt = file_types[tex]
-            if mt:
-                by_type.setdefault(mt, tex)
-
-        name_map = {}  # serialized node name -> created node (Blender may rename on collision)
-        for nd in nodes_data:
-            try:
-                node = nt.nodes.new(nd["bl_idname"])
-            except RuntimeError:
-                continue  # node type unavailable in this Blender — skip (links to it drop)
-            node.location = nd.get("location", (0, 0))
-            for prop, val in (nd.get("props") or {}).items():
-                if hasattr(node, prop):
-                    try:
-                        setattr(node, prop, val)
-                    except (TypeError, ValueError, AttributeError):
-                        pass
-            if nd["bl_idname"] == "ShaderNodeTexImage":
-                tex = by_type.get(nd.get("map_type")) if nd.get("map_type") else None
-                if tex:
-                    node.image = bpy.data.images.load(tex, check_existing=True)
-                    cs = nd.get("colorspace")
-                    if cs:
-                        try:
-                            node.image.colorspace_settings.name = cs
-                        except (TypeError, ValueError):
-                            pass
-            for idx_str, val in (nd.get("inputs") or {}).items():
-                idx = int(idx_str)
-                if idx < len(node.inputs) and hasattr(
-                    node.inputs[idx], "default_value"
-                ):
-                    try:
-                        node.inputs[idx].default_value = val
-                    except (TypeError, ValueError, AttributeError):
-                        pass
-            name_map[nd["name"]] = node
-
-        for lk in data.get("links") or []:
-            a, b = name_map.get(lk["from_node"]), name_map.get(lk["to_node"])
-            if not (a and b):
-                continue
-            fi, ti = lk["from_socket"], lk["to_socket"]
-            if fi < len(a.outputs) and ti < len(b.inputs):
-                try:
-                    nt.links.new(a.outputs[fi], b.inputs[ti])
-                except (RuntimeError, IndexError):
-                    pass
-        return mat
+        return GraphRestorer.restore(data, name=name, textures=textures)
 
     @staticmethod
     def resolve_pbr_plan(textures, config=None):

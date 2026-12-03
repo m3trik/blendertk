@@ -288,7 +288,7 @@ DEFAULT_INCLUDE = {
     "light_utils.hdr_manager": ["HdrManager"],
     # The light rig engine is pythontk's; this binds Blender to it (mirror of mtk.LightRig).
     "light_utils.light_rig": ["LightRig", "BlenderLightRigHost"],
-    "mat_utils.shader_templates": ["ShaderTemplates"],
+    "mat_utils.shader_templates._shader_templates": ["ShaderTemplates"],
     # Marmoset Bridge — mirror of mayatk's ``mat_utils.marmoset_bridge._marmoset_bridge``
     # (its panel is tentacle's shared tool).
     "mat_utils.marmoset_bridge._marmoset_bridge": [
