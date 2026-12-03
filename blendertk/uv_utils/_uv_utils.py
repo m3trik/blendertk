@@ -1126,11 +1126,13 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
     def mirror_uvs(objects, axis="u", per_shell=True, preserve_position=True):
         """Mirror UVs across U or V — mirror of ``mtk.UvUtils.mirror_uvs``.
 
-        ``preserve_position=True`` (default): footprint-preserving reassignment. The exact set of
-        UV points stays put; only which UV lands on which point changes, solved with a one-to-one
-        assignment (``ptk.MathUtils.linear_sum_assignment`` — same Hungarian-algorithm approach
-        mayatk uses) so the shell's silhouette in UV space is unchanged. ``preserve_position=False``
-        performs a real geometric flip via :func:`transform_uvs` instead.
+        ``preserve_position=True`` (default): footprint-preserving reassignment.
+        The exact set of UV points stays put; only which UV lands on which point
+        changes, matched over the island's distinct UV points as mayatk matches
+        its UVs (``ptk.PointCloud.match_one_to_one``: a symmetric island pairs
+        outright), so the loops of one point move together and the shell's
+        silhouette in UV space is unchanged. ``preserve_position=False`` performs a
+        real geometric flip via :func:`transform_uvs` instead.
 
         ``per_shell=True`` (default): each UV island (:func:`_target_islands`) is its own group,
         mirrored about its own bbox center. ``per_shell=False``: every island of a given object is
@@ -1194,31 +1196,20 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
 
         updates = {}  # obj -> {(face_index, loop_pos): (u, v)}
         for o, pts in groups:
-            us = [p[2] for p in pts]
-            vs = [p[3] for p in pts]
+            # The loops of one UV point move as one: match the distinct points.
+            points = sorted({(u, v) for _, _, u, v in pts})
+            us = [u for u, _ in points]
+            vs = [v for _, v in points]
             center_u, center_v = (min(us) + max(us)) / 2.0, (min(vs) + max(vs)) / 2.0
             targets = [
                 (2 * center_u - u, v) if flip_u else (u, 2 * center_v - v)
-                for _, _, u, v in pts
+                for u, v in points
             ]
-
-            n = len(pts)
-            cost = [[0.0] * n for _ in range(n)]
-            for i, (tu, tv) in enumerate(targets):
-                row = cost[i]
-                for j, (_, _, su, sv) in enumerate(pts):
-                    du, dv = tu - su, tv - sv
-                    row[j] = du * du + dv * dv
-            row_ind, col_ind = ptk.MathUtils.linear_sum_assignment(cost)
-            assignment = dict(zip(row_ind, col_ind))
-
+            slots = ptk.PointCloud.match_one_to_one(targets, points, 1e-5)
+            moved = {point: points[slot] for point, slot in zip(points, slots)}
             obj_map = updates.setdefault(o, {})
-            for i, (face_index, loop_pos, _, _) in enumerate(pts):
-                slot = assignment.get(i)
-                if slot is None:
-                    continue
-                _, _, su, sv = pts[slot]
-                obj_map[(face_index, loop_pos)] = (su, sv)
+            for face_index, loop_pos, u, v in pts:
+                obj_map[(face_index, loop_pos)] = moved[(u, v)]
 
         # Phase 3 — write back, one fresh bmesh handle per object.
         for o, mapping in updates.items():

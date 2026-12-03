@@ -368,6 +368,36 @@ try:
         f"{after_geo}",
     )
 
+    # Bug: the mirror matched every loop against every loop, n x n, and Blender
+    # ships no scipy, so the solve ran in pure Python (1.19 s for 1,600 loops,
+    # measured). A symmetric island's points each have their mirror partner, so
+    # they pair outright. Added: 2026-12-03
+    reset()
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=8, y_subdivisions=8, size=1.0)
+    grid = bpy.context.active_object
+    before = uv_point_set(grid)
+    _sizes = []
+    _real = ptk.MathUtils.linear_sum_assignment
+
+    def _spy(cost, *args, **kwargs):
+        _sizes.append(len(cost))
+        return _real(cost, *args, **kwargs)
+
+    from unittest import mock
+
+    with mock.patch.object(ptk.MathUtils, "linear_sum_assignment", side_effect=_spy):
+        btk.mirror_uvs(grid, axis="u", per_shell=True, preserve_position=True)
+    check(
+        "mirror_uvs pairs a symmetric island without the full assignment",
+        _sizes == [],
+        f"cost matrices of {_sizes} rows",
+    )
+    check(
+        "mirror_uvs keeps a symmetric island's footprint",
+        uv_point_set(grid) == before,
+        f"{uv_point_set(grid)[:4]} vs {before[:4]}",
+    )
+
     # mirror_uvs per_shell=False on a multi-island object: still preserves the combined
     # footprint across islands (no crash / no dropped points when grouping spans islands).
     reset()
