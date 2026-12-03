@@ -51,6 +51,10 @@ from blendertk.node_utils._node_utils import NodeUtils
 
 _IMPORT_TEMPLATE = _TEMPLATE_DIR / "_import_scene.py"
 _IMPORT_TEMPLATE_USD = _TEMPLATE_DIR / "_import_scene_usd.py"
+#: The texts both conversion templates share, by the placeholder each is placed
+#: at when a script is rendered (``MayaSceneImport.render_script``): one text
+#: in place of a copy per template. Mirror of mayatk's.
+_SHARED_TEXTS = {"MATERIAL_READERS": _TEMPLATE_DIR / "_material_readers.py"}
 _BAKE_TEMPLATE = _TEMPLATE_DIR / "_bake_scene.py"
 #: What a bake makes of one source: BUMP it whenever the bake changes for the same
 #: input -- this engine's import_payload (the bake template calls back into it), the
@@ -323,6 +327,15 @@ class MayaSceneImport(ptk.LoggingMixin):
 
     # ------------------------------------------------------------------ conversion
     @staticmethod
+    def _shared_texts() -> Dict[str, str]:
+        """``{placeholder: text}`` for the texts both conversion templates share
+        (:data:`_SHARED_TEXTS`): what a template's text needs placed in it to be
+        the script it describes."""
+        return {
+            key: path.read_text(encoding="utf-8") for key, path in _SHARED_TEXTS.items()
+        }
+
+    @staticmethod
     def _template(via: str) -> Path:
         """The conversion template for *via*; raises on an unknown route."""
         try:
@@ -344,6 +357,9 @@ class MayaSceneImport(ptk.LoggingMixin):
     ) -> str:
         """Render the Maya-side conversion script (exposed for tests/preview).
 
+        The script is its route's template with the texts both routes share
+        placed in it (:meth:`_shared_texts`) and this run's values filled in.
+
         *rig_mode* (:data:`pythontk.RIG_MODES`): how the rig logic travels, on
         BOTH routes. ``rig`` sends this consumer's capability manifest into the
         template as ``RIG_CAPABILITY`` so the Maya side plans against what
@@ -364,8 +380,16 @@ class MayaSceneImport(ptk.LoggingMixin):
         # child_path: forward slashes, and the 8.3 form of any folder the ANSI code
         # page cannot hold -- mayapy opens files through it ("File not found").
         context = {
+            # First: a shared text holds no placeholder of its own.
+            **self._shared_texts(),
             "SRC_PATH": ptk.ScriptTemplate.child_path(src_path),
             "INCLUDE_ANIMATION": repr(bool(include_animation)),
+            # The root of THIS pythontk, for the walk the templates' material
+            # readers share: the conversion's mayapy gets mayatk's roots on
+            # PYTHONPATH only where mayatk is found (``convert``), and a reader
+            # must not wait on that. Not part of the conversion's cache
+            # identity: the same scene converts the same.
+            "EXTRA_SYS_PATH": repr(ptk.HandoffBridge.import_roots("pythontk")),
             "RIG_MODE": repr(rig_mode),
             "RIG_CAPABILITY": repr(capability),
         }
@@ -471,11 +495,12 @@ class MayaSceneImport(ptk.LoggingMixin):
     def _cache_key(cls, src: str, script_opts: Dict[str, Any], via: str = "usd") -> str:
         """Deterministic tag for the conversion cache: scene identity (path +
         mtime + size), the Maya-side options that shape the artifact, and the
-        conversion template's own identity (per *via*) -- a template fix must
-        invalidate stale cached payloads, or a retry after an upgrade replays
-        the old bug."""
+        conversion template's own identity (per *via*, with the texts it
+        shares) -- a template fix must invalidate stale cached payloads, or a
+        retry after an upgrade replays the old bug."""
         return ptk.CachedArtifact.key(
-            sorted(script_opts.items()), files=[src, cls._template(via)]
+            sorted(script_opts.items()),
+            files=[src, cls._template(via), *_SHARED_TEXTS.values()],
         )
 
     def _cached_conversion(

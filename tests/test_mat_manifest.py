@@ -250,6 +250,39 @@ try:
             MatManifest.reading(target),
         )
 
+        # A Bump over a Normal Map (detail on a baked normal) is two maps.
+        mat, tree, bsdf = graphed("read_detailed")
+        under = image_node(tree, rgb)
+        normal_map = tree.nodes.new("ShaderNodeNormalMap")
+        height = image_node(tree, rgba)
+        bump = tree.nodes.new("ShaderNodeBump")
+        tree.links.new(under.outputs["Color"], normal_map.inputs["Color"])
+        tree.links.new(normal_map.outputs["Normal"], bump.inputs["Normal"])
+        tree.links.new(height.outputs["Color"], bump.inputs["Height"])
+        tree.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        detailed = MatManifest._process_material(mat)
+        check(
+            "a Bump over a Normal Map reads as both: the bump and the normal under it",
+            detailed == {"bump": os.path.normpath(rgba), "normal": os.path.normpath(rgb)},
+            MatManifest.reading(mat),
+        )
+        check(
+            "a Bump over a Normal Map: each map is found as its node",
+            MatManifest._channel_image_nodes(mat) == {"bump": height, "normal": under},
+            MatManifest._channel_image_nodes(mat),
+        )
+        for first in ("bump", "normal"):
+            ordered = {key: detailed.get(key) for key in sorted(detailed, key=lambda k: k != first)}
+            target, _, _ = graphed(f"read_detailed_restored_{first}_first")
+            restored = MatManifest.restore(
+                target.name, {"materials": {mat.name: ordered}}, source_mat_name=mat.name
+            )
+            check(
+                f"a bump and a normal map are restored one over the other ({first} first)",
+                restored == 2 and MatManifest._process_material(target) == detailed,
+                MatManifest.reading(target),
+            )
+
         check(
             "a material with no Principled BSDF reads as no maps",
             MatManifest.reading(bpy.data.materials.new("read_bare"))["maps"] == [],
@@ -261,7 +294,7 @@ try:
             node_type: entry["kind"]
             for node_type, entry in table.items()
             for kind in (
-                list((entry["kind"].get("kinds") or {}).values())
+                list((entry["kind"].get("when") or {}).values())
                 if isinstance(entry.get("kind"), dict)
                 else [entry.get("kind")]
             )

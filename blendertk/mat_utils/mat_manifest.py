@@ -84,7 +84,7 @@ class MatManifest(ptk.HelpMixin):
     NODE_TABLE: Dict[str, Dict[str, Any]] = {
         "ShaderNodeTexImage": {"kind": "image", "outputs": {"Color": "rgb", "Alpha": "a"}},
         "ShaderNodeSeparateColor": {
-            "kind": {"by": "mode", "kinds": {"RGB": "separate"}},
+            "kind": {"by": "mode", "when": {"RGB": "separate"}},
             "inputs": {"Color": "in"},
             "outputs": {"Red": "r", "Green": "g", "Blue": "b"},
         },
@@ -99,7 +99,7 @@ class MatManifest(ptk.HelpMixin):
             "outputs": {"X": "r", "Y": "g", "Z": "b"},
         },
         "ShaderNodeInvert": {
-            "kind": {"by": "Fac", "kinds": {"1.0": "invert"}},
+            "kind": {"by": "Fac", "when": {"1.0": "invert"}},
             "inputs": {"Color": "in"},
             "outputs": {"Color": "out"},
         },
@@ -110,7 +110,7 @@ class MatManifest(ptk.HelpMixin):
             "outputs": {"Normal": "out"},
         },
         "ShaderNodeMix": {
-            "kind": {"by": "blend_type", "kinds": {"MIX": "mix", "MULTIPLY": "mix"}},
+            "kind": {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "mix"}},
             "inputs": {
                 "Factor_Float": "factor",
                 "Factor_Vector": "factor",
@@ -124,12 +124,12 @@ class MatManifest(ptk.HelpMixin):
             "outputs": {"Result_Float": "out", "Result_Vector": "out", "Result_Color": "out"},
         },
         "ShaderNodeMixRGB": {
-            "kind": {"by": "blend_type", "kinds": {"MIX": "mix", "MULTIPLY": "mix"}},
+            "kind": {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "mix"}},
             "inputs": {"Fac": "factor", "Color1": "a", "Color2": "b"},
             "outputs": {"Color": "out"},
         },
         "ShaderNodeMath": {
-            "kind": {"by": "operation", "kinds": {"MULTIPLY": "mix", "GREATER_THAN": "mix"}},
+            "kind": {"by": "operation", "when": {"MULTIPLY": "mix", "GREATER_THAN": "mix"}},
             "inputs": {"Value": "a", "Value_001": "b"},
             "outputs": {"Value": "out"},
         },
@@ -288,7 +288,9 @@ class MatManifest(ptk.HelpMixin):
 
         nt = mat.node_tree
         restored = 0
-        for slot, tex_path in mat_data.items():
+        under = None  # the Normal Map this restore builds: what its bump perturbs
+        # The bump last, whatever the producer's key order: it goes over the normal map.
+        for slot, tex_path in sorted(mat_data.items(), key=lambda item: item[0] == "bump"):
             # A height map is the normal input's, through a Bump node.
             socket_names = _SLOT_SOCKETS.get("normal" if slot == "bump" else slot)
             if not socket_names:
@@ -329,9 +331,13 @@ class MatManifest(ptk.HelpMixin):
                 norm_node = nt.nodes.new("ShaderNodeNormalMap")
                 nt.links.new(img_node.outputs["Color"], norm_node.inputs["Color"])
                 nt.links.new(norm_node.outputs["Normal"], socket)
+                if slot == "normal":
+                    under = norm_node.outputs["Normal"]
             elif slot == "bump":
                 bump_node = nt.nodes.new("ShaderNodeBump")
                 nt.links.new(img_node.outputs["Color"], bump_node.inputs["Height"])
+                if under is not None:
+                    nt.links.new(under, bump_node.inputs["Normal"])
                 nt.links.new(bump_node.outputs["Normal"], socket)
             else:
                 out_key = "Alpha" if from_alpha else "Color"

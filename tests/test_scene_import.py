@@ -3174,27 +3174,266 @@ try:
         and "usd_import" not in bake_txt
         and "import_scene.fbx" not in bake_txt,
     )
-    # The collectors are copies of the FBX template's -- identical by AST.
+    # The material readers are ONE text both templates place, never a copy per
+    # template: each names where it goes, the script rendered from it defines
+    # each reader once, and a fix to that text misses a payload cached before it.
     import ast as _ast2
 
-    def _fn_dump(text, name):
-        for node in _ast2.walk(_ast2.parse(text)):
-            if isinstance(node, _ast2.FunctionDef) and node.name == name:
-                node.body = [n for n in node.body if not isinstance(n, _ast2.Expr)]
-                return _ast2.dump(node)
-        return None
+    from blendertk.env_utils.maya_bridge import _scene_import as _si
 
-    from blendertk.env_utils.maya_bridge._scene_import import (
-        _IMPORT_TEMPLATE as _FBX_TEMPLATE,
+    _READERS = (
+        "_parent_pythontk",
+        "_resolved_file",
+        "_material_reading",
+        "_material_slots",
+        "_material_files",
     )
 
-    fbx_txt = _FBX_TEMPLATE.read_text()
-    for fn in ("_resolved_file", "_material_slots", "_material_files"):
+    def _script_readers(text):
+        """A rendered script's functions, imports and literal constants on their
+        own: its readers, without running the conversion."""
+        tree = _ast2.parse(text)
+        ns = {"__name__": "pull_script"}
+        keep = [
+            n
+            for n in tree.body
+            if isinstance(n, (_ast2.FunctionDef, _ast2.Import, _ast2.ImportFrom))
+        ]
+        exec(compile(_ast2.Module(body=keep, type_ignores=[]), "_pull", "exec"), ns)
+        for node in tree.body:
+            if isinstance(node, _ast2.Assign):
+                try:
+                    exec(
+                        compile(_ast2.Module(body=[node], type_ignores=[]), "_pull", "exec"),
+                        ns,
+                    )
+                except Exception:  # noqa: BLE001 -- a constant that needs the run
+                    continue
+        return ns
+
+    _reader_ns = {}
+    for _route, _tpl, _out in (
+        ("fbx", _si._IMPORT_TEMPLATE, r"C:\o.fbx"),
+        ("usd", _si._IMPORT_TEMPLATE_USD, r"C:\o.usd"),
+    ):
+        _raw = _tpl.read_text(encoding="utf-8")
         check(
-            f"USD template: {fn} is the FBX template's copy (AST-identical)",
-            _fn_dump(usd_txt, fn) is not None
-            and _fn_dump(usd_txt, fn) == _fn_dump(fbx_txt, fn),
+            f"{_route} template: names the shared material readers once, holds no copy",
+            _raw.count("__MATERIAL_READERS__") == 1
+            and not any(f"def {fn}(" in _raw for fn in _READERS)
+            and "STINGRAY_SLOT_CHANNELS" not in _raw,
         )
+        _rendered = eng.render_script(r"C:\s.ma", _out, via=_route)
+        _defined = [
+            n.name for n in _ast2.parse(_rendered).body if isinstance(n, _ast2.FunctionDef)
+        ]
+        check(
+            f"{_route} script: each material reader is defined once",
+            all(_defined.count(fn) == 1 for fn in _READERS),
+            str({fn: _defined.count(fn) for fn in _READERS}),
+        )
+        check(
+            f"{_route} script: the parent's pythontk rides in as EXTRA_SYS_PATH",
+            "EXTRA_SYS_PATH = {!r}".format(ptk.HandoffBridge.import_roots("pythontk"))
+            in _rendered,
+        )
+        _reader_ns[_route] = _script_readers(_rendered)
+
+    _key_before = MayaSceneImport._cache_key(__file__, {}, "fbx")
+    _shared_held = dict(getattr(_si, "_SHARED_TEXTS", {}))
+    with tempfile.TemporaryDirectory() as _folder:
+        _other = type(_si._IMPORT_TEMPLATE)(_folder) / "_material_readers.py"
+        _other.write_text("# another text\n", encoding="utf-8")
+        try:
+            getattr(_si, "_SHARED_TEXTS", {})["MATERIAL_READERS"] = _other
+            _key_after = MayaSceneImport._cache_key(__file__, {}, "fbx")
+        finally:
+            getattr(_si, "_SHARED_TEXTS", {}).clear()
+            getattr(_si, "_SHARED_TEXTS", {}).update(_shared_held)
+    check(
+        "cache key: the shared material readers are part of the conversion identity",
+        _key_after != _key_before,
+    )
+
+    # The readers read a material by the ONE walk every reader shares
+    # (ptk.MaterialWalk): the script only lists the network in Maya's commands.
+    # Run on the rendered scripts' own functions against a stand-in cmds (the
+    # live listing is held by the corpus, m3trik/tests/material_corpus).
+    class _Network:
+        """A shading network as plain data, behind the commands the readers call."""
+
+        _RGB = ("outColorR", "outColorG", "outColorB")
+
+        def __init__(self, types, links, values):
+            self.types, self.links, self.values = types, links, values
+
+        def nodeType(self, node):
+            return self.types[node]
+
+        def listHistory(self, node):
+            found, queue = [], [node]
+            while queue:
+                current = queue.pop(0)
+                if current not in found:
+                    found.append(current)
+                    queue += [s.split(".")[0] for s, d in self.links if d.split(".")[0] == current]
+            return found
+
+        def getAttr(self, plug):
+            if plug not in self.values:
+                raise ValueError(f"No object matches name: {plug}")
+            return self.values[plug]
+
+        def attributeQuery(
+            self,
+            attr,
+            node=None,
+            exists=False,
+            listParent=False,
+            attributeType=False,
+            listChildren=False,
+        ):
+            if exists:
+                return f"{node}.{attr}" in self.values
+            if listParent:
+                return ["outColor"] if attr in self._RGB else None
+            if attributeType:
+                return "float3"
+            return list(self._RGB) if listChildren else None
+
+        def listConnections(self, name, **flags):
+            if "." in name:  # the plug feeding an input (_plug_source)
+                return [s for s, d in self.links if d == name] or None
+            flat = []
+            for source, target in self.links:
+                if source.split(".")[0] == name:
+                    flat += [source, target]
+            return flat or None
+
+        def workspace(self, expandName=None):
+            return expandName
+
+    with tempfile.TemporaryDirectory() as _folder:
+        _tex = {}
+        for _stem in ("crate", "packed", "bumps", "shell"):
+            _tex[_stem] = os.path.abspath(os.path.join(_folder, _stem + ".png"))
+            open(_tex[_stem], "wb").close()
+        _file_values = {
+            f"{_stem}.{attr}": value
+            for _stem in _tex
+            for attr, value in (
+                ("fileTextureName", _tex[_stem]),
+                ("alphaIsLuminance", False),
+                ("uvTilingMode", 0),
+            )
+        }
+        _surface = _Network(
+            types={
+                "M": "aiStandardSurface",
+                "crate": "file",
+                "packed": "file",
+                "bumps": "file",
+                "bump": "bump2d",
+            },
+            links=[
+                ("crate.outColor", "M.baseColor"),
+                ("packed.outColorG", "M.specularRoughness"),
+                ("packed.outColorR", "M.metalness"),
+                ("bumps.outAlpha", "bump.bumpValue"),
+                ("bump.outNormal", "M.normalCamera"),
+            ],
+            values=dict(_file_values, **{"bump.bumpInterp": 1}),
+        )
+        for _route, _ns_r in _reader_ns.items():
+            _reading = _ns_r["_material_reading"](_surface, "M", "aiStandardSurface") or {}
+            _maps = {
+                m["channel"]: {k: v for k, v in m.items() if k != "channel"}
+                for m in _reading.get("maps") or ()
+            }
+            check(
+                f"{_route} script: a surface reads through component plugs and a bump2d",
+                _maps
+                == {
+                    "baseColor": {"file": _tex["crate"]},
+                    "roughness": {"file": _tex["packed"], "output": "g"},
+                    "metallic": {"file": _tex["packed"]},
+                    "normal": {"file": _tex["bumps"]},
+                },
+                str(_reading),
+            )
+            # A map read by another component is left to its file's name (the
+            # older entry cannot say which); the rest name their files as
+            # _material_files spells them.
+            _slots = _ns_r["_material_slots"](_surface, "M", "aiStandardSurface")
+            _carried = _ns_r["_material_files"](_surface, "M", "aiStandardSurface")
+            check(
+                f"{_route} script: a surface's slots are its plain maps",
+                _slots
+                == {
+                    "baseColor": _tex["crate"],
+                    "metallic": _tex["packed"],
+                    "normal": _tex["bumps"],
+                }
+                and sorted(_carried) == sorted(_tex[s] for s in ("crate", "packed", "bumps")),
+                f"{_slots} | {_carried}",
+            )
+            for _kind in ("StingrayPBS", "ShaderfxShader"):
+                _game = _Network(
+                    types={"S": _kind, "shell": "file"},
+                    links=[("shell.outColor", "S.TEX_color_map")],
+                    values=_file_values,
+                )
+                check(
+                    f"{_route} script: a {_kind}'s color slot is stated by its channel",
+                    _ns_r["_material_slots"](_game, "S", _kind) == {"baseColor": _tex["shell"]},
+                )
+
+            # Never fails the conversion: a network it cannot list, or a mayapy
+            # that cannot import pythontk, states no channel (the files still
+            # cross, placed by their names).
+            class _Unlistable(_Network):
+                def listConnections(self, name, **flags):
+                    if "." not in name:
+                        raise RuntimeError("unlistable")
+                    return super().listConnections(name, **flags)
+
+            _broken = _Unlistable(_surface.types, _surface.links, _surface.values)
+            try:
+                _unlisted = _ns_r["_material_slots"](_broken, "M", "aiStandardSurface")
+            except Exception as error:  # noqa: BLE001 -- the failure is the result
+                _unlisted = repr(error)
+            check(f"{_route} script: an unlistable network states no slot", _unlisted == {}, str(_unlisted))
+            _held_ptk = sys.modules.get("pythontk")
+            sys.modules["pythontk"] = None  # an import of it now raises ImportError
+            try:
+                _bare = (
+                    _ns_r["_material_slots"](_surface, "M", "aiStandardSurface"),
+                    _ns_r["_material_reading"](_surface, "M", "aiStandardSurface"),
+                )
+            except Exception as error:  # noqa: BLE001 -- the failure is the result
+                _bare = repr(error)
+            finally:
+                sys.modules["pythontk"] = _held_ptk
+            check(f"{_route} script: without pythontk no channel is stated", _bare == ({}, None), str(_bare))
+
+            # The parent's root may be a whole site-packages of ANOTHER Python
+            # (Blender's, where the toolkit is pip-installed): left leading this
+            # mayapy's path, its binary modules would shadow the interpreter's own
+            # for the rest of the conversion. It leads only while pythontk loads.
+            _foreign = os.path.join(_folder, "parent site-packages")
+            os.makedirs(_foreign, exist_ok=True)
+            _ns_r["EXTRA_SYS_PATH"] = [_foreign]
+            _path_before = list(sys.path)
+            try:
+                _still_reads = _ns_r["_material_slots"](_surface, "M", "aiStandardSurface")
+                _path_after = list(sys.path)
+            finally:
+                sys.path[:] = _path_before
+            check(
+                f"{_route} script: the parent's root never stays on the path",
+                bool(_still_reads) and _path_after == _path_before,
+                str([p for p in _path_after if p not in _path_before]),
+            )
     check(
         "engine: the USD branch renames SG materials and replays the manifest",
         "_apply_usd_materials(manifest_path, imported)"

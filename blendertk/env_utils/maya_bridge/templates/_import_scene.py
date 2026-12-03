@@ -38,8 +38,10 @@ mayapy without mayatk degrades to the plain FBX bake.
 """
 
 # Dependency-free Maya Python by default: the core conversion imports only Maya's
-# own modules. The OPTIONAL smart-bake pre-pass imports mayatk, but behind a guard
-# (missing -> plain FBX bake), so this template still runs on a bare mayapy.
+# own modules. Two imports add to it, each behind a guard, so this template still
+# runs on a bare mayapy: the OPTIONAL smart-bake pre-pass imports mayatk (missing ->
+# plain FBX bake), and the material readers import the parent's pythontk (missing
+# -> no channel is stated; the texture files still cross).
 import json
 import os
 import sys
@@ -57,6 +59,9 @@ SMART_BAKE = __SMART_BAKE__
 # bake is then off and only what the plan cannot build is baked. Schema 15.
 RIG_MODE = __RIG_MODE__
 RIG_CAPABILITY = __RIG_CAPABILITY__
+# The parent's pythontk root (``HandoffBridge.import_roots``), for the walk the
+# material readers share: this mayapy does not hold Blender's importable set.
+EXTRA_SYS_PATH = __EXTRA_SYS_PATH__
 
 # Concrete constraint node types (``ls`` has no reliable abstract "constraint"
 # filter across versions) — the cheap probe's first signal of driven animation.
@@ -104,20 +109,6 @@ STINGRAY_TEX_SLOTS = (
     "TEX_ao_map",
     "TEX_emissive_map",
 )
-# Stingray slot -> the logical channel vocabulary the manifest speaks (the same
-# names mtk's MatManifest emits, resolved Blender-side through
-# ptk.MapRegistry.resolve_type_from_channel). Lets the applier rebuild a texture
-# whose FILENAME carries no map-type token -- a plain color map named after a
-# product would otherwise be unclassifiable. Spelled out rather than imported:
-# this template is dependency-free by contract.
-STINGRAY_SLOT_CHANNELS = {
-    "TEX_color_map": "baseColor",
-    "TEX_normal_map": "normal",
-    "TEX_metallic_map": "metallic",
-    "TEX_roughness_map": "roughness",
-    "TEX_ao_map": "ambientOcclusion",
-    "TEX_emissive_map": "emission",
-}
 
 
 def _ns_safe(name):
@@ -333,69 +324,7 @@ def _open_scene(cmds, path):
         print("scene opened with load errors (tolerated): {}".format(error))
 
 
-def _resolved_file(cmds, file_node):
-    """Absolute path of a file node's texture, workspace-resolved; None if absent."""
-    try:
-        path = cmds.getAttr(f"{file_node}.fileTextureName")
-    except Exception:
-        return None
-    if not path:
-        return None
-    if not os.path.isfile(path):
-        try:
-            expanded = cmds.workspace(expandName=path)
-            if os.path.isfile(expanded):
-                path = expanded
-        except Exception:
-            pass
-    return os.path.abspath(path) if os.path.isfile(path) else None
-
-
-def _material_slots(cmds, mat, node_type):
-    """``{logical channel: file}`` for *mat*, or ``{}`` when the slots are unknowable.
-
-    Only the Stingray family declares its inputs; the surface family is walked
-    through history, where a file node carries no reliable channel. Returned
-    alongside (never instead of) the flat file list -- see
-    ``STINGRAY_SLOT_CHANNELS``.
-    """
-    slots = {}
-    if node_type not in STINGRAY_SHADER_TYPES:
-        return slots
-    for slot, channel in STINGRAY_SLOT_CHANNELS.items():
-        src = _plug_source(cmds, f"{mat}.{slot}")
-        if not src:
-            continue
-        path = _resolved_file(cmds, src.split(".")[0])
-        if path:
-            slots[channel] = path
-    return slots
-
-
-def _material_files(cmds, mat, node_type):
-    """The texture files feeding *mat* -- the payload FBX cannot carry.
-
-    Stingray reads its declared TEX_* slots (history would drag in the env/BRDF
-    plumbing); the surface family walks history (user-built networks are free-form).
-    """
-    files = []
-    if node_type in STINGRAY_SHADER_TYPES:
-        for slot in STINGRAY_TEX_SLOTS:
-            src = _plug_source(cmds, f"{mat}.{slot}")
-            if src:
-                path = _resolved_file(cmds, src.split(".")[0])
-                if path:
-                    files.append(path)
-    else:
-        for node in cmds.listHistory(mat) or []:
-            try:
-                if cmds.nodeType(node) == "file":
-                    path = _resolved_file(cmds, node)
-                    if path:
-                        files.append(path)
-            except Exception:
-                continue
-    return sorted(set(files), key=files.index)
+__MATERIAL_READERS__
 
 
 def _sg_member_names(cmds, sg):
