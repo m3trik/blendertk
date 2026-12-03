@@ -1016,8 +1016,8 @@ try:
         select_only(selection, active=selection[-1])
         try:
             call()
-        except ValueError as e:
-            if "Available:" in str(e):
+        except ValueError as e:  # worded as mayatk's: the names joined
+            if f"Available: {', '.join(sorted(TUBE_STRATEGIES))}." in str(e):
                 refused.append(label)
     check(
         "a step refuses a strategy no one registered, before it makes anything",

@@ -297,7 +297,8 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         strategy_cls = TUBE_STRATEGIES.get(name)
         if strategy_cls is None:
             raise ValueError(
-                f"Unknown tube rig strategy '{name}'. Available: {sorted(TUBE_STRATEGIES)}"
+                f"Unknown tube rig strategy '{name}'. "
+                f"Available: {', '.join(sorted(TUBE_STRATEGIES))}."
             )
         return strategy_cls
 
