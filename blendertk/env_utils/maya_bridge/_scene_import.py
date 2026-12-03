@@ -126,13 +126,6 @@ BAKE_SOURCE_SUFFIX = ".source.json"
 # and skips any startup toolkit the user's Blender autoloads), then our rendered script.
 _BAKE_LAUNCH_ARGS = ("--background", "--factory-startup", "--python")
 
-# Display size stamped on an imported Empty that was a Maya GROUP -- the one look
-# every Empty standing for a Maya group takes, so it lives with the node-type stamp
-# on ``NodeUtils`` (see ``NodeUtils.MAYA_GROUP_DISPLAY_SIZE`` for why size, not
-# visibility). mayatk's ``blender_bridge/templates/import.py`` hands its payload to
-# ``import_payload`` here, so there is no second copy to keep in step.
-MAYA_GROUP_EMPTY_DISPLAY_SIZE = NodeUtils.MAYA_GROUP_DISPLAY_SIZE
-
 # The FBX importer options every Maya payload imports with (see
 # ``MayaSceneImport.import_payload``): custom properties carry Maya's extra attributes,
 # every joint arrives as a bone INCLUDING a chain's tip, and bone orientation is derived
@@ -1507,12 +1500,6 @@ class MayaSceneImport(ptk.LoggingMixin):
     # Manifest section carrying the joint hierarchy the Maya-side skin pre-pass
     # flattened away (the templates' ``_export_ready_skins``).
     BONES_SECTION = ptk.HandoffManifest.BONES
-    # Manifest section carrying the source scene's shot store (the
-    # ``pythontk.ShotTransfer`` codec); every other portable record rides
-    # ``HandoffManifest.RECORDS``. Both are written by mayatk's bridge send and the
-    # pull conversion's ``scene_data_sections`` and landed by
-    # :meth:`_apply_scene_data`.
-    SHOTS_SECTION = ptk.HandoffManifest.SHOTS
     # Manifest section naming the rig apparatus a bake left inert (the Maya-side
     # templates' ``_classify_rig_machinery``).
     MACHINERY_SECTION = ptk.HandoffManifest.MACHINERY
@@ -2788,7 +2775,7 @@ class MayaSceneImport(ptk.LoggingMixin):
                 self.logger.warning(f"Manifest entry {name} skipped: {e}")
 
     def _apply_visibility_manifest(
-        self, manifest_path: str, imported: List[Any], frame_offset: float = 1.0
+        self, manifest_path: str, imported: List[Any], frame_offset: float = 0.0
     ) -> None:
         """Replay the manifest's ``visibility`` section (smart-bake output) as
         ``hide_render`` / ``hide_viewport`` keyframes on the imported objects.
@@ -2806,13 +2793,14 @@ class MayaSceneImport(ptk.LoggingMixin):
         Blender shifts every FBX-imported curve by that many frames (Maya frame N
         lands on Blender frame N + anim_offset — verified), but these visibility
         values arrive as raw Maya frames, so the same shift is applied here to keep
-        the show/hide aligned with the transform animation. Omitting it desyncs
-        visibility by a frame.
+        the show/hide aligned with the transform animation. The default is the
+        importers' own, 0.0.
 
         Best-effort by contract: a failed replay must never break an import whose
-        geometry + transform animation already landed. Objects match by SHORT name
-        (the importer may suffix ``.001``), the same convention the texture manifest
-        uses. Values are Maya ``.visibility`` (``0`` = hidden), landed by
+        geometry + transform animation already landed, and what it skips is named in
+        one warning. Objects match by SHORT name (the importer may suffix ``.001``),
+        the same convention the texture manifest uses. Values are Maya
+        ``.visibility`` (``0`` = hidden), landed by
         ``AnimUtils.replay_visibility`` -- the landing a plain ``FbxUtils.import_fbx``
         gives an FBX's own ``Visibility`` curves, so both doors key the same
         channels, stepped (visibility is boolean — Bezier would ramp it)."""
@@ -2838,17 +2826,28 @@ class MayaSceneImport(ptk.LoggingMixin):
             by_short.setdefault(obj.name.split(".")[0], []).append(obj)
 
         keyed = 0
+        skipped: List[str] = []
         for short, keys in vis.items():
-            for obj in by_short.get(short, []):
+            objs = by_short.get(short)
+            if not objs:
+                skipped.append(f"{short} (no imported object matches)")
+                continue
+            for obj in objs:
                 try:
                     AnimUtils.replay_visibility(obj, keys, frame_offset=frame_offset)
                     keyed += 1
                 except Exception as e:  # noqa: BLE001
-                    self.logger.debug(f"Visibility replay skipped for {obj.name}: {e}")
+                    skipped.append(f"{obj.name} ({e})")
         if keyed:
             self.logger.info(
-                f"Replayed baked visibility onto {keyed} object(s) "
-                "(hide_render / hide_viewport)."
+                "Replayed baked visibility onto "
+                f"{ptk.StrUtils.counted(keyed, 'object')} (hide_render / hide_viewport)."
+            )
+        if skipped:
+            self.logger.warning(
+                "Visibility not replayed for "
+                f"{ptk.StrUtils.counted(len(skipped), 'object')}: "
+                f"{ptk.StrUtils.listed(skipped)}."
             )
 
     #: A Maya transform family (``HandoffManifest.STEPPED_KEYS``) -> the data

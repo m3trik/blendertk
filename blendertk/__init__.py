@@ -474,6 +474,9 @@ MOVED_NAMES = {
     "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.29.0"),
     "UsdUtils.expand_lod_variants": ("pythontk.UsdLayers.expand_lod_variants", "0.29.0"),
     "UsdUtils.skinning_methods": ("pythontk.UsdLayers.skinning_methods", "0.29.0"),
+    # Aliases of their one home that nothing read (2026-12-03).
+    "MayaSceneImport.SHOTS_SECTION": ("pythontk.HandoffManifest.SHOTS", "0.29.0"),
+    "MAYA_GROUP_EMPTY_DISPLAY_SIZE": ("blendertk.NodeUtils.MAYA_GROUP_DISPLAY_SIZE", "0.29.0"),
     # The Scene Exporter's informational LOD listing retired with its row
     # (2026-11-10): every export reads the LOD groups, and the LODs row
     # decides what ships.

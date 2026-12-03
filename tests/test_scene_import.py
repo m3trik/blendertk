@@ -582,6 +582,66 @@ try:
         check(
             "visibility replay tolerates a missing/unreadable manifest", False, repr(e)
         )
+    # A show/hide the replay drops is one the scene never plays, so a name no
+    # imported object answers to is named in one warning (CODE_STANDARD 8), where
+    # it was skipped without a word; and the replay's own frame offset defaults to
+    # the importers' (0.0), where a direct call shifted every key a frame.
+    # Added: 2026-12-03
+    try:
+        import bpy as _vis_bpy
+    except ImportError:
+        _vis_bpy = None
+    if _vis_bpy is not None:
+        import logging as _vis_logging
+
+        from blendertk.anim_utils._anim_utils import AnimUtils as _VisAnim
+
+        _vis_obj = _vis_bpy.data.objects.new(
+            "VIS_FOUND", _vis_bpy.data.meshes.new("VIS_FOUND")
+        )
+        _vis_bpy.context.scene.collection.objects.link(_vis_obj)
+        _vis_path = os.path.join(tempfile.gettempdir(), "btk_vis_named.manifest.json")
+        with open(_vis_path, "w") as f:
+            _json.dump(
+                {"version": 1, "visibility": {"VIS_FOUND": [[1, 0]], "VIS_GONE": [[1, 0]]}},
+                f,
+            )
+
+        class _VisWarnings(_vis_logging.Handler):
+            def __init__(self):
+                super().__init__(_vis_logging.WARNING)
+                self.lines = []
+
+            def emit(self, record):
+                self.lines.append(record.getMessage())
+
+        _vis_engine = MayaSceneImport()
+        _vis_seen = _VisWarnings()
+        _vis_engine.logger.addHandler(_vis_seen)
+        try:
+            _vis_engine._apply_visibility_manifest(_vis_path, [_vis_obj])
+        finally:
+            _vis_engine.logger.removeHandler(_vis_seen)
+            os.remove(_vis_path)
+        check(
+            "visibility replay names what it cannot find, in one warning",
+            len(_vis_seen.lines) == 1
+            and "VIS_GONE (no imported object matches)" in _vis_seen.lines[0]
+            and "VIS_FOUND" not in _vis_seen.lines[0],
+            _vis_seen.lines,
+        )
+        _vis_frames = sorted(
+            k.co.x
+            for fc in _VisAnim.get_fcurves([_vis_obj])
+            if fc.data_path == "hide_viewport"
+            for k in fc.keyframe_points
+        )
+        check(
+            "visibility replay's own frame offset is the importers' (0.0)",
+            _vis_frames == [1.0],
+            _vis_frames,
+        )
+        _vis_bpy.data.objects.remove(_vis_obj)
     # Frame alignment (live-verified bug): Blender's FBX importer shifts every
     # imported curve by anim_offset, so raw-Maya-frame visibility must be shifted by
     # the SAME amount or it desyncs a frame from the transforms. The check is that
@@ -4599,9 +4659,9 @@ try:
         # hard minimum -- invisible, yet still selectable and transformable, and
         # with its display TYPE untouched (the send-back classification keys on
         # it). Locators keep the importer's display: Maya draws those.
-        from blendertk.env_utils.maya_bridge._scene_import import (
-            MAYA_GROUP_EMPTY_DISPLAY_SIZE,
-        )
+        from blendertk.node_utils._node_utils import NodeUtils as _GroupNodeUtils
+
+        MAYA_GROUP_EMPTY_DISPLAY_SIZE = _GroupNodeUtils.MAYA_GROUP_DISPLAY_SIZE
 
         bpy.ops.wm.read_factory_settings(use_empty=True)
         _grp = _mk_obj("asset_GRP")
