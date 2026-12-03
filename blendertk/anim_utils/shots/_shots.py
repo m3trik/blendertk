@@ -277,8 +277,10 @@ class BlenderScenePersistence:
         invalidation, so the OLD scene's store can never be told of the NEW
         scene's rate.
         """
+        # An empty store takes the new rate too, without a write
+        # (``ShotStore.rescale_to_fps``).
         store = self.store_cls._active
-        if store is None or store.is_empty():
+        if store is None:
             return
         new_fps = _BlenderShotsHostInternal._get_scene_fps()
         old_fps = store.scene_fps

@@ -593,6 +593,22 @@ def _run_shots_adapter_checks():
         ),
         f"{status}",
     )
+    # An empty store takes a new rate too, and writes nothing. Bug: the hook
+    # skipped it, so it kept the rate the file opened at, and the shots typed
+    # next were saved under that one. Fixed: 2026-12-02
+    scene.render.fps, scene.render.fps_base = 24, 1.0
+    hook_store.scene_fps = 24.0
+    scene.render.fps = 30
+    hook_backend._on_time_unit_changed()
+    check(
+        "an empty store takes a new framerate and writes nothing (24 -> 30)",
+        hook_store.is_empty()
+        and abs(hook_store.scene_fps - 30.0) < 1e-6
+        and not stored(),
+        f"fps={hook_store.scene_fps} raw={stored()!r}",
+    )
+    scene.render.fps = 24
+    hook_store.scene_fps = 24.0
     hook_store.define_shot("Flushed", 1, 10, objects=[])
     # Force the dirty state the deferred flush would leave behind in a GUI
     # session (headless flushes immediately — see (d)).
