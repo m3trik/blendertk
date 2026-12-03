@@ -1712,7 +1712,15 @@ try:
     blown = _exr("guard_blown.exr", 40000.0)
     check(
         "the verdict fires for an unlit map",
-        "BLACK" in (guard.bake_verdict([black]) or ""),
+        "UNLIT" in (guard.bake_verdict([black]) or ""),
+    )
+    # Measured on 5.1: no lights under Blender's default gray world bakes a
+    # 0.047 peak (one 300 W area light, 1.42). Under the old 0.02 line it
+    # shipped without a word.
+    dim = _exr("guard_dim.exr", 0.047)
+    check(
+        "the verdict fires for a map the default world alone lit",
+        "UNLIT" in (guard.bake_verdict([dim]) or ""),
     )
     check("the verdict stays quiet for a lit map", guard.bake_verdict([lit]) is None)
     check(
@@ -1784,7 +1792,7 @@ try:
     # clamping HIDES magnitude, which is why the guard's line sits where it does.
     check(
         "the blown threshold sits between a hot bake and a saturated one",
-        LightmapBaker.BLACK_BAKE_MEAN
+        LightmapBaker.UNLIT_BAKE_MEAN
         < LightmapBaker.BLOWN_BAKE_MEAN
         < LightmapBaker.HALF_FLOAT_MAX,
     )

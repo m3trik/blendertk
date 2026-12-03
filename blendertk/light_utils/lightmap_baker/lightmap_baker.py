@@ -1881,13 +1881,12 @@ class LightmapBaker(ptk.LoggingMixin):
         Both directions, because a lightmap has no correct ABSOLUTE level and
         each failure is a *successful* render of a wrong scene: nothing
         upstream errors, and the artist otherwise finds out in the web preview,
-        where it reads as a pipeline bug. The black half caught an unlit room;
-        the blown half was missing until a Maya-bridge send crossed at 5.4e8 W
+        where it reads as a pipeline bug. The unlit half catches a room no
+        light reached (the default world alone bakes ~0.05); the blown half was missing until a Maya-bridge send crossed at 5.4e8 W
         per fixture, saturated every atlas at the half-float ceiling and
         reported success (mayatk CHANGELOG 2026-08-29). Measured by
         :meth:`peak_level`; logged with a light audit, so a bad result carries
-        its own diagnosis. Mirror of mayatk's, which calls its lower line UNLIT
-        (it sits higher there, where dim-but-lit maps are the failure).
+        its own diagnosis. Mirror of mayatk's, its lines and words included.
         """
         try:
             peak = self.peak_level(paths)
@@ -1896,18 +1895,19 @@ class LightmapBaker(ptk.LoggingMixin):
         if peak is None:
             return None
         _path, mean, saturated = peak
-        if mean < self.BLACK_BAKE_MEAN:
+        if mean < self.UNLIT_BAKE_MEAN:
             self.logger.warning(
-                "Bake is essentially BLACK (brightest map mean %.4f). The bake "
-                "renders the scene's own lights: check light power (W), that the "
-                "lights are visible to the RENDER (not just the viewport), and "
-                "that the world background is not black -- an emissive material "
-                "lights a Cycles bake only while its object is render-visible.\n"
+                "Bake is essentially UNLIT (brightest map mean %.4f, expected "
+                "1.0+). The bake renders the scene's own lights: check light "
+                "power (W) and that the lights are visible to the RENDER (not "
+                "just the viewport) -- the default gray world alone bakes about "
+                "0.05, and an emissive material lights a Cycles bake only while "
+                "its object is render-visible.\n"
                 "Scene lights at bake time:\n%s",
                 mean,
                 self._light_audit(getattr(self, "_last_lit", None)),
             )
-            return "bake is essentially BLACK — check light power (see the console)."
+            return "bake is essentially UNLIT — check light power (see the console)."
         if mean >= self.BLOWN_BAKE_MEAN:
             self.logger.warning(
                 "Bake is BLOWN OUT (brightest map mean %.4g%s). A lightmap is "
@@ -4823,9 +4823,10 @@ class LightmapBaker(ptk.LoggingMixin):
     # ------------------------------------------------------------------
 
     #: The brightest map's mean RGB, below which a bake is not a dark look but an
-    #: unlit render (mirrors mayatk's guard; measured there: unlit 0.008 vs properly
-    #: lit 1.0+ -- two orders of magnitude apart).
-    BLACK_BAKE_MEAN: float = 0.02
+    #: unlit render -- mayatk's line, name and value. Measured here on 5.1: no
+    #: lights under Blender's default gray world bakes a 0.047 peak, one 300 W
+    #: area light 1.42; the 0.02 this was before let the first ship unsaid.
+    UNLIT_BAKE_MEAN: float = 0.2
     #: ...and above which it is not a bright room but a unit error upstream. A
     #: lightmap is scene-relative irradiance, so a correctly translated room lands
     #: within a few multiples of 1.0 whatever its exposure; this sits ~2 orders above

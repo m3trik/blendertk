@@ -477,6 +477,8 @@ MOVED_NAMES = {
     # Aliases of their one home that nothing read (2026-12-03).
     "MayaSceneImport.SHOTS_SECTION": ("pythontk.HandoffManifest.SHOTS", "0.29.0"),
     "MAYA_GROUP_EMPTY_DISPLAY_SIZE": ("blendertk.NodeUtils.MAYA_GROUP_DISPLAY_SIZE", "0.29.0"),
+    # mayatk's name and value for the bake-level line (2026-12-03).
+    "LightmapBaker.BLACK_BAKE_MEAN": ("blendertk.LightmapBaker.UNLIT_BAKE_MEAN", "0.29.0"),
     # The Scene Exporter's informational LOD listing retired with its row
     # (2026-11-10): every export reads the LOD groups, and the LODs row
     # decides what ships.
