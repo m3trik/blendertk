@@ -26,7 +26,6 @@ a triangle target on the evaluated one.
 """
 
 import logging
-import re
 from typing import Any, Dict, List, Optional, Sequence
 
 import pythontk as ptk
@@ -376,7 +375,9 @@ class LodUtils(ptk.HelpMixin):
                     level = inside[0]
                     cls._adopt(level, holder)
                     # Only Blender's own ".001": a name's dots of its own stay (Wheel.L).
-                    level.name = ptk.LodChain.level_name(re.sub(r"\.\d{3,}$", "", level.name), index)
+                    level.name = ptk.LodChain.level_name(
+                        CoreUtils.strip_dup_suffix(level.name), index
+                    )
                     bpy.data.objects.remove(container, do_unlink=True)
                 else:
                     container.name = ptk.LodChain.level_name(holder.name, index)

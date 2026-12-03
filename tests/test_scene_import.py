@@ -876,6 +876,45 @@ try:
         _vis_authored.get("glow") == [[1.0, 0.0], [11.0, 1.0]],
         str(_vis_authored),
     )
+    # A referenced scene's nodes are namespaced, and the FBX-imported object
+    # keeps the colon: a key without the namespace matches nothing.
+    _vis_ns = _collect(
+        _FakeCmds({"cN": ([1.0, 4.0], [1.0, 0.0])}),
+        SimpleNamespace(visibility_curves={"|ns:grp|ns:door": "cN"}),
+        {},
+    )
+    check(
+        "visibility collect: a namespaced node's key keeps its namespace",
+        list(_vis_ns) == ["ns:door"],
+        str(_vis_ns),
+    )
+    # The material entries' members: the same names, for the slot-less fallback.
+    _members_ns = {}
+    exec(
+        compile(
+            txt[txt.index("def _sg_member_names") : txt.index("def uniquify_short_names")],
+            "_sg_member_names.py",
+            "exec",
+        ),
+        _members_ns,
+    )
+
+    class _SetCmds:
+        def sets(self, sg, query=True):
+            return ["|ns:grp|ns:doorShape", "|ns:grp|ns:hinge.f[0:3]"]
+
+        def nodeType(self, node):
+            return "mesh" if node.endswith("Shape") else "transform"
+
+        def listRelatives(self, node, parent=True):
+            return ["|ns:grp|ns:door"]
+
+    _members = _members_ns["_sg_member_names"](_SetCmds(), "sg")
+    check(
+        "materials collect: a namespaced member keeps its namespace",
+        _members == ["ns:door", "ns:hinge"],
+        str(_members),
+    )
 
     check(
         "visibility collect: unambiguous + identical-duplicate names kept",
@@ -1853,9 +1892,23 @@ try:
         {MayaSceneImport.BONES_SECTION: {"ns:j1": "ns:j0"}}, [_arm]
     )
     check(
-        "bones manifest: a namespaced joint matches the bone the carrier renamed",
+        "bones manifest: a namespaced joint matches the bone USD renamed",
         _ns and round(_ad.bones["ns_j0"].length, 4) == 0.01,
         f"{_ns} resized, ns_j0 {_ad.bones['ns_j0'].length}",
+    )
+    # Off an FBX the colon survives in the bone name: the same record finds it.
+    _bpy_bone.ops.object.mode_set(mode="EDIT")
+    for _old, _new in (("ns_j0", "ns:j0"), ("ns_j1", "ns:j1")):
+        _ad.edit_bones[_old].name = _new
+    _bpy_bone.ops.object.mode_set(mode="OBJECT")
+    _rig_utils.RigUtils.set_bone_lengths(_arm, {"ns:j0": 0.5})  # something to undo
+    _ns_fbx = MayaSceneImport()._apply_bone_lengths(
+        {MayaSceneImport.BONES_SECTION: {"ns:j1": "ns:j0"}}, [_arm]
+    )
+    check(
+        "bones manifest: a namespaced joint matches the bone FBX kept the colon in",
+        _ns_fbx and round(_ad.bones["ns:j0"].length, 4) == 0.01,
+        f"{_ns_fbx} resized, ns:j0 {_ad.bones['ns:j0'].length}",
     )
 
     # ---- the synthetic root bone is placed HERE, where it cannot move a skin -----
@@ -1868,7 +1921,7 @@ try:
     # by 380 mm. A bone nothing is weighted to cannot affect a deform, so it is moved
     # on this side instead.
     _bpy_bone.ops.object.mode_set(mode="EDIT")
-    for _old, _new in (("ns_j0", "j0"), ("ns_j1", "j1")):
+    for _old, _new in (("ns:j0", "j0"), ("ns:j1", "j1")):
         _ad.edit_bones[_old].name = _new
     _bpy_bone.ops.object.mode_set(mode="OBJECT")
     _skin = _bpy_bone.data.meshes.new("loomGeo")

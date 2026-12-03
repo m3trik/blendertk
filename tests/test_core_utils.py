@@ -59,6 +59,17 @@ try:
     with btk.CoreUtils.suspended_refresh():
         held = True
     check("CoreUtils.suspended_refresh runs its block as it is", held)
+    # strip_dup_suffix: Blender's collision suffix runs past .999 to .1000
+    # (measured on 5.1); a name's own dot is not one.
+    _stripped = [
+        btk.CoreUtils.strip_dup_suffix(n)
+        for n in ("Cube.001", "Cube.1000", "ns:door.002", "v1.5", "Cube")
+    ]
+    check(
+        "CoreUtils.strip_dup_suffix: .001 and .1000 stripped, a name's own dot kept",
+        _stripped == ["Cube", "Cube", "ns:door", "v1.5", "Cube"],
+        str(_stripped),
+    )
 
     # 2. THE REGRESSION: from a window-less context (the Qt event-pump timer condition), the
     #    screen-context members go empty while the view-layer readers stay correct.

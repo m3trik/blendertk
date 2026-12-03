@@ -1242,7 +1242,7 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
         dst = self._export_name_map.get(imp.name)
         if dst is not None:
             return dst
-        base = re.sub(r"\.\d{3}$", "", imp.name)
+        base = CoreUtils.strip_dup_suffix(imp.name)
         dst = self._export_name_map.get(base)
         if dst is not None:
             return dst

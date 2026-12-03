@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 import pythontk as ptk
 
-_DUP_SUFFIX_RE = re.compile(r"\.\d{3}$")
+_DUP_SUFFIX_RE = re.compile(r"\.\d{3,}$")
 
 
 # NOTE: ``export_selection_fbx`` moved to ``env_utils/fbx_utils.py`` (consolidated into
@@ -562,8 +562,9 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         """Strip Blender's ``.NNN`` name-collision suffix (``Cube.001`` -> ``Cube``).
 
         Blender appends ``.001``/``.002``/… when a new datablock's name collides with an existing
-        one; this returns the base name. The single SSoT for that convention across blendertk (used
-        by the scene exporter's duplicate-name guard and the hierarchy sync's pull matching).
+        one (``.1000`` past ``.999``, measured on 5.1); this returns the base name. The single
+        SSoT for that convention across blendertk (used by the scene exporter's duplicate-name
+        guard and the hierarchy sync's pull matching).
         """
         return _DUP_SUFFIX_RE.sub("", name)
 

@@ -1720,7 +1720,7 @@ class _FbxUtilsInternal(object):
             except ReferenceError:
                 continue
             named[name] = obj
-            based.setdefault(re.sub(r"\.\d{3,}$", "", name), []).append(obj)
+            based.setdefault(CoreUtils.strip_dup_suffix(name), []).append(obj)
 
         def owner(target: str) -> Optional[Any]:
             if target in named:
@@ -3335,15 +3335,12 @@ class FbxUtils(_FbxUtilsInternal):
         GLB-to-FBX conversion) re-exported at the default ladder. Read only
         when an imported name is a LOD level; one already stating heights keeps
         its own. Returns the groups given heights."""
-        import re
-
         from blendertk.edit_utils.lods import LodUtils
 
         # The file's names; an import beside a namesake takes Blender's ".001".
-        def unsuffixed(name: str) -> str:
-            return re.sub(r"\.\d{3,}$", "", name)
-
-        if not ptk.LodChain.names_levels(unsuffixed(o.name) for o in created):
+        if not ptk.LodChain.names_levels(
+            CoreUtils.strip_dup_suffix(o.name) for o in created
+        ):
             return []
         try:
             stated = ptk.FbxMedia.lod_heights(filepath)
@@ -3354,7 +3351,9 @@ class FbxUtils(_FbxUtilsInternal):
         for obj in created:
             if obj.type != "EMPTY" or LodUtils.HEIGHTS in obj.keys():
                 continue
-            heights = stated.get(obj.name) or stated.get(unsuffixed(obj.name))
+            heights = stated.get(obj.name) or stated.get(
+                CoreUtils.strip_dup_suffix(obj.name)
+            )
             if heights and len(heights) == len(obj.children):
                 obj[LodUtils.HEIGHTS] = [float(h) for h in heights]
                 adopted.append(obj.name)

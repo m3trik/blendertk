@@ -328,8 +328,10 @@ __MATERIAL_READERS__
 
 
 def _sg_member_names(cmds, sg):
-    """Short transform names assigned to *sg* (namespace/path stripped -- what the
-    FBX-imported Blender objects will be named after)."""
+    """Leaf transform names assigned to *sg*, namespace KEPT -- what the
+    FBX-imported Blender objects are named: Maya's exporter writes ``ns:x`` and
+    Blender keeps the colon, so a stripped name matched nothing on a referenced
+    scene."""
     names = []
     for member in cmds.sets(sg, query=True) or []:
         node = member.split(".")[0]
@@ -339,7 +341,7 @@ def _sg_member_names(cmds, sg):
                 node = parents[0] if parents else node
         except Exception:
             pass
-        short = node.split("|")[-1].split(":")[-1]
+        short = node.split("|")[-1]
         if short not in names:
             names.append(short)
     return names
@@ -995,8 +997,10 @@ def _collect_baked_visibility(cmds, result, authored):
     ``.visibility`` on the base layer and reports the curves in
     ``result.visibility_curves``; that is exactly what needs to reach Blender.
 
-    Short names are the map's keys (the Blender-side match convention), so two
-    baked objects sharing a short name are ambiguous: the replay would land ONE
+    Leaf names are the map's keys, namespace KEPT: the name the FBX-imported
+    object carries (Maya's exporter writes ``ns:x`` and Blender keeps the
+    colon), so a stripped key matched nothing on a referenced scene. Two baked
+    objects sharing a leaf name are ambiguous: the replay would land ONE
     object's curve on BOTH. Identical curves merge fine; differing ones are
     dropped for that name with a warning -- no keys beats wrong keys, and never
     silently (the manifest's named-warning rule).
@@ -1023,7 +1027,7 @@ def _collect_baked_visibility(cmds, result, authored):
     for obj_long, keys in sources:
         if not keys:
             continue
-        short = obj_long.split("|")[-1].split(":")[-1]
+        short = obj_long.split("|")[-1]
         if short in vis:
             if vis[short] is not None and vis[short] != keys:
                 print(

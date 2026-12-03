@@ -132,8 +132,6 @@ class RigUtils:
         Returns:
             (str/None): ``"locator"``, ``"group"`` or ``None``.
         """
-        import re
-
         import pythontk as ptk
 
         from blendertk.node_utils._node_utils import NodeUtils
@@ -149,7 +147,7 @@ class RigUtils:
         grp_rule = ptk.NamingConvention.get("group")
 
         def stem(o, rule):
-            name = re.sub(r"\.\d{3}$", "", o.name)
+            name = CoreUtils.strip_dup_suffix(o.name)
             if not rule.text or not rule.matches(name):
                 return None
             prefix, suffix = rule.parts()

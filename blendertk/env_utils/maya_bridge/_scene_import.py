@@ -47,6 +47,7 @@ from blendertk.env_utils.maya_bridge._maya_bridge import (
     _TEMPLATE_DIR,
     MayaBridge,
 )
+from blendertk.core_utils._core_utils import CoreUtils
 from blendertk.node_utils._node_utils import NodeUtils
 
 _IMPORT_TEMPLATE = _TEMPLATE_DIR / "_import_scene.py"
@@ -837,7 +838,6 @@ class MayaSceneImport(ptk.LoggingMixin):
                 payload landed; nothing was imported.
         """
         from blendertk.anim_utils._anim_utils import AnimUtils
-        from blendertk.core_utils._core_utils import CoreUtils
 
         src = os.path.abspath(os.path.expanduser(os.path.expandvars(str(payload_path))))
         if not os.path.isfile(src):
@@ -1177,8 +1177,6 @@ class MayaSceneImport(ptk.LoggingMixin):
         is gone the moment the import returns.
         """
         import bpy
-
-        from blendertk.core_utils._core_utils import CoreUtils
 
         if not os.path.isfile(src):
             raise FileNotFoundError(f"glTF file not found: {src}")
@@ -1544,7 +1542,7 @@ class MayaSceneImport(ptk.LoggingMixin):
             except ReferenceError:
                 continue  # replaced by a later step (a light's placeholder empty)
             by_name[name] = obj
-            by_short.setdefault(name.rsplit(".", 1)[0], []).append(name)
+            by_short.setdefault(CoreUtils.strip_dup_suffix(name), []).append(name)
 
         def resolve(want: str) -> Optional[str]:
             if want in by_name:
@@ -1611,7 +1609,7 @@ class MayaSceneImport(ptk.LoggingMixin):
             if not armature_mods:
                 continue
             name = key(obj)
-            method = methods.get(name) or methods.get(name.rsplit(".", 1)[0])
+            method = methods.get(name) or methods.get(CoreUtils.strip_dup_suffix(name))
             if method is None:
                 continue
             dual = method == "dualQuaternion"
@@ -1650,20 +1648,21 @@ class MayaSceneImport(ptk.LoggingMixin):
         moves -- :meth:`RigUtils.set_bone_lengths` is deformation-invariant, so
         this cannot disturb what the exactness bought. Bones match by name,
         tolerant of Blender's rename-on-collision suffix like the other
-        name-keyed sections (and of the namespace colon both carriers rewrite).
+        name-keyed sections, and of a namespace: FBX keeps the colon in the bone
+        name (``ns:jnt``) where USD rewrites it (``ns_jnt``).
         """
         section: Dict[str, str] = manifest.get(self.BONES_SECTION) or {}
         if not section:
             return 0
         from blendertk.rig_utils._rig_utils import RigUtils
 
-        # A referenced rig's joints are namespaced and both carriers rewrite the
-        # colon (``ns:jnt`` -> ``ns_jnt``); a bone name can never hold one, so
-        # normalising the recorded side is lossless.
-        parents = {
-            child.replace(":", "_"): parent.replace(":", "_")
-            for child, parent in section.items()
-        }
+        # A referenced rig's joints are namespaced. The carriers disagree on the
+        # colon -- FBX keeps it in the bone name, USD rewrites it -- so both
+        # sides fold it to the underscore; a Maya joint name holds no other.
+        def key(name: str) -> str:
+            return CoreUtils.strip_dup_suffix(name).replace(":", "_")
+
+        parents = {key(child): key(parent) for child, parent in section.items()}
         children: Dict[str, List[str]] = {}
         for child, parent in parents.items():
             children.setdefault(parent, []).append(child)
@@ -1672,7 +1671,7 @@ class MayaSceneImport(ptk.LoggingMixin):
         for arm in [o for o in imported if getattr(o, "type", "") == "ARMATURE"]:
             by_name: Dict[str, Any] = {}
             for bone in arm.data.bones:
-                by_name.setdefault(bone.name.rsplit(".", 1)[0], bone)
+                by_name.setdefault(key(bone.name), bone)
             lengths: Dict[str, float] = {}
             for short, bone in by_name.items():
                 kids = [by_name[c] for c in children.get(short, ()) if c in by_name]
@@ -1896,7 +1895,9 @@ class MayaSceneImport(ptk.LoggingMixin):
             if getattr(obj, "type", None) != "EMPTY":
                 continue
             # Tolerate Blender's rename-on-collision suffix ("grp1.001").
-            node_type = types.get(obj.name) or types.get(obj.name.rsplit(".", 1)[0])
+            node_type = types.get(obj.name) or types.get(
+                CoreUtils.strip_dup_suffix(obj.name)
+            )
             if node_type:
                 tagged += len(NodeUtils.set_maya_node_type(obj, str(node_type)))
         return tagged
@@ -2628,7 +2629,7 @@ class MayaSceneImport(ptk.LoggingMixin):
         # Fallback matching only (see below): objects by SHORT name.
         by_short = {}
         for obj in imported:
-            by_short.setdefault(obj.name.split(".")[0], []).append(obj)
+            by_short.setdefault(CoreUtils.strip_dup_suffix(obj.name), []).append(obj)
 
         for raw in manifest.get(ptk.HandoffManifest.MATERIALS) or []:
             if not isinstance(raw, dict):
@@ -2823,7 +2824,7 @@ class MayaSceneImport(ptk.LoggingMixin):
 
         by_short: Dict[str, List[Any]] = {}
         for obj in imported:
-            by_short.setdefault(obj.name.split(".")[0], []).append(obj)
+            by_short.setdefault(CoreUtils.strip_dup_suffix(obj.name), []).append(obj)
 
         keyed = 0
         skipped: List[str] = []
@@ -2885,7 +2886,7 @@ class MayaSceneImport(ptk.LoggingMixin):
 
         by_short: Dict[str, List[Any]] = {}
         for obj in imported:
-            by_short.setdefault(obj.name.split(".")[0], []).append(obj)
+            by_short.setdefault(CoreUtils.strip_dup_suffix(obj.name), []).append(obj)
         stepped = 0
         for short, channels in section.items():
             for obj in by_short.get(short, []):
