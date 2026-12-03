@@ -886,14 +886,24 @@ try:
     mix.data_type = "RGBA"
     mat.node_tree.links.new(tex_node.outputs["Color"], mix.inputs["A"])
     mat.node_tree.links.new(mix.outputs["Result"], bsdf.inputs["Base Color"])
-    # Packed-only image (no file on disk) -> file-less entry, named warning Maya-side.
+    # Packed-only image (no file on disk) -> an entry with no file, which says
+    # so (``unread``): a named warning Maya-side.
     packed = bpy.data.materials.new("MB_packed")
     btk.MatUtils.get_node_tree(packed, create=True)
     packed_tex = packed.node_tree.nodes.new("ShaderNodeTexImage")
     packed_tex.image = bpy.data.images.new("MB_generated", 4, 4)
-    # Untextured mat: flat colors ride the FBX fine -> no entry, but listed in
-    # scene_materials (the rename-on-clash guard).
+    # A material of values alone: its entry states them (2026-12-03; it was
+    # skipped as "flat colors ride the FBX fine", and FBX's material model
+    # holds no metal or roughness).
     flat = bpy.data.materials.new("MB_flat")
+    btk.MatUtils.get_node_tree(flat, create=True)
+    next(n for n in flat.node_tree.nodes if n.type == "BSDF_PRINCIPLED").inputs["Metallic"].default_value = 0.35
+    # A material that states nothing (no image, no Principled BSDF): no entry,
+    # but listed in scene_materials (the rename-on-clash guard).
+    bare = bpy.data.materials.new("MB_bare")
+    btk.MatUtils.get_node_tree(bare, create=True)
+    for _node in [n for n in bare.node_tree.nodes if n.type == "BSDF_PRINCIPLED"]:
+        bare.node_tree.nodes.remove(_node)
 
     bpy.ops.mesh.primitive_cube_add()
     cube_a = bpy.context.active_object
@@ -903,6 +913,7 @@ try:
     cube_b.data.materials.append(mat)  # shared datablock -> ONE entry, two objects
     cube_b.data.materials.append(packed)
     cube_b.data.materials.append(flat)
+    cube_b.data.materials.append(bare)
 
     manifest_fbx = os.path.join(tempfile.gettempdir(), "btk_mb_manifest.fbx")
     manifest_path = manifest_fbx + ".manifest.json"
@@ -917,9 +928,24 @@ try:
         manifest = json.load(fh)
     entries = {e["name"]: e for e in manifest["materials"]}
     check(
-        "manifest: one entry per textured material (flat skipped)",
-        set(entries) == {"MB_textured", "MB_packed"},
+        "manifest: one entry per material that states a map, an image or a value",
+        set(entries) == {"MB_textured", "MB_packed", "MB_flat"},
         f"{sorted(entries)}",
+    )
+    check(
+        "manifest: a material of values alone is an entry of them",
+        entries["MB_flat"]["maps"] == []
+        and "files" not in entries["MB_flat"]
+        and abs(entries["MB_flat"]["props"]["metallic"] - 0.35) < 1e-6
+        and entries["MB_flat"]["objects"] == [cube_b.name]
+        and ptk.MaterialReading.check(entries["MB_flat"]) == [],
+        f"{entries.get('MB_flat')}",
+    )
+    check(
+        "manifest: a value stands beside a map, never in its place",
+        "base_color" not in entries["MB_textured"]["props"]
+        and "roughness" in entries["MB_textured"]["props"],
+        f"{entries['MB_textured'].get('props')}",
     )
     check(
         "manifest: shared material merges both user objects",
@@ -939,14 +965,20 @@ try:
         and entries["MB_textured"]["shader_type"] == "principled_bsdf",
         f"{manifest['version']} {entries['MB_textured']}",
     )
+    # 2026-12-03: the entry with no file was what the Maya side warned of by
+    # name; its values now build the material, so the entry says the image.
     check(
-        "manifest: packed-only image -> file-less entry (named warning, not silence)",
-        entries["MB_packed"]["maps"] == [] and not entries["MB_packed"].get("files"),
+        "manifest: packed-only image -> file-less entry that says so (named warning, not silence)",
+        entries["MB_packed"]["maps"] == []
+        and not entries["MB_packed"].get("files")
+        and len(entries["MB_packed"].get("unread") or ()) == 1
+        and "not there to open" in entries["MB_packed"]["unread"][0]
+        and ptk.MaterialReading.check(entries["MB_packed"]) == [],
         f"{entries['MB_packed']}",
     )
     check(
-        "manifest: scene_materials lists the untextured sibling (clash guard)",
-        "MB_flat" in manifest["scene_materials"],
+        "manifest: scene_materials lists the sibling with no entry (clash guard)",
+        "MB_bare" in manifest["scene_materials"],
         f"{manifest['scene_materials']}",
     )
     os.remove(manifest_path)

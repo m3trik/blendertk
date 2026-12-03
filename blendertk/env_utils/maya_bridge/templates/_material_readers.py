@@ -146,6 +146,25 @@ _SURFACE_ROW = {
         "sheen": "r",
         "sheenRoughness": "r",
     },
+    # The attributes that hold the values a reading states beside its maps
+    # (its ``props``), by each value's name.
+    "values": {
+        "baseColor": "base_color",
+        "base": "base_weight",
+        "metalness": "metallic",
+        "specularRoughness": "roughness",
+        "emissionColor": "emission_color",
+        "emission": "emission_weight",
+        "opacity": "opacity",
+        "transmission": "transmission",
+        "specular": "specular_weight",
+        "specularColor": "specular_color",
+        "specularIOR": "specular_ior",
+        "coat": "coat_weight",
+        "coatColor": "coat_color",
+        "coatRoughness": "coat_roughness",
+        "coatIOR": "coat_ior",
+    },
 }
 _NODE_TABLE = {
     "file": {
@@ -274,6 +293,15 @@ _NODE_TABLE = {
             "ambientOcclusion": "r",
             "opacity": "r",
         },
+        # Its graph's uniforms, never a sampler.
+        "values": {
+            "base_color": "base_color",
+            "metallic": "metallic",
+            "roughness": "roughness",
+            "emissive": "emission_color",
+            "emissive_intensity": "emission_weight",
+            "opacity": "opacity",
+        },
     },
     "openPBRSurface": {
         "kind": "shader",
@@ -322,6 +350,25 @@ _NODE_TABLE = {
             "sheenRoughness": "r",
             "thinFilm": "r",
             "thinFilmThickness": "r",
+        },
+        "values": {
+            "baseColor": "base_color",
+            "baseWeight": "base_weight",
+            "baseMetalness": "metallic",
+            "specularRoughness": "roughness",
+            "emissionColor": "emission_color",
+            # In nits: Arnold renders 1000 of them as a Standard Surface's
+            # emission weight of 1 (mayatk's ``ShaderAttributeMap.VALUE_SCALES``).
+            "emissionLuminance": {"name": "emission_weight", "scale": 0.001},
+            "geometryOpacity": "opacity",
+            "transmissionWeight": "transmission",
+            "specularWeight": "specular_weight",
+            "specularColor": "specular_color",
+            "specularIOR": "specular_ior",
+            "coatWeight": "coat_weight",
+            "coatColor": "coat_color",
+            "coatRoughness": "coat_roughness",
+            "coatIOR": "coat_ior",
         },
     },
     "surfaceShader": {

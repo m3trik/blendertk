@@ -442,7 +442,11 @@ def fbx_safe_materials(cmds):
 
     Returns manifest entries for the translated materials: the original texture
     files (packed metallic/roughness/ao maps included -- FBX's classic model has
-    no slot for them) so the Blender side can rebuild the material natively.
+    no slot for them) and the values the shader holds beside them, so the
+    Blender side can rebuild the material natively. A material no object wears
+    travels in no FBX: with no texture to report it has no entry (every scene's
+    unused default shader), where a textured one keeps its entry and the
+    Blender side says it found no slot for it.
     """
     entries = []
     translated = {}  # source material -> (phong, entry)
@@ -509,7 +513,11 @@ def fbx_safe_materials(cmds):
         except Exception:
             print(f"fbx-safe translation skipped for {sg}:")
             traceback.print_exc()
-    return entries
+    return [
+        entry
+        for entry in entries
+        if entry.get("objects") or entry.get("files") or entry.get("maps")
+    ]
 
 
 def _export_ready_skins(cmds, frames, root_parent):
@@ -707,7 +715,7 @@ def write_manifest(
     side, not as silently pink geometry (live production report).
     """
     data = {
-        "version": 3,
+        "version": 4,
         "materials": entries,
         "visibility": visibility,
         "transforms": node_types,

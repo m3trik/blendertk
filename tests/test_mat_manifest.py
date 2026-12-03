@@ -404,6 +404,114 @@ try:
             MatManifest.reading(bpy.data.materials.new("read_bare"))["maps"] == [],
         )
 
+        # --- values: read into the reading's props and set, by one row (2026-12-03) ---
+        # Every value a hand-off carries, each off the Principled BSDF's default.
+        PROPS = {
+            "base_color": [0.2, 0.4, 0.6],
+            "base_weight": 0.75,
+            "metallic": 0.35,
+            "roughness": 0.45,
+            "emission_color": [1.0, 0.5, 0.25],
+            "emission_weight": 2.0,
+            "opacity": 0.5,
+            "transmission": 0.15,
+            "specular_weight": 0.65,
+            "specular_color": [0.9, 0.8, 0.7],
+            "specular_ior": 1.33,
+            "coat_weight": 0.55,
+            "coat_color": [0.6, 0.7, 0.8],
+            "coat_roughness": 0.12,
+            "coat_ior": 1.45,
+        }
+
+        def near(got, want, tolerance=1e-6):
+            # A socket holds a 32-bit float.
+            if sorted(got) != sorted(want):
+                return False
+            for name in want:
+                a, b = list(ptk.make_iterable(got[name])), list(ptk.make_iterable(want[name]))
+                if len(a) != len(b) or any(abs(x - y) > tolerance for x, y in zip(a, b)):
+                    return False
+            return True
+
+        def new_material(name):
+            made = bpy.data.materials.new(name)
+            made.use_nodes = True
+            return made, next(n for n in made.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+
+        plain, shader = new_material("val_plain")
+        defaults = MatManifest.reading(plain).get("props") or {}
+        check(
+            "values: an untouched Principled BSDF states its defaults",
+            near(
+                {k: defaults.get(k) for k in ("base_color", "roughness", "emission_weight", "specular_weight", "coat_weight")},
+                {"base_color": [0.8, 0.8, 0.8], "roughness": 0.5, "emission_weight": 0.0, "specular_weight": 1.0, "coat_weight": 0.0},
+            ),
+            defaults,
+        )
+        set_ = MatManifest.set_values(plain, PROPS)
+        read_back = MatManifest.reading(plain)
+        # A Principled BSDF has no base weight: the color it shows is the product.
+        expected = dict({k: v for k, v in PROPS.items() if k != "base_weight"}, base_color=[0.15, 0.3, 0.45])
+        check("values: a Principled BSDF states what it is set", near(read_back.get("props") or {}, expected), read_back.get("props"))
+        check("values: the reading with them is a valid one", ptk.MaterialReading.check(read_back) == [], ptk.MaterialReading.check(read_back))
+        check("values: each socket set is named", len(set_) == len(expected) and "Base Color" in set_, set_)
+        check(
+            "values: the level socket holds half of OpenPBR's weight",
+            abs(shader.inputs["Specular IOR Level"].default_value - 0.325) < 1e-6,
+            shader.inputs["Specular IOR Level"].default_value,
+        )
+        check(
+            "values: a color keeps its socket's alpha",
+            abs(shader.inputs["Base Color"].default_value[3] - 1.0) < 1e-6,
+            list(shader.inputs["Base Color"].default_value),
+        )
+
+        mapped, shader = new_material("val_mapped")
+        MatManifest.wire(mapped, [stated("baseColor", rgb), stated("roughness", rgb)])
+        props = MatManifest.reading(mapped).get("props") or {}
+        check(
+            "values: one a map drives is not stated, and a weight stands beside the map",
+            "base_color" not in props and "roughness" not in props and "emission_weight" in props,
+            props,
+        )
+        set_ = MatManifest.set_values(mapped, PROPS, driven=("baseColor", "roughness"))
+        check(
+            "values: one a map drives is not set",
+            "Base Color" not in set_ and "Roughness" not in set_ and shader.inputs["Base Color"].is_linked,
+            set_,
+        )
+
+        fed, shader = new_material("val_fed")
+        noise = fed.node_tree.nodes.new("ShaderNodeTexNoise")
+        fed.node_tree.links.new(noise.outputs["Fac"], shader.inputs["Roughness"])
+        set_ = MatManifest.set_values(fed, PROPS)
+        check(
+            "values: a socket a node feeds is left as it is",
+            "Roughness" not in set_ and shader.inputs["Roughness"].is_linked,
+            set_,
+        )
+        bare, shader = new_material("val_bare")
+        bare.node_tree.nodes.remove(shader)  # a new material holds one in some versions
+        check(
+            "values: a material with no Principled BSDF is set nothing, and states none",
+            MatManifest.set_values(bare, PROPS) == [] and "props" not in MatManifest.reading(bare),
+        )
+
+        row = MatManifest.NODE_TABLE["ShaderNodeBsdfPrincipled"].get("values") or {}
+        named = {(answer["name"] if isinstance(answer, dict) else answer) for answer in row.values()}
+        carried = set(ptk.MaterialFamilies.VALUE_CHANNELS["pbr"])
+        check("values: the row names only values the family carries", named and named <= carried, named - carried)
+        check(
+            "values: a value with a channel is on that channel's sockets",
+            all(
+                (row.get(socket, {}).get("name") if isinstance(row.get(socket), dict) else row.get(socket)) == value
+                for value, channel in ptk.MaterialFamilies.VALUE_CHANNELS["pbr"].items()
+                for socket in _SLOT_SOCKETS.get(channel, ())
+            ),
+            row,
+        )
+
         table = MatManifest.NODE_TABLE
         kinds = set(ptk.MaterialWalk.KINDS) | {ptk.MaterialWalk.GROUP_INPUT, ptk.MaterialWalk.GROUP_OUTPUT}
         stray = {

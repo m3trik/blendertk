@@ -50,6 +50,40 @@ _SLOT_SOCKETS: Dict[str, tuple] = {
 # Slots whose input is a tangent-space normal: restored through a Normal Map node.
 _NORMAL_SLOTS = ("normal", "coatNormal")
 
+# The sockets that hold a value a hand-off carries and that no slot is on (a
+# strength and the indices of refraction), by the value's name in the ``pbr``
+# family (``ptk.MaterialFamilies.VALUE_CHANNELS``).
+_VALUE_SOCKETS: Dict[str, str] = {
+    "Emission Strength": "emission_weight",
+    "IOR": "specular_ior",
+    "Coat IOR": "coat_ior",
+}
+
+# A value the Principled BSDF keeps in another unit than OpenPBR's, by what its
+# number is multiplied by to state it. The specular level is half the weight:
+# 0.5 is the neutral 4% reflectance where OpenPBR's weight is 1, and Blender's
+# own export to OpenPBR doubles it. Every other value it holds as the family
+# does: the emission strength is the weight (1 shows the emission color as it
+# is), never OpenPBR's nits.
+_VALUE_SCALES: Dict[str, float] = {"specular_weight": 2.0}
+
+
+def _shader_values() -> Dict[str, Any]:
+    """The Principled BSDF's sockets that hold a value a hand-off carries, as
+    a row of the walk's table states them: a value with a channel on that
+    channel's sockets (:data:`_SLOT_SOCKETS`), the rest on
+    :data:`_VALUE_SOCKETS`, and one in another unit with its scale."""
+    held = {
+        socket: value
+        for value, channel in ptk.MaterialFamilies.VALUE_CHANNELS["pbr"].items()
+        for socket in _SLOT_SOCKETS.get(channel, ())
+    }
+    held.update(_VALUE_SOCKETS)
+    return {
+        socket: {"name": value, "scale": _VALUE_SCALES[value]} if value in _VALUE_SCALES else value
+        for socket, value in held.items()
+    }
+
 # Nodes that hand on what they are given, by the input and output that do it: a
 # reroute, and the corrections no reading states.
 _PASS_NODES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
@@ -81,6 +115,8 @@ class MatManifest(ptk.HelpMixin):
     #: in RGB alone; an Invert inverts at a factor of 1 alone; a Mix (or the
     #: legacy MixRGB) that mixes or multiplies, and a Math node that multiplies
     #: or thresholds (the cutout ``MatUtils`` builds), is its one image's map.
+    #: The shader's ``values`` are the sockets that hold what a reading states
+    #: of it beside its maps, read and set by this one row.
     NODE_TABLE: Dict[str, Dict[str, Any]] = {
         "ShaderNodeTexImage": {"kind": "image", "outputs": {"Color": "rgb", "Alpha": "a"}},
         "ShaderNodeSeparateColor": {
@@ -142,6 +178,7 @@ class MatManifest(ptk.HelpMixin):
         "ShaderNodeBsdfPrincipled": {
             "kind": "shader",
             "inputs": {socket: channel for channel, sockets in _SLOT_SOCKETS.items() for socket in sockets},
+            "values": _shader_values(),
         },
     }
 
@@ -170,6 +207,10 @@ class MatManifest(ptk.HelpMixin):
         the channel of its Principled BSDF it drives and how it reaches it
         (the output read, a scale and bias), and, in ``unread``, each channel
         no one image drives, with why.
+
+        Its ``props`` are the values its Principled BSDF holds beside those
+        maps, in the ``pbr`` family's vocabulary (``_shader_values``): each
+        where no map drives its channel and nothing feeds its socket.
 
         The one read of a Blender material (``ptk.MaterialWalk`` over its
         graph as data): through a reroute or a correction, a channel split, an
@@ -308,6 +349,55 @@ class MatManifest(ptk.HelpMixin):
 
     #: A map's scale and bias as a node here makes them: as it is, or inverted.
     _TURNS = ((1.0, 0.0), (-1.0, 1.0))
+
+    # ------------------------------------------------------------------
+    # Values
+    # ------------------------------------------------------------------
+
+    @classmethod
+    def set_values(cls, mat, props, driven=()) -> List[str]:
+        """Set *mat* to a reading's values: each on the socket of its
+        Principled BSDF that holds it, by the row of :attr:`NODE_TABLE`
+        :meth:`reading` reads it by (``ptk.MaterialWalk.inputs``), so a value
+        set here reads back as the number it was given.
+
+        Parameters:
+            mat: A Blender material.
+            props: A ``ptk.MaterialReading``'s ``props``, in the ``pbr``
+                family's vocabulary.
+            driven: The channels a map of the reading drives: a value of one
+                is not set.
+
+        A value the shader has no socket for is not set; the Principled BSDF
+        has no base weight, so one goes into the base color. A socket a node
+        feeds is left as it is. A color keeps its socket's alpha; a color into
+        a number is its mean, and a number into a color fills it. An opacity
+        under 1 sets the blend mode a map's does (:meth:`wire`).
+
+        Returns:
+            The sockets set, by name.
+        """
+        from blendertk.mat_utils._mat_utils import _MatUtilsInternal
+
+        shader = _MatUtilsInternal._principled_node(mat) if mat is not None else None
+        if shader is None:
+            return []
+        fitted: Dict[str, Any] = {}
+        for name, number in ptk.MaterialWalk.inputs(cls.NODE_TABLE[shader.bl_idname], props, driven).items():
+            socket = shader.inputs.get(name)
+            if socket is None or socket.is_linked or not hasattr(socket, "default_value"):
+                continue
+            try:
+                held = list(socket.default_value)
+            except TypeError:  # a number
+                fitted[name] = ptk.MaterialFamilies.opacity_scalar(number)
+                continue
+            color = list(number) if isinstance(number, list) else [number] * 3
+            fitted[name] = color[: len(held)] + held[len(color) :]
+        done = _MatUtilsInternal._set_principled_inputs(shader, fitted)
+        if "Alpha" in done and fitted["Alpha"] < 1.0:
+            _MatUtilsInternal._enable_alpha_blend(mat)
+        return done
 
     @classmethod
     def builds(cls, node_type: str, stated) -> bool:

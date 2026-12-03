@@ -2983,8 +2983,16 @@ try:
         _mu.MatUtils.create_pbr_material,
         _mu.MatUtils.create_mat,
         _mm.MatManifest.wire,
+        _mm.MatManifest.__dict__.get("set_values"),
     )
     _routed = {}
+    _warned = []
+    _mm.MatManifest.set_values = classmethod(
+        lambda cls, mat, props, driven=(): _routed.setdefault("values", []).append(
+            (mat.name, dict(props), sorted(driven))
+        )
+        or []
+    )
     _mu.MatUtils.create_pbr_material = staticmethod(
         lambda files, name=None, **kw: _routed.setdefault("named", []).append((tuple(files), name))
         or SimpleNamespace(name=name)
@@ -3005,11 +3013,15 @@ try:
 
         def emit(self, record):
             self.lines.append(record.getMessage())
+            if record.levelno >= logging.WARNING:
+                _warned.append(record.getMessage())
 
     def _apply_entries(document):
         """Apply *document* as a sidecar to one object wearing ``M_entry``;
-        what was routed where, and the receiver's log lines."""
+        what was routed where, and the receiver's log lines (its warnings in
+        ``_warned``)."""
         _routed.clear()
+        del _warned[:]
         slot = SimpleNamespace(material=SimpleNamespace(name="M_entry"))
         obj = SimpleNamespace(name="objE", material_slots=[slot])
         path = os.path.join(tempfile.gettempdir(), "btk_entry.manifest.json")
@@ -3144,6 +3156,77 @@ try:
             str(routed),
         )
 
+        # ---- values (2026-12-03): an entry's ``props`` are the material's
+        # values, set on the rebuilt Principled BSDF wherever no map placed
+        # here drives the channel; a material of values alone is rebuilt from
+        # them. It had no entry, or (written file-less) got the "no texture
+        # paths resolved" warning and stayed the carrier's.
+        _VALUES = {"base_color": [0.2, 0.4, 0.6], "metallic": 0.35, "roughness": 0.45}
+
+        def _valued(**more):
+            return {
+                "version": ptk.HandoffManifest.VERSION,
+                "materials": [dict({"name": "M_entry", "family": "pbr", "props": _VALUES, "maps": []}, **more)],
+            }
+
+        routed, said, worn = _apply_entries(_valued())
+        check(
+            "values: an entry of values alone is built on a bare material and set",
+            routed.get("bare") == ["M_entry"]
+            and routed.get("values") == [("M_entry", _VALUES, [])]
+            and not routed.get("named")
+            and not routed.get("stated")
+            and worn == "M_entry",
+            str(routed),
+        )
+        check(
+            "values: a material that never had an image warns of nothing",
+            not _warned and "from its values" in said,
+            said,
+        )
+        routed, said, worn = _apply_entries(
+            _valued(maps=[{"channel": "baseColor", "file": _silent}], files=[_loose])
+        )
+        check(
+            "values: beside maps they are set after them, less each channel a map placed here drives",
+            routed.get("values") == [("M_entry", _VALUES, ["baseColor", "roughness"])]
+            and routed.get("named") == [((_loose,), "M_entry")]
+            and routed.get("stated") == [("M_entry", [{"channel": "baseColor", "file": _silent}])]
+            and "1 file(s)" not in said
+            and "2 file(s) and its values" in said,
+            str(routed) + said,
+        )
+        routed, said, worn = _apply_entries(
+            _valued(unread=["baseColor: its image is not there to open (X:/gone/crate.png)"])
+        )
+        check(
+            "values: an entry whose images could not be placed is built from its values, and warned of by name",
+            routed.get("bare") == ["M_entry"]
+            and routed.get("values") == [("M_entry", _VALUES, [])]
+            and any("M_entry" in line and "X:/gone/crate.png" in line and "its values" in line for line in _warned),
+            str(_warned),
+        )
+        routed, said, worn = _apply_entries(
+            _valued(maps=[{"channel": "baseColor", "file": "X:/missing/crate.png"}])
+        )
+        check(
+            "values: an entry whose files are gone is built from its values, the missing file named",
+            routed.get("bare") == ["M_entry"]
+            and any("missing on disk" in line and "X:/missing/crate.png" in line for line in _warned),
+            str(_warned),
+        )
+        routed, said, worn = _apply_entries(
+            {
+                "version": ptk.HandoffManifest.VERSION,
+                "materials": [{"name": "M_entry", "family": "pbr", "maps": []}],
+            }
+        )
+        check(
+            "values: an entry with nothing to place and no value keeps the carrier's material, and says why",
+            not routed and any("no texture paths resolved" in line for line in _warned),
+            str(routed) + str(_warned),
+        )
+
         # The shape hand-offs wrote before (read for one release): a slot names
         # a file and no more, and is a stated map only for a file whose name
         # says no map type, on a channel no named file holds.
@@ -3207,6 +3290,7 @@ try:
             _mu.MatUtils.create_mat,
             _mm.MatManifest.wire,
         ) = (staticmethod(_real[0]), staticmethod(_real[1]), classmethod(_real[2].__func__))
+        _mm.MatManifest.set_values = _real[3]
         for _path in _entry_files.values():
             os.remove(_path)
 
@@ -3588,6 +3672,55 @@ try:
                 _renamed.get("carrier_material") == "M_fbxsafe",
                 str(_renamed),
             )
+            # Values (2026-12-03): what a shader holds beside its maps is in
+            # its entry (``props``), in OpenPBR's names; never one a map drives.
+            _flat_values = {
+                "F.baseColor": [(0.2, 0.4, 0.6)],
+                "F.base": 0.75,
+                "F.metalness": 0.35,
+                "F.specularRoughness": 0.45,
+                "F.coat": 0.55,
+                "F.specularIOR": 1.33,
+                "F.opacity": [(1.0, 1.0, 1.0)],
+            }
+            _flat = _Network(types={"F": "standardSurface"}, links=[], values=_flat_values)
+            _flat_entry = _ns_r["_material_entry"](_flat, "F", "standardSurface", "F", ["cube"], [])
+            check(
+                f"{_route} script: a surface's entry states the values it holds",
+                _flat_entry.get("props")
+                == {
+                    "base_color": [0.2, 0.4, 0.6],
+                    "base_weight": 0.75,
+                    "metallic": 0.35,
+                    "roughness": 0.45,
+                    "coat_weight": 0.55,
+                    "specular_ior": 1.33,
+                    "opacity": [1.0, 1.0, 1.0],
+                }
+                and _flat_entry["maps"] == []
+                and ptk.MaterialReading.check(_flat_entry) == [],
+                str(_flat_entry),
+            )
+            _beside = _Network(
+                _surface.types,
+                _surface.links,
+                dict(
+                    _surface.values,
+                    **{"M.baseColor": [(0.2, 0.4, 0.6)], "M.specularRoughness": 0.45, "M.coat": 0.55},
+                ),
+            )
+            check(
+                f"{_route} script: a value stands beside a map, never in its place",
+                (_ns_r["_material_reading"](_beside, "M", "aiStandardSurface") or {}).get("props")
+                == {"coat_weight": 0.55},
+                str(_ns_r["_material_reading"](_beside, "M", "aiStandardSurface")),
+            )
+            _legacy = _Network(types={"L": "lambert"}, links=[], values={"L.color": [(1.0, 0.0, 0.0)]})
+            check(
+                f"{_route} script: a model FBX states itself states no values",
+                "props" not in _ns_r["_material_entry"](_legacy, "L", "lambert", "L", ["cube"], []),
+            )
+
             for _kind in ("StingrayPBS", "ShaderfxShader"):
                 _game = _Network(
                     types={"S": _kind, "shell": "file"},
@@ -3668,6 +3801,63 @@ try:
                 bool(_still_reads) and _path_after == _path_before,
                 str([p for p in _path_after if p not in _path_before]),
             )
+    # The USD route's collector skipped every material with no texture file
+    # ("the native USD material stands"): a surface shader's values are an
+    # entry now, a Lambert's still ride the layer (2026-12-03).
+    class _Scene(_Network):
+        """A network with shading groups and what each is assigned to."""
+
+        def __init__(self, types, links, values, members):
+            super().__init__(types, links, values)
+            self.members = members
+
+        def ls(self, type=None):
+            return [node for node, kind in self.types.items() if kind == type]
+
+        def sets(self, group, query=True):
+            return list(self.members.get(group, ()))
+
+        def listRelatives(self, node, parent=True):
+            return None
+
+    _usd_scene = _Scene(
+        types={
+            "FSG": "shadingEngine",
+            "F": "standardSurface",
+            "LSG": "shadingEngine",
+            "L": "lambert",
+            "USG": "shadingEngine",
+            "U": "standardSurface",
+            "cube": "transform",
+            "wall": "transform",
+        },
+        links=[
+            ("F.outColor", "FSG.surfaceShader"),
+            ("L.outColor", "LSG.surfaceShader"),
+            ("U.outColor", "USG.surfaceShader"),
+        ],
+        values={"F.baseColor": [(0.2, 0.4, 0.6)], "F.metalness": 0.35, "U.metalness": 1.0},
+        members={"FSG": ["cube"], "LSG": ["wall"], "USG": []},
+    )
+    import contextlib as _contextlib
+    import io as _io
+
+    _printed = _io.StringIO()
+    with _contextlib.redirect_stdout(_printed):
+        _usd_entries, _usd_groups = _reader_ns["usd"]["collect_materials"](_usd_scene)
+    check(
+        "usd script: a surface shader of values alone is an entry; a Lambert's ride the layer",
+        [(e["name"], e.get("props"), e["objects"]) for e in _usd_entries]
+        == [("F", {"base_color": [0.2, 0.4, 0.6], "metallic": 0.35}, ["cube"])]
+        and sorted(_usd_groups) == ["FSG", "LSG", "USG"],
+        str(_usd_entries) + str(_usd_groups),
+    )
+    check(
+        "usd script: an unassigned material with no texture is skipped without a line",
+        "unassigned" not in _printed.getvalue(),
+        _printed.getvalue(),
+    )
+
     check(
         "engine: the USD branch renames SG materials and replays the manifest",
         "_apply_usd_materials(manifest_path, imported)"

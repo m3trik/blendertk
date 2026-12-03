@@ -363,9 +363,21 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                         entry["objects"].append(obj.name)
                     continue
                 files, image_nodes = self._material_files(mat)
-                if image_nodes == 0:
-                    continue  # flat colors ride the FBX fine
                 entry = self._material_entry(mat, [obj.name], files)
+                if image_nodes == 0 and not entry.get("props"):
+                    # Nothing to state (no image, and no Principled BSDF to
+                    # read a value from): the carrier's material stands. A
+                    # material of values alone is an entry of them.
+                    continue
+                if image_nodes and not (
+                    entry["maps"] or entry.get("files") or entry.get("unread")
+                ):
+                    # Images, none on disk and none a map states: said, or its
+                    # values would build the material with no word of them (a
+                    # stated map's is said by ``MaterialReading.entry``).
+                    entry["unread"] = [
+                        f"its {image_nodes} image(s) are not there to open"
+                    ]
                 by_material[mat.name] = entry
                 # File-less entries are written too: a textured material whose
                 # image paths never resolved (packed-only / broken links) must
@@ -387,7 +399,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
             scene_data.get(manifest_cls.RECORDS) or {}
         )
         self.logger.info(
-            f"Manifest: {len(entries)} textured material(s), "
+            f"Manifest: {len(entries)} material(s), "
             f"{len(empties)} Empty(ies)"
             + (f", scene data ({', '.join(carried)})" if carried else "")
             + " sidecarred."

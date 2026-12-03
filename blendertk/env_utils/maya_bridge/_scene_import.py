@@ -2539,7 +2539,11 @@ class MayaSceneImport(ptk.LoggingMixin):
         The FBX carries only the classic-model approximation (color / normal /
         emissive); the manifest carries each translated material as its source
         read it (a ``ptk.MaterialReading`` and what binds it; the shape
-        hand-offs wrote before is read too, ``MaterialReading.from_entry``).
+        hand-offs wrote before is read too, ``MaterialReading.from_entry``):
+        its maps, and the values its shader holds beside them (``props``),
+        which are set on the rebuilt Principled BSDF wherever no map placed
+        here drives the channel (``MatManifest.set_values``). A material of
+        values alone is rebuilt from them.
         Each map goes one of two ways (``MaterialReading.placement``). A map
         the Principled BSDF takes through nodes (``MatManifest.builds``) is
         built as stated, from its image where it lives (``MatManifest.wire``:
@@ -2556,8 +2560,10 @@ class MayaSceneImport(ptk.LoggingMixin):
         classified by name, as a folder of textures is. What cannot be placed
         is logged by material: what the source's reader could not read, a file
         left unwired, a map the Principled BSDF has no input for. An entry
-        that places nothing keeps its FBX material (logged). Per-entry
-        failures degrade, never abort the import.
+        that places nothing and states no value keeps its FBX material
+        (logged); one whose images could not be placed is built from its
+        values, and warned of by name. Per-entry failures degrade, never
+        abort the import.
 
         *object_fallback*: when no slot carries the entry's material, assign it
         whole-object to the entry's ``objects`` by SHORT name -- the FBX
@@ -2615,23 +2621,35 @@ class MayaSceneImport(ptk.LoggingMixin):
                         f"{name}: {file} is left unwired: it is named for a "
                         "channel a stated map drives."
                     )
+                props = entry.get("props") or {}
                 if not files and not maps:
                     # Never silent: pink materials with no explanation cost a
-                    # debugging session (live production report).
+                    # debugging session (live production report). A material
+                    # that never had an image is its values, and warns of
+                    # nothing.
+                    stays = "is built from its values alone" if props else "stays untextured"
+                    unread = list(entry.get("unread") or ())
                     if missing:
                         self.logger.warning(
                             f"{name}: manifest texture file(s) missing on disk, "
-                            f"e.g. {missing[0]} -- material stays untextured."
+                            f"e.g. {missing[0]} -- material {stays}."
                         )
-                    else:
+                    elif not props:
                         self.logger.warning(
                             f"{name}: no texture paths resolved during conversion "
                             "-- the scene's Maya project may be missing "
                             "(workspace.mel not found above the scene) or the "
                             "textures need relinking. Material stays untextured."
                         )
-                    continue
-                if missing:
+                    elif unread:
+                        self.logger.warning(
+                            f"{name}: none of its images could be placed "
+                            f"({len(unread)} not read at its source, e.g. "
+                            f"{unread[0]}) -- material {stays}."
+                        )
+                    if not props:
+                        continue
+                elif missing:
                     self.logger.warning(
                         f"{name}: {len(missing)} manifest texture file(s) missing "
                         f"on disk, e.g. {missing[0]} -- left out."
@@ -2643,9 +2661,10 @@ class MayaSceneImport(ptk.LoggingMixin):
                     if files
                     else None
                 )
-                if material is None and maps:
+                if material is None and (maps or props):
                     # No file was placed by name, but the manifest states where
-                    # these images belong: a bare material takes them.
+                    # these images belong, or what the shader holds: a bare
+                    # material takes them.
                     material = MatUtils.create_mat(name=name)
                 if material is None:  # nothing placed -- keep the FBX phong
                     self.logger.warning(
@@ -2657,7 +2676,19 @@ class MayaSceneImport(ptk.LoggingMixin):
                 # is what the source held.
                 for why in MatManifest.wire(material, maps) if maps else ():
                     self.logger.warning(f"{name}: {why}")
+                if props:
+                    # After the maps: a value is the shader's wherever none of
+                    # them drives its channel.
+                    MatManifest.set_values(
+                        material, props, driven=ptk.MaterialReading.driven(maps, files)
+                    )
                 count = len(files) + len({m["file"] for m in maps})
+                # What it was rebuilt from, for the log.
+                built = " and ".join(
+                    part
+                    for part in (f"{count} file(s)" if count else "", "its values" if props else "")
+                    if part
+                )
 
                 # Primary: swap at the SLOT level, keyed by the translated
                 # phong's name (unique per shading group; the importer may
@@ -2682,8 +2713,8 @@ class MayaSceneImport(ptk.LoggingMixin):
                     self._purge_orphans(replaced)
                     self._claim_material_name(material, name)
                     self.logger.info(
-                        f"Rebuilt material {material.name} from {count} "
-                        f"file(s) into {swapped} slot(s)."
+                        f"Rebuilt material {material.name} from {built} "
+                        f"into {swapped} slot(s)."
                     )
                     continue
 
@@ -2704,7 +2735,7 @@ class MayaSceneImport(ptk.LoggingMixin):
                 MatUtils.assign_mat(targets, material)
                 self._claim_material_name(material, name)
                 self.logger.info(
-                    f"Rebuilt material {material.name} from {count} file(s) "
+                    f"Rebuilt material {material.name} from {built} "
                     f"on {len(targets)} object(s) (object-level fallback)."
                 )
             except Exception as e:

@@ -525,9 +525,13 @@ def collect_materials(cmds):
     parity with the FBX route regardless of what mayaUsd's shading exporter can
     express (it writes no normal map off a bump2d chain, no packed metallic /
     roughness / AO maps, no AO at all -- probed). The Blender side rebuilds each
-    textured material from these files exactly as it does off an FBX.
+    material from its entry exactly as it does off an FBX: its texture files,
+    and the values its shader holds beside them (a preview surface holds few
+    of a surface shader's).
 
-    Returns ``(entries, shading_groups)``: one entry per textured material
+    Returns ``(entries, shading_groups)``: one entry per material that states
+    a texture file or a value (a Lambert with no texture states neither, and
+    the native USD material stands)
     (``name`` = the shader's short name the Blender material ends up with,
     which is its name in the carrier too, since the shading-group-named USD
     material is renamed to it Blender-side before the replay; ``objects``
@@ -551,21 +555,24 @@ def collect_materials(cmds):
                 continue
             node_type = cmds.nodeType(mat)
             files = _material_files(cmds, mat, node_type)
-            if not files:
-                continue  # nothing to rebuild; the native USD material stands
             members = _sg_member_prims(cmds, sg)
+            entry = _material_entry(cmds, mat, node_type, short, members, files)
+            if not files and not entry.get("props"):
+                continue  # nothing to rebuild; the native USD material stands
             if not members:
                 # Assigned to nothing: no prim binds it, so the layer carries
                 # no material to rebuild onto (the FBX route warns per entry).
-                print("texture manifest: {} unassigned, not carried".format(short))
+                # Said for a textured one; a scene's unused default shader
+                # is no news.
+                if files:
+                    print("texture manifest: {} unassigned, not carried".format(short))
                 continue
-            entry = _material_entry(cmds, mat, node_type, short, members, files)
             entries.append(entry)
             seen[mat] = entry
         except Exception:
             print(f"material manifest skipped for {sg}:")
             traceback.print_exc()
-    print("texture manifest: {} textured material(s)".format(len(entries)))
+    print("texture manifest: {} material(s)".format(len(entries)))
     return entries, shading_groups
 
 
@@ -1009,7 +1016,7 @@ def write_manifest(
 
     groups = collect_instance_groups(cmds)
     data = {
-        "version": 3,
+        "version": 4,
         "format": "paths",
         "instances": groups,
         "materials": materials or [],
