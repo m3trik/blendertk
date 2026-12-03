@@ -62,6 +62,9 @@ class TelescopeRigBundle:
     collapsed_distance: float
     constraints: List[List[str]] = field(default_factory=list)  # [object, constraint]
     drivers: List[List] = field(default_factory=list)  # [object, data_path, index]
+    #: The empties that read the handles in the interiors' parent space for the
+    #: distance (none when the interiors sit at the root).
+    space_nodes: List[str] = field(default_factory=list)
     created_locators: List[str] = field(default_factory=list)
     original_locations: Dict[str, List[float]] = field(default_factory=dict)
     original_scales: Dict[str, float] = field(default_factory=dict)
@@ -331,8 +334,8 @@ class TelescopeRig(ptk.LoggingMixin):
         Raises:
             ValueError: If the base/end handles are invalid, coincident, duplicated, fewer than
                 two segments are provided, any of them already carries a telescope rig,
-                ``aim_axis`` is not a signed x/y/z token, or an explicit ``collapsed_distance``
-                falls outside the build pose.
+                ``aim_axis`` is not a signed x/y/z token, an explicit ``collapsed_distance``
+                falls outside the build pose, or an interior's parent has a zero scale.
         """
         import bpy
 
@@ -423,6 +426,18 @@ class TelescopeRig(ptk.LoggingMixin):
                 f"collapsed_distance must be between 0 and the current base-to-end "
                 f"distance ({initial_distance:.4f}); got {collapsed_distance}."
             )
+
+        # An interior is placed through its parent's frame (_build), which a zero
+        # scale leaves with no inverse: refused here, before anything is made.
+        for seg in segs[1:-1]:
+            if seg.parent is not None:
+                try:
+                    (seg.parent.matrix_world @ seg.matrix_parent_inverse).inverted()
+                except ValueError:
+                    raise ValueError(
+                        f"{seg.parent.name!r} has a zero scale, so {seg.name!r} under "
+                        "it cannot be placed; give it a scale first."
+                    ) from None
 
         rig_name = str(name) or "telescope"
 
@@ -583,6 +598,7 @@ class TelescopeRig(ptk.LoggingMixin):
         # two-key driven curve + constant pre-infinity).
         if has_interiors:
             index = bundle.scale_index
+            spaces = {}
             for k, seg in enumerate(segs):
                 if not 0 < k < last:
                     continue
@@ -591,26 +607,32 @@ class TelescopeRig(ptk.LoggingMixin):
                 # The distance is read where the scale applies: in the segment's
                 # parent space (world at the root). A world distance grows with a
                 # scaled parent the segment inherits already, so it was scaled
-                # twice; the parent's world scale (``space``) divides it out.
-                initial = bundle.initial_distance
-                collapsed = bundle.collapsed_distance
-                dist = "dist"
+                # twice. Two empties in that space copy the handles' locations and
+                # the driver reads them there, as mayatk's multMatrix nodes do:
+                # exact under a mirrored, non-uniform or rotated parent. A bone
+                # parent's own pose scale is not read: Blender's local space stops
+                # at the armature object.
+                ratio, a, b, space = 1.0, base, end, "WORLD_SPACE"
                 if seg.parent is not None:
-                    at_build = sum(seg.parent.matrix_world.to_scale()) / 3.0
-                    initial, collapsed = initial / at_build, collapsed / at_build
-                    dist = "dist / space"
-                fc = RigUtils.add_distance_driver(
+                    frame = seg.parent.matrix_world @ seg.matrix_parent_inverse
+                    strut = end_pos - base_pos
+                    in_frame = frame.inverted_safe().to_3x3() @ strut
+                    ratio = in_frame.length / strut.length
+                    a, b = self._parent_space_probes(bundle, seg, base, end, spaces)
+                    space = "LOCAL_SPACE"
+                initial = bundle.initial_distance * ratio
+                collapsed = bundle.collapsed_distance * ratio
+                RigUtils.add_distance_driver(
                     seg,
                     "scale",
                     index,
-                    base,
-                    end,
+                    a,
+                    b,
                     expression=(
-                        f"{build_scale!r} * max({dist}, {collapsed!r}) / {initial!r}"
+                        f"{build_scale!r} * max(dist, {collapsed!r}) / {initial!r}"
                     ),
+                    space=space,
                 )
-                if seg.parent is not None:
-                    RigUtils.add_transform_var(fc, "space", seg.parent, "SCALE_AVG")
                 bundle.drivers.append([seg.name, "scale", index])
             self._build_log.append("Driven keys set.")
         else:
@@ -636,6 +658,25 @@ class TelescopeRig(ptk.LoggingMixin):
         RigUtils.refresh_drivers(
             segs
         )  # post-build recompile (script-built driver gotcha)
+
+    @staticmethod
+    def _parent_space_probes(bundle, seg, base, end, spaces):
+        """The two empties that read *base* and *end* in *seg*'s parent space:
+        parented as *seg* is, each copying a handle's location, hidden. One pair
+        per parent frame, cached in *spaces*; recorded on *bundle* for teardown."""
+        key = (seg.parent.name, tuple(map(tuple, seg.matrix_parent_inverse)))
+        if key not in spaces:
+            pair = []
+            for side, handle in (("base", base), ("end", end)):
+                probe = RigUtils.create_locator(f"{bundle.name}_{side}_space")
+                bundle.space_nodes.append(probe.name)
+                probe.parent = seg.parent
+                probe.matrix_parent_inverse = seg.matrix_parent_inverse.copy()
+                RigUtils.copy_location(probe, handle)
+                probe.hide_viewport = probe.hide_select = probe.hide_render = True
+                pair.append(probe)
+            spaces[key] = pair
+        return spaces[key]
 
     # ------------------------------- scene persistence (recover a bundle later)
     def _stamp(self, bundle):
@@ -718,7 +759,7 @@ class TelescopeRig(ptk.LoggingMixin):
             del base[self._DATA_KEY]
 
         # Handles the BUILD created are rig nodes; user handles are not.
-        for name in bundle.created_locators:
+        for name in [*bundle.space_nodes, *bundle.created_locators]:
             obj = bpy.data.objects.get(name)
             if obj is not None:
                 bpy.data.objects.remove(obj, do_unlink=True)
