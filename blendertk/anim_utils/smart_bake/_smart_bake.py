@@ -831,10 +831,14 @@ class SmartBake(_SmartBakeInternal):
         from blendertk.anim_utils.smart_bake.bake_session import BakeSessionStore
 
         if session is None or not session.get("restorable", True):
+            ways = "Ctrl+Z reverts it"
+            if result.backup_path:
+                ways += f", or open the backup saved before it: {result.backup_path}"
             logger.warning(
-                "SmartBake: a bake that raised part-way was not rolled back -- it "
+                "SmartBake: the bake stopped part-way and was not rolled back -- it "
                 "recorded no restorable session (restorable=False or "
-                f"delete_inputs). Baked so far: {sorted(result.baked) or 'nothing'}."
+                f"delete_inputs). Baked so far: {sorted(result.baked) or 'nothing'}; "
+                f"{ways}."
             )
             return
         try:

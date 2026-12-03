@@ -2657,6 +2657,36 @@ def _run_failed_bake_rollback_checks():
             f"stopped={stopped!r} before={before} "
             f"after={state(cube, con, follower)}",
         )
+
+        # ---- (6) a bake with nothing recorded to reverse (delete_inputs),
+        # stopped part-way, names what it baked and the ways back ----
+        from blendertk.anim_utils.smart_bake import _smart_bake as _sb
+
+        reset()
+        target, cube, con, follower = rig()
+        heard, said = [], []
+        backup = "C:/backups/shot_backup.blend"
+        real_backup, real_warning = SmartBake._save_backup, _sb.logger.warning
+        SmartBake._save_backup = lambda self: backup
+        _sb.logger.warning = lambda msg, *a, **k: said.append(str(msg))
+        try:
+            SmartBake(
+                objects=[target, cube, follower],
+                bake_blend_shapes=False,
+                optimize_keys="flat",
+                use_override_layer=False,
+                delete_inputs=True,
+            ).bake(progress_callback=refuse_the_second)
+        except ptk.OperationCancelled:
+            pass
+        finally:
+            SmartBake._save_backup, _sb.logger.warning = real_backup, real_warning
+        note = " ".join(said)
+        check(
+            "a stopped bake with nothing to reverse names the ways back",
+            "not rolled back" in note and "Ctrl+Z" in note and backup in note,
+            note[:300],
+        )
     except Exception as e:  # pragma: no cover - failure path prints its own traceback
         import traceback
 
