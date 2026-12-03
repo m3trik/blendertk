@@ -20,7 +20,7 @@ gray or mis-wired textures / OCIO error at Maya launch):
   survives as a locator EVEN WITH children (was demoted to a group before the
   manifest's ``empties`` section).
 * **Texture rebuild** — a map named after a product (``Agilent_E4419B.png``, no
-  map-type token) must be rescued through the manifest's traced ``slots`` into
+  map-type token) must be rescued through the manifest's stated maps into
   baseColor with an sRGB color space; a classifiable ``*_Roughness`` map must wire
   to roughness as Raw.
 * **OCIO hand-off** — Blender 5.x sets ``OCIO`` to its bundled v2.5 config at the
@@ -329,7 +329,7 @@ def build_scene(bpy):
 
     # Cutout trap: ONE image, Color -> Base Color AND Alpha -> Alpha (the
     # canonical Blender alpha setup). Product-named so the filename taxonomy
-    # cannot classify it -- the manifest's traced slots are the only route, which
+    # cannot classify it -- the manifest's stated maps are the only route, which
     # is exactly the path that used to wire the COLOR into Maya's opacity.
     tex_cutout = os.path.join(TEMP, "Agilent_8757D.png")
     png(tex_cutout, (40, 200, 40), alpha=True)

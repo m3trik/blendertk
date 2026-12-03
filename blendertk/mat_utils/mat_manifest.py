@@ -274,77 +274,181 @@ class MatManifest(ptk.HelpMixin):
             Number of texture slots successfully reconnected.
         """
         import bpy
-        from blendertk.mat_utils._mat_utils import _MatUtilsInternal
 
         key = source_mat_name or mat_name
         mat_data = manifest.get("materials", {}).get(key, {})
         if not mat_data:
             return 0
 
-        mat = bpy.data.materials.get(mat_name)
-        node = _MatUtilsInternal._principled_node(mat)
-        if node is None:
-            return 0
+        maps = cls.slot_maps(mat_data)
+        return len(maps) - len(cls.wire(bpy.data.materials.get(mat_name), maps))
 
-        nt = mat.node_tree
-        restored = 0
-        under = None  # the Normal Map this restore builds: what its bump perturbs
-        # The bump last, whatever the producer's key order: it goes over the normal map.
-        for slot, tex_path in sorted(mat_data.items(), key=lambda item: item[0] == "bump"):
-            # A height map is the normal input's, through a Bump node.
-            socket_names = _SLOT_SOCKETS.get("normal" if slot == "bump" else slot)
-            if not socket_names:
-                continue
-            socket = next(
-                (node.inputs[n] for n in socket_names if n in node.inputs), None
-            )
-            if socket is None:
-                continue
+    @classmethod
+    def slot_maps(cls, slots: Dict[str, str]) -> List[Dict[str, Any]]:
+        """A manifest's ``{slot: file}`` as the maps :meth:`wire` builds.
 
-            img = cls._find_or_load_image(tex_path)
-            if img is None:
+        A slot names its file and no more, so its opacity is the image's ALPHA
+        where it has one. Without alpha the output is a constant 1; the
+        image's value is the opacity then (mayatk's alphaIsLuminance rescue)."""
+        maps = []
+        for slot, path in slots.items():
+            if not path:
                 continue
-            # Opacity is the image's ALPHA where it has one -- never colour
-            # managed, so it leaves the colour space to the slot reading the
-            # colour (a cutout shares its file with baseColor: retagged
-            # Non-Color by whichever slot came last, the colour read as data).
-            # Without alpha the output is a constant 1; the value is the
-            # opacity then, read as data (mayatk's alphaIsLuminance rescue).
-            from_alpha = slot == "opacity" and cls._has_alpha(img)
-            # The slot's data, not Blender's load default: a fresh PNG loads as
-            # sRGB, so every restored roughness / opacity / normal / lobe
-            # weight was gamma-decoded. The registry's color_space says which.
-            entry = ptk.MapRegistry().get(
-                ptk.MapRegistry.resolve_type_from_channel(slot)
-            )
-            if entry is not None and not from_alpha:
-                try:
-                    img.colorspace_settings.name = (
-                        "sRGB" if entry.color_space == "sRGB" else "Non-Color"
-                    )
-                except (AttributeError, TypeError):
-                    pass
+            stated = {"channel": slot, "file": path}
+            if slot == "opacity":
+                img = cls._find_or_load_image(path)
+                if img is not None and cls._has_alpha(img):
+                    stated["output"] = "a"
+            maps.append(stated)
+        return maps
 
-            img_node = nt.nodes.new("ShaderNodeTexImage")
-            img_node.image = img
-            if slot in _NORMAL_SLOTS:
-                norm_node = nt.nodes.new("ShaderNodeNormalMap")
-                nt.links.new(img_node.outputs["Color"], norm_node.inputs["Color"])
-                nt.links.new(norm_node.outputs["Normal"], socket)
-                if slot == "normal":
-                    under = norm_node.outputs["Normal"]
-            elif slot == "bump":
-                bump_node = nt.nodes.new("ShaderNodeBump")
-                nt.links.new(img_node.outputs["Color"], bump_node.inputs["Height"])
-                if under is not None:
-                    nt.links.new(under, bump_node.inputs["Normal"])
-                nt.links.new(bump_node.outputs["Normal"], socket)
+    # ------------------------------------------------------------------
+    # Wire
+    # ------------------------------------------------------------------
+
+    #: A map's scale and bias as a node here makes them: as it is, or inverted.
+    _TURNS = ((1.0, 0.0), (-1.0, 1.0))
+
+    @classmethod
+    def builds(cls, node_type: str, stated) -> bool:
+        """Whether a shader node of *node_type* takes *stated* (a
+        ``ptk.MaterialReading``'s map) through nodes, from its image as it is:
+        what :meth:`wire` builds there, asked before a material exists, so a
+        receiver knows which maps need nothing of its engine.
+
+        False for any node but the Principled BSDF, for a channel it has no
+        input for, and for a read no node here makes.
+        """
+        if node_type != "ShaderNodeBsdfPrincipled":
+            return False
+        read = ptk.MaterialFamilies.read_of(stated)
+        turn = (read.get("scale", 1.0), read.get("bias", 0.0))
+        channel = str(stated.get("channel"))
+        # A height map is the normal input's, through a Bump node.
+        if turn not in cls._TURNS or not _SLOT_SOCKETS.get("normal" if channel == "bump" else channel):
+            return False
+        return not (channel in _NORMAL_SLOTS and (read.get("output") or turn != cls._TURNS[0]))
+
+    @classmethod
+    def wire(cls, mat, maps) -> List[str]:
+        """Build *maps* on *mat* with nodes, each as a ``ptk.MaterialReading``
+        states a map (its image, the channel it drives and how it reaches it:
+        the output read, an inversion), so that :meth:`reading` then states of
+        *mat* the maps it was given.
+
+        A whole image goes from its Image Texture node's color; one component
+        through a Separate Color, or from the node's alpha; an inversion
+        through an Invert; a normal map through a Normal Map node, and a bump
+        over it. One image is one Image Texture node, read as color where a
+        map takes its color for a color channel, else as data (never
+        Blender's load default: a PNG loads as sRGB, so a roughness map
+        arrived gamma-decoded); one read by its alpha alone keeps its own.
+        A material given an opacity map is set to show it, as the engine sets
+        one it builds (``create_pbr_material``).
+
+        Parameters:
+            mat: The material to build on.
+            maps: The maps, in any order.
+
+        Returns:
+            What could not be built, a sentence each (``channel: why``): a
+            channel the Principled BSDF has no input for, an image that cannot
+            be opened, a scale and bias that is no inversion.
+        """
+        import os
+
+        from blendertk.mat_utils._mat_utils import _MatUtilsInternal
+
+        maps = list(maps or ())
+        shader = _MatUtilsInternal._principled_node(mat) if mat is not None else None
+        if shader is None:
+            name = getattr(mat, "name", mat)
+            return [f"{stated['channel']}: no Principled BSDF is on '{name}' to build it on" for stated in maps]
+
+        tree, registry = mat.node_tree, ptk.MapRegistry()
+        spaces: Dict[str, str] = {}
+        for stated in maps:
+            held = registry.get(ptk.MapRegistry.resolve_type_from_channel(stated["channel"]))
+            if held is None or ptk.MaterialFamilies.read_of(stated).get("output") == "a":
+                continue  # alpha is never color managed
+            file = os.path.normpath(str(stated["file"]))
+            if held.color_space == "sRGB":
+                spaces[file] = "sRGB"
             else:
-                out_key = "Alpha" if from_alpha else "Color"
-                nt.links.new(img_node.outputs[out_key], socket)
-            restored += 1
+                spaces.setdefault(file, "Non-Color")
 
-        return restored
+        refused: List[str] = []
+        images: Dict[str, Any] = {}  # the Image Texture node of each file
+        splits: Dict[str, Any] = {}  # and its Separate Color
+        under = None  # the Normal Map built here: what its bump perturbs
+        # The bump last, whatever the order given: it goes over the normal map.
+        for stated in sorted(maps, key=lambda m: m["channel"] == "bump"):
+            channel, file = str(stated["channel"]), os.path.normpath(str(stated["file"]))
+            read = ptk.MaterialFamilies.read_of(stated)
+            output = read.get("output")
+            turn = (read.get("scale", 1.0), read.get("bias", 0.0))
+            if turn not in cls._TURNS:
+                refused.append(
+                    f"{channel}: a scale of {turn[0]:g} with a bias of {turn[1]:g} is no inversion, "
+                    "and no node here builds it"
+                )
+                continue
+            inverted = turn != cls._TURNS[0]
+            # A height map is the normal input's, through a Bump node.
+            names = _SLOT_SOCKETS.get("normal" if channel == "bump" else channel) or ()
+            socket = next((shader.inputs[n] for n in names if n in shader.inputs), None)
+            if socket is None:
+                refused.append(f"{channel}: the Principled BSDF has no input for it")
+                continue
+            if channel in _NORMAL_SLOTS and (output or inverted):
+                refused.append(f"{channel}: a normal map is read whole, as it is")
+                continue
+
+            node = images.get(file)
+            if node is None:
+                image = cls._find_or_load_image(file)
+                if image is None:
+                    refused.append(f"{channel}: its image could not be opened ({file})")
+                    continue
+                if file in spaces:
+                    try:
+                        image.colorspace_settings.name = spaces[file]
+                    except (AttributeError, TypeError):
+                        pass
+                node = images[file] = tree.nodes.new("ShaderNodeTexImage")
+                node.image = image
+
+            if output == "a":
+                source = node.outputs["Alpha"]
+            elif output:
+                split = splits.get(file)
+                if split is None:
+                    split = splits[file] = tree.nodes.new("ShaderNodeSeparateColor")
+                    tree.links.new(node.outputs["Color"], split.inputs["Color"])
+                source = split.outputs[{"r": "Red", "g": "Green", "b": "Blue"}[output]]
+            else:
+                source = node.outputs["Color"]
+            if inverted:
+                invert = tree.nodes.new("ShaderNodeInvert")
+                invert.inputs["Fac"].default_value = 1.0
+                tree.links.new(source, invert.inputs["Color"])
+                source = invert.outputs["Color"]
+            if channel in _NORMAL_SLOTS:
+                normal_map = tree.nodes.new("ShaderNodeNormalMap")
+                tree.links.new(source, normal_map.inputs["Color"])
+                source = normal_map.outputs["Normal"]
+                if channel == "normal":
+                    under = source
+            elif channel == "bump":
+                bump = tree.nodes.new("ShaderNodeBump")
+                tree.links.new(source, bump.inputs["Height"])
+                if under is not None:
+                    tree.links.new(under, bump.inputs["Normal"])
+                source = bump.outputs["Normal"]
+            tree.links.new(source, socket)
+            if channel == "opacity":
+                _MatUtilsInternal._enable_alpha_blend(mat)
+        return refused
 
     @staticmethod
     def _has_alpha(img) -> bool:

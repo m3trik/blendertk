@@ -126,6 +126,11 @@ _SURFACE_ROW = {
         "sheen": "sheen",
         "sheenColor": "sheenColor",
         "sheenRoughness": "sheenRoughness",
+        # Where an engine parks a packed image for an FBX writer: no map of
+        # the material (an input listed with no channel is set aside).
+        "Metallic_Smoothness_Map": None,
+        "ORM_Map": None,
+        "MSAO_Map": None,
     },
     "plain": {
         "roughness": "r",
@@ -258,6 +263,10 @@ _NODE_TABLE = {
             "TEX_normal_map": "normal",
             "TEX_ao_map": "ambientOcclusion",
             "TEX_mask_map": "opacity",
+            # The graph's own lighting lookups.
+            "TEX_global_diffuse_cube": None,
+            "TEX_global_specular_cube": None,
+            "TEX_brdf_lut": None,
         },
         "plain": {
             "roughness": "r",
@@ -294,6 +303,9 @@ _NODE_TABLE = {
             "thinFilmWeight": "thinFilm",
             "thinFilmThickness": "thinFilmThickness",
             "normalCamera": "normal",
+            "Metallic_Smoothness_Map": None,
+            "ORM_Map": None,
+            "MSAO_Map": None,
         },
         "plain": {
             "roughness": "r",
@@ -469,28 +481,44 @@ def _material_reading(cmds, mat, node_type):
     return read[0] if read else None
 
 
-def _material_slots(cmds, mat, node_type):
-    """``{logical channel: file}``: where the network puts each image, as the
-    older manifest entry states it.
+def _material_entry(cmds, mat, node_type, name, objects, files, carrier_material=None):
+    """The manifest entry of the shader node *mat*, under *name*: its reading
+    and what binds it (``pythontk.MaterialReading.entry``).
 
-    The Blender side places textures by FILENAME, and a file named after a
-    product ("crate.png") classifies to nothing -- these are what let the rebuild
-    wire it anyway. They are the material's reading in the terms this entry has
-    (``pythontk.MaterialReading.slots``): a map that drives its channel with the
-    whole image, a scalar read from its first component, or an opacity from its
-    alpha. A map read any other way (a packed map's other components, an
-    inversion) is left to its file's name. Each file is spelled as
-    ``_material_files`` spells it (a tile set by the tile its node holds), and
-    one not on disk is left out. Returned alongside, never instead of, the flat
-    file list.
+    Each map is stated by the channel it drives and how it reaches it (the
+    output read, an inversion), its file spelled as ``_material_files`` spells
+    one (workspace-resolved, a tile set by the tile its node holds); a map whose
+    image is not on disk is left out, and said in ``unread``. *files* are every
+    file of the material: those no map states are the entry's ``files``, which
+    the Blender side places by name. *carrier_material* is the material's name
+    in the carrier file, stated where it is not *name*.
+
+    Where the material cannot be read (``_material_read``) the entry is its
+    files alone, all placed by name.
     """
     read = _material_read(cmds, mat, node_type)
     if not read:
-        return {}
+        entry = {
+            "name": name,
+            "family": "pbr",
+            "maps": [],
+            "files": files,
+            "objects": objects,
+            "shader_type": node_type,
+        }
+        if carrier_material and carrier_material != name:
+            entry["carrier_material"] = carrier_material
+        return entry
     reading, file_nodes = read
-    slots = {}
-    for channel in _parent_pythontk().MaterialReading.slots(reading):
-        path = _resolved_file(cmds, file_nodes[channel])
-        if path:
-            slots[channel] = path
-    return slots
+    resolved = {
+        stated["file"]: _resolved_file(cmds, file_nodes[stated["channel"]])
+        for stated in reading["maps"]
+    }
+    return _parent_pythontk().MaterialReading.entry(
+        dict(reading, name=name),
+        files=files,
+        spell=resolved.get,
+        objects=objects,
+        carrier_material=carrier_material,
+        shader_type=node_type,
+    )

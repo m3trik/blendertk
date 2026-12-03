@@ -2540,16 +2540,47 @@ try:
         _warned = []
         _engine_bad = MayaSceneImport()
         _engine_bad.logger.warning = lambda msg, *a, **k: _warned.append(str(msg))
-        _engine_bad.import_payload(
-            _pl_fbx,
-            reduce_keys=False,
-            progress=lambda d, t, m: _reports_bad.append((d, t, m)),
-        )
+        try:
+            _engine_bad.import_payload(
+                _pl_fbx,
+                reduce_keys=False,
+                progress=lambda d, t, m: _reports_bad.append((d, t, m)),
+            )
+        finally:
+            # The class's one logger: left replaced, every later warning of
+            # this suite went to this list and no handler saw it.
+            del _engine_bad.logger.warning
         check(
             "import_payload: an unreadable sidecar warns once and still imports",
             [m for _, _, m in _reports_bad] == ["Importing the FBX", "Imported"]
             and any("Unreadable manifest" in w for w in _warned),
             str(_reports_bad) + " | " + str(_warned),
+        )
+        # A hand-off written by a newer toolkit is a setup to fix, said with both
+        # numbers, never a scene landed without what its manifest held: the
+        # import stops before the carrier is opened (mirror of mayatk's).
+        _newer = ptk.HandoffManifest.VERSION + 1
+        with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
+            _json_pl.dump({"version": _newer, "materials": []}, fh)
+        _reports_newer = []
+        _pl_seen.pop("opts", None)
+        try:
+            MayaSceneImport().import_payload(
+                _pl_fbx,
+                reduce_keys=False,
+                progress=lambda d, t, m: _reports_newer.append((d, t, m)),
+            )
+            _stopped = ""
+        except RuntimeError as error:
+            _stopped = str(error)
+        check(
+            "import_payload: a manifest of an unknown version stops the import first",
+            f"version {_newer}" in _stopped
+            and f"{ptk.HandoffManifest.OLDEST} to {ptk.HandoffManifest.VERSION}" in _stopped
+            and "update the toolkit on this side" in _stopped
+            and not _reports_newer
+            and "opts" not in _pl_seen,
+            f"{_stopped!r} | {_reports_newer} | {_pl_seen}",
         )
         # The skins step runs only when the FBX manifest carries the section (a
         # USD payload always authors the method itself).
@@ -2932,100 +2963,252 @@ try:
 
     check("btk.MayaSceneImport registered", btk.MayaSceneImport is MayaSceneImport)
 
-    # ---------------------------------------------------------------- slot fallback
-    # The manifest's authoritative shader slots rescue textures whose FILENAME
-    # carries no map-type token (a plain color map named after a product). Two
-    # rules make this safe, and both are easy to regress:
-    #   * only files that classified to NOTHING are rescued -- a filename is the
-    #     only thing that reveals packing (MSAO in a metallic slot is still MSAO),
-    #   * a rescued type never displaces one the filename already resolved.
-    # resolve_pbr_plan is stubbed so these rules are tested on their own (and
-    # without bpy), rather than through real classification.
+    # ------------------------------------------------- an entry, by name or as stated
+    # A manifest entry is a material's reading and what binds it
+    # (``ptk.MaterialReading.entry``). The receiver places each map one of two
+    # ways (``MaterialReading.placement``): a map the Principled BSDF builds
+    # with nodes is built as stated, from its image where it lives
+    # (``MatManifest.wire``), whatever its file is named; a file goes to the
+    # engine by name only for what the shader has no input for (occlusion),
+    # where its NAME says what the reading states of it, and where no map
+    # states it. The engine and the builder are stubbed, so the routing is
+    # tested on its own (and without bpy).
+    import json as _json_entry
+    import logging
+
     from blendertk.mat_utils import _mat_utils as _mu
+    from blendertk.mat_utils import mat_manifest as _mm
 
-    _real_plan = _mu.MatUtils.resolve_pbr_plan
+    _real = (
+        _mu.MatUtils.create_pbr_material,
+        _mu.MatUtils.create_mat,
+        _mm.MatManifest.wire,
+    )
+    _routed = {}
+    _mu.MatUtils.create_pbr_material = staticmethod(
+        lambda files, name=None, **kw: _routed.setdefault("named", []).append((tuple(files), name))
+        or SimpleNamespace(name=name)
+    )
+    _mu.MatUtils.create_mat = staticmethod(
+        lambda mat_type="standard", name="": _routed.setdefault("bare", []).append(name)
+        or SimpleNamespace(name=name)
+    )
+    _mm.MatManifest.wire = classmethod(
+        lambda cls, mat, maps: _routed.setdefault("stated", []).append((mat.name, list(maps)))
+        or [f"{m['channel']}: refused for the test" for m in maps if m["channel"] == "coat"]
+    )
+
+    class _Lines(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.INFO)
+            self.lines = []
+
+        def emit(self, record):
+            self.lines.append(record.getMessage())
+
+    def _apply_entries(document):
+        """Apply *document* as a sidecar to one object wearing ``M_entry``;
+        what was routed where, and the receiver's log lines."""
+        _routed.clear()
+        slot = SimpleNamespace(material=SimpleNamespace(name="M_entry"))
+        obj = SimpleNamespace(name="objE", material_slots=[slot])
+        path = os.path.join(tempfile.gettempdir(), "btk_entry.manifest.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            _json_entry.dump(document, fh)
+        engine = MayaSceneImport(log_level="INFO")
+        seen = _Lines()
+        engine.logger.addHandler(seen)
+        try:
+            engine._apply_texture_manifest(path, [obj])
+        finally:
+            engine.logger.removeHandler(seen)
+            os.remove(path)
+        return dict(_routed), "\n".join(seen.lines), slot.material.name
+
+    _entry_files = {}
+    for _leaf in (
+        "btk_entry_BaseColor.png",
+        "btk_entry_ORM.png",
+        "btk_entry_Roughness.png",
+        "btk_entry_product.png",
+    ):
+        _entry_files[_leaf] = os.path.join(tempfile.gettempdir(), _leaf)
+        with open(_entry_files[_leaf], "wb") as _fh:
+            _fh.write(b"png-bytes")
+    _typed, _packed, _loose, _silent = (
+        _entry_files["btk_entry_BaseColor.png"],
+        _entry_files["btk_entry_ORM.png"],
+        _entry_files["btk_entry_Roughness.png"],
+        _entry_files["btk_entry_product.png"],
+    )
     try:
-        engine = MayaSceneImport(log_level="WARNING")
-
-        def _stub(plan):
-            return staticmethod(
-                lambda textures, config=None: {
-                    "by_type": dict(plan.get("by_type", {})),
-                    "dropped": {},
-                    "extracted": {},
-                    "unknown": list(plan.get("unknown", [])),
-                    "unhandled": {},
-                    "wired": set(),
-                }
-            )
-
-        # 1. An unclassifiable file is rescued via its channel.
-        _mu.MatUtils.resolve_pbr_plan = _stub(
-            {"by_type": {}, "unknown": ["/t/Agilent_PNA.png"]}
-        )
-        out = engine._plan_with_slot_fallback(
-            ["/t/Agilent_PNA.png"], {"baseColor": "/t/Agilent_PNA.png"}, "REF"
-        )
-        check(
-            "slot fallback rescues an unclassifiable texture",
-            out and out["by_type"].get("Base_Color") == "/t/Agilent_PNA.png",
-            str(out and out["by_type"]),
-        )
-        check(
-            "rescued file leaves the plan's unknown list",
-            out and "/t/Agilent_PNA.png" not in out["unknown"],
-            str(out and out["unknown"]),
-        )
-
-        # 2. A rescued channel must NOT displace what the filename resolved.
-        _mu.MatUtils.resolve_pbr_plan = _stub(
+        _picked = {"channel": "metallic", "file": _silent, "output": "g"}
+        _coat = {"channel": "coat", "file": _silent, "output": "b"}
+        routed, said, worn = _apply_entries(
             {
-                "by_type": {"Base_Color": "/t/rock_BaseColor.png"},
-                "unknown": ["/t/Agilent_PNA.png"],
+                "version": ptk.HandoffManifest.VERSION,
+                "materials": [
+                    {
+                        "name": "M_entry",
+                        "family": "pbr",
+                        "maps": [
+                            {"channel": "baseColor", "file": _typed},
+                            {"channel": "roughness", "file": _packed, "output": "g"},
+                            _picked,
+                            _coat,
+                        ],
+                        "files": [_loose],
+                        "objects": ["objE"],
+                        "unread": ["emission: two images mixed into one channel"],
+                    }
+                ],
             }
         )
-        out = engine._plan_with_slot_fallback(
-            ["/t/rock_BaseColor.png", "/t/Agilent_PNA.png"],
-            {"baseColor": "/t/Agilent_PNA.png"},
-            "REF",
+        check(
+            "entry: a map the shader builds is built as stated, whatever its file is named",
+            routed.get("stated")
+            == [
+                (
+                    "M_entry",
+                    [
+                        {"channel": "baseColor", "file": _typed},
+                        {"channel": "roughness", "file": _packed, "output": "g"},
+                        _picked,
+                        _coat,
+                    ],
+                )
+            ]
+            and not routed.get("named"),
+            str(routed),
         )
         check(
-            "slot fallback never displaces a filename-resolved map",
-            out and out["by_type"]["Base_Color"] == "/t/rock_BaseColor.png",
-            str(out and out["by_type"]),
+            "entry: a loose file named for a channel a stated map drives is left, and said",
+            os.path.basename(_loose) in said and "left unwired" in said,
+            said,
+        )
+        check(
+            "entry: what the source could not read, and what could not be built here, is said",
+            "emission: two images mixed into one channel" in said
+            and "M_entry: coat: refused for the test" in said,
+            said,
+        )
+        check(
+            "entry: the carrier's material is the entry's own name where it states no other",
+            worn == "M_entry",
+            str((worn, routed.get("bare"))),
         )
 
-        # 3. A classified file is left alone even when a slot names it.
-        _mu.MatUtils.resolve_pbr_plan = _stub(
-            {"by_type": {"MSAO": "/t/cab_MSAO.png"}, "unknown": []}
-        )
-        out = engine._plan_with_slot_fallback(
-            ["/t/cab_MSAO.png"], {"metallic": "/t/cab_MSAO.png"}, "MAT"
+        _occluded = [
+            {"channel": "ambientOcclusion", "file": _packed, "output": "r"},
+            {"channel": "roughness", "file": _packed, "output": "g"},
+            {"channel": "metallic", "file": _packed, "output": "b"},
+        ]
+        routed, said, worn = _apply_entries(
+            {
+                "version": ptk.HandoffManifest.VERSION,
+                "materials": [
+                    {
+                        "name": "M_entry",
+                        "family": "pbr",
+                        "maps": [{"channel": "baseColor", "file": _typed}] + _occluded,
+                        "files": [_silent],
+                    }
+                ],
+            }
         )
         check(
-            "a packed map keeps its filename type, not its slot's",
-            out and out["by_type"] == {"MSAO": "/t/cab_MSAO.png"},
-            str(out and out["by_type"]),
+            "entry: a packed file with a map the shader has no input for goes to the engine by name, whole",
+            routed.get("named") == [((_packed, _silent), "M_entry")]
+            and routed.get("stated") == [("M_entry", [{"channel": "baseColor", "file": _typed}])]
+            and not routed.get("bare"),
+            str(routed),
         )
 
-        # 4. An unmapped channel rescues nothing.
-        _mu.MatUtils.resolve_pbr_plan = _stub({"by_type": {}, "unknown": ["/t/x.png"]})
-        out = engine._plan_with_slot_fallback(
-            ["/t/x.png"], {"notAChannel": "/t/x.png"}, "MAT"
+        routed, said, worn = _apply_entries(
+            {
+                "version": ptk.HandoffManifest.VERSION,
+                "materials": [
+                    {
+                        "name": "M_entry",
+                        "family": "pbr",
+                        "maps": [{"channel": "baseColor", "file": _silent}],
+                    }
+                ],
+            }
         )
         check(
-            "an unmapped channel rescues nothing",
-            out is not None and not out["by_type"],
-            str(out and out["by_type"]),
+            "entry: stated maps alone are built on a bare material",
+            routed.get("bare") == ["M_entry"]
+            and not routed.get("named")
+            and routed.get("stated") == [("M_entry", [{"channel": "baseColor", "file": _silent}])],
+            str(routed),
         )
 
-        # 5. No slots -> None, so the caller resolves the plan exactly as before.
+        # The shape hand-offs wrote before (read for one release): a slot names
+        # a file and no more, and is a stated map only for a file whose name
+        # says no map type, on a channel no named file holds.
+        def _older(files, slots):
+            return _apply_entries(
+                {
+                    "version": 2,
+                    "materials": [
+                        {
+                            "name": "M_entry",
+                            "fbx_material": "M_entry",
+                            "objects": ["objE"],
+                            "files": files,
+                            "slots": slots,
+                        }
+                    ],
+                }
+            )[0]
+
+        routed = _older([_silent], {"baseColor": _silent})
         check(
-            "no slots returns None (unchanged legacy path)",
-            engine._plan_with_slot_fallback(["/t/x.png"], None, "MAT") is None,
+            "older entry: a slot rescues a file no name places",
+            routed.get("stated") == [("M_entry", [{"channel": "baseColor", "file": _silent}])],
+            str(routed),
+        )
+        routed = _older([_typed, _silent], {"baseColor": _silent})
+        check(
+            "older entry: a slot never displaces a map a file's name placed",
+            routed.get("named") == [((_typed, _silent), "M_entry")] and not routed.get("stated"),
+            str(routed),
+        )
+        routed = _older([_packed], {"metallic": _packed})
+        check(
+            "older entry: a packed map keeps its name's type, not its slot's",
+            routed.get("named") == [((_packed,), "M_entry")] and not routed.get("stated"),
+            str(routed),
+        )
+        routed = _older([_silent], {"notAChannel": _silent})
+        check(
+            "older entry: a slot that is no channel states nothing",
+            not routed.get("stated"),
+            str(routed),
+        )
+
+        routed, said, worn = _apply_entries(
+            {
+                "version": ptk.HandoffManifest.VERSION + 1,
+                "materials": [{"name": "M_entry", "family": "pbr", "maps": [], "files": [_typed]}],
+            }
+        )
+        check(
+            "a manifest of a version this reader does not know is refused, both numbers named",
+            not routed
+            and str(ptk.HandoffManifest.VERSION + 1) in said
+            and f"{ptk.HandoffManifest.OLDEST} to {ptk.HandoffManifest.VERSION}" in said,
+            said,
         )
     finally:
-        _mu.MatUtils.resolve_pbr_plan = _real_plan
+        (
+            _mu.MatUtils.create_pbr_material,
+            _mu.MatUtils.create_mat,
+            _mm.MatManifest.wire,
+        ) = (staticmethod(_real[0]), staticmethod(_real[1]), classmethod(_real[2].__func__))
+        for _path in _entry_files.values():
+            os.remove(_path)
 
     # ---- USD instance replay: guaranteed-or-fail (v2 sidecar) -----------------
     # A silently flattened scene looks correct and only misbehaves when an artist
@@ -3039,9 +3222,9 @@ try:
     usd_txt = _IMPORT_TEMPLATE_USD.read_text()
     bake_txt = _BAKE_TEMPLATE.read_text()
     check(
-        "USD template: sidecar records sanitized prim PATHS (v2)",
+        "USD template: sidecar records sanitized prim PATHS",
         "def _sanitize_prim_name" in usd_txt
-        and '"version": 2' in usd_txt
+        and f'"version": {ptk.HandoffManifest.VERSION}' in usd_txt
         and '"format": "paths"' in usd_txt,
     )
     # A failed conversion must leave NO artifact: success is judged by it. Only a
@@ -3185,7 +3368,7 @@ try:
         "_parent_pythontk",
         "_resolved_file",
         "_material_reading",
-        "_material_slots",
+        "_material_entry",
         "_material_files",
     )
 
@@ -3253,6 +3436,19 @@ try:
     check(
         "cache key: the shared material readers are part of the conversion identity",
         _key_after != _key_before,
+    )
+    # The walk a script's readers call is pythontk's, outside the script's own
+    # file: the manifest's version, raised whenever an entry's shape changes,
+    # must miss a payload cached before it.
+    _version_held = ptk.HandoffManifest.VERSION
+    try:
+        ptk.HandoffManifest.VERSION = _version_held + 1
+        _key_newer = MayaSceneImport._cache_key(__file__, {}, "fbx")
+    finally:
+        ptk.HandoffManifest.VERSION = _version_held
+    check(
+        "cache key: the manifest's version is part of the conversion identity",
+        _key_newer != _key_before,
     )
 
     # The readers read a material by the ONE walk every reader shares
@@ -3361,21 +3557,36 @@ try:
                 },
                 str(_reading),
             )
-            # A map read by another component is left to its file's name (the
-            # older entry cannot say which); the rest name their files as
-            # _material_files spells them.
-            _slots = _ns_r["_material_slots"](_surface, "M", "aiStandardSurface")
+            # The entry is that reading, bound to what wears it: each map as
+            # it is read, its file as _material_files spells it, and no file
+            # listed twice.
             _carried = _ns_r["_material_files"](_surface, "M", "aiStandardSurface")
+            _entry = _ns_r["_material_entry"](
+                _surface, "M", "aiStandardSurface", "M", ["cube"], _carried
+            )
             check(
-                f"{_route} script: a surface's slots are its plain maps",
-                _slots
-                == {
-                    "baseColor": _tex["crate"],
-                    "metallic": _tex["packed"],
-                    "normal": _tex["bumps"],
+                f"{_route} script: a surface's entry states its maps as they are read",
+                {
+                    m["channel"]: {k: v for k, v in m.items() if k != "channel"}
+                    for m in _entry["maps"]
                 }
+                == _maps
+                and "files" not in _entry
+                and "slots" not in _entry
+                and "carrier_material" not in _entry
+                and _entry["objects"] == ["cube"]
+                and _entry["shader_type"] == "aiStandardSurface"
+                and ptk.MaterialReading.check(_entry) == []
                 and sorted(_carried) == sorted(_tex[s] for s in ("crate", "packed", "bumps")),
-                f"{_slots} | {_carried}",
+                f"{_entry} | {_carried}",
+            )
+            _renamed = _ns_r["_material_entry"](
+                _surface, "M", "aiStandardSurface", "M", ["cube"], _carried, carrier_material="M_fbxsafe"
+            )
+            check(
+                f"{_route} script: an entry names the carrier's material where it is another",
+                _renamed.get("carrier_material") == "M_fbxsafe",
+                str(_renamed),
             )
             for _kind in ("StingrayPBS", "ShaderfxShader"):
                 _game = _Network(
@@ -3385,12 +3596,21 @@ try:
                 )
                 check(
                     f"{_route} script: a {_kind}'s color slot is stated by its channel",
-                    _ns_r["_material_slots"](_game, "S", _kind) == {"baseColor": _tex["shell"]},
+                    _ns_r["_material_entry"](_game, "S", _kind, "S", [], [_tex["shell"]])["maps"]
+                    == [{"channel": "baseColor", "file": _tex["shell"]}],
                 )
 
             # Never fails the conversion: a network it cannot list, or a mayapy
-            # that cannot import pythontk, states no channel (the files still
-            # cross, placed by their names).
+            # that cannot import pythontk, states no channel (the entry is its
+            # files alone, placed by their names).
+            _files_alone = {
+                "name": "M",
+                "family": "pbr",
+                "maps": [],
+                "files": _carried,
+                "objects": ["cube"],
+                "shader_type": "aiStandardSurface",
+            }
             class _Unlistable(_Network):
                 def listConnections(self, name, **flags):
                     if "." not in name:
@@ -3399,22 +3619,34 @@ try:
 
             _broken = _Unlistable(_surface.types, _surface.links, _surface.values)
             try:
-                _unlisted = _ns_r["_material_slots"](_broken, "M", "aiStandardSurface")
+                _unlisted = _ns_r["_material_entry"](
+                    _broken, "M", "aiStandardSurface", "M", ["cube"], _carried
+                )
             except Exception as error:  # noqa: BLE001 -- the failure is the result
                 _unlisted = repr(error)
-            check(f"{_route} script: an unlistable network states no slot", _unlisted == {}, str(_unlisted))
+            check(
+                f"{_route} script: an unlistable network's entry is its files alone",
+                _unlisted == _files_alone,
+                str(_unlisted),
+            )
             _held_ptk = sys.modules.get("pythontk")
             sys.modules["pythontk"] = None  # an import of it now raises ImportError
             try:
                 _bare = (
-                    _ns_r["_material_slots"](_surface, "M", "aiStandardSurface"),
+                    _ns_r["_material_entry"](
+                        _surface, "M", "aiStandardSurface", "M", ["cube"], _carried
+                    ),
                     _ns_r["_material_reading"](_surface, "M", "aiStandardSurface"),
                 )
             except Exception as error:  # noqa: BLE001 -- the failure is the result
                 _bare = repr(error)
             finally:
                 sys.modules["pythontk"] = _held_ptk
-            check(f"{_route} script: without pythontk no channel is stated", _bare == ({}, None), str(_bare))
+            check(
+                f"{_route} script: without pythontk no channel is stated",
+                _bare == (_files_alone, None),
+                str(_bare),
+            )
 
             # The parent's root may be a whole site-packages of ANOTHER Python
             # (Blender's, where the toolkit is pip-installed): left leading this
@@ -3425,7 +3657,9 @@ try:
             _ns_r["EXTRA_SYS_PATH"] = [_foreign]
             _path_before = list(sys.path)
             try:
-                _still_reads = _ns_r["_material_slots"](_surface, "M", "aiStandardSurface")
+                _still_reads = _ns_r["_material_entry"](
+                    _surface, "M", "aiStandardSurface", "M", ["cube"], _carried
+                )["maps"]
                 _path_after = list(sys.path)
             finally:
                 sys.path[:] = _path_before

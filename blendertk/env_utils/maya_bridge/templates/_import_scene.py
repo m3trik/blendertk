@@ -456,7 +456,7 @@ def fbx_safe_materials(cmds):
                 phong, entry = translated[mat]
                 cmds.connectAttr(f"{phong}.outColor", f"{sg}.surfaceShader", force=True)
                 for member in _sg_member_names(cmds, sg):
-                    if member not in entry["objects"]:
+                    if member not in entry.setdefault("objects", []):
                         entry["objects"].append(member)
                 continue
             node_type = cmds.nodeType(mat)
@@ -484,14 +484,16 @@ def fbx_safe_materials(cmds):
             phong = cmds.shadingNode("phong", asShader=True, name=phong_name)
             translate(cmds, source, phong)
             cmds.connectAttr(f"{phong}.outColor", f"{sg}.surfaceShader", force=True)
-            entry = {
-                "name": mat.split(":")[-1],
-                "shader_type": node_type,
-                "fbx_material": phong,
-                "objects": _sg_member_names(cmds, sg),
-                "files": _material_files(cmds, source, node_type),
-                "slots": _material_slots(cmds, source, node_type),
-            }
+            files = _material_files(cmds, source, node_type)
+            entry = _material_entry(
+                cmds,
+                source,
+                node_type,
+                mat.split(":")[-1],
+                _sg_member_names(cmds, sg),
+                files,
+                carrier_material=phong,
+            )
             entries.append(entry)
             # Keyed by the node's CURRENT name: the other shading groups this
             # material feeds still point at it, and that is the name
@@ -501,7 +503,7 @@ def fbx_safe_materials(cmds):
             translated[source] = (phong, entry)
             print(
                 "fbx-safe: {} -> {} ({} texture file(s) resolved)".format(
-                    mat, phong, len(entry["files"])
+                    mat, phong, len(files)
                 )
             )
         except Exception:
@@ -705,7 +707,7 @@ def write_manifest(
     side, not as silently pink geometry (live production report).
     """
     data = {
-        "version": 2,
+        "version": 3,
         "materials": entries,
         "visibility": visibility,
         "transforms": node_types,

@@ -494,12 +494,16 @@ class MayaSceneImport(ptk.LoggingMixin):
     @classmethod
     def _cache_key(cls, src: str, script_opts: Dict[str, Any], via: str = "usd") -> str:
         """Deterministic tag for the conversion cache: scene identity (path +
-        mtime + size), the Maya-side options that shape the artifact, and the
+        mtime + size), the Maya-side options that shape the artifact, the
         conversion template's own identity (per *via*, with the texts it
         shares) -- a template fix must invalidate stale cached payloads, or a
-        retry after an upgrade replays the old bug."""
+        retry after an upgrade replays the old bug -- and the manifest's
+        version: the walk the script's readers call is pythontk's, outside the
+        script's file, and the version is raised whenever what it writes
+        changes shape."""
         return ptk.CachedArtifact.key(
             sorted(script_opts.items()),
+            ptk.HandoffManifest.VERSION,
             files=[src, cls._template(via), *_SHARED_TEXTS.values()],
         )
 
@@ -825,7 +829,10 @@ class MayaSceneImport(ptk.LoggingMixin):
 
         Raises:
             FileNotFoundError: *payload_path* does not exist.
-            RuntimeError: A USD instance replay failed (the import was rolled back).
+            RuntimeError: The manifest is of a version this reader does not read
+                (``ptk.HandoffManifest.refused``, naming both numbers; nothing was
+                imported), or a USD instance replay failed (the import was rolled
+                back).
             pythontk.OperationCancelled: *progress* returned ``False``.
         """
         from blendertk.anim_utils._anim_utils import AnimUtils
@@ -838,6 +845,10 @@ class MayaSceneImport(ptk.LoggingMixin):
         reduction = AnimUtils.resolve_optimize_level(reduce_keys)
         is_usd = os.path.splitext(src)[1].lower() in USD_EXTENSIONS
         manifest = ptk.HandoffManifest.read(src)
+        if manifest.refused:
+            # A hand-off from a toolkit newer than this one: a setup to fix,
+            # never a scene landed without what its manifest held.
+            raise RuntimeError(manifest.refused)
         manifest_path = manifest.path
         if manifest.unreadable:
             # Not fatal -- the payload's geometry landed -- but every section the
@@ -2362,53 +2373,6 @@ class MayaSceneImport(ptk.LoggingMixin):
             )
         return kept
 
-    def _plan_with_slot_fallback(self, files: List[str], slots: Any, name: str) -> Any:
-        """Wiring plan for *files*, rescuing unclassifiable ones via *slots*.
-
-        Filename classification stays authoritative: only a filename reveals how a
-        map is PACKED (``MSAO`` wired into a metallic slot is still an MSAO, and
-        the channel cannot say so). So the plan is resolved normally first, and the
-        manifest's logical channels are consulted **only** for files that landed in
-        ``unknown`` -- a plain color map named after a product (``Agilent_PNA.png``)
-        carries no map-type token, yet Maya knew it was the ``baseColor``.
-
-        Returns ``None`` when there is nothing to add, so the caller's
-        ``create_pbr_material`` resolves the plan itself exactly as before.
-        """
-        if not slots or not isinstance(slots, dict):
-            return None
-
-        import pythontk as ptk
-        from blendertk.mat_utils._mat_utils import MatUtils
-
-        plan = MatUtils.resolve_pbr_plan(files)
-        unknown = list(plan.get("unknown") or [])
-        if not unknown:
-            return plan
-
-        by_path = {}
-        for channel, path in slots.items():
-            if path:
-                by_path.setdefault(os.path.normcase(os.path.abspath(path)), channel)
-
-        rescued = {}
-        for path in unknown:
-            channel = by_path.get(os.path.normcase(os.path.abspath(path)))
-            map_type = ptk.MapRegistry.resolve_type_from_channel(channel)
-            # Never displace a map the filename already resolved.
-            if map_type and map_type not in plan["by_type"]:
-                plan["by_type"][map_type] = path
-                rescued[map_type] = path
-
-        if rescued:
-            claimed = set(rescued.values())
-            plan["unknown"] = [p for p in unknown if p not in claimed]
-            self.logger.info(
-                f"{name}: {len(rescued)} unclassifiable texture(s) rebuilt from the "
-                f"manifest's shader slots ({', '.join(sorted(rescued))})."
-            )
-        return plan
-
     @staticmethod
     def _usd_material_key(name: str, mapping: Mapping[str, Any]) -> str:
         """The sidecar's ``shading_groups`` key for an imported material *name*.
@@ -2573,15 +2537,26 @@ class MayaSceneImport(ptk.LoggingMixin):
         """Rebuild translated materials natively from the conversion's sidecar.
 
         The FBX carries only the classic-model approximation (color / normal /
-        emissive); the manifest carries each translated material's ORIGINAL
-        texture files, which the game-shader engine
-        (:func:`blendertk.create_pbr_material`) wires into a Principled BSDF --
-        including the packed game-engine maps FBX has no slot for
-        (``Metallic_Smoothness``, ``MSAO``, ``ORM``), gloss->roughness inversion
-        and AO-multiply. Classification is by filename via the shared
-        ``ptk.MapFactory`` SSoT (the same classifier that built these networks
-        Maya-side), so conventionally named sets round-trip; an entry whose
-        files classify to nothing keeps its FBX material (logged). Per-entry
+        emissive); the manifest carries each translated material as its source
+        read it (a ``ptk.MaterialReading`` and what binds it; the shape
+        hand-offs wrote before is read too, ``MaterialReading.from_entry``).
+        Each map goes one of two ways (``MaterialReading.placement``). A map
+        the Principled BSDF takes through nodes (``MatManifest.builds``) is
+        built as stated, from its image where it lives (``MatManifest.wire``:
+        the component read, an inversion), whatever its file is named: what
+        else a name says of a file, which nothing states, is not read (a
+        glTF's roughness and metal image is named ``ORM``, and its red is no
+        occlusion). Where the shader does not build it (occlusion has no
+        input), a file whose NAME says what the reading states of it goes to
+        the game-shader engine (:func:`blendertk.create_pbr_material`) by
+        name, with what the engine makes of it -- the AO-multiply, the packed
+        game-engine maps FBX has no slot for (``Metallic_Smoothness``,
+        ``MSAO``, ``ORM``); so does one whose name tells a component its
+        stated read hides. The entry's unstated ``files`` are
+        classified by name, as a folder of textures is. What cannot be placed
+        is logged by material: what the source's reader could not read, a file
+        left unwired, a map the Principled BSDF has no input for. An entry
+        that places nothing keeps its FBX material (logged). Per-entry
         failures degrade, never abort the import.
 
         *object_fallback*: when no slot carries the entry's material, assign it
@@ -2594,20 +2569,19 @@ class MayaSceneImport(ptk.LoggingMixin):
         builds without the AO multiply, for a path-traced bake (mayatk's bridge
         bake template).
         """
-        import json
-
         from blendertk.mat_utils._mat_utils import MatUtils
+        from blendertk.mat_utils.mat_manifest import MatManifest
 
-        try:
-            with open(manifest_path, "r", encoding="utf-8") as fh:
-                manifest = json.load(fh)
-        except Exception as e:
+        loaded = ptk.FileUtils.read_json(manifest_path, default=None)
+        if not isinstance(loaded, dict):
             self.logger.warning(
-                f"Texture manifest unreadable ({e}); keeping FBX materials."
+                f"Texture manifest unreadable ({manifest_path}); keeping the "
+                "carrier's materials."
             )
             return
-        if not isinstance(manifest, dict):
-            self.logger.warning("Texture manifest malformed; keeping FBX materials.")
+        manifest = ptk.HandoffManifest(loaded)
+        if manifest.refused:
+            self.logger.warning(f"{manifest.refused} Keeping the carrier's materials.")
             return
 
         # Fallback matching only (see below): objects by SHORT name.
@@ -2615,18 +2589,39 @@ class MayaSceneImport(ptk.LoggingMixin):
         for obj in imported:
             by_short.setdefault(obj.name.split(".")[0], []).append(obj)
 
-        for entry in manifest.get("materials", []):
-            name = entry.get("name", "?")
+        for raw in manifest.get(ptk.HandoffManifest.MATERIALS) or []:
+            if not isinstance(raw, dict):
+                continue
+            name = raw.get("name") or "?"
             try:
-                listed = entry.get("files", [])
-                files = [f for f in listed if os.path.isfile(f)]
-                if not files:
+                entry = ptk.MaterialReading.from_entry(raw)
+                for line in entry.get("unread") or ():
+                    self.logger.info(f"{name}: not read at its source: {line}")
+                placed = ptk.MaterialReading.placement(
+                    entry,
+                    built=lambda stated: MatManifest.builds(
+                        "ShaderNodeBsdfPrincipled", stated
+                    ),
+                )
+                listed = list(placed["named"]) + [m["file"] for m in placed["stated"]]
+                missing = [f for f in listed if not os.path.isfile(f)]
+                files = [f for f in placed["named"] if os.path.isfile(f)]
+                maps = [m for m in placed["stated"] if os.path.isfile(m["file"])]
+                if "maps" not in raw:
+                    # The older shape: a slot names a file and no more.
+                    maps = MatManifest.slot_maps({m["channel"]: m["file"] for m in maps})
+                for file in placed["left"]:
+                    self.logger.info(
+                        f"{name}: {file} is left unwired: it is named for a "
+                        "channel a stated map drives."
+                    )
+                if not files and not maps:
                     # Never silent: pink materials with no explanation cost a
                     # debugging session (live production report).
-                    if listed:
+                    if missing:
                         self.logger.warning(
                             f"{name}: manifest texture file(s) missing on disk, "
-                            f"e.g. {listed[0]} -- material stays untextured."
+                            f"e.g. {missing[0]} -- material stays untextured."
                         )
                     else:
                         self.logger.warning(
@@ -2636,24 +2631,41 @@ class MayaSceneImport(ptk.LoggingMixin):
                             "textures need relinking. Material stays untextured."
                         )
                     continue
-                plan = self._plan_with_slot_fallback(files, entry.get("slots"), name)
-                material = MatUtils.create_pbr_material(
-                    files, name=name, plan=plan, ambient_occlusion=ambient_occlusion
-                )
-                if material is None:  # nothing classified -- keep the FBX phong
+                if missing:
                     self.logger.warning(
-                        f"{name}: no texture classified by filename and no "
-                        "authoritative slot in the manifest; keeping the "
-                        "FBX-carried material."
+                        f"{name}: {len(missing)} manifest texture file(s) missing "
+                        f"on disk, e.g. {missing[0]} -- left out."
+                    )
+                material = (
+                    MatUtils.create_pbr_material(
+                        files, name=name, ambient_occlusion=ambient_occlusion
+                    )
+                    if files
+                    else None
+                )
+                if material is None and maps:
+                    # No file was placed by name, but the manifest states where
+                    # these images belong: a bare material takes them.
+                    material = MatUtils.create_mat(name=name)
+                if material is None:  # nothing placed -- keep the FBX phong
+                    self.logger.warning(
+                        f"{name}: no texture classified by filename and no map "
+                        "stated in the manifest; keeping the FBX-carried material."
                     )
                     continue
+                # Over whatever a named file put on that channel: the reading
+                # is what the source held.
+                for why in MatManifest.wire(material, maps) if maps else ():
+                    self.logger.warning(f"{name}: {why}")
+                count = len(files) + len({m["file"] for m in maps})
 
                 # Primary: swap at the SLOT level, keyed by the translated
                 # phong's name (unique per shading group; the importer may
                 # suffix ``.001``). Preserves multi-material/per-face layouts
                 # — assign_mat would clobber every slot on the mesh — and is
-                # immune to duplicate object leaf names.
-                fbx_name = entry.get("fbx_material") or ""
+                # immune to duplicate object leaf names. The carrier's name
+                # for the material is its own where the entry states no other.
+                fbx_name = entry.get("carrier_material") or entry.get("name") or ""
                 replaced, swapped = [], 0
                 if fbx_name:
                     for obj in imported:
@@ -2670,7 +2682,7 @@ class MayaSceneImport(ptk.LoggingMixin):
                     self._purge_orphans(replaced)
                     self._claim_material_name(material, name)
                     self.logger.info(
-                        f"Rebuilt material {material.name} from {len(files)} "
+                        f"Rebuilt material {material.name} from {count} "
                         f"file(s) into {swapped} slot(s)."
                     )
                     continue
@@ -2692,7 +2704,7 @@ class MayaSceneImport(ptk.LoggingMixin):
                 MatUtils.assign_mat(targets, material)
                 self._claim_material_name(material, name)
                 self.logger.info(
-                    f"Rebuilt material {material.name} from {len(files)} file(s) "
+                    f"Rebuilt material {material.name} from {count} file(s) "
                     f"on {len(targets)} object(s) (object-level fallback)."
                 )
             except Exception as e:

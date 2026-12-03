@@ -529,8 +529,9 @@ def collect_materials(cmds):
 
     Returns ``(entries, shading_groups)``: one entry per textured material
     (``name`` = the shader's short name the Blender material ends up with,
-    ``fbx_material`` = the same, since the shading-group-named USD material is
-    renamed to it Blender-side before the replay, ``objects`` prim-spelled), and
+    which is its name in the carrier too, since the shading-group-named USD
+    material is renamed to it Blender-side before the replay; ``objects``
+    prim-spelled), and
     ``{prim-spelled shading group: shader short name}`` for that rename -- every
     material, textured or not, so a flat material stops wearing its SG's name.
     """
@@ -558,14 +559,7 @@ def collect_materials(cmds):
                 # no material to rebuild onto (the FBX route warns per entry).
                 print("texture manifest: {} unassigned, not carried".format(short))
                 continue
-            entry = {
-                "name": short,
-                "shader_type": node_type,
-                "fbx_material": short,
-                "objects": members,
-                "files": files,
-                "slots": _material_slots(cmds, mat, node_type),
-            }
+            entry = _material_entry(cmds, mat, node_type, short, members, files)
             entries.append(entry)
             seen[mat] = entry
         except Exception:
@@ -1015,7 +1009,7 @@ def write_manifest(
 
     groups = collect_instance_groups(cmds)
     data = {
-        "version": 2,
+        "version": 3,
         "format": "paths",
         "instances": groups,
         "materials": materials or [],

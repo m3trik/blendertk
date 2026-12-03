@@ -365,25 +365,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                 files, image_nodes = self._material_files(mat)
                 if image_nodes == 0:
                     continue  # flat colors ride the FBX fine
-                # Maya opens files through the SYSTEM ANSI code page: an image in a
-                # folder it cannot hold (Cyrillic on cp1252) became a file node
-                # reading "???" with outSize 0. Hand Maya the 8.3 form; names the
-                # code page holds (the filename classification) are kept.
-                maya_path = ptk.AppLauncher.ansi_safe_path
-                entry = {
-                    "name": mat.name,
-                    "shader_type": "principled_bsdf",
-                    "fbx_material": mat.name,
-                    "objects": [obj.name],
-                    "files": [maya_path(path) for path in files],
-                    # Rides ALONGSIDE files: the Maya side classifies by filename
-                    # first (only a filename reveals packing) and falls back to
-                    # these for images that classify to nothing.
-                    "slots": {
-                        channel: maya_path(path)
-                        for channel, path in self._material_slots(mat).items()
-                    },
-                }
+                entry = self._material_entry(mat, [obj.name], files)
                 by_material[mat.name] = entry
                 # File-less entries are written too: a textured material whose
                 # image paths never resolved (packed-only / broken links) must
@@ -447,10 +429,10 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
     def _node_tree(mat):
         """The tree *mat* renders through (``MatUtils.get_node_tree``).
 
-        A seam: mayatk's pull templates carry dependency-free copies of
-        :meth:`_material_files` / :meth:`_material_slots` with this gate inlined,
-        and their drift guard runs those methods lifted from this source against
-        a stub that supplies it -- so the methods themselves import nothing.
+        A seam: mayatk's pull templates carry a dependency-free copy of
+        :meth:`_material_files` with this gate inlined, and their drift guard
+        runs that method lifted from this source against a stub that supplies
+        it -- so the method itself imports nothing.
         """
         from blendertk.mat_utils._mat_utils import MatUtils
 
@@ -486,32 +468,41 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         return files, node_count
 
     @classmethod
-    def _material_slots(cls, mat) -> Dict[str, str]:
-        """``{logical channel: file}``: where the graph puts each image, as the
-        older manifest entry states it.
+    def _material_entry(cls, mat, objects=(), files=None) -> Dict[str, Any]:
+        """*mat*'s manifest entry: its reading (``MatManifest.reading``: one
+        walk of the graph, shared with the delivery) and what binds it
+        (``ptk.MaterialReading.entry``).
 
-        The Maya side rebuilds manifest materials by classifying FILENAMES,
-        which fails for a texture named after a product rather than a map
-        type; these are what let it wire such a file anyway. They are the
-        material's reading (``MatManifest.reading``: one walk of the graph,
-        shared with the delivery) in the terms this entry has
-        (``ptk.MaterialReading.slots``): a map that drives its channel with
-        the whole image, a scalar read from its first component, or an opacity
-        from its alpha. A map read any other way (a packed map's other
-        components, an inversion) is left to its file's name, which the Maya
-        side reads first; a channel two images are mixed into states nothing.
-
-        Each file is spelled as :meth:`_material_files` spells it (a tile set
-        by its first tile on disk), and one not on disk is left out.
+        Each map is stated by the channel it drives and how it reaches it (the
+        output read, an inversion), so the Maya side builds a file whose name
+        says no map type, or says another, as the graph has it; a channel two
+        images are mixed into states nothing. Each file is spelled as Maya
+        opens it: on disk as :meth:`_material_files` spells one (a tile set by
+        its first tile), and through the SYSTEM ANSI code page (an image in a
+        folder that page cannot hold -- Cyrillic on cp1252 -- became a file
+        node reading "???" with outSize 0, so it gets the 8.3 form; a name the
+        page holds, which the filename classification reads, is kept). A map
+        whose image is not on disk is left out, and said in ``unread``.
+        *files* (every image file of the material; read where not given) no
+        map states are the entry's ``files``, placed Maya-side by name.
         """
         from blendertk.mat_utils.mat_manifest import MatManifest
 
-        found: Dict[str, str] = {}
-        for channel, file in ptk.MaterialReading.slots(MatManifest.reading(mat)).items():
+        maya_path = ptk.AppLauncher.ansi_safe_path
+
+        def spell(file):
             path = cls._file_on_disk(file)
-            if path:
-                found[channel] = path
-        return found
+            return maya_path(path) if path else None
+
+        if files is None:
+            files = cls._material_files(mat)[0]
+        return ptk.MaterialReading.entry(
+            MatManifest.reading(mat),
+            files=[maya_path(path) for path in files],
+            spell=spell,
+            objects=objects,
+            shader_type="principled_bsdf",
+        )
 
     @classmethod
     def _resolved_image_file(cls, image) -> Optional[str]:

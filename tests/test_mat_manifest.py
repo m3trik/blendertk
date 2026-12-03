@@ -283,6 +283,122 @@ try:
                 MatManifest.reading(target),
             )
 
+        # --- the builder: a reading's maps built with nodes (MatManifest.wire) ---
+        # What reading then states of the material is the maps it was given.
+        inverted = {"scale": -1.0, "bias": 1.0}
+
+        def stated(channel, path, **read):
+            return dict({"channel": channel, "file": os.path.normpath(path)}, **read)
+
+        def wired(name, maps):
+            mat, tree, _ = graphed(name)
+            return mat, tree, MatManifest.wire(mat, maps), MatManifest.reading(mat)
+
+        def same(read, maps):
+            by_channel = lambda m: m["channel"]  # noqa: E731
+            return sorted(read["maps"], key=by_channel) == sorted(maps, key=by_channel)
+
+        cases = {
+            "whole images": [stated("baseColor", rgba), stated("roughness", rgb)],
+            "the components of one packed image": [
+                stated("roughness", rgb, output="g"),
+                stated("metallic", rgb, output="b"),
+            ],
+            "an inversion": [stated("roughness", rgb, **inverted)],
+            "a component inverted": [
+                stated("metallic", rgba),
+                stated("roughness", rgba, output="a", **inverted),
+            ],
+            "opacity from the alpha": [stated("baseColor", rgba), stated("opacity", rgba, output="a")],
+            "opacity from the gray image": [stated("opacity", rgb)],
+            "a normal map": [stated("normal", rgb)],
+            "a bump listed before the normal map under it": [stated("bump", rgba), stated("normal", rgb)],
+        }
+        for label, maps in cases.items():
+            mat, tree, refused, read = wired(f"wire {label}", maps)
+            check(
+                f"wire: {label} reads back as stated",
+                refused == [] and same(read, maps) and "unread" not in read,
+                (refused, read),
+            )
+            if label == "the components of one packed image":
+                kinds = sorted(n.bl_idname for n in tree.nodes if n.bl_idname.startswith("ShaderNode"))
+                check(
+                    "wire: one image is one Image Texture node and one split",
+                    kinds.count("ShaderNodeTexImage") == 1 and kinds.count("ShaderNodeSeparateColor") == 1,
+                    kinds,
+                )
+            if label == "whole images":
+                spaces = {
+                    name: bpy.data.images[name].colorspace_settings.name
+                    for name in ("cutout.png", "opacity.png")
+                }
+                check(
+                    "wire: an image is read as color for a color channel, else as data",
+                    spaces == {"cutout.png": "sRGB", "opacity.png": "Non-Color"},
+                    spaces,
+                )
+        for order in (("baseColor", "roughness"), ("roughness", "baseColor")):
+            # Nonsense, but an order must never decide it: the color wins.
+            wired(f"wire shared {order[0]}", [stated(order[0], rgba), stated(order[1], rgba, output="g")])
+            check(
+                f"wire: an image a color channel reads stays color, whatever the order ({order[0]} first)",
+                bpy.data.images["cutout.png"].colorspace_settings.name == "sRGB",
+                bpy.data.images["cutout.png"].colorspace_settings.name,
+            )
+
+        mat, tree, refused, read = wired(
+            "wire no input", [stated("ambientOcclusion", rgb), stated("baseColor", rgba)]
+        )
+        check(
+            "wire: a channel the Principled BSDF has no input for is said, and the rest built",
+            len(refused) == 1
+            and refused[0].startswith("ambientOcclusion:")
+            and "Principled" in refused[0]
+            and same(read, [stated("baseColor", rgba)]),
+            (refused, read),
+        )
+        mat, tree, refused, read = wired("wire scaled", [stated("roughness", rgb, scale=2.0, bias=0.5)])
+        check(
+            "wire: a scale and bias that is no inversion is said, and nothing built for it",
+            len(refused) == 1 and refused[0].startswith("roughness:") and read["maps"] == [],
+            (refused, read),
+        )
+        absent = os.path.join(work, "absent.png")
+        mat, tree, refused, read = wired("wire absent", [stated("baseColor", absent)])
+        check(
+            "wire: an image that cannot be opened is said, by its file",
+            len(refused) == 1 and "absent.png" in refused[0] and read["maps"] == [],
+            (refused, read),
+        )
+        mat, tree, refused, read = wired("wire bent normal", [stated("normal", rgb, output="g")])
+        check(
+            "wire: a normal map is read whole, or not built",
+            len(refused) == 1 and refused[0].startswith("normal:") and read["maps"] == [],
+            (refused, read),
+        )
+        bare, tree, bsdf = graphed("wire_bare")
+        tree.nodes.remove(bsdf)
+        check(
+            "wire: a material with no Principled BSDF refuses every map",
+            len(MatManifest.wire(bare, [stated("baseColor", rgb)])) == 1
+            and len(MatManifest.wire(None, [stated("baseColor", rgb)])) == 1,
+        )
+
+        # --- builds: what wire builds on a shader, asked before a material is there ---
+        principled = "ShaderNodeBsdfPrincipled"
+        check(
+            "builds: every map wire builds on a Principled BSDF",
+            all(MatManifest.builds(principled, m) for maps in cases.values() for m in maps),
+        )
+        check(
+            "builds: not a channel with no input, a read no node makes, a bent normal, another shader",
+            not MatManifest.builds(principled, stated("ambientOcclusion", rgb))
+            and not MatManifest.builds(principled, stated("roughness", rgb, scale=2.0, bias=0.5))
+            and not MatManifest.builds(principled, stated("normal", rgb, output="g"))
+            and not MatManifest.builds("ShaderNodeBsdfDiffuse", stated("baseColor", rgb)),
+        )
+
         check(
             "a material with no Principled BSDF reads as no maps",
             MatManifest.reading(bpy.data.materials.new("read_bare"))["maps"] == [],

@@ -923,13 +923,26 @@ try:
     )
     check(
         "manifest: shared material merges both user objects",
-        sorted(entries["MB_textured"]["objects"]) == sorted([cube_a.name, cube_b.name])
-        and entries["MB_textured"]["files"] == [os.path.abspath(tex_path)],
+        sorted(entries["MB_textured"]["objects"]) == sorted([cube_a.name, cube_b.name]),
         f"{entries['MB_textured']}",
+    )
+    # A reading entry (``ptk.MaterialReading.entry``): the image crosses once, as
+    # the map the graph makes of it (behind a Mix it is still the base color's).
+    check(
+        "manifest: an entry is the material's reading, its image stated once",
+        manifest["version"] == ptk.HandoffManifest.VERSION
+        and ptk.MaterialReading.check(entries["MB_textured"]) == []
+        and entries["MB_textured"]["maps"]
+        == [{"channel": "baseColor", "file": os.path.abspath(tex_path)}]
+        and "files" not in entries["MB_textured"]
+        and "slots" not in entries["MB_textured"]
+        and entries["MB_textured"]["shader_type"] == "principled_bsdf",
+        f"{manifest['version']} {entries['MB_textured']}",
     )
     check(
         "manifest: packed-only image -> file-less entry (named warning, not silence)",
-        entries["MB_packed"]["files"] == [],
+        entries["MB_packed"]["maps"] == [] and not entries["MB_packed"].get("files"),
+        f"{entries['MB_packed']}",
     )
     check(
         "manifest: scene_materials lists the untextured sibling (clash guard)",
@@ -967,10 +980,12 @@ try:
             )
             with open(manifest_path, "r", encoding="utf-8") as fh:
                 star_entry = json.load(fh)["materials"][0]
-            star_paths = list(star_entry["files"]) + list(star_entry["slots"].values())
+            star_paths = [stated["file"] for stated in star_entry["maps"]] + list(
+                star_entry.get("files") or ()
+            )
             check(
                 "manifest: texture paths reach Maya in a form it can open",
-                len(star_paths) == 2
+                len(star_paths) == 1
                 and all(
                     p.isascii() and os.path.samefile(p, star_tex) for p in star_paths
                 )
@@ -1062,13 +1077,13 @@ try:
         if prior is not None:
             os.environ["OCIO"] = prior
 
-    # ------------------------------------------------- slot derivation (link tracing)
-    # The Maya side rebuilds manifest materials by classifying FILENAMES, which
-    # cannot place a texture named after a product. Maya's own shaders declare
-    # their inputs; a Blender material has to be traced forward from each image
-    # node to a Principled socket. Only an UNAMBIGUOUS destination is recorded --
-    # a packed map reaches several channels and its identity lives in its
-    # filename, which the Maya side already reads correctly.
+    # ------------------------------------------------- the entry's maps (one walk)
+    # The Maya side classifies FILENAMES, which cannot place a texture named
+    # after a product. Maya's own shaders declare their inputs; a Blender
+    # material is read back from each Principled socket to the image that
+    # drives it. An entry states each map by its channel and how it is read (a
+    # packed map's component, an inversion); a channel several images are
+    # mixed into states nothing, and those images cross in ``files``.
     import bpy as _bpy
     import struct as _struct
     import zlib as _zlib
@@ -1114,13 +1129,20 @@ try:
         nt = m.node_tree
         return m, nt, next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
 
+    def _maps(m):
+        """``{channel: how it is read}`` of *m*'s manifest entry."""
+        return {
+            stated["channel"]: {k: v for k, v in stated.items() if k not in ("channel", "file")}
+            for stated in MayaBridge._material_entry(m)["maps"]
+        }
+
     # 1. straight into Base Color -> baseColor
     m, nt, bsdf = _mat("slotDirect")
     nt.links.new(_img(nt, "prod_number").outputs["Color"], bsdf.inputs["Base Color"])
-    slots = MayaBridge._material_slots(m)
+    slots = _maps(m)
     check(
-        "slot trace: direct link resolves baseColor",
-        list(slots) == ["baseColor"],
+        "entry: direct link states baseColor, read whole",
+        slots == {"baseColor": {}},
         str(slots),
     )
 
@@ -1129,10 +1151,10 @@ try:
     nmap = nt.nodes.new("ShaderNodeNormalMap")
     nt.links.new(_img(nt, "nrm").outputs["Color"], nmap.inputs["Color"])
     nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
-    slots = MayaBridge._material_slots(m)
+    slots = _maps(m)
     check(
-        "slot trace: Normal Map chain resolves normal",
-        list(slots) == ["normal"],
+        "entry: Normal Map chain states normal",
+        slots == {"normal": {}},
         str(slots),
     )
 
@@ -1141,10 +1163,10 @@ try:
     bump = nt.nodes.new("ShaderNodeBump")
     nt.links.new(_img(nt, "hgt").outputs["Color"], bump.inputs["Height"])
     nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-    slots = MayaBridge._material_slots(m)
+    slots = _maps(m)
     check(
-        "slot trace: Bump chain resolves bump, not normal",
-        list(slots) == ["bump"],
+        "entry: Bump chain states bump, not normal",
+        slots == {"bump": {}},
         str(slots),
     )
 
@@ -1160,14 +1182,14 @@ try:
     ):
         m, nt, bsdf = _mat("slotLobe_" + socket.replace(" ", ""))
         nt.links.new(_img(nt, "lobe_" + expected).outputs["Color"], bsdf.inputs[socket])
-        slots = MayaBridge._material_slots(m)
+        slots = _maps(m)
         check(
-            f"slot trace: {socket} resolves {expected}",
+            f"entry: {socket} states {expected}",
             list(slots) == [expected],
             str(slots),
         )
 
-    # 3c. the slots are the material's reading (one walk, shared with the
+    # 3c. the maps are the material's reading (one walk, shared with the
     #     delivery), whose shader inputs are the manifest's socket table: pin
     #     that to the Game Shader's Principled lobe table, so a lobe it wires
     #     is a channel the hand-off states.
@@ -1181,24 +1203,22 @@ try:
         if shader_inputs.get(socket) != channel
     }
     check(
-        "slot trace: the reader's shader inputs mirror the Principled lobe table",
+        "entry: the reader's shader inputs mirror the Principled lobe table",
         not drift,
         str(drift),
     )
 
-    # 4. a packed map: the older entry states a channel only where the receiver
-    #    would read the file the same way (a scalar from its FIRST component);
-    #    a channel read from another component stays the file name's.
+    # 4. a packed map: each channel states the component it reads.
     m, nt, bsdf = _mat("slotPacked")
     packed = _img(nt, "orm")
     sep = nt.nodes.new("ShaderNodeSeparateColor")
     nt.links.new(packed.outputs["Color"], sep.inputs["Color"])
     nt.links.new(sep.outputs[0], bsdf.inputs["Metallic"])
     nt.links.new(sep.outputs[1], bsdf.inputs["Roughness"])
-    slots = MayaBridge._material_slots(m)
+    slots = _maps(m)
     check(
-        "slot trace: of a packed map, only the channel read from its first component is stated",
-        list(slots) == ["metallic"],
+        "entry: a packed map states each channel by the component it reads",
+        slots == {"metallic": {"output": "r"}, "roughness": {"output": "g"}},
         str(slots),
     )
 
@@ -1206,10 +1226,10 @@ try:
     #    map, as the delivery has always read it: one walk, one answer.
     m, nt, bsdf = _mat("slotRawNormal")
     nt.links.new(_img(nt, "raw").outputs["Color"], bsdf.inputs["Normal"])
-    slots = MayaBridge._material_slots(m)
+    slots = _maps(m)
     check(
-        "slot trace: a raw image into Normal is the normal's map",
-        list(slots) == ["normal"],
+        "entry: a raw image into Normal is the normal's map",
+        slots == {"normal": {}},
         str(slots),
     )
 
@@ -1218,8 +1238,8 @@ try:
     dot = nt.nodes.new("NodeReroute")
     nt.links.new(_img(nt, "rerouted").outputs["Color"], dot.inputs[0])
     nt.links.new(dot.outputs[0], bsdf.inputs["Base Color"])
-    slots = MayaBridge._material_slots(m)
-    check("slot trace: a map behind a reroute resolves", list(slots) == ["baseColor"], str(slots))
+    slots = _maps(m)
+    check("entry: a map behind a reroute is stated", slots == {"baseColor": {}}, str(slots))
 
     m, nt, bsdf = _mat("slotGrouped")
     grp = _bpy.data.node_groups.new("slotGroup", "ShaderNodeTree")
@@ -1230,27 +1250,35 @@ try:
     holder = nt.nodes.new("ShaderNodeGroup")
     holder.node_tree = grp
     nt.links.new(holder.outputs[0], bsdf.inputs["Roughness"])
-    slots = MayaBridge._material_slots(m)
+    slots = MayaBridge._material_entry(m)["maps"]
     check(
-        "slot trace: an image inside a node group resolves",
-        list(slots) == ["roughness"] and slots["roughness"] in MayaBridge._material_files(m)[0],
+        "entry: an image inside a node group is stated, by its file",
+        [stated["channel"] for stated in slots] == ["roughness"]
+        and slots[0]["file"] in MayaBridge._material_files(m)[0],
         str(slots),
     )
 
-    # 5c. an inverted map is not what the older entry can state: left to its name
+    # 5c. an inverted map states its inversion
     m, nt, bsdf = _mat("slotInverted")
     inv = nt.nodes.new("ShaderNodeInvert")
     nt.links.new(_img(nt, "gloss").outputs["Color"], inv.inputs["Color"])
     nt.links.new(inv.outputs["Color"], bsdf.inputs["Roughness"])
-    slots = MayaBridge._material_slots(m)
-    check("slot trace: an inverted map states no channel", slots == {}, str(slots))
+    slots = _maps(m)
+    check(
+        "entry: an inverted map states its inversion",
+        slots == {"roughness": {"scale": -1.0, "bias": 1.0}},
+        str(slots),
+    )
 
-    # 6. an unconnected image records nothing
+    # 6. an unconnected image states no map; its file still crosses, by name
     m, nt, bsdf = _mat("slotOrphan")
     _img(nt, "orphan")
-    slots = MayaBridge._material_slots(m)
+    slots = MayaBridge._material_entry(m)
     check(
-        "slot trace: an unconnected image records no channel", slots == {}, str(slots)
+        "entry: an unconnected image states no map and is listed in files",
+        slots["maps"] == []
+        and [os.path.basename(f) for f in slots.get("files") or ()] == ["orphan.png"],
+        str(slots),
     )
 
     # 7. SEVERAL images reaching ONE channel is just as unresolvable as one image
@@ -1264,10 +1292,13 @@ try:
     nt.links.new(_img(nt, "colr").outputs["Color"], mix.inputs[6])
     nt.links.new(_img(nt, "occl").outputs["Color"], mix.inputs[7])
     nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
-    slots = MayaBridge._material_slots(m)
+    slots = MayaBridge._material_entry(m)
     check(
-        "slot trace: two images into one channel record NOTHING",
-        slots == {},
+        "entry: two images into one channel state NOTHING, and both cross in files",
+        slots["maps"] == []
+        and sorted(os.path.basename(f) for f in slots.get("files") or ())
+        == ["colr.png", "occl.png"]
+        and any(line.startswith("baseColor") for line in slots.get("unread") or ()),
         str(slots),
     )
 
@@ -1275,31 +1306,32 @@ try:
     #     and whose Alpha feeds Alpha. Read node-wide that is two channels --
     #     indistinguishable from a packed map -- so both were dropped and the
     #     material arrived with neither its color nor its cutout. The two
-    #     outputs are different DATA, so they must trace separately.
+    #     outputs are different DATA, so each is stated by the output it reads.
     m, nt, bsdf = _mat("slotCutout")
     cutout = _img(nt, "cutout_leaf")
     nt.links.new(cutout.outputs["Color"], bsdf.inputs["Base Color"])
     nt.links.new(cutout.outputs["Alpha"], bsdf.inputs["Alpha"])
-    slots = MayaBridge._material_slots(m)
+    slots = MayaBridge._material_entry(m)
     check(
-        "slot trace: Color+Alpha off ONE image resolves BOTH channels",
-        sorted(slots) == ["baseColor", "opacity"]
-        and slots.get("baseColor") == slots.get("opacity"),
+        "entry: Color+Alpha off ONE image states BOTH channels, the file once",
+        [(s["channel"], s.get("output")) for s in slots["maps"]]
+        == [("baseColor", None), ("opacity", "a")]
+        and len({s["file"] for s in slots["maps"]}) == 1
+        and "files" not in slots,
         str(slots),
     )
 
-    # 7c. A packed map is still rejected: one SOCKET reaching several channels
-    #     (an ORM's Color through a Separate Color) is the real ambiguity, and
-    #     socket-awareness must not weaken that.
+    # 7c. A packed map through a Separate Color: each channel states its
+    #     component, whichever outputs are used.
     m, nt, bsdf = _mat("slotPackedSocket")
     sep = nt.nodes.new("ShaderNodeSeparateColor")
     nt.links.new(_img(nt, "orm").outputs["Color"], sep.inputs["Color"])
     nt.links.new(sep.outputs[1], bsdf.inputs["Roughness"])
     nt.links.new(sep.outputs[2], bsdf.inputs["Metallic"])
-    slots = MayaBridge._material_slots(m)
+    slots = _maps(m)
     check(
-        "slot trace: a packed map's Color socket still records NOTHING",
-        slots == {},
+        "entry: a packed map's green and blue are stated as read",
+        slots == {"roughness": {"output": "g"}, "metallic": {"output": "b"}},
         str(slots),
     )
 
@@ -1310,9 +1342,9 @@ try:
     nt.links.new(_img(nt, "c").outputs["Color"], bsdf.inputs["Base Color"])
     nt.links.new(_img(nt, "r").outputs["Color"], bsdf.inputs["Roughness"])
     nt.links.new(_img(nt, "a").outputs["Color"], bsdf.inputs["Alpha"])
-    derived = MayaBridge._material_slots(m)
+    derived = _maps(m)
     check(
-        "slot trace: derived channels are all in the shared vocabulary",
+        "entry: stated channels are all in the shared vocabulary",
         derived
         and all(
             ptk.MapRegistry.resolve_type_from_channel(c) is not None for c in derived

@@ -861,6 +861,19 @@ class _MatUtilsInternal:
         return html.escape(str(s))
 
     @staticmethod
+    def _enable_alpha_blend(mat, masked: bool = False) -> None:
+        """Let *mat* show the alpha wired into it: EEVEE before 4.2 draws a
+        material opaque until its blend mode says otherwise (*masked*: a
+        cutout at one half). Later versions dither by default and keep no
+        such mode."""
+        try:
+            mat.blend_method = "CLIP" if masked else "HASHED"
+            if masked:
+                mat.alpha_threshold = 0.5
+        except (AttributeError, TypeError):
+            pass
+
+    @staticmethod
     def _principled_node(mat):
         """The material's Principled BSDF node, or None."""
         tree = MatUtils.get_node_tree(mat)
@@ -3750,15 +3763,6 @@ class MatUtils(_MatUtilsInternal):
         # still lets the maps decide.
         opaque = (config or {}).get("opacity_mode") == "none"
 
-        def _enable_alpha_blend():
-            """Alpha textures need a non-opaque blend mode to show through in EEVEE."""
-            try:
-                mat.blend_method = "CLIP" if masked else "HASHED"
-                if masked:
-                    mat.alpha_threshold = 0.5
-            except (AttributeError, TypeError):
-                pass  # EEVEE-Next / future Blender dropped blend_method
-
         def _alpha_socket(socket):
             """The alpha to wire: as-is for blending, thresholded for masked.
 
@@ -3795,7 +3799,7 @@ class MatUtils(_MatUtilsInternal):
             pass
         elif base_key == "Albedo_Transparency":
             _set_input("Alpha", _alpha_socket(base_node.outputs["Alpha"]))
-            _enable_alpha_blend()
+            _MatUtilsInternal._enable_alpha_blend(mat, masked)
         elif "Opacity" in by_type:
             _set_input(
                 "Alpha",
@@ -3803,7 +3807,7 @@ class MatUtils(_MatUtilsInternal):
                     _img(by_type["Opacity"], non_color=True).outputs["Color"]
                 ),
             )
-            _enable_alpha_blend()
+            _MatUtilsInternal._enable_alpha_blend(mat, masked)
 
         # --- Direct single-channel maps ------------------------------------------
         # An input an OpenPBR lobe map claims (Specular_Level's Specular IOR Level) is the
