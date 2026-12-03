@@ -1822,6 +1822,28 @@ try:
         approx(rec["max_stretch"], 3.0, 1e-6),
         f"record {rec['max_stretch']}",
     )
+    # Bug: the map's key was the targets' world geometry, while the bake reads
+    # them in the contact's frame and from the ground: a moved ground never
+    # re-baked the map, and a prop carried whole with its contact re-baked an
+    # identical one (ShadowHorizon.bake_key). Added: 2026-12-03
+    _baked = os.path.getmtime(rig.horizon_path)
+    c.location = (3.0, -2.0, 0.0)
+    bpy.context.view_layer.update()
+    ShadowRig.refresh_silhouette([rig.shadow_plane])
+    _carried = os.path.getmtime(rig.horizon_path)
+    ShadowRig.set_ground_height([rig.shadow_plane], -0.5)
+    bpy.context.view_layer.update()
+    ShadowRig.refresh_silhouette([rig.shadow_plane])
+    check(
+        "a moved ground re-bakes the horizon map",
+        os.path.getmtime(rig.horizon_path) > _carried,
+        f"{os.path.getmtime(rig.horizon_path)} vs {_carried}",
+    )
+    check(
+        "a prop carried whole with its contact keeps its horizon map",
+        _carried == _baked,
+        f"{_carried} vs {_baked}",
+    )
 
     # ---- rebuild keeps the type and the horizon params ----
     rebuilt = ShadowRig.rebuild(rig.shadow_plane)

@@ -2719,23 +2719,23 @@ class ShadowRig(ptk.LoggingMixin):
         """Has the source moved past *degrees* (default :attr:`_STALE_BEARING_DEG`) from
         the direction the plane's silhouette was rasterized from -- a target turned or
         carried under the source counts the same, the direction being measured in the
-        contact's frame -- or, with *distance*, in
-        or out by more than that fraction of the distance it was drawn at (a positional
-        source only)? False when unknowable (a rig built before the stamps)."""
+        contact's frame -- or, with *distance*, in or out by more than that fraction of
+        the distance it was drawn at (a positional source only)? False when unknowable
+        (a rig built before the stamps, or a contact scaled to nothing)."""
         rig = cls.from_plane(plane)
         if rig is None or any(plane.get(k) is None for k in cls._BEARING_PROPS):
             return False
         if rig._layout_moved():
             return True  # a member of a Combined rig carried on its own
         stamped = [float(plane.get(k)) for k in cls._BEARING_PROPS]
-        norm = math.sqrt(sum(v * v for v in stamped))
-        if norm < 1e-6:
+        if math.hypot(*stamped) < 1e-6:
             return True  # never rasterized against a source
         current = rig._current_bearing()
-        dot = sum(a * b for a, b in zip(current, stamped)) / norm
-        dot = max(-1.0, min(1.0, dot))
+        if math.hypot(*current) < 1e-6:
+            return False  # the contact scaled to nothing: unknowable, as its layout
+        turned = ptk.MathUtils.get_angle_from_two_vectors(current, stamped)
         limit = cls._STALE_BEARING_DEG if degrees is None else float(degrees)
-        if math.degrees(math.acos(dot)) > limit:
+        if math.degrees(turned) > limit:
             return True
         if distance is None:
             return False
@@ -2943,7 +2943,7 @@ class ShadowRig(ptk.LoggingMixin):
                 cls._write_atlas_tile(plane, "projected")
             if cls._horizon_params(plane):
                 # Every rig's map depends on the geometry, not the source: re-bake
-                # only when the target changed since the last bake.
+                # only when what it is baked from changed since.
                 params = cls._horizon_params(plane)
                 rig.bake_horizon(
                     size=params.get("size"),
@@ -3260,23 +3260,6 @@ class ShadowRig(ptk.LoggingMixin):
             folder, f"{self._base}_horizon.png", owners=[self.shadow_plane]
         )
 
-    @staticmethod
-    def _geometry_hash(meshes, salt):
-        """A digest of the meshes' points and triangles (millimetre-rounded)
-        and *salt* -- the map's size and spans -- so Recalculate re-bakes the
-        map when the target changed or the map was asked for at another
-        resolution."""
-        import hashlib
-
-        import numpy as np
-
-        digest = hashlib.sha1()
-        digest.update(repr(salt).encode())
-        for pts, tris in meshes:
-            digest.update(np.round(np.asarray(pts, dtype=float), 3).tobytes())
-            digest.update(np.asarray(tris, dtype=np.int64).tobytes())
-        return digest.hexdigest()[:16]
-
     def bake_horizon(self, size=None, spans=None, path=None, *, only_if_changed=False):
         """Bake the targets' height-field shadow map
         (``pythontk.ShadowHorizon``) in the contact empty's frame and write it
@@ -3291,9 +3274,10 @@ class ShadowRig(ptk.LoggingMixin):
             size, spans: Footprint pixels per side and solid spans per
                 column; ``ShadowHorizon``'s measured defaults when None.
             path: Write here instead of beside the silhouette.
-            only_if_changed: Skip the bake when the targets' geometry hash
-                (and the map's size and spans) matches the stamped one
-                (Recalculate).
+            only_if_changed: Skip the bake when its key
+                (``ShadowHorizon.bake_key``: the targets in the contact's
+                frame, the ground, the size and spans) matches the stamped
+                one (Recalculate).
 
         Returns:
             The PNG path.
@@ -3303,18 +3287,6 @@ class ShadowRig(ptk.LoggingMixin):
         meshes = self._gather_world_meshes(self._recursive_flag())
         if not meshes:
             raise ValueError("No mesh geometry found on the target(s).")
-        size = int(size or ptk.ShadowHorizon.DEFAULT_SIZE)
-        spans = int(spans or ptk.ShadowHorizon.DEFAULT_SPANS)
-        digest = self._geometry_hash(meshes, f"{size}x{spans}")
-        plane = self.shadow_plane
-        current = self._plane_prop(plane, self._HORIZON_HASH_PROP, "")
-        if (
-            only_if_changed
-            and current == digest
-            and self.horizon_path
-            and os.path.exists(self.horizon_path)
-        ):
-            return self.horizon_path
         # Blender's matrix_world is the column-vector convention (M @ v), so
         # the row-stacked points multiply by the inverse's TRANSPOSE (Maya's
         # row-vector matrices multiply by the inverse itself).
@@ -3327,13 +3299,23 @@ class ShadowRig(ptk.LoggingMixin):
         ground_pt = (
             np.array([contact[0], contact[1], self.ground_height, 1.0]) @ inverse.T
         )
-        hmap = ptk.ShadowHorizon.bake(
-            local,
-            ground=float(ground_pt[2]),
-            up=2,  # Blender is Z-up (Maya passes up=1)
-            size=size,
-            spans=spans,
-        )
+        bake = {
+            "ground": float(ground_pt[2]),
+            "up": 2,  # Blender is Z-up (Maya passes up=1)
+            "size": int(size or ptk.ShadowHorizon.DEFAULT_SIZE),
+            "spans": int(spans or ptk.ShadowHorizon.DEFAULT_SPANS),
+        }
+        digest = ptk.ShadowHorizon.bake_key(local, **bake)
+        plane = self.shadow_plane
+        current = self._plane_prop(plane, self._HORIZON_HASH_PROP, "")
+        if (
+            only_if_changed
+            and current == digest
+            and self.horizon_path
+            and os.path.exists(self.horizon_path)
+        ):
+            return self.horizon_path
+        hmap = ptk.ShadowHorizon.bake(local, **bake)
         # A re-bake writes over the rig's own map, wherever its name landed.
         own = self._plane_horizon_path(plane) if plane is not None else None
         self.horizon_path = str(path or own or self.horizon_output_path()).replace(
@@ -3366,8 +3348,8 @@ class ShadowRig(ptk.LoggingMixin):
     @classmethod
     def bake_horizon_maps(cls, planes=None, *, missing_only=False, ctx=None):
         """Bake the horizon map of each of *planes* that has none -- and,
-        unless *missing_only*, re-bake one whose targets' geometry changed
-        since (the stamped hash: ``bake_horizon(only_if_changed=True)``).
+        unless *missing_only*, re-bake one whose inputs changed since (the
+        stamped ``ShadowHorizon.bake_key``: ``bake_horizon(only_if_changed=True)``).
         Mirror of mayatk's. A packed plane's atlas tile is rewritten in place.
 
         Every plane carries its map (shadows v3), so :meth:`export_record`
