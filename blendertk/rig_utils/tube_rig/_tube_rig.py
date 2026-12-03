@@ -1095,7 +1095,8 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         registered custom one); *opts* override the strategy's declared option defaults.
 
         A build that cannot finish takes down what it made before its error is raised, so no
-        half rig is left behind (mayatk's does the same).
+        half rig is left behind, and only that: a rig this handle built before stays, and the
+        tube goes back under its own parent (mayatk's does the same).
 
         Parameters:
             progress: Optional ``callable(current, total, message)``. The build
@@ -1105,29 +1106,46 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 ``sb.progress_adapter(update)``.
         """
         strategy_cls = self._strategy(strategy)
+        prior = (self._root, self.armature, self.joints)
+        mesh = self.mesh
+        home = None
+        if mesh is not None:
+            home = (
+                mesh.parent,
+                mesh.parent_type,
+                mesh.parent_bone,
+                mesh.matrix_parent_inverse.copy(),
+            )
         with self._reporting(progress):
             try:
                 return strategy_cls().build(self, **opts)
             except BaseException:
-                self._remove_partial_build()
+                self._remove_partial_build(prior, home)
                 raise
 
-    def _remove_partial_build(self) -> None:
-        """Delete what a failed :meth:`build` made: the rig root and everything under it. The
-        tube is kept where it stands, unbound: out from under the armature, without the bind's
-        modifier or the weight groups named for its bones. A failure here is logged, never raised
-        over the build's own error."""
+    def _remove_partial_build(self, prior=(None, None, None), home=None) -> None:
+        """Delete what a failed :meth:`build` made: the rig root it created, everything under
+        it, and the datablocks only they used. The tube is kept where it stands, unbound: back
+        under its own parent (*home*: the parent, its type, bone and inverse :meth:`build`
+        found), without the bind's modifier or the weight groups named for its bones. A rig
+        the handle held before (*prior*: its root, armature and bones) is not this build's: it
+        stays, and the handle holds it again. A failure here is logged, never raised over the
+        build's own error."""
         import bpy
 
         root, mesh = self._root, self.mesh
-        self._root = self.armature = self.joints = None
-        if root is None:
-            return
+        self._root, self.armature, self.joints = prior
+        if root is None or root == prior[0]:
+            return  # the build failed before it made a root of its own
         try:
             doomed = {root, *root.children_recursive}
             if mesh in doomed:  # an auto-weights bind parents it under the armature
                 world = mesh.matrix_world.copy()
-                mesh.parent = None
+                parent, kind, bone, inverse = home or (None, "OBJECT", "", None)
+                mesh.parent = parent
+                mesh.parent_type, mesh.parent_bone = kind, bone
+                if inverse is not None:
+                    mesh.matrix_parent_inverse = inverse
                 mesh.matrix_world = world
             arms = [o for o in doomed if o.type == "ARMATURE"]
             bones = {b.name for arm in arms for b in arm.data.bones}
@@ -1137,7 +1155,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 mesh.vertex_groups.remove(group)
             # Read again once the tube is out: whatever it carries goes with it. A plain
             # objects.remove re-roots children, so the whole subtree is named.
-            for obj in {root, *root.children_recursive}:
+            leaving = {root, *root.children_recursive}
+            data = {obj.data for obj in leaving if obj.data is not None}
+            for obj in leaving:
                 bpy.data.objects.remove(obj, do_unlink=True)
+            # Their armature and curves would stay, unused, until the file is saved.
+            orphans = [d for d in data if d.users == 0]
+            if orphans:
+                bpy.data.batch_remove(orphans)
         except Exception as error:  # noqa: BLE001
             self.logger.warning(f"Could not remove the partial rig {self.rig_name}: {error}")

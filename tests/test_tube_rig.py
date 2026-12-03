@@ -1086,6 +1086,48 @@ try:
         raised and not leftover and bpy.data.objects.get("HalfHose") is not None,
         f"raised {raised}, leftover {leftover[:4]}",
     )
+    # Its armature and curve datablocks stayed behind, unused, until a save.
+    orphaned = [
+        d.name
+        for d in list(bpy.data.armatures) + list(bpy.data.curves)
+        if "halfhose" in d.name
+    ]
+    check(
+        "failed build: leaves no datablock of the half rig",
+        not orphaned,
+        f"orphaned {orphaned[:4]}",
+    )
+
+    # A build that fails before it makes its root took down the rig the handle
+    # built before.
+    reset()
+    t = tube("TwiceHose", depth=8.0)
+    rig = TubeRig(t, rig_name="twicehose")
+    rig.build("fk", num_joints=6)
+    first_root, first_arm = rig._root.name, rig.armature.name
+    real_resolve = TubeRig.resolve_centerline
+
+    def _no_centerline(*_a, **_k):
+        raise ValueError("no centerline")
+
+    TubeRig.resolve_centerline = _no_centerline
+    try:
+        rig.build("fk", num_joints=6)
+        raised = False
+    except ValueError:
+        raised = True
+    finally:
+        TubeRig.resolve_centerline = real_resolve
+    kept = bpy.data.objects.get(first_root)
+    check(
+        "failed rebuild: the rig the handle built before stays, and the handle holds it",
+        raised
+        and kept is not None
+        and rig._root == kept
+        and getattr(rig.armature, "name", None) == first_arm,
+        f"raised {raised}, kept {getattr(kept, 'name', None)}, "
+        f"handle root {getattr(rig._root, 'name', None)}",
+    )
 
     # A step that fails once the bind has put the tube under the armature: the tube stays
     # where it stood, unbound (no parent, no Armature modifier, no bone weight groups).
@@ -1126,6 +1168,39 @@ try:
         f"parent {getattr(t, 'parent', None)}, "
         f"modifiers {[m.type for m in t.modifiers] if t else None}, "
         f"groups {sorted(g.name for g in t.vertex_groups)[:4] if t else None}",
+    )
+
+    # The same failure under a parent of the tube's own: the bind's reparent under
+    # the armature was undone to no parent at all.
+    reset()
+    t = tube("HomedHose", depth=8.0)
+    home = bpy.data.objects.new("HomedHose_home", None)
+    bpy.context.scene.collection.objects.link(home)
+    home.location = (3.0, 1.0, 0.0)
+    bpy.context.view_layer.update()
+    t.parent = home
+    t.matrix_parent_inverse = home.matrix_world.inverted()
+    bpy.context.view_layer.update()
+    world_before = [list(row) for row in t.matrix_world]
+    RigUtils.bind_armature = staticmethod(_bind_then_fail)
+    try:
+        TubeRig(t, rig_name="homedhose").build("fk", num_joints=6)
+        raised = False
+    except RuntimeError:
+        raised = True
+    finally:
+        RigUtils.bind_armature = real_bind
+    bpy.context.view_layer.update()
+    t = bpy.data.objects.get("HomedHose")
+    moved = t is None or any(
+        abs(a - b) > 1e-5
+        for row_a, row_b in zip(world_before, t.matrix_world)
+        for a, b in zip(row_a, row_b)
+    )
+    check(
+        "failed build after the bind: the tube goes back under its own parent",
+        raised and not moved and t.parent == home,
+        f"raised {raised}, moved {moved}, parent {getattr(t.parent, 'name', None)}",
     )
 
     # ============================ UNDO =================================
