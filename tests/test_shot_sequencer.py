@@ -2141,21 +2141,7 @@ def _run_sequencer_checks():
         seq.detect_next_shot(gap_threshold=5.0) is None,
     )
 
-    # ---- expand_shot / set_shot_start --------------------------------------
-    build_scene()
-    store = fresh_store()
-    seq = ShotSequencer(store)
-    a_id = store.shot_by_name("A").shot_id
-    d = seq.expand_shot(a_id, 15)
-    a, b = store.shot_by_name("A"), store.shot_by_name("B")
-    check(
-        "expand_shot: A end ->15 (+5), B rippled +5",
-        d == 5 and a.end == 15 and (b.start, b.end) == (25, 35),
-        f"d={d} A.end={a.end} B={(b.start, b.end)}",
-    )
-    check(
-        "expand_shot: never contracts", seq.expand_shot(a_id, 12) == 0.0 and a.end == 15
-    )
+    # ---- set_shot_start -------------------------------------------------------
     build_scene()
     store = fresh_store()
     seq = ShotSequencer(store)
@@ -3092,9 +3078,9 @@ def _run_sequencer_checks():
     st, sq, obs = fresh({"rtA": {10: 0, 40: 5}, "rtB": {70: 0, 90: 5}})
     a = sq.define_shot("A", 0, 50, objects=["rtA"])
     b = sq.define_shot("B", 60, 100, objects=["rtB"])
-    sq.set_shot_duration(a.shot_id, 100)
+    sq.resize_shot(a.shot_id, 0, 100)
     check(
-        "retime order: set_shot_duration keeps the scaled key out of the ripple",
+        "retime order: resize_shot keeps the scaled key out of the ripple",
         times_of(obs["rtA"]) == [20.0, 80.0]
         and times_of(obs["rtB"]) == [120.0, 140.0]
         and (b.start, b.end) == (110, 150),
@@ -3128,15 +3114,6 @@ def _run_sequencer_checks():
     sq.resize_shot(sa.shot_id, 0, 25)  # halved; the gap is only 10 wide
     check(
         "shrink retime: the neighbour moves rigidly, the pivot scales",
-        bounds(sa, sb) == (0, 25, 35, 75)
-        and times_of(obs["srA"]) == [2.5, 10.0, 17.5, 24.0]
-        and times_of(obs["srB"]) == [37.0, 47.0, 65.0],
-        f"bounds={bounds(sa, sb)} A={times_of(obs['srA'])} B={times_of(obs['srB'])}",
-    )
-    sq, obs, sa, sb = shrink_scene()
-    sq.set_shot_duration(sa.shot_id, 25)
-    check(
-        "shrink duration: the neighbour moves rigidly, the pivot scales",
         bounds(sa, sb) == (0, 25, 35, 75)
         and times_of(obs["srA"]) == [2.5, 10.0, 17.5, 24.0]
         and times_of(obs["srB"]) == [37.0, 47.0, 65.0],
@@ -4577,8 +4554,9 @@ def _run_sequencer_checks():
     # its action slot's: with LinkA keyed 10/20 and an Alt+D LinkB sharing its
     # action, every op walking owner by owner moved, scaled or pinned the
     # shared curve once per sharer -- LinkB a member or not (measured 7 of 15
-    # ops: a slide landed [20, 30] for [15, 25], set_shot_duration [10, 12.5]
-    # for [10, 15]).  Ledger format 2 keys a claim by the curve's identity.
+    # ops: a slide landed [20, 30] for [15, 25], set_shot_duration (since
+    # removed) [10, 12.5] for [10, 15]).  Ledger format 2 keys a claim by the
+    # curve's identity.
     # Each op runs on a control (LinkA alone) and with LinkB sharing.
     def ld_scene(share, member):
         st, sq, obs = fresh({"ldA": {10: 0.0, 20: 5.0}, "ldOther": {30: 1.0, 40: 7.0}})
@@ -4611,7 +4589,6 @@ def _run_sequencer_checks():
         "move_shot": lambda sq, a, b: sq.move_shot(a.shot_id, 15),
         "slide_shot": lambda sq, a, b: sq.slide_shot(a.shot_id, 15),
         "ripple_downstream": lambda sq, a, b: sq.ripple_downstream(a.shot_id, 10, 5),
-        "set_shot_duration": lambda sq, a, b: sq.set_shot_duration(a.shot_id, 5),
         "resize_shot": lambda sq, a, b: sq.resize_shot(a.shot_id, 10, 15),
         "add_shot_space": lambda sq, a, b: sq.add_shot_space(a.shot_id, 5, "leading"),
         "split, tail slid": lambda sq, a, b: sq.slide_shot(

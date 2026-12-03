@@ -3155,8 +3155,8 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         the list left every unlisted object's keys where they were.  Measured (mayatk)
         on the production assembly: a Shift-drag of "Step 6" to 2145 scaled
         nothing on ``DA1_LOC``, whose highlight pulse the saved list never
-        named.  The one retime under :meth:`resize_shot`,
-        :meth:`set_shot_duration` and the gap handles' Shift drag.
+        named.  The one retime under :meth:`resize_shot` and the gap
+        handles' Shift drag.
         """
         content = self._content_objects()
         restore = self._hold_retimed_bounds(
