@@ -319,7 +319,8 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         one entry per material with its resolved image files, plus
         ``scene_materials`` naming EVERY material on the set so the Maya side's
         rename-on-clash matching can't claim an untextured sibling, plus
-        ``empties`` (see :meth:`_manifest_empties`).
+        ``empties`` (see :meth:`_manifest_empties`) and ``instances`` (see
+        :meth:`_manifest_instances`).
 
         *include_scene_data* adds the scene's portable records
         (``DataNodes.transfer_sections``): the shots under ``shots`` and every
@@ -337,6 +338,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         from blendertk.node_utils.data_nodes import DataNodes
 
         empties = self._manifest_empties(objects)
+        instances = self._manifest_instances(objects)
         scene_data = (
             DataNodes.transfer_sections(
                 objects=[o if isinstance(o, str) else o.name for o in objects]
@@ -374,7 +376,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                 # image paths never resolved (packed-only / broken links) must
                 # surface as a NAMED warning Maya-side, never as gray geometry.
                 entries.append(entry)
-        if not entries and not empties and not scene_data:
+        if not entries and not empties and not instances and not scene_data:
             return
         manifest_cls = ptk.HandoffManifest
         manifest_cls.build(
@@ -383,6 +385,16 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                 manifest_cls.MATERIALS: entries,
                 manifest_cls.SCENE_MATERIALS: scene_materials,
                 manifest_cls.EMPTIES: empties,
+                # Absent = no linked duplicate in the set; the consumer gates
+                # its replay, and the spelling check, on the section.
+                **(
+                    {
+                        manifest_cls.INSTANCES: instances,
+                        manifest_cls.FORMAT_KEY: manifest_cls.FORMAT_NAMES,
+                    }
+                    if instances
+                    else {}
+                ),
                 **scene_data,
             }
         ).write(fbx_path)
@@ -391,7 +403,8 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         )
         self.logger.info(
             f"Manifest: {len(entries)} material(s), "
-            f"{len(empties)} Empty(ies)"
+            f"{len(empties)} Empty(ies), "
+            f"{len(instances)} linked-duplicate set(s)"
             + (f", scene data ({', '.join(carried)})" if carried else "")
             + " sidecarred."
         )
@@ -427,6 +440,34 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                 entry["maya_node_type"] = str(node_type)
             empties.append(entry)
         return empties
+
+    @staticmethod
+    def _manifest_instances(objects) -> List[List[str]]:
+        """``[[names sharing one mesh], ...]``: the export set's linked duplicates.
+
+        Maya's FBX importer honors most of the sharing a payload carries and
+        breaks the rest, and duplicates whose material slots are linked to the
+        object land as separate shapes (measured): mayatk's
+        ``BlenderSceneImport`` rebuilds the instances from this section, as it
+        does from the pull's. An object with an active modifier is left out:
+        the exporter writes a mesh of its own for it, which the rebuild must
+        not fold into a shared one. Names as Blender spells them, as in every
+        other section; each group sorted, and the groups, so one scene sent
+        twice writes one sidecar.
+        """
+        import bpy
+
+        by_mesh: Dict[int, List[str]] = {}
+        for obj in objects:
+            obj = bpy.data.objects.get(obj) if isinstance(obj, str) else obj
+            if obj is None or obj.type != "MESH" or obj.data is None:
+                continue
+            if any(mod.show_viewport or mod.show_render for mod in obj.modifiers):
+                continue
+            names = by_mesh.setdefault(obj.data.as_pointer(), [])
+            if obj.name not in names:
+                names.append(obj.name)
+        return sorted(sorted(names) for names in by_mesh.values() if len(names) > 1)
 
     @staticmethod
     def _node_tree(mat):

@@ -316,6 +316,37 @@ try:
         _lands(import_txt) == _lands(save_txt) == ["import_payload(cmds, mel)"],
         f"import={_lands(import_txt)} save={_lands(save_txt)}",
     )
+
+    # 2026-12-03: a save whose sidecar materials did not land named the payload's
+    # .fbm in temp (measured: the FBX's own materials read it, and the temp sweep
+    # reclaims it). The save hands the import its scene's media home; the
+    # interactive send leaves its session to save.
+    def _returned(text, name):
+        fn = next(
+            (
+                n
+                for n in _take_ast.parse(text).body
+                if isinstance(n, _take_ast.FunctionDef) and n.name == name
+            ),
+            None,
+        )
+        if fn is None:
+            return []
+        return [
+            _take_ast.unparse(n.value)
+            for n in _take_ast.walk(fn)
+            if isinstance(n, _take_ast.Return) and n.value is not None
+        ]
+
+    check(
+        "save template: a texture read from temp is copied to the scene's media home",
+        "media_home=media_home()" in (_save.get("import_payload") or "")
+        and "BlenderSceneImport._media_home(ARTIFACT_FILE, workspace.root)"
+        in _returned(save_txt, "media_home")
+        and _returned(import_txt, "media_home") == ["None"],
+        f"save={_returned(save_txt, 'media_home')} "
+        f"send={_returned(import_txt, 'media_home')}",
+    )
     check(
         "save template: .mb only when asked for, else mayaAscii",
         'mayaBinary" if OUT_FILE.lower().endswith(".mb")' in save_txt,
@@ -1073,6 +1104,50 @@ try:
     ShotStore.clear_active()
     ShotStore._prefs_dir_override = None
     bpy.context.scene.pop("shot_store", None)
+
+    # ---- linked duplicates: the consumer's instance replay --------------------
+    # Maya's FBX importer honors most of the sharing a payload carries and breaks
+    # the rest, and duplicates whose slots are linked to the object land as
+    # separate shapes (measured): mayatk rebuilds the instances from the
+    # section, as it does from the pull's. 2026-12-03: the send wrote none.
+    bpy.ops.mesh.primitive_cube_add()
+    dup_a = bpy.context.active_object
+    dup_a.name = "MB_dup"
+    dup_b = bpy.data.objects.new("MB_dup.001", dup_a.data)
+    dup_c = bpy.data.objects.new("MB_dup.002", dup_a.data)
+    dup_mod = bpy.data.objects.new("MB_dup.003", dup_a.data)
+    for _dup in (dup_b, dup_c, dup_mod):
+        bpy.context.scene.collection.objects.link(_dup)
+    # An active modifier makes the exporter write the object a mesh of its own,
+    # which the rebuild must not fold into the shared one.
+    dup_mod.modifiers.new("MB_array", "ARRAY")
+    MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest(
+        [dup_c, dup_a, dup_mod, dup_b, cube_a], manifest_fbx
+    )
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    check(
+        "manifest: linked duplicates are one set, named as Blender spells them",
+        manifest.get("instances") == [["MB_dup", "MB_dup.001", "MB_dup.002"]]
+        and manifest.get("format") == ptk.HandoffManifest.FORMAT_NAMES,
+        f"{manifest.get('instances')} {manifest.get('format')}",
+    )
+    os.remove(manifest_path)
+    MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest(
+        [dup_a, dup_mod, cube_a], manifest_fbx
+    )
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    check(
+        "manifest: a set with no linked duplicate carries no section, no spelling",
+        "instances" not in manifest and "format" not in manifest,
+        str(sorted(manifest)),
+    )
+    os.remove(manifest_path)
+    _dup_mesh = dup_a.data
+    for _dup in (dup_a, dup_b, dup_c, dup_mod):
+        bpy.data.objects.remove(_dup)
+    bpy.data.meshes.remove(_dup_mesh)
     os.remove(tex_path)
 
     # ---- launch env: Blender-private OCIO stripped, foreign inherited --------

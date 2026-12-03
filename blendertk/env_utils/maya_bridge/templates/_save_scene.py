@@ -24,7 +24,9 @@ through in Maya, which rebuilds the Empties as the right Maya node types, the ma
 from the sidecar's ORIGINAL image files and the scene records, and repairs the names the
 FBX importer escapes. A bare ``mayapy`` without mayatk still saves a clean hierarchy (the
 children heuristic) with the FBX-carried materials, and a console line says what it left
-out.
+out. A texture the import would read from temp (the payload's ``.fbm``) is copied to the
+saved scene's ``<sourceimages>/<scene stem>`` first (:func:`media_home`): the file never
+names what the temp sweep reclaims.
 
 Underscore-prefixed: hidden from the bridge panel's template list (this is not a
 user-pickable send recipe; it belongs to ``MayaBridge.save_as``).
@@ -46,6 +48,9 @@ FBX_PATH = r"__PAYLOAD_PATH__"
 USD_EXTENSIONS = (".usd", ".usda", ".usdc", ".usdz")
 CARRIER = "usd" if FBX_PATH.lower().endswith(USD_EXTENSIONS) else "fbx"
 OUT_FILE = r"__OUT_FILE__"
+# The file the user gets: OUT_FILE is its hidden staging sibling until the run
+# succeeds, so what is named after the scene is named after this.
+ARTIFACT_FILE = r"__ARTIFACT_FILE__"
 # Roots for mayatk + pythontk, resolved in the parent Blender -- the child must not
 # depend on its own environment to import the toolkit (mirror of btk's import template).
 EXTRA_SYS_PATH = __EXTRA_SYS_PATH__
@@ -69,6 +74,21 @@ def _extend_sys_path():
             sys.path.insert(0, entry)
 
 
+def media_home():
+    """Where the import copies a texture it would read from temp before the save:
+    the saved scene's project's ``<sourceimages>/<scene stem>``, the one home of a
+    source's media (``BlenderSceneImport._media_home``). A file saved naming the
+    payload's ``.fbm`` -- what the FBX's own materials read when the sidecar's did
+    not land (measured) -- lost its textures to the temp sweep."""
+    import pythontk as ptk
+    from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+
+    workspace = ptk.Workspace.for_path(ARTIFACT_FILE)
+    if workspace is None:
+        return None
+    return BlenderSceneImport._media_home(ARTIFACT_FILE, workspace.root)
+
+
 def import_payload(cmds, mel):
     """Import the payload (FBX or USD) and replay its sidecar; return the transforms
     it created.
@@ -81,7 +101,8 @@ def import_payload(cmds, mel):
     get the children heuristic; the sidecar's materials and scene records are not
     landed. ``import.py`` and ``_save_scene.py`` carry this function and the
     fallback it runs token for token (blendertk's ``test_maya_bridge`` holds them
-    so).
+    so); where a texture read from temp goes is each mode's own
+    (:func:`media_home`).
     """
     _extend_sys_path()
     try:
@@ -93,7 +114,7 @@ def import_payload(cmds, mel):
         )
     else:
         return BlenderSceneImport(log_level="WARNING").import_payload(
-            FBX_PATH, via=CARRIER, shader_type=SHADER_TYPE
+            FBX_PATH, via=CARRIER, shader_type=SHADER_TYPE, media_home=media_home()
         )
     if CARRIER == "usd":
         new_nodes = import_usd(cmds)

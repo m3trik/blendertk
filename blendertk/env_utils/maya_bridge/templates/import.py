@@ -80,6 +80,13 @@ def _extend_sys_path():
             sys.path.insert(0, entry)
 
 
+def media_home():
+    """Where the import copies a texture it would read from temp: nowhere here.
+    The interactive session is saved where its artist chooses, which this
+    script cannot know (as the mirror direction's interactive import)."""
+    return None
+
+
 def import_payload(cmds, mel):
     """Import the payload (FBX or USD) and replay its sidecar; return the transforms
     it created.
@@ -92,7 +99,8 @@ def import_payload(cmds, mel):
     get the children heuristic; the sidecar's materials and scene records are not
     landed. ``import.py`` and ``_save_scene.py`` carry this function and the
     fallback it runs token for token (blendertk's ``test_maya_bridge`` holds them
-    so).
+    so); where a texture read from temp goes is each mode's own
+    (:func:`media_home`).
     """
     _extend_sys_path()
     try:
@@ -104,7 +112,7 @@ def import_payload(cmds, mel):
         )
     else:
         return BlenderSceneImport(log_level="WARNING").import_payload(
-            FBX_PATH, via=CARRIER, shader_type=SHADER_TYPE
+            FBX_PATH, via=CARRIER, shader_type=SHADER_TYPE, media_home=media_home()
         )
     if CARRIER == "usd":
         new_nodes = import_usd(cmds)
