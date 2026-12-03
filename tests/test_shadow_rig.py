@@ -2065,6 +2065,28 @@ try:
         "the material still samples the atlas",
         ShadowRig._plane_texture_image(box).name == "shadow_atlas_projected",
     )
+    # A packed plane is drawn at its tile's size, whatever size is asked (Set
+    # Source passes the panel's resolution): said, and its PNG and its cell
+    # stay alike. Bug: drawn at the size asked, the atlas refused the tile.
+    grab = _Grab()
+    ShadowRig.logger.addHandler(grab)
+    try:
+        sized = ShadowRig.refresh_silhouette([box], size=64)
+    except ValueError as error:
+        sized = error
+    finally:
+        ShadowRig.logger.removeHandler(grab)
+    check(
+        "Recalculate at another size draws a packed tile at its packed size, and says so",
+        sized == [box]
+        and tile(box).shape[:2] == (32, 32)
+        and any("32" in m for m in grab.messages),
+        f"{sized} {tile(box).shape} {grab.messages}",
+    )
+    check(
+        "the plane's cell is its tile after that Recalculate",
+        cells()[0].shape == tile(box).shape and bool((cells()[0] == tile(box)).all()),
+    )
     # Unpack restores unit UVs and the plane's own image.
     ShadowRig.unpack_atlas([box, crate])
     check("unpack clears the atlas stamp", not ShadowRig.plane_is_atlased(box))
