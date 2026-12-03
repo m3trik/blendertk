@@ -2694,17 +2694,21 @@ class ShadowRig(ptk.LoggingMixin):
         from blendertk.rig_utils.shadow_rig.shadow_preview import ShadowPreview
 
         previewed = ShadowPreview.is_attached(plane)
-        cls.delete_rigs([plane])
-        rebuilt = cls.create(
-            targets,
-            texture_res=texture_res,
-            source_name=source.name,
-            recursive=recursive,
-            ground_height=ground,
-            rig_type=rig_type,
-            horizon_size=horizon.get("size"),
-            horizon_spans=horizon.get("spans"),
-        )
+        # The maps only this plane reads are held aside: the new maps take their
+        # names, where each Rebuild wrote <name>_1, _2... beside them and left
+        # them on disk, and a failed build puts them back.
+        with ptk.FileUtils.held_aside(cls._own_maps(plane)):
+            cls.delete_rigs([plane])
+            rebuilt = cls.create(
+                targets,
+                texture_res=texture_res,
+                source_name=source.name,
+                recursive=recursive,
+                ground_height=ground,
+                rig_type=rig_type,
+                horizon_size=horizon.get("size"),
+                horizon_spans=horizon.get("spans"),
+            )
         if atlased:
             # The rig left its atlas on delete; a rebuilt rig rejoins it.
             cls.pack_atlas([rebuilt.shadow_plane])
@@ -2713,6 +2717,26 @@ class ShadowRig(ptk.LoggingMixin):
             # down, the rebuilt plane gets it back.
             cls._reattach_preview(rebuilt.shadow_plane)
         return rebuilt
+
+    @classmethod
+    def _own_maps(cls, plane):
+        """The maps *plane* reads that no other plane does: its silhouette and
+        horizon map, unless a duplicated rig shares one. Mirror of mayatk's."""
+
+        def maps(each):
+            paths = (cls._plane_texture_path(each), cls._plane_horizon_path(each))
+            return [p for p in paths if p]
+
+        def key(path):
+            return os.path.normcase(os.path.abspath(path))
+
+        others = {
+            key(p)
+            for each in cls.find_shadow_planes()
+            if each != plane
+            for p in maps(each)
+        }
+        return [p for p in maps(plane) if key(p) not in others]
 
     @classmethod
     def silhouette_is_stale(cls, plane, *, degrees=None, distance=None):

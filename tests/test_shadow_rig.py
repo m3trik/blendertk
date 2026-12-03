@@ -976,6 +976,17 @@ try:
         and len(ShadowRig.find_shadow_planes()) == 1,
         f"{getattr(getattr(new, 'shadow_plane', None), 'name', None)} h={new.shadow_plane.get('objectHeight') if new else None}",
     )
+    # Each Rebuild wrote Box_shadow_1.png, _2... beside the old map and left it.
+    folder = os.path.dirname(tex_before) if tex_before else ""
+    check(
+        "rebuild keeps its map's name and leaves no old map beside it",
+        new is not None
+        and os.path.normcase(new.texture_path or "") == os.path.normcase(tex_before or "")
+        and sorted(f for f in os.listdir(folder) if f.startswith("Box_shadow"))
+        == ["Box_shadow.png"],
+        f"{tex_before} -> {getattr(new, 'texture_path', None)}; "
+        f"{sorted(f for f in os.listdir(folder) if f.startswith('Box_shadow')) if folder else None}",
+    )
     for t in (tex_before, new.texture_path if new else None):
         if t and os.path.exists(t):
             os.remove(t)
