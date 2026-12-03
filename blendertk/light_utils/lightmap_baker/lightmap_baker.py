@@ -698,6 +698,13 @@ class LightmapBaker(ptk.LoggingMixin):
         self._drop_moving(result.moving)
         if not targets:
             count = len(result.excluded) or len(result.moving)
+            if result.excluded and result.moving:
+                # Each reason with its count, as mayatk's _nothing_to_bake.
+                result.refused = (
+                    f"Nothing to bake: {len(result.excluded)} in the Exclude set, "
+                    f"{len(result.moving)} moved by the animation."
+                )
+                return result
             result.refused = (
                 "Nothing to bake: "
                 + ("the object is" if count == 1 else f"all {count} objects are")

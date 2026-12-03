@@ -2899,6 +2899,14 @@ try:
         mv_said.startswith("Nothing to bake"),
         mv_said,
     )
+    # Bug: with something excluded too, only the Exclude set was said, counted
+    # as every object. Fixed: 2026-12-03
+    both_said = LightmapBaker(resolution=32).bake([ex_b, mv_door]).refused or ""
+    check(
+        "a bake of only what is excluded and what moves names both",
+        both_said == "Nothing to bake: 1 in the Exclude set, 1 moved by the animation.",
+        both_said,
+    )
     ex_col = LightmapExcludeSet.collection()
     check(
         "the set is a stamped collection, disabled in viewports and renders",
