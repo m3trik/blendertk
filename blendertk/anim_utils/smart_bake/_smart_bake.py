@@ -46,7 +46,7 @@ import math
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import pythontk as ptk
 
@@ -733,11 +733,22 @@ class SmartBake(_SmartBakeInternal):
     #: phase raises (mirror of mayatk's).
     _in_flight: Optional[Tuple[BakeResult, Optional[Dict[str, Any]]]] = None
 
+    #: The ``progress_callback`` :meth:`bake` was given, for :meth:`_step`.
+    _progress_callback: Optional[Callable[..., object]] = None
+
+    def _step(self, done: int, total: int, text: str) -> None:
+        """A checkpoint between the bake's passes (``ptk.CancelScope.report``):
+        Esc, or a ``False`` from the caller's ``progress_callback``, stops it
+        here, and :meth:`bake` rolls it back. ``nla.bake`` is one call, which
+        no checkpoint can enter."""
+        ptk.CancelScope.report(self._progress_callback, done, total, text)
+
     @CoreUtils.undoable
     def bake(
         self,
         analysis: Optional[Dict[str, BakeAnalysis]] = None,
         time_range: Optional[Tuple[int, int]] = None,
+        progress_callback: Optional[Callable[..., object]] = None,
     ) -> BakeResult:
         """Bake every driven source :func:`analyze` found.
 
@@ -778,15 +789,21 @@ class SmartBake(_SmartBakeInternal):
         Parameters:
             analysis: Pre-computed analysis. If None, runs :func:`analyze`.
             time_range: Custom time range. If None, auto-detects via :func:`get_time_range`.
+            progress_callback: Called ``(current, total, message)`` before each pass
+                (the transforms, the shape keys, the optimize). Its ``False`` cancels
+                the bake there, as Esc does in a panel's armed ``ptk.CancelScope``.
 
         Returns:
             BakeResult with ``baked``/``skipped``/``time_range``/``muted_constraints``/
             ``muted_drivers``/``session_id``/``backup_path`` populated.
 
         Raises:
+            ptk.OperationCancelled: The callback returned ``False``, or the ambient
+                scope was canceled; after the rollback.
             Whatever a phase raised, after the rollback.
         """
         self._in_flight = None
+        self._progress_callback = progress_callback
         try:
             return self._bake(analysis, time_range)
         except BaseException:
@@ -795,6 +812,7 @@ class SmartBake(_SmartBakeInternal):
             raise
         finally:
             self._in_flight = None
+            self._progress_callback = None
 
     @staticmethod
     def _roll_back(result: BakeResult, session: Optional[Dict[str, Any]]) -> None:
@@ -904,6 +922,7 @@ class SmartBake(_SmartBakeInternal):
         baked_names = set()
         baked_objects_actual: List[Any] = []
         if objects_to_bake:
+            self._step(0, 3, f"Baking {len(objects_to_bake)} object(s)")
             pre_bake_actions = {}
             pre_bake_slots = {}
             prior_fake_user = {}
@@ -1064,6 +1083,7 @@ class SmartBake(_SmartBakeInternal):
         # ---- Phase 2: blend-shape bake (snapshot drivers, then bake_blend_shapes) ----
         baked_bs_objects: List[Any] = []
         if blend_shape_keys and self.bake_blend_shapes:
+            self._step(1, 3, "Baking shape keys")
             bs_objects = []
             seen_bs = set()
             for key in blend_shape_keys:
@@ -1143,6 +1163,7 @@ class SmartBake(_SmartBakeInternal):
                     if obj.name not in optimized_names:
                         optimized_names.append(obj.name)
             if optimize_targets:
+                self._step(2, 3, "Optimizing the baked keys")
                 _anim_utils.AnimUtils.optimize_keys(
                     optimize_targets, **self._optimize_kwargs
                 )
@@ -1167,10 +1188,13 @@ class SmartBake(_SmartBakeInternal):
 
         return result
 
-    def execute(self) -> BakeResult:
-        """High-level entry point: :func:`analyze` then :func:`bake` in one call."""
+    def execute(
+        self, progress_callback: Optional[Callable[..., object]] = None
+    ) -> BakeResult:
+        """High-level entry point: :func:`analyze` then :func:`bake` in one call
+        (*progress_callback*: see :func:`bake`)."""
         analysis = self.analyze()
-        return self.bake(analysis)
+        return self.bake(analysis, progress_callback=progress_callback)
 
     # -------------------------------------------------------------------------
     # Restore

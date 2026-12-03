@@ -3576,6 +3576,9 @@ class AnimUtils(_AnimUtilsInternal):
 
         Only meshes whose shape keys are actually driven/animated are touched. ``frame_range`` defaults
         to the scene playback range. Returns the baked mesh objects.
+
+        Esc, in a panel's armed ``ptk.CancelScope``, stops the sampling walk before
+        a driver goes or a key is written.
         """
         import bpy
         from blendertk.core_utils._core_utils import CoreUtils
@@ -3612,6 +3615,7 @@ class AnimUtils(_AnimUtilsInternal):
         samples = {}  # (obj, key_name) -> [(frame, value), ...]
         with CoreUtils.preserved_frame(scene):
             for f in frames:
+                ptk.CancelScope.check()  # Esc, in a panel's armed scope
                 scene.frame_set(f)
                 depsgraph = CoreUtils._evaluated_depsgraph()  # the window layer's
                 for o, sk in targets:

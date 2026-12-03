@@ -2926,6 +2926,24 @@ try:
         _raised and sc.frame_current == 4,
         f"raised {_raised}, frame {sc.frame_current}, walked {_seen}",
     )
+    # Esc, in the scope a panel's slot arms, stops the walk at its next frame,
+    # before a driver goes or a key is written.
+    _scope = ptk.CancelScope("bake")
+    _scope.cancel("esc")
+    _stopped = False
+    with _scope.activate():
+        try:
+            btk.bake_blend_shapes([shp], frame_range=(1, 10), step=1)
+        except ptk.OperationCancelled:
+            _stopped = True
+    _sk = shp.data.shape_keys
+    check(
+        "bake_blend_shapes: Esc stops the walk, nothing written, frame put back",
+        _stopped
+        and sc.frame_current == 4
+        and bool(_sk.animation_data and _sk.animation_data.drivers),
+        f"stopped {_stopped}, frame {sc.frame_current}",
+    )
     baked = btk.bake_blend_shapes([shp], frame_range=(1, 10), step=1)
     sk = shp.data.shape_keys
     has_drivers = bool(sk.animation_data and sk.animation_data.drivers)

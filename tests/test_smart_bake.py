@@ -2590,6 +2590,73 @@ def _run_failed_bake_rollback_checks():
             and state(cube, con, follower) == before,
             f"before={before} after={state(cube, con, follower)}",
         )
+
+        # ---- (4) a progress callback hears each step; its False (the panel's
+        # bar, with Esc held on it) stops the bake there, rolled back ----
+        import pythontk as ptk
+
+        reset()
+        target, cube, con, follower = rig()
+        before = state(cube, con, follower)
+        heard = []
+
+        def refuse_the_second(done, total, text):
+            heard.append(text)
+            return False if len(heard) == 2 else None
+
+        stopped = None
+        try:
+            SmartBake(
+                objects=[target, cube, follower],
+                bake_blend_shapes=False,
+                optimize_keys="flat",
+            ).bake(progress_callback=refuse_the_second)
+        except ptk.OperationCancelled as error:
+            stopped = error
+        check(
+            "a progress callback hears each step of the bake, and its False stops it",
+            stopped is not None and len(heard) == 2,
+            f"heard={heard} stopped={stopped!r}",
+        )
+        check(
+            "...and the stopped bake hands the scene back as it found it",
+            state(cube, con, follower) == before,
+            f"before={before} after={state(cube, con, follower)}",
+        )
+
+        # ---- (5) Esc, in the scope a panel's slot arms, stops the bake at its
+        # next step, rolled back ----
+        reset()
+        target, cube, con, follower = rig()
+        before = state(cube, con, follower)
+        scope = ptk.CancelScope("bake")
+        original = _anim_utils.AnimUtils.__dict__["bake_keys"]
+
+        def bake_then_esc(*args, **kw):
+            original.__func__(*args, **kw)
+            scope.cancel("esc")  # held while nla.bake ran
+
+        _anim_utils.AnimUtils.bake_keys = staticmethod(bake_then_esc)
+        stopped = None
+        try:
+            with scope.activate():
+                SmartBake(
+                    objects=[target, cube, follower],
+                    bake_blend_shapes=False,
+                    optimize_keys="flat",
+                ).bake()
+        except ptk.OperationCancelled as error:
+            stopped = error
+        finally:
+            _anim_utils.AnimUtils.bake_keys = original
+        check(
+            "Esc held during the bake stops it at its next step, rolled back",
+            stopped is not None
+            and scope.consumed
+            and state(cube, con, follower) == before,
+            f"stopped={stopped!r} before={before} "
+            f"after={state(cube, con, follower)}",
+        )
     except Exception as e:  # pragma: no cover - failure path prints its own traceback
         import traceback
 
