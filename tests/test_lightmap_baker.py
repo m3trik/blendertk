@@ -6110,6 +6110,58 @@ try:
             (result.in_place, list(result.maps), refused.refused),
         )
 
+        # A re-bake is one bake per way its objects were baked. A refused one
+        # ended the re-bake (the ways after it never ran), and one beside a
+        # bake that baked was dropped unsaid; now each runs, and what a refused
+        # one was asked for is reported not baked.
+        rc_reset()
+        a, b, c = rc_crates()
+        rc_bake([a, b])
+        own = rc_as_saved(rc_baker().bake([c], packing="per_object", output_dir=rc_out))
+        rc_real_bake = LightmapBaker.bake
+
+        def rc_refusing(refused_packing):
+            def bake(baker, objects=None, packing="atlas", **kw):
+                if packing == refused_packing:
+                    return LightmapBakeResult(refused="No light can light this bake.")
+                return rc_real_bake(baker, objects, packing=packing, **kw)
+
+            return bake
+
+        with _mock.patch.object(LightmapBaker, "bake", rc_refusing("atlas")):
+            after_one = rc_baker().rebake([a, b, c], output_dir=rc_out)
+        with _mock.patch.object(LightmapBaker, "bake", rc_refusing("per_object")):
+            beside_one = rc_baker().rebake([a, b, c], output_dir=rc_out)
+        check(
+            "a refused bake: the re-bake's other bakes still run, its objects not baked",
+            bool(own.maps)
+            and list(after_one.maps) == [c]
+            and after_one.refused is None
+            and sorted(after_one.unbaked) == sorted([a, b])
+            and sorted(beside_one.maps) == sorted([a, b])
+            and beside_one.refused is None
+            and beside_one.unbaked == [c],
+            (
+                list(after_one.maps), after_one.unbaked, after_one.refused,
+                list(beside_one.maps), beside_one.unbaked, beside_one.refused,
+            ),
+        )
+
+        # A map waiting in the file's session for the save is in its home
+        # folder: map_folders named the session folder, so the panel asked
+        # whether to keep or move maps already in its Output Directory.
+        rc_reset()
+        a, b, c = rc_crates()
+        rc_baker().bake([a, b, c], packing="atlas", output_dir=rc_out)  # not saved
+        rc_folders = list(rc_baker().map_folders())
+        check(
+            "map_folders names a map waiting for the save by its home",
+            [os.path.normcase(f) for f in rc_folders]
+            == [os.path.normcase(os.path.normpath(rc_out))],
+            rc_folders,
+        )
+        rc_saved()
+
         # A renamed atlas keeps its baseline: the next partial re-bake goes
         # in place instead of refusing ("recorded against another map").
         rc_reset()
