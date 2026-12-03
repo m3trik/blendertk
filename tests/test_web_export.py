@@ -105,7 +105,7 @@ try:
         and abs(light.data.size_y - 0.5) < 0.05,
         f"{light.data.size:.2f} x {light.data.size_y:.2f}" if light else "",
     )
-    # Aimed down: the plate sits above the group centre, so "auto" points it at the floor.
+    # Aimed down: the plate sits above the group center, so "auto" points it at the floor.
     # The update is load-bearing: `matrix_world` is EVALUATED state, and a freshly created
     # object reports identity until the depsgraph runs. Identity happens to read as
     # "aimed down", so without this the check passes even if no rotation was applied.
@@ -122,10 +122,10 @@ try:
 
     # --- a COPLANAR ceiling grid: every plate must aim down --------------------
     # The real shape of a room's lighting, and the case the old "auto" rule got
-    # wrong: the centre of a set of ceiling plates lies IN their own plane, so
-    # `toward[axis]` is zero up to modelling noise and its SIGN decided up vs
+    # wrong: the center of a set of ceiling plates lies IN their own plane, so
+    # `toward[axis]` is zero up to modeling noise and its SIGN decided up vs
     # down. Measured on a production office, 2 of 4 troffers fired into the
-    # ceiling. The heights below differ by a tenth of a millimetre, as modelled
+    # ceiling. The heights below differ by a tenth of a millimeter, as modeled
     # geometry does.
     grid = []
     for i, (x, y, dz) in enumerate(
@@ -176,7 +176,7 @@ try:
         str(up),
     )
 
-    # Colour temperature rides Blender's own blackbody, not a hand-rolled table.
+    # Color temperature rides Blender's own blackbody, not a hand-rolled table.
     LightUtils.remove_lights()
     warm = LightUtils.lights_from_geometry(grid[:1], power=50.0, kelvin=4000)
     lamp = bpy.data.objects[warm[0]].data
@@ -940,7 +940,7 @@ try:
             ),
             # The key light goes off for a pre-lit model; the ENVIRONMENT does
             # not, it is confined to its specular term on the baked materials
-            # instead. Asserted as the BEHAVIOUR -- zero when lightmapped, the
+            # instead. Asserted as the BEHAVIOR -- zero when lightmapped, the
             # standing key intensity otherwise -- not as one literal right-hand
             # side.
             (
@@ -1263,9 +1263,9 @@ try:
 
     # --- a native GLB's probe stands in the GLB's own units --------------------
     # The probe record carries ``unit_scale`` = the scene's scale_length, which
-    # the FBX route honours (a 1 BU = 1 cm scene's node at 100 BU converts to
+    # the FBX route honors (a 1 BU = 1 cm scene's node at 100 BU converts to
     # 1.0 m). Blender's glTF exporter does NOT (measured 2026-10-17: the same
-    # node writes 100), so a native GLB of a centimetre scene put its probe
+    # node writes 100), so a native GLB of a centimeter scene put its probe
     # 100x too near the origin. A native embed reads the record at the native
     # exporter's unit, 1 BU = 1 m.
     bpy.ops.wm.read_factory_settings(use_empty=True)

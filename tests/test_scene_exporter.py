@@ -16,7 +16,7 @@ exercising those calls is the meaningful, headlessly-testable surface here; the 
 window ``edit_fbx_preset`` opens is patched out, so an automated suite pops no OS windows.
 
 ``save_fbx_preset`` / ``delete_fbx_preset`` are covered below as the *programmatic* preset
-surface: the panel's Add/Delete buttons were dropped (2026-08-06) in favour of managing the
+surface: the panel's Add/Delete buttons were dropped (2026-08-06) in favor of managing the
 preset directory directly through ``b007``, since a preset is a plain JSON file.
 
 Run: blender --background --factory-startup --python blendertk/tests/test_scene_exporter.py
@@ -1523,7 +1523,7 @@ try:
     tex_node.image = bpy.data.images.load(good_tex)
     tex_cube.data.materials.append(mat)
 
-    # An unassigned image with a broken path — the Blender analogue of Maya's
+    # An unassigned image with a broken path — the Blender analog of Maya's
     # skydome HDR / orphaned file node.
     stray = bpy.data.images.new("stray_env_hdr", 1, 1)
     stray.source = "FILE"
@@ -1627,7 +1627,7 @@ try:
     _dn_ok, _dn_msgs = _dn_tm.check_duplicate_names("al")
     check(
         "an unknown scope fails loudly instead of narrowing",
-        # "al" falls through the resolver to its widest branch's neighbour --
+        # "al" falls through the resolver to its widest branch's neighbor --
         # a NARROWER tier than asked for, which would pass on that basis.
         not _dn_ok and any("Unknown duplicate-name scope" in m for m in _dn_msgs),
         f"ok={_dn_ok} msgs={_dn_msgs}",
@@ -5764,7 +5764,7 @@ try:
     )
 
     # Only THIS deliverable's sidecar is adopted: every module can export into
-    # one folder, and a neighbour's sidecar there is the neighbour's history.
+    # one folder, and a neighbor's sidecar there is the neighbor's history.
     _DN.write(ptk.Scope.PRIVATE, _HB.ATTR_NAME, "")
     with open(os.path.join(_fk_dir, ".neighbour.scene_data.json"), "w") as _fk_f:
         json.dump({"format": 3, "hierarchy": {"paths": ["NeighbourPart"]}}, _fk_f)

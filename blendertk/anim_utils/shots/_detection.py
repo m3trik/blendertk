@@ -55,7 +55,7 @@ class _DetectionInternal(object):
         Fcurves that drive neither a transform channel nor a render-effect
         property are skipped (mirror of the Maya helper, which keeps only
         ``CONTENT_ATTRS`` destinations).  *ignore* channel patterns are
-        honoured.
+        honored.
         """
         from blendertk.anim_utils.shots._shots import BlenderShotsHost
 

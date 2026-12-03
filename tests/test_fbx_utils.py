@@ -1378,7 +1378,7 @@ try:
     scene.frame_set(1)
 
     def eased_error(path):
-        """Worst |FBX - scene| over every frame for EasedCube's X, in metres,
+        """Worst |FBX - scene| over every frame for EasedCube's X, in meters,
         and the names of the Models the file animates."""
         import numpy as np
         from io_scene_fbx import parse_fbx
@@ -1423,7 +1423,7 @@ try:
         per_frame = FbxUtils._file_ktime(root, version) / (
             scene.render.fps / scene.render.fps_base
         )
-        # The FBX is in centimetres (the exporter's unit scale).
+        # The FBX is in centimeters (the exporter's unit scale).
         error = max(
             abs(np.interp(f * per_frame, kt, kv) / 100.0 - eased_truth[f])
             for f in range(1, 101)
@@ -2366,13 +2366,13 @@ try:
     # units (BU) and converts nothing; the Scene Exporter sets the scene's
     # units before it runs the producers (``set_linear_unit``) and the FBX
     # write scales the geometry by them (``apply_unit_scale``): a BU is written
-    # as ``scale_length`` metres, or one metre under a unit system of None
+    # as ``scale_length`` meters, or one meter under a unit system of None
     # (io_scene_fbx ``units_blender_to_fbx_factor``). So a record ships its
-    # lengths in BU -- the file's own units -- with ``unit_scale`` the metres
+    # lengths in BU -- the file's own units -- with ``unit_scale`` the meters
     # per BU in effect when it is PRODUCED, and lengths x unit_scale follow the
     # geometry. Each measured producer's fixture is authored under each scale
     # and produced under each setting, whatever scale the tool ran under (the
-    # probe kept the bake's: a centimetre bake exported in metres labelled its
+    # probe kept the bake's: a centimeter bake exported in meters labeled its
     # probe 100x too near). The articulation record carries no unit_scale: it
     # is in glTF's frame, each length the FBX's own value (BU, whatever the
     # unit) x 0.01 (``ArticulatedRig.unit_scale``), so it ships the same
@@ -2427,9 +2427,9 @@ try:
         )
 
     def ru_lightmap_metres(payload, factor=None):
-        """*payload* in metres: its lengths times *factor* (its one unit_scale
+        """*payload* in meters: its lengths times *factor* (its one unit_scale
         when None -- version 2 states it once, for the probe and the lights),
-        labelled 1."""
+        labeled 1."""
         probe = payload["probe"]
         s = payload["unit_scale"] if factor is None else factor
         probe["position"] = [c * s for c in probe["position"]]
@@ -2503,9 +2503,9 @@ try:
         rig.set_limit_from_pose(hinge, "rz", "max")
         rig.set_limit_from_pose(slide, "tx", "max")
 
-    #: key -> (fixture, to-metres of a labelled record, or None for a record
-    #: that ships the same numbers unlabelled under every setting: articulation
-    #: v2, in metres as the file frames each joint -- 0.01 per BU whatever the
+    #: key -> (fixture, to-meters of a labeled record, or None for a record
+    #: that ships the same numbers unlabeled under every setting: articulation
+    #: v2, in meters as the file frames each joint -- 0.01 per BU whatever the
     #: unit, ArticulatedRig.unit_scale).
     ru_fixtures = {
         ptk.SceneRecords.LIGHTMAPS.key: (ru_lightmaps, ru_lightmap_metres),
@@ -2583,7 +2583,7 @@ try:
         except Exception:  # noqa: BLE001 -- one fixture's crash is its own FAIL
             check(f"record units: {ru_key} fixture runs", False, traceback.format_exc())
             continue
-        reference = payloads[(1.0, ("METRIC", 1.0))]  # a BU is a metre: BU == m
+        reference = payloads[(1.0, ("METRIC", 1.0))]  # a BU is a meter: BU == m
         if reference is None or None in payloads.values():
             check(f"record units: {ru_key} fixture made a record", False, payloads)
             continue
@@ -2872,7 +2872,7 @@ try:
     ptk.SceneRecords.SHADOWS.clear(_ScDataNodes)
 
     # ---- the writer states the records' unit (mirror of mayatk's): the FBX
-    # writer's scale_length with apply_unit_scale on, one BU a metre with it
+    # writer's scale_length with apply_unit_scale on, one BU a meter with it
     # off or through the native glTF writer; a producer labels its record with
     # it and converts nothing. Measured 2026-10-17. Added: 2026-10-31 --------
     from unittest import mock as _un_mock

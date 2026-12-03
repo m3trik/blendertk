@@ -2568,7 +2568,7 @@ try:
         [_fc(h2, 0)], remove=True, time_range=(10, 30), value_tolerance=1e-4
     )
     # Every in-scope interior goes, the window's own edges included: a key
-    # whose neighbours hold the same value is redundant WHEREVER it sits, and
+    # whose neighbors hold the same value is redundant WHEREVER it sits, and
     # removing it cannot move the curve.  Only the run's true boundaries --
     # here 0 and 50, which are outside the window -- have to stand.
     check(
@@ -2722,7 +2722,7 @@ try:
     # bake). It must stay the SAME walk: from the end, each key judged against its
     # predecessor and the next key still standing. A drift run -- every step inside
     # the tolerance, the run as a whole not -- is where a walk against the ORIGINAL
-    # neighbours would diverge (it would also drop the 0.6 key).
+    # neighbors would diverge (it would also drop the 0.6 key).
     reset()
     bpy.ops.mesh.primitive_cube_add()
     fl = bpy.context.active_object

@@ -2,7 +2,7 @@
 # coding=utf-8
 """Articulated Rig engine (Blender) -- rigid parts on hinge, swivel, ball and slide joints.
 
-Mirror of mayatk's ``rig_utils/articulated_rig/_articulated_rig.py`` (name + behaviour):
+Mirror of mayatk's ``rig_utils/articulated_rig/_articulated_rig.py`` (name + behavior):
 for props that move like a desk lamp or a magnifier arm, every part rigid, and WHERE the
 parts meet, and how, is what the rig is about. One plan builds one ARMATURE,
 ``<rig>_RIG`` -- the rig space, parented where the parts' common parent is:
@@ -33,7 +33,7 @@ parts meet, and how, is what the rig is about. One plan builds one ARMATURE,
   (``_solver_handler.py``) and baked into the file at every save, so a file opened
   without blendertk plays its keyed IK.
 - **the ``articulation`` record** (``ptk.SceneRecords.ARTICULATION``, produced at export
-  by :meth:`ArticulatedRig.export_record`): in metres, every joint on the identity anchor
+  by :meth:`ArticulatedRig.export_record`): in meters, every joint on the identity anchor
   (its bone nests on its pivot).
 
 The plan comes from the parts' geometry (:meth:`ArticulatedRig.analyze` over
@@ -522,7 +522,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     #: of the solve: the controls ride their joints when the end control moves the
     #: arm, instead of staying where FK left them (Maya's IK group).
     IK_GROUP_SUFFIX = "_IK"
-    #: The end control's colour (Maya's override colour 13, red), the margin its box
+    #: The end control's color (Maya's override color 13, red), the margin its box
     #: keeps around the end link (a fraction of the link's largest extent) and its
     #: heavier line.
     END_COLOR: Tuple[float, float, float] = (1.0, 0.0, 0.0)
@@ -542,8 +542,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         "ball": ("ball", "y"),
         "slide": ("two_way_arrow", "z"),
     }
-    #: Control colours per joint type -- Maya's override colours (yellow 17, light blue
-    #: 18, blue 6, green 14) as the bone colours they read as.
+    #: Control colors per joint type -- Maya's override colors (yellow 17, light blue
+    #: 18, blue 6, green 14) as the bone colors they read as.
     CONTROL_COLORS: Dict[str, Tuple[float, float, float]] = {
         "hinge": (1.0, 1.0, 0.0),
         "swivel": (0.39, 0.86, 1.0),
@@ -973,7 +973,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         link: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         """Where the end control goes on a plan AT REST: on *link* -- default the link
-        at the end of the longest chain -- aligned with that link's joint and centred
+        at the end of the longest chain -- aligned with that link's joint and centered
         on its geometry (the magnifier's lens). ``{"part": uuid, "frame": [16
         floats]}``, the frame in the armature's space; None for the fixed root link.
         See ``ptk.ArticulationPlan.default_end``.
@@ -1171,7 +1171,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         names: Dict[int, Tuple[str, str]],
         solved: bool = False,
     ) -> Dict[str, Any]:
-        """Pose the bones: rotate orders, locks, the controls' shapes, colours and
+        """Pose the bones: rotate orders, locks, the controls' shapes, colors and
         limits, each deform channel's driver -- and with an end control (*solved*) the
         MCH bones and the end control.
 
@@ -1223,7 +1223,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
 
     @staticmethod
     def _paint(bone, color: Sequence[float]) -> None:
-        """*bone*'s colour, lighter selected and active (Maya's highlight)."""
+        """*bone*'s color, lighter selected and active (Maya's highlight)."""
         bone.color.palette = "CUSTOM"
         bone.color.custom.normal = tuple(color)
         bone.color.custom.select = tuple(min(1.0, c + 0.35) for c in color)
@@ -1248,7 +1248,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             Controls.create("box", name=f"WGT_{spec['name']}_end", size=1.0)
         )
         # The box hugs the end link as it stands at rest, in the control's frame;
-        # the pivot is its centre (the default frame's origin).
+        # the pivot is its center (the default frame's origin).
         frame = cls._home(arm) @ cls._np(cls._mat(spec["end"]["frame"]))
         to_frame = np.linalg.inv(frame)
         parts = [nodes[m["uuid"]] for m in spec["links"][joint["link"]]]
@@ -1822,7 +1822,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         ``ikBlend`` fades the solve over FK (0 = the FK pose) and ``followRotation``
         lets the end link keep its own turn instead. Placed at rest on *part*'s link
         (default: the link at the end of the longest chain), aligned with that link's
-        joint and centred on its geometry. Dropping it drops its animation (with a
+        joint and centered on its geometry. Dropping it drops its animation (with a
         warning).
 
         Returns:
@@ -2851,7 +2851,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         parts a hand grabs.
 
         Parameters:
-            unit_scale: Metres per plan unit (the plan is in Blender units); 1 keeps
+            unit_scale: Meters per plan unit (the plan is in Blender units); 1 keeps
                 the plan's own, the units this rig's solver poses in.
         """
         nodes = self._nodes()
@@ -2874,7 +2874,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         reads the rigs' plans, never writes.
 
         ``{"version": 2, "rigs": [...]}``, one :meth:`record` per rig in glTF's frame
-        (``ptk.SceneRecords.FRAME``): its lengths in metres as the file's frames hold
+        (``ptk.SceneRecords.FRAME``): its lengths in meters as the file's frames hold
         them (:meth:`unit_scale`), every
         joint on the identity anchor -- a Blender rig nests each bone on its pivot, and
         its driver solve turns it there (``ptk.ArticulationPlan.joint_records`` refuses
@@ -2890,8 +2890,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             return None
         return ptk.SceneRecords.ARTICULATION.make({"rigs": rigs})
 
-    #: Metres per Blender unit in a bone's frame as the record states it: the FBX's
-    #: own value read as centimetres. The writer writes every bone in Blender units
+    #: Meters per Blender unit in a bone's frame as the record states it: the FBX's
+    #: own value read as centimeters. The writer writes every bone in Blender units
     #: and puts the scene's unit on the export's ROOT object's scale
     #: (``FBX_SCALE_NONE``) or in the file's UnitScaleFactor (``FBX_SCALE_UNITS`` /
     #: ``ALL``), and FBX2glTF reads a local as the file value x 0.01 whatever the
@@ -2905,7 +2905,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
 
     @classmethod
     def unit_scale(cls, ctx=None) -> float:
-        """Metres per plan unit -- the plan's Blender units -- in the joints' frames
+        """Meters per plan unit -- the plan's Blender units -- in the joints' frames
         as the file holds them (:attr:`_FRAME_METRES`): a record in glTF's frame
         states each joint in its parent's frame, below the root that carries the
         write's unit, so *ctx*'s unit (``ptk.ExportContext.unit_scale``, the scene's

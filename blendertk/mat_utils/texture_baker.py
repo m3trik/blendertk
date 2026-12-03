@@ -130,7 +130,7 @@ class TextureBaker(ptk.LoggingMixin):
         self.device = device
         #: Spend :attr:`samples` adaptively: a texel stops once its noise is under
         #: :attr:`ADAPTIVE_THRESHOLD`, so flat, lit texels finish early and the
-        #: shadows take what is left. Cycles bakes honour
+        #: shadows take what is left. Cycles bakes honor
         #: ``scene.cycles.use_adaptive_sampling`` (measured 2026-09-23 on a shadowed
         #: 512 px floor, CPU, denoised as every map ships: 11.3 s instead of 19.2 s
         #: at 256 samples and 32.6 s instead of 71.7 s at 1024, for residual noise
@@ -203,7 +203,7 @@ class TextureBaker(ptk.LoggingMixin):
             shader: A material each object is rendered through for its own bake --
                 the twin of mayatk's RTT ``-shader`` (a lighting bake's white card).
                 Object-linked for the duration (:meth:`_shader_override`), so the
-                neighbours keep their materials; ``None`` bakes the object's own.
+                neighbors keep their materials; ``None`` bakes the object's own.
 
         Returns ``{object_name: texture_path}`` for each successful bake.
         """
@@ -311,7 +311,7 @@ class TextureBaker(ptk.LoggingMixin):
         # makes sense relative to the map it is extending across: a value picked for a
         # full-size atlas dilates a small tile out of all proportion, and the old flat
         # 8px floor overshot even a 256px map (its islands sit ~2% apart, i.e. ~5px, so
-        # 8px of extension had neighbours bleeding into each other).
+        # 8px of extension had neighbors bleeding into each other).
         bake_settings = bpy.context.scene.render.bake
         bake_settings.margin = (
             max(4, min(width, height) // 64) if margin is None else int(margin)
@@ -399,10 +399,10 @@ class TextureBaker(ptk.LoggingMixin):
     # ------------------------------------------------------------------
 
     #: The panorama camera's turn (Euler XYZ, radians). Cycles' equirectangular
-    #: camera centres its own -Z axis; turned so, the render is the probe
+    #: camera centers its own -Z axis; turned so, the render is the probe
     #: readers' layout with Blender's Z-up axes read as glTF's Y-up ones
-    #: ``(x, z, -y)``: +X at the centre, -Y (glTF +Z) a quarter right, +Y a
-    #: quarter left, +Z the top row (measured against coloured walls).
+    #: ``(x, z, -y)``: +X at the center, -Y (glTF +Z) a quarter right, +Y a
+    #: quarter left, +Z the top row (measured against colored walls).
     PANORAMA_TURN: Tuple[float, float, float] = (math.pi / 2.0, 0.0, -math.pi / 2.0)
 
     def render_panorama(
@@ -643,7 +643,7 @@ class TextureBaker(ptk.LoggingMixin):
             "max_bounces": getattr(scene.cycles, "max_bounces", None)
             if has_cycles
             else None,
-            # Adaptive sampling, pinned for the same reason: a bake honours the
+            # Adaptive sampling, pinned for the same reason: a bake honors the
             # scene's, which is whatever the file last rendered with.
             **{
                 attr: getattr(scene.cycles, attr, None) if has_cycles else None
@@ -1172,7 +1172,7 @@ class TextureBaker(ptk.LoggingMixin):
         """Render *obj* through *shader* for the duration: every slot, OBJECT-linked.
 
         The twin of mayatk's RTT ``-shader`` -- the baked object alone wears the
-        override, its neighbours keep their materials (their colour still bleeds
+        override, its neighbors keep their materials (their color still bleeds
         into its bake). Object-linked so an instance sharing the mesh keeps its
         own; each slot's link and object-level material come back exactly.
         ``None`` is a no-op.

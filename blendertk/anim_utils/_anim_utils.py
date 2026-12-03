@@ -741,7 +741,7 @@ class _AnimUtilsInternal(object):
         Every per-key property (position, both handles and their types, interpolation,
         easing, key type, the dynamic easings' back/amplitude/period, selection) is read
         in bulk and written back for the survivors, so a kept key is unchanged -- only
-        its neighbours are gone. One ``clear`` + ``add`` instead of a ``remove`` per
+        its neighbors are gone. One ``clear`` + ``add`` instead of a ``remove`` per
         dropped key, each of which shifts the rest of the curve. Returns the kept count.
         """
         pts = fc.keyframe_points
@@ -787,7 +787,7 @@ class _AnimUtilsInternal(object):
         scan per key). Values are float32, as Blender stores them.
 
         One departure, deliberate: an insert between two keys SUBDIVIDES their
-        segment to keep its shape, cutting the neighbours' facing FREE / ALIGNED
+        segment to keep its shape, cutting the neighbors' facing FREE / ALIGNED
         handles; a key landing a value of its own has no shape to keep, so those
         handles stay as authored. Auto handles re-derive alike either way.
 
@@ -891,7 +891,7 @@ class _AnimUtilsInternal(object):
 
     @staticmethod
     def _remove_flat_keys(fc, tolerance, candidate=None):
-        """Remove interior keys that sit on a flat segment (value equal to both neighbours within
+        """Remove interior keys that sit on a flat segment (value equal to both neighbors within
         ``tolerance``); keeps the boundary keys. Returns the number removed.
 
         ``candidate(key)`` narrows WHICH interior keys may go; a key it refuses
@@ -998,12 +998,12 @@ class _AnimUtilsInternal(object):
     @staticmethod
     def _simplify_fcurve(fc, tolerance, candidate=None):
         """Greedy collinear reduction — drop an interior key when its value is within ``tolerance``
-        of the straight line between its neighbours (a light decimate). Returns the number removed.
+        of the straight line between its neighbors (a light decimate). Returns the number removed.
         The caller (:func:`optimize_keys`) runs ``fc.update()`` once afterward (as for
         :func:`_remove_flat_keys`).
 
         ``candidate(key)`` narrows WHICH interior keys may go — a key it refuses is
-        kept and becomes a neighbour the rest are measured against, which is how a
+        kept and becomes a neighbor the rest are measured against, which is how a
         windowed or selection-scoped pass keeps its two ends and everything outside
         it (:func:`AnimUtils.simplify_curve`). The first and last key of the curve are
         never candidates whatever it says."""
@@ -1079,8 +1079,8 @@ class AnimUtils(_AnimUtilsInternal):
         # ... plus the redundant interior keys of a flat run.  What every caller
         # got before levels existed (see DEFAULT_OPTIMIZE_LEVEL).
         "flat": {"remove_static_curves": True, "remove_flat_keys": True},
-        # ... plus dropping keys that lie on the line between their neighbours.
-        # Lossy by construction: that judgement is only as good as the tolerance.
+        # ... plus dropping keys that lie on the line between their neighbors.
+        # Lossy by construction: that judgment is only as good as the tolerance.
         "simplify": {
             "remove_static_curves": True,
             "remove_flat_keys": True,
@@ -1358,7 +1358,7 @@ class AnimUtils(_AnimUtilsInternal):
         """Linearly remap *fc*'s keys (and handles) in ``[lo, hi]`` from one span to another.
 
         A key at *t* lands at ``new_start + (t - old_start) * scale``; the Blender
-        analogue of Maya's ``scaleKey``.  Returns the number of keys remapped.
+        analog of Maya's ``scaleKey``.  Returns the number of keys remapped.
         """
         span = old_end - old_start
         if abs(span) < 1e-9:
@@ -1559,7 +1559,7 @@ class AnimUtils(_AnimUtilsInternal):
           ``"aggressive"`` alias for ``"aggressive_preferred"``. ``None``/``"none"`` skips snapping.
         * ``invert_snap`` — swap directional snapping (``floor`` <-> ``ceil``).
         * ``update`` — ``True`` (default) forces a depsgraph re-evaluation (``frame_set``); ``False``
-          only writes the integer property (``frame_current``) — Blender's analogue of Maya's "change
+          only writes the integer property (``frame_current``) — Blender's analog of Maya's "change
           the current time, but do not update the world" flag.
 
         Returns the frame that was set.
@@ -2127,7 +2127,7 @@ class AnimUtils(_AnimUtilsInternal):
         on_move=None,
         time=None,
     ):
-        """Mirror keys to reverse motion — Blender analogue of Maya's invert (modes mirror its X/Y/both
+        """Mirror keys to reverse motion — Blender analog of Maya's invert (modes mirror its X/Y/both
         time/value/both, plus the reversed-copy semantics of Maya's ``time``/``relative``/
         ``delete_original``).
 
@@ -2514,7 +2514,7 @@ class AnimUtils(_AnimUtilsInternal):
     @staticmethod
     def set_interpolation(objects, interpolation="CONSTANT", handle=None):
         """Set fcurve key ``interpolation`` (``CONSTANT`` / ``LINEAR`` / ``BEZIER`` / ``SINE`` …) on
-        every key of the selection — the Blender analogue of Maya's per-key tangent type. ``handle``
+        every key of the selection — the Blender analog of Maya's per-key tangent type. ``handle``
         (``AUTO`` / ``AUTO_CLAMPED`` / ``VECTOR`` / ``ALIGNED`` / ``FREE``) optionally sets both bezier
         handle types too. Returns the number of fcurves touched."""
         interp = interpolation.upper()
@@ -3032,7 +3032,7 @@ class AnimUtils(_AnimUtilsInternal):
     ):
         """Interior keys of a flat run — mirror of ``mtk.AnimUtils.get_redundant_flat_keys``.
 
-        A key whose value matches both neighbours within *value_tolerance* is
+        A key whose value matches both neighbors within *value_tolerance* is
         redundant: the boundary pair alone reproduces the hold. Returns
         ``[(fcurve, [times]), ...]``; ``remove=True`` deletes them.
 
@@ -3043,7 +3043,7 @@ class AnimUtils(_AnimUtilsInternal):
 
         Parameters:
             objects: Objects (or their names) whose curves are read, or fcurves.
-            value_tolerance: How close a key's value must be to its neighbours'.
+            value_tolerance: How close a key's value must be to its neighbors'.
             remove: Delete the redundant keys.
             time_range: ``(start, end)`` window a key must fall inside; ``None`` is every
                 interior key.
@@ -3146,8 +3146,8 @@ class AnimUtils(_AnimUtilsInternal):
 
         Maya reduces through ``filterCurve(keyReducer)``, which weighs a key against the
         whole curve's shape; this is the greedy collinear pass, which weighs it against
-        its two neighbours. Same verb and same scope rules, different engine — the
-        parity contract is behaviour, not the arithmetic.
+        its two neighbors. Same verb and same scope rules, different engine — the
+        parity contract is behavior, not the arithmetic.
 
         ``on_delete(fcurve, frames)`` hears the frames of the keys removed, per fcurve
         (what the shot system releases its claims on).
@@ -3167,7 +3167,7 @@ class AnimUtils(_AnimUtilsInternal):
             Measured against Maya, which is the reference here: reducing the
             selected keys 3-7 and 13-17 of a 0-20 ramp leaves 3, 7, 13 and 17
             standing.  Without this the greedy pass eats a run whole -- its
-            out-of-scope neighbours anchor the line -- and the motion OUTSIDE
+            out-of-scope neighbors anchor the line -- and the motion OUTSIDE
             the selection changes, which is the one thing a scoped edit must
             not do.
             """
@@ -3228,7 +3228,7 @@ class AnimUtils(_AnimUtilsInternal):
         * ``remove_static_curves`` — a curve whose values are constant within ``value_tolerance`` is
           dropped after writing its held value back to the property (lossless).
         * ``remove_flat_keys`` — interior keys on a flat segment are removed (boundaries kept).
-        * ``simplify_keys`` — additionally drop keys that lie on the line between their neighbours.
+        * ``simplify_keys`` — additionally drop keys that lie on the line between their neighbors.
 
         A negative ``value_tolerance`` (``-1``) selects **extremes** mode: after the static pass every
         smooth curve is reduced to its extrema with refit handles (:meth:`reduce_to_extremes`); stepped
@@ -3505,7 +3505,7 @@ class AnimUtils(_AnimUtilsInternal):
         use_current_action=True,
         bake_types=None,
     ):
-        """Bake animation to plain keyframes — the Blender analogue of Maya's Smart Bake (wraps the
+        """Bake animation to plain keyframes — the Blender analog of Maya's Smart Bake (wraps the
         native ``nla.bake``, which resolves constraints/drivers/parenting via ``visual_keying``).
 
         ``objects`` defaults to the current selection; armatures bake their pose, others bake object

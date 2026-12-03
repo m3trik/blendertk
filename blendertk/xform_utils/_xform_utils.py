@@ -21,7 +21,7 @@ from blendertk.core_utils._core_utils import (
 
 
 # Custom-prop keys freeze_transforms stamps so restore_transforms can un-freeze
-# (the Blender analogue of mayatk's ``original_{T,R,S}_bake`` attributes).
+# (the Blender analog of mayatk's ``original_{T,R,S}_bake`` attributes).
 # ``prefix`` mirrors mayatk's: the default is the user-facing freeze history,
 # and a tool that re-bases a local frame for its own bookkeeping stamps under
 # its own prefix so the two never compose (see the auto-instancer).
@@ -1237,7 +1237,7 @@ class XformUtils(_XformUtilsInternal):
             to ``"object"`` when the object carries no bake history, so it is always safe
             to pass.
           - ``"world"`` — world axes at the world origin.
-          - ``"manip"`` — Blender's analogue of Maya's *manip* pivot (a manipulator position the
+          - ``"manip"`` — Blender's analog of Maya's *manip* pivot (a manipulator position the
             user can freely relocate mid-operation): the 3D cursor
             (``bpy.context.scene.cursor``), itself freely positionable **and** orientable.
           - ``"center"`` / ``"xmin"`` / ``"xmax"`` / ``"ymin"`` / ``"ymax"`` / ``"zmin"`` /
@@ -1245,7 +1245,7 @@ class XformUtils(_XformUtilsInternal):
             convention as ``edit_utils._plane_frame``.
           - an explicit ``(x, y, z)`` world point (position only, no rotation).
           - ``"baked"`` (Maya's rotate-pivot value baked distinct from the transform's own
-            origin) has no Blender analogue — an object carries a single origin — so, like any
+            origin) has no Blender analog — an object carries a single origin — so, like any
             unrecognized key, it falls back to the bounding-box center.
 
         Returns a 4x4 ``Matrix``.
@@ -1342,7 +1342,7 @@ class XformUtils(_XformUtilsInternal):
 
         The companion to Un-Freeze for when the freeze is wanted but the authored frame is
         still needed to work in: a frozen object's local axes are the world's, so the gizmo
-        can no longer show the frame the asset was modelled in.
+        can no longer show the frame the asset was modeled in.
 
         Maya aims its manipulator pivot; Blender's equivalent knob is a **custom transform
         orientation** (the same slot ``World-Aligned Pivot`` flips to ``GLOBAL``), so this

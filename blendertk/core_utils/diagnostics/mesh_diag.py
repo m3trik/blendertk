@@ -218,7 +218,7 @@ class MeshDiagnostics(_MeshDiagnosticsInternal):
           Maya's "Zero UV Face Area"; meshes with no UV layer contribute nothing.
 
         (Maya's "lamina" — two coincident faces on the *same* vertex set — and "holed faces" have no
-        analogue: bmesh forbids a duplicate-vertex-set face, and a Blender face is a simple polygon with
+        analog: bmesh forbids a duplicate-vertex-set face, and a Blender face is a simple polygon with
         no interior hole. "Shared UVs" is likewise N/A — Blender UVs are per-loop, never vertex-shared.
         Overlapping faces from *doubled* geometry — coincident faces on distinct vertex sets — DO occur
         and are detected by the separate ``EditUtils.get_overlapping_faces``.)

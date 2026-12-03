@@ -14,7 +14,7 @@ mayatk fixes shear by freezing the object's transforms. A Blender object's local
 under a non-uniformly-scaled **and** rotated parent. The fix therefore bakes the sheared visual
 transform into an orthogonal one via "clear parent & keep transform" (Blender decomposes the world
 matrix back to Loc·Rot·Scale, dropping the shear) — the object is un-parented in the process, the
-analogue of Maya's freeze. ``import bpy`` is deferred into the call body.
+analog of Maya's freeze. ``import bpy`` is deferred into the call body.
 """
 
 from typing import Optional, Sequence, Union
@@ -94,7 +94,7 @@ class _TransformDiagnosticsInternal(object):
     @staticmethod
     def _break_driving_connections(obj):
         """Remove the transform drivers / fcurves / constraints found by
-        :meth:`_driving_connections` (the Blender analogue of Maya's
+        :meth:`_driving_connections` (the Blender analog of Maya's
         ``connection_strategy='disconnect'``)."""
         for tag in _TransformDiagnosticsInternal._driving_connections(obj):
             kind, _, name = tag.partition(":")
@@ -194,7 +194,7 @@ class TransformDiagnostics(_TransformDiagnosticsInternal):
         and a driver re-writes (or a constraint re-composes over) it on the next evaluation —
         the bake cannot hold. Bake/remove the animation and re-run, or pass
         ``break_connections=True`` to remove those drivers/fcurves/constraints and fix anyway
-        (the analogue of Maya's opt-in disconnect).
+        (the analog of Maya's opt-in disconnect).
 
         **Instanced (linked-data) objects need no special handling here** — unlike Maya's
         twin, which bakes shear into geometry and therefore takes an ``instance_strategy``,

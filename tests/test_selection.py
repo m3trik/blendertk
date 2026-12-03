@@ -244,7 +244,7 @@ try:
 
     # ---- Clusters (Hook modifier) / Wires (Curve modifier) -- added 2026-07-11 ----
     # Maya's cluster + wire deformers have no standalone Object in Blender; the direct
-    # analogues are the Hook and Curve modifiers, so the leaves select the meshes carrying
+    # analogs are the Hook and Curve modifiers, so the leaves select the meshes carrying
     # one (same modifier-carrier idiom as Fluids/nCloths above). Category placement mirrors
     # Maya: Clusters under Animation, Wires under Dynamics.
     reset()
@@ -700,7 +700,7 @@ try:
         f"uv={n_uvloop_grid} native={native_grid_loop}",
     )
 
-    # -- same grid, now with a real UV seam: mark the centre vertical column of edges as a seam
+    # -- same grid, now with a real UV seam: mark the center vertical column of edges as a seam
     #    and re-unwrap so the UVs actually split there; the horizontal loop must now STOP at the
     #    seam it crosses -> strictly fewer edges than the full native loop. --
     bpy.ops.mesh.select_mode(type="EDGE")

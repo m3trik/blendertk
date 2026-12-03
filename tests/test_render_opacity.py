@@ -636,7 +636,7 @@ try:
         and not (box.data.materials[0].node_tree.animation_data or None),
     )
 
-    # ---- colour revision: restate the colour without touching the keys -------
+    # ---- color revision: restate the color without touching the keys -------
     reset()
     a = cube("ReviseA")
     b = cube("ReviseB")
@@ -761,7 +761,7 @@ try:
 
     # key_pulse keys the channel it is given (mirror of mayatk): a pulse on the
     # opacity channel is a blink keyed on ["opacity"]; it leaves no highlight,
-    # and a colour for a channel with no colour ramp is skipped, not raised.
+    # and a color for a channel with no color ramp is skipped, not raised.
     reset()
     blink = cube("Blink")
     RenderEffects.key_pulse(
@@ -850,7 +850,7 @@ try:
         and RenderEffects._fcurve(box, "hide_render") is None,
     )
 
-    # ---- highlight colour ramp: two authored ends ---------------------------
+    # ---- highlight color ramp: two authored ends ---------------------------
     reset()
     box = cube("Stops")
     RenderEffects.create([box], channel="highlight")
@@ -858,10 +858,10 @@ try:
         "create(highlight) seeds BOTH ends of the colour ramp",
         "highlightColor" in box and "highlightColorDim" in box,
     )
-    # Two files state this colour: what create() authors, and the effect
+    # Two files state this color: what create() authors, and the effect
     # recipe's defaults -- what the Render Effects panel's row shows before
     # anything is picked (tentacle's panel test pins its seeds to the recipe,
-    # and their 8-bit round trip). Drift shows one colour and writes another.
+    # and their 8-bit round trip). Drift shows one color and writes another.
     import pythontk as _cptk
 
     _seed = _cptk.EffectRecipe()
@@ -1481,7 +1481,7 @@ try:
     )
 
     # ---- apply_effect: the Shot Manifest's writer (mirror of mayatk's) -------
-    # One plan, one writer, nothing deleted; the recipe's colours only on a
+    # One plan, one writer, nothing deleted; the recipe's colors only on a
     # channel it creates.
     bpy.context.scene.render.fps = 24
     bpy.context.scene.render.fps_base = 1.0
@@ -1691,7 +1691,7 @@ try:
     def _land_per_key(o, records):
         """The oracle: Blender's own insert, ``set_key`` per key, each key's
         interpolation then on ITS point (``set_key`` restyles every point on
-        the same rounded frame -- a subframe key's whole-frame neighbour too)."""
+        the same rounded frame -- a subframe key's whole-frame neighbor too)."""
         for label, rec in records.items():
             prop, index = RenderEffects._channel_slot(o, label)
             if (

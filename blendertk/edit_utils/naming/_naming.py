@@ -57,7 +57,7 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
 
     #: The convention entries this host has no type for, ``{convention key:
     #: why}`` -- mirror of mayatk's (empty there): :meth:`suffix_by_type` never
-    #: applies them, and the Naming panel greys their rows (still editable: the
+    #: applies them, and the Naming panel grays their rows (still editable: the
     #: convention is shared). Materials and images are real targets here
     #: (:meth:`type_key`), but never part of a selection scope.
     UNSUPPORTED_TYPES = {

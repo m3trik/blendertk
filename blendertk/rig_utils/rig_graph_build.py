@@ -314,7 +314,7 @@ class _RigGraphBuilderInternal:
         parented to the space (object, or armature + bone) that holds *frame*
         as a constant offset, so its world matrix is the space's world matrix
         carried through that offset -- Maya's constraint-target semantics.
-        Measured, not modelled: Blender's own parent frame is read back after
+        Measured, not modeled: Blender's own parent frame is read back after
         one depsgraph update, so a bone parent's tail origin needs no formula."""
         import bpy
 
@@ -701,7 +701,7 @@ class RigGraphBuilder(_RigGraphBuilderInternal, ptk.HelpMixin):
 
     @staticmethod
     def linear_unit() -> str:
-        """Blender's scene unit is always metres for our purposes."""
+        """Blender's scene unit is always meters for our purposes."""
         return "m"
 
     @staticmethod

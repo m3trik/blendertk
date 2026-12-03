@@ -659,7 +659,7 @@ try:
     # The rig is mayatk's, measured in a fresh mayapy: the group holds the object's pose
     # at unit scale, the locator sits on it ZEROED, and the object is frozen under it --
     # so clearing the locator's channels puts the rig back at rest (it used to carry the
-    # world in its channels, cancelled by its parent-inverse, and flew to the group's
+    # world in its channels, canceled by its parent-inverse, and flew to the group's
     # origin). Both Empties carry the node type the bridge restores in Maya; the new
     # locator is selected, as mayatk selects it.
     _ident = Matrix.Identity(4)
@@ -1030,7 +1030,7 @@ try:
         f"{_tree()}",
     )
 
-    # G: a rig built before the stamp is still a rig -- recognised by its convention names,
+    # G: a rig built before the stamp is still a rig -- recognized by its convention names,
     # Blender's ".001" clash suffix included; and a fresh rig carries the stamp.
     reset()
     _vase = cube("Vase")
@@ -1159,7 +1159,7 @@ try:
 
     # ---- a group's rig sits on its contents, oriented like the group ----------------------
     # mayatk's 2026-02-23 fix: a group at the origin with its children out at x=10 got its
-    # locator at the scene root. The rig goes on the world bounding-box centre of the
+    # locator at the scene root. The rig goes on the world bounding-box center of the
     # group's contents, turned like the group; the group itself freezes under it, as
     # mayatk leaves it.
     reset()
@@ -1246,9 +1246,9 @@ try:
         f"{_lamp_loc.parent.empty_display_size}",
     )
 
-    # ---- group_display="ring": a handle that never takes the locator's centre click ------
-    # The tiny group still sits under the locator's centre, so a second click there
-    # cycles to it; a circle clear of the locator's axes draws nothing at the centre.
+    # ---- group_display="ring": a handle that never takes the locator's center click ------
+    # The tiny group still sits under the locator's center, so a second click there
+    # cycles to it; a circle clear of the locator's axes draws nothing at the center.
     reset()
     _bell_loc = RigUtils.create_locator_at_object(
         cube("Bell"), loc_scale=2.0, group_display="ring"

@@ -12,7 +12,7 @@ menu definition (add-ons and mode included), zero hand-authored content.
 Item execution mirrors how Blender's own menu rows behave: operators run via ``bpy.ops``
 (``INVOKE_DEFAULT``) under a VIEW_3D context override, deferred one timer tick so the Qt
 click fully unwinds first; boolean props become checkable actions. Rows whose operator
-``poll()`` fails are greyed — exactly Blender's presentation.
+``poll()`` fails are grayed — exactly Blender's presentation.
 
 Known, accepted fidelity gaps: asset-catalog entries (``layout.template_*``) and other
 non-item layout calls are skipped via the recorder's swallow-all fallback, and icons /
@@ -254,7 +254,7 @@ class _MenuHarvestInternal(object):
 
     @staticmethod
     def _add_prop(qmenu, item):
-        """Boolean props become checkable rows; other prop types have no menu-row analogue."""
+        """Boolean props become checkable rows; other prop types have no menu-row analog."""
         _, data, prop_name, text, enabled = item
         try:
             rna_prop = data.bl_rna.properties[prop_name]
@@ -403,7 +403,7 @@ class _LayoutRecorder:
     """Duck-typed ``UILayout`` that records menu rows instead of drawing them.
 
     Sub-layouts (``row``/``column``/…) share the parent's item list; a sub-layout's
-    ``enabled = False`` greys the rows recorded through it (Blender menus use this for
+    ``enabled = False`` grays the rows recorded through it (Blender menus use this for
     contextually dead entries).
     """
 

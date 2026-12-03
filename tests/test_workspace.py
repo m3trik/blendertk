@@ -105,7 +105,7 @@ try:
         cur is not None and _nc(cur.root) == _nc(loose_dir) and not cur.is_marked,
     )
 
-    # 3. session pin — governs AMBIENT resolution (Maya's `workspace -o` analogue); an
+    # 3. session pin — governs AMBIENT resolution (Maya's `workspace -o` analog); an
     #    explicit path always resolves that path, never the unrelated pin.
     btk.set_current_workspace(proj)
     pinned = btk.current_workspace()

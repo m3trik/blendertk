@@ -131,7 +131,7 @@ class _SegmentKeysInternal(object):
 
         Verbatim port of mayatk's classifier: every consecutive key pair on
         every curve is an interval; an interval is *active* when its value
-        changes (``motion_only``: rate-normalised by duration; stepped
+        changes (``motion_only``: rate-normalized by duration; stepped
         intervals are point events unless both keys change value in range);
         visibility curves are always active unless *ignore_visibility_holds*.
         Active intervals are merged across curves.
@@ -285,7 +285,7 @@ class SegmentKeys(_SegmentKeysInternal):
             ignore_holds: Drop trailing holds instead of absorbing them.
             exclude_next_start: A segment's absorbed hold stops just before
                 the next segment's start key.
-            motion_only: Rate-normalised motion classification (see
+            motion_only: Rate-normalized motion classification (see
                 :meth:`_get_active_animation_segments`).
             motion_rate: Per-frame rate threshold for *motion_only*.
             transform_only: Only content channels (transforms, visibility and

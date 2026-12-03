@@ -131,7 +131,7 @@ try:
     except ValueError:
         check("levels-only without a map raises", True)
 
-    # ---- world ray visibility (Cycles diffuse/glossy — the aiDiffuse/aiSpecular analogue) ----
+    # ---- world ray visibility (Cycles diffuse/glossy — the aiDiffuse/aiSpecular analog) ----
     if bpy.context.scene.world is None:
         bpy.context.scene.world = bpy.data.worlds.new("W")
     rv = btk.set_world_ray_visibility(diffuse=False, glossy=True)
@@ -527,7 +527,7 @@ try:
     )
 
     # A sender whose area light emits PER UNIT AREA ships radiance, not watts: the
-    # emitting area is only knowable here, in the scene's own metres. Regression --
+    # emitting area is only knowable here, in the scene's own meters. Regression --
     # a sender that pre-multiplied by an area measured in ITS units (cm) put a
     # production office rig at 5.4e8 W per fixture and pinned the lightmap at the
     # half-float ceiling.
@@ -731,7 +731,7 @@ try:
     )
 
     # --- world_emits: "is the world a light source?" ------------------------
-    # Cycles' analogue of an aiSkyDomeLight, so an HDRI-only scene has no LIGHT
+    # Cycles' analog of an aiSkyDomeLight, so an HDRI-only scene has no LIGHT
     # object yet is genuinely lit. Backs the Lightmap Baker's pre-bake guard.
     w = bpy.data.worlds.new("emit_probe")
     btk.MatUtils.get_node_tree(w, create=True)
@@ -768,14 +768,14 @@ try:
     )
 
     # ...but a READABLE zero strength is definitive, whatever drives the
-    # colour -- the linked-input escape hatch must not outrank it.
+    # color -- the linked-input escape hatch must not outrank it.
     bg.inputs["Strength"].default_value = 0.0
     check(
         "world_emits: zero strength beats a linked colour (HDRI at 0 is dark)",
         btk.LightUtils.world_emits(w) is False,
     )
 
-    # The flat-colour fallback is for a TREELESS world. It can't be built on 5.x
+    # The flat-color fallback is for a TREELESS world. It can't be built on 5.x
     # (every world ships a tree, and `use_nodes = False` is deprecated and does
     # not stick -- probed), so the tree's presence, never `use_nodes`, is what
     # selects the branch. Pinned here so the deprecated attribute can't creep back.
@@ -810,7 +810,7 @@ try:
     # --- set_world_environment: flat-ambient path --------------------------
     # Untested until now, and it hand-rolled the find-or-create-world-and-tree
     # dance (incl. an UNGUARDED deprecated `use_nodes = True`) instead of
-    # calling _world_node_tree. These pin the rerouted behaviour, especially
+    # calling _world_node_tree. These pin the rerouted behavior, especially
     # the no-world-at-all case the hand-rolled version existed to cover.
     bpy.context.scene.world = None
     desc = btk.LightUtils.set_world_environment(color=(0.1, 0.2, 0.3), strength=2.0)

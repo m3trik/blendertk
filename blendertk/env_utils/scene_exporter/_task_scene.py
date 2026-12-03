@@ -48,7 +48,7 @@ class _SceneTasksMixin(_TaskDataMixin):
         and never ships. This covers the two ways one rides on an object -- a
         light whose node tree samples an Environment Texture, and a mesh
         "dome" whose every material's shader is fed by one (the visible-HDR
-        sphere) -- and strips them: the Blender analogue of mayatk's
+        sphere) -- and strips them: the Blender analog of mayatk's
         ``aiSkyDomeLight`` exclusion. Image-based lighting is scene lighting,
         not deliverable geometry, so it should not ride into a game-engine FBX.
         A no-op when the export set carries none. Takes no argument, as

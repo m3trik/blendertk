@@ -242,7 +242,7 @@ class _MatUtilsInternal:
     @staticmethod
     def _mat_surface_type(mat):
         """A human-readable material 'type' for the report — the surface shader node's label
-        (e.g. ``Principled BSDF``), the Blender analogue of Maya's ``cmds.nodeType``. Falls back
+        (e.g. ``Principled BSDF``), the Blender analog of Maya's ``cmds.nodeType``. Falls back
         to ``"Material"``."""
         node = _MatUtilsInternal._surface_shader_node(mat)
         return node.bl_label if node is not None else "Material"
@@ -300,7 +300,7 @@ class _MatUtilsInternal:
     @staticmethod
     def _placement_signature(tex_node):
         """UV-placement signature of whatever feeds *tex_node*'s ``Vector`` input — the
-        Blender analogue of mayatk's place2dTexture signature. Two nodes reading the same
+        Blender analog of mayatk's place2dTexture signature. Two nodes reading the same
         image with different tiling/offset produce visually different materials; this is
         what lets the duplicate verifier tell a shared atlas apart from a true duplicate.
 
@@ -1374,7 +1374,7 @@ class _FileRenameUndo:
     def rewind(cls, bookmark) -> None:
         """Back to *bookmark*: forget the renames recorded since.
 
-        For renames all put back inside one undo step that is then cancelled
+        For renames all put back inside one undo step that is then canceled
         (a sync failing part-way): they changed nothing, so an undo must not
         replay them on disk -- and Blender, handed no step, still holds the redo
         branch whose renames recording them had dropped.
@@ -1458,7 +1458,7 @@ class _FileRenameUndo:
 # ---------------------------------------------------------------------------------------------
 # Texture path management (behind ``TexturePathEditor``, the Texture Path Editor's engine) —
 # mirror of the file-node re-pathing mayatk's engine does. Blender image datablocks carry the path
-# (``img.filepath``), so this is the datablock analogue; all headless-testable (no bpy.ops).
+# (``img.filepath``), so this is the datablock analog; all headless-testable (no bpy.ops).
 # ---------------------------------------------------------------------------------------------
 
 
@@ -1468,7 +1468,7 @@ _SRGB_COLOR_SPACE = "sRGB"
 
 
 # ---------------------------------------------------------------------------------------------
-# Shader templates (backs the Shader Templates panel) — the Blender analogue of Maya's shader
+# Shader templates (backs the Shader Templates panel) — the Blender analog of Maya's shader
 # templates: quick-create / apply a Principled-BSDF preset. Input labels are matched leniently
 # (Blender 4.x renamed several) and unknown inputs are skipped — version-tolerant.
 # ---------------------------------------------------------------------------------------------
@@ -1503,9 +1503,9 @@ _PBR_DIRECT = {
 # ``ShaderAttributeMap`` wires openPBRSurface from) -> Principled input. Principled IS the
 # OpenPBR model (Blender's USD / MaterialX export writes it as ``open_pbr_surface``), so
 # this is the Blender half of one table rather than a parallel taxonomy. Absent channels
-# have no Principled input: transmission and subsurface take their colour from Base Color.
+# have no Principled input: transmission and subsurface take their color from Base Color.
 # Thin film is wired apart (``create_pbr_material``): Principled takes its thickness in
-# nanometres and has no weight. ``Specular IOR Level`` takes the authored level as is
+# nanometers and has no weight. ``Specular IOR Level`` takes the authored level as is
 # (0.5 = neutral), where Maya's weight slots need it doubled.
 _PRINCIPLED_LOBES = {
     "diffuseRoughness": "Diffuse Roughness",
@@ -1599,7 +1599,7 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
     def texture_root():
         """Where a run resolves a relative Output Folder and discovers sibling maps
         (``discover_sourceimages``): the current workspace (session pin -> the marked root
-        holding the .blend -> the .blend's own folder), Blender's nearest analogue of Maya's
+        holding the .blend -> the .blend's own folder), Blender's nearest analog of Maya's
         project sourceimages. Mirror of mayatk's.
 
         Returns:
@@ -1657,7 +1657,7 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
             config: preset name (str) or dict (may carry a ``preset`` key to inherit) — see
                 ``ptk.MapRegistry().get_workflow_presets()``. A truthy ``discover_sourceimages``
                 (mirrors mayatk) gap-fills each texture set from the .blend's own folder — the
-                nearest Blender analogue of Maya's project ``sourceimages`` folder — unless an
+                nearest Blender analog of Maya's project ``sourceimages`` folder — unless an
                 explicit ``discover_dir`` is already given.
             verbose: INFO-level logging (else WARNING).
             progress_callback: ``cb(current, total, message)`` invoked per material in the loop.
@@ -1702,7 +1702,7 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
 
         # Resolve opt-in sibling discovery into a concrete directory for the factory. Mirrors
         # mayatk's ``discover_sourceimages`` -> ``discover_dir`` resolution; Blender has no
-        # ``sourceimages`` project-folder convention, so the nearest analogue is the .blend's own
+        # ``sourceimages`` project-folder convention, so the nearest analog is the .blend's own
         # directory (the same "workspace" concept already used above for move_to_folder).
         if cfg.pop("discover_sourceimages", False) and not cfg.get("discover_dir"):
             workspace = cls.texture_root()
@@ -1891,7 +1891,7 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
             repathed_total += updated
             if report:
                 # Clickable, like the Maya twin. Blender has no Hypershade, so
-                # the analogue of Maya's "select" is "graph" — open the material
+                # the analog of Maya's "select" is "graph" — open the material
                 # in the Shader Editor (same action game_shader emits).
                 mat_link = cls.logger.log_link(mat.name, "graph", node=mat.name)
                 cls.logger.log_group(
@@ -2363,7 +2363,7 @@ class MatUtils(_MatUtilsInternal):
 
     @staticmethod
     def get_mat_swatch_color(mat):
-        """``mat``'s viewport display colour as ``(r, g, b)`` in 0..1 -- mirror of
+        """``mat``'s viewport display color as ``(r, g, b)`` in 0..1 -- mirror of
         ``mtk.MatUtils.get_mat_swatch_color`` (Maya reads ``baseColor``/``color``; Blender
         uses ``material.diffuse_color``, its viewport swatch). A panel paints the icon.
 
@@ -2371,7 +2371,7 @@ class MatUtils(_MatUtilsInternal):
             mat: The material, or its name.
 
         Returns:
-            tuple/None: The colour, or ``None`` for a name that no longer resolves.
+            tuple/None: The color, or ``None`` for a name that no longer resolves.
         """
         if isinstance(mat, str):
             mat = _MatUtilsInternal._material_named(mat, required=False)
@@ -2781,7 +2781,7 @@ class MatUtils(_MatUtilsInternal):
 
     @staticmethod
     def select_image_nodes(images, activate=True):
-        """Select the Image Texture nodes bound to ``images`` — the Blender analogue of Maya's
+        """Select the Image Texture nodes bound to ``images`` — the Blender analog of Maya's
         *Select File Node* (backs the Texture Path Editor's row menu).
 
         Node selection is per node-tree and only *visible* in a Shader Editor showing that tree,
@@ -2831,10 +2831,10 @@ class MatUtils(_MatUtilsInternal):
 
     @staticmethod
     def graph_materials(materials, mode=None):
-        """Open the Shader Editor focused on ``materials`` — the Blender analogue of Maya's
+        """Open the Shader Editor focused on ``materials`` — the Blender analog of Maya's
         ``graph_materials`` (Hypershade). Activates an object using the first material (with that
         material as the active slot) so the editor shows its node graph, then opens a Shader Editor
-        window. GUI-only. ``mode`` is accepted for signature parity (no Blender analogue)."""
+        window. GUI-only. ``mode`` is accepted for signature parity (no Blender analog)."""
         from blendertk.core_utils._core_utils import CoreUtils
         from blendertk.ui_utils._ui_utils import UiUtils
 
@@ -2886,7 +2886,7 @@ class MatUtils(_MatUtilsInternal):
     def image_paths_scope(cls, images, new_path=None):
         """Context manager: hold the ``filepath`` of *images* for the block, restore on exit.
 
-        The Blender ``snapshot -> mutate -> restore`` scope for texture paths — the analogue of
+        The Blender ``snapshot -> mutate -> restore`` scope for texture paths — the analog of
         mayatk's ``Attributes.pinned(file_node, fileTextureName=...)`` and, because Blender's
         Map Updater only repaths datablocks (never rewires the graph), of its
         ``MatSnapshot.network_scope`` too. With *new_path* every image is repathed to it on
@@ -2973,7 +2973,7 @@ class MatUtils(_MatUtilsInternal):
         The .blend's own folder always stays in scope, so a workspace pinned elsewhere can never
         un-relativize a texture sitting next to the .blend.
 
-        The Blender analogue of mayatk's Texture Path Editor ``_project_relative_converter`` (which
+        The Blender analog of mayatk's Texture Path Editor ``_project_relative_converter`` (which
         rewrites a path relative to *sourceimages* when it lands inside that folder). Shared by every
         workflow that (re)points an image at a resolved file — :func:`set_texture_directory`,
         the Texture Path Editor's Find & Copy, :func:`resolve_missing_textures`, and the ``"relative"`` mode
@@ -3009,7 +3009,7 @@ class MatUtils(_MatUtilsInternal):
     def resolve_missing_textures(
         search_dir, recursive=True, stem=False, texture=False, fuzzy=False, images=None
     ):
-        """Repath missing FILE images within ``search_dir`` — the Blender analogue of Maya's Texture
+        """Repath missing FILE images within ``search_dir`` — the Blender analog of Maya's Texture
         Path Editor 'Resolve Missing' and Blender's native Find Missing Files.
 
         A cascade of progressively looser strategies (safest first, shallowest match wins):
@@ -3497,7 +3497,7 @@ class MatUtils(_MatUtilsInternal):
     @staticmethod
     def serialize_material(material, files=False):
         """Capture a material's shader node graph as a ``ptk.MaterialGraph`` document -- the Blender
-        analogue of mayatk's ``GraphCollector``: every node with its settings, its unlinked values by socket
+        analog of mayatk's ``GraphCollector``: every node with its settings, its unlinked values by socket
         identifier, a ramp's stops, a curve's points, a group's tree, and the links by named sockets
         (:class:`~blendertk.mat_utils.shader_templates.graph_collector.GraphCollector`). An image is
         stated by its **map type** (via the shared ``ptk.MapFactory``), so :func:`restore_material` can
@@ -3510,7 +3510,7 @@ class MatUtils(_MatUtilsInternal):
 
     @staticmethod
     def restore_material(data, name=None, textures=None):
-        """Rebuild a material from a :func:`serialize_material` document -- the Blender analogue of
+        """Rebuild a material from a :func:`serialize_material` document -- the Blender analog of
         mayatk's ``GraphRestorer``
         (:class:`~blendertk.mat_utils.shader_templates.graph_restorer.GraphRestorer`). Each image takes
         the fresh file of its map type from *textures* (two images of one type take two files), else the
@@ -3767,7 +3767,7 @@ class MatUtils(_MatUtilsInternal):
             """The alpha to wire: as-is for blending, thresholded for masked.
 
             The threshold is Stingray's ``mask_threshold`` default (0.5), on a
-            labelled Math node so an artist can dial it in the graph.
+            labeled Math node so an artist can dial it in the graph.
             """
             if not masked:
                 return socket
@@ -4029,7 +4029,7 @@ class MatUtils(_MatUtilsInternal):
                 _img(by_type["Anisotropy_Angle"], non_color=True).outputs["Color"],
             )
 
-        # --- Thin film: OpenPBR thickness (micrometres) x weight -> Principled nanometres ---
+        # --- Thin film: OpenPBR thickness (micrometers) x weight -> Principled nanometers ---
         # Principled has no thin-film weight (thickness 0 is off), so the weight scales the
         # thickness; a weight map alone films at OpenPBR's default 0.5 um.
         film = {"Thin_Film", "Thin_Film_Thickness"} & by_type.keys()

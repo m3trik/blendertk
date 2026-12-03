@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 class MaterialRecords(ptk.HelpMixin):
     """Blender's materials, stated for the ``materials`` record."""
 
-    #: How ``MatUtils`` marks a cutout in the graph -- a labelled ``GREATER_THAN``
+    #: How ``MatUtils`` marks a cutout in the graph -- a labeled ``GREATER_THAN``
     #: Math node thresholding the alpha, whose second input is the cutoff.
     MASK_NODE_LABEL = "Mask Threshold"
 
@@ -255,7 +255,7 @@ class MaterialRecords(ptk.HelpMixin):
     @classmethod
     def _emission_values(cls, material: Any) -> Dict[str, Any]:
         """Blender's unlit model -- an Emission surface, alone or mixed with a
-        Transparent BSDF: its colour times its strength, and the mix's factor
+        Transparent BSDF: its color times its strength, and the mix's factor
         as the opacity."""
         from blendertk.mat_utils._mat_utils import MatUtils
 
@@ -310,7 +310,7 @@ class MaterialRecords(ptk.HelpMixin):
         rig's silhouette x its plane's ``opacity`` fade, read at the current
         frame (a keyed fade also ships as a fade track, which drives the same
         factor). A texture alone states nothing: its alpha rides the base
-        colour texture -- a detached shadow plane, its fade baked into the
+        color texture -- a detached shadow plane, its fade baked into the
         PNG, whose second (inactive) output's Principled is never read. The
         FBX carries neither: a shadow plane held at 0.836 reached WebXR at
         alpha 1.0, solid black where the viewport drew it half-transparent
@@ -471,7 +471,7 @@ class MaterialRecords(ptk.HelpMixin):
         """The Principled BSDF's emission strength, or 1.0 when driven/absent.
 
         It defaults to **0** on a fresh Principled BSDF -- the same trap as
-        Maya's separate emission weight -- so reading the colour without it
+        Maya's separate emission weight -- so reading the color without it
         reports emission on a material that renders black.
         """
         socket = node.inputs.get("Emission Strength")
@@ -481,7 +481,7 @@ class MaterialRecords(ptk.HelpMixin):
 
     @staticmethod
     def _emission_color(node) -> Optional[List[float]]:
-        """The Principled BSDF's constant emission colour, or ``None``.
+        """The Principled BSDF's constant emission color, or ``None``.
 
         A socket driven by a texture has a meaningless ``default_value``, so a
         linked socket yields nothing here -- the map is carried separately.

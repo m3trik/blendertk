@@ -213,7 +213,7 @@ try:
     m1 = material("flatMat", color=(0.0, 0.0, 1.0))
     consol.data.materials.append(m0)
     consol.data.materials.append(m1)
-    # faces with centre u < 0.5 -> m0, else m1 (grid is 2 faces wide)
+    # faces with center u < 0.5 -> m0, else m1 (grid is 2 faces wide)
     for poly in consol.data.polygons:
         poly.material_index = 0 if poly.center.x < 0 else 1
     tgt = consol.copy()
@@ -1093,7 +1093,7 @@ try:
     )
 
     def bound_map(mat):
-        """The UV map a UV Map node names for *mat*'s base colour image, or ""."""
+        """The UV map a UV Map node names for *mat*'s base color image, or ""."""
         bsdf = next(n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
         vector = bsdf.inputs["Base Color"].links[0].from_node.inputs["Vector"]
         source = vector.links[0].from_node if vector.is_linked else None

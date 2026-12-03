@@ -351,7 +351,7 @@ class _EditUtilsInternal(object):
     @staticmethod
     def _manip_point(obj):
         """World point matching Blender's active Transform Pivot Point setting — the Blender
-        analogue of Maya's polyMirrorFace ``"manip"`` pivot (wherever the on-screen manipulator
+        analog of Maya's polyMirrorFace ``"manip"`` pivot (wherever the on-screen manipulator
         currently sits). ``mirror``/``cut_along_axis`` process one object at a time, so the
         per-selection modes (``ACTIVE_ELEMENT`` / ``INDIVIDUAL_ORIGINS`` / ``MEDIAN_POINT``) all
         collapse to that object's own origin; only ``CURSOR`` and ``BOUNDING_BOX_CENTER`` resolve
@@ -719,7 +719,7 @@ class _EditUtilsInternal(object):
 
     @staticmethod
     def _world_bbox_center(obj):
-        """World-space axis-aligned bounding-box centre of ``obj`` (Maya's ``xform -ws -bb`` midpoint),
+        """World-space axis-aligned bounding-box center of ``obj`` (Maya's ``xform -ws -bb`` midpoint),
         used to cluster objects by proximity. Delegates to the canonical ``xform_utils.get_world_bbox``."""
         from blendertk.xform_utils._xform_utils import XformUtils
 
@@ -795,7 +795,7 @@ class EditUtils(_EditUtilsInternal):
             dict: The resulting :meth:`get_symmetry` (the active mesh's).
 
         Raises:
-            ValueError: No mesh selected, or a *space* Blender has no analogue of.
+            ValueError: No mesh selected, or a *space* Blender has no analog of.
         """
         if space not in (None, "object", "topo"):
             raise ValueError(
@@ -917,7 +917,7 @@ class EditUtils(_EditUtilsInternal):
         treated as coplanar (~0 is lossless on hard-surface). ``delimit`` is the set of boundaries the
         dissolve must NOT cross (the planar Decimate ``delimit`` flags — any of ``NORMAL`` /
         ``MATERIAL`` / ``SEAM`` / ``SHARP`` / ``UV``), so hard edges / UV island borders survive.
-        ``preserve_borders`` (default True) holds open mesh boundaries fixed (the Blender analogue of
+        ``preserve_borders`` (default True) holds open mesh boundaries fixed (the Blender analog of
         Maya reduce's *Keep Border* — it drives the modifier's ``use_dissolve_boundaries`` inverse).
         ``apply`` bakes the modifier.
 
@@ -1123,7 +1123,7 @@ class EditUtils(_EditUtilsInternal):
     @staticmethod
     def set_subdivision(objects, viewport_levels=None, render_levels=None, ensure=True):
         """Set Subdivision-Surface levels on the given mesh object(s), kept **live** (non-destructive
-        smooth preview — the Blender analogue of Maya's smooth-mesh preview / smoothLevel).
+        smooth preview — the Blender analog of Maya's smooth-mesh preview / smoothLevel).
 
         Ensures a Subsurf modifier exists (unless ``ensure=False``) and sets the given viewport /
         render levels. Returns the objects changed.
@@ -1148,7 +1148,7 @@ class EditUtils(_EditUtilsInternal):
     @CoreUtils._object_mode
     def apply_subdivision(objects=None):
         """Bake the live Subsurf modifier into real geometry — the destructive counterpart of
-        :func:`set_subdivision` and the Blender analogue of Maya's *smooth preview → polygons*
+        :func:`set_subdivision` and the Blender analog of Maya's *smooth preview → polygons*
         (``performSmoothMeshPreviewToPolygon``; mirror of ``mtk.EditUtils.apply_subdivision``).
         None takes the selection. One undo step. Returns the objects whose modifier was applied.
         """
@@ -1169,7 +1169,7 @@ class EditUtils(_EditUtilsInternal):
     @CoreUtils._object_mode
     def set_shading(objects, smooth=True, selected_only=False):
         """Set smooth (averaged vertex normals) or flat (face normals) shading — the Blender
-        analogue of Maya soften/harden-all and set-normals-to-face (bmesh, headless).
+        analog of Maya soften/harden-all and set-normals-to-face (bmesh, headless).
 
         ``selected_only`` mirrors Maya's component scope (soften/harden acts on the *selected*
         components). Face selections take precedence: the selected faces get their shading set,
@@ -1242,7 +1242,7 @@ class EditUtils(_EditUtilsInternal):
     @CoreUtils.undoable
     def select_edges_by_angle(objects=None, low_angle=0.0, high_angle=180.0):
         """Select interior edges whose dihedral (face) angle is within ``[low_angle, high_angle]``
-        degrees, on the given mesh object(s) — the Blender analogue of Maya's Select-Edges-By-Angle
+        degrees, on the given mesh object(s) — the Blender analog of Maya's Select-Edges-By-Angle
         *range* (native ``mesh.edges_select_sharp`` takes only a single lower threshold).
 
         Given ``objects`` must already be in Edit Mode (the edit-mode object set is passed in
@@ -1316,7 +1316,7 @@ class EditUtils(_EditUtilsInternal):
 
     @staticmethod
     def clear_custom_split_normals(objects):
-        """Clear custom split normals on the given mesh object(s) — the Blender analogue of Maya's
+        """Clear custom split normals on the given mesh object(s) — the Blender analog of Maya's
         "unlock normals". Imported assets (FBX / Marmoset) carry custom split normals that override
         smooth/flat shading and silently block a re-smoothing pass, so this is run first by the
         set-normals-by-angle path. Returns the number of meshes cleared.
@@ -1326,7 +1326,7 @@ class EditUtils(_EditUtilsInternal):
     @staticmethod
     def add_custom_split_normals(objects):
         """Bake the current normals of the given mesh object(s) as custom split normals — the Blender
-        analogue of Maya's "lock normals" (the shading is pinned as-is, so later smooth/flat/angle
+        analog of Maya's "lock normals" (the shading is pinned as-is, so later smooth/flat/angle
         passes no longer move it). Returns the number of meshes locked.
         """
         return _EditUtilsInternal._set_custom_split_normals(objects, add=True)
@@ -2506,7 +2506,7 @@ class EditUtils(_EditUtilsInternal):
     def delete_selected():
         """Delete the selection: in Edit Mode, the selected components of the active
         select mode (deleting a face selection by its vertices would take every
-        neighbouring face too); otherwise, after leaving any other mode, the selected
+        neighboring face too); otherwise, after leaving any other mode, the selected
         objects. Mirror of mayatk's ``EditUtils.delete_selected``.
 
         Raises:

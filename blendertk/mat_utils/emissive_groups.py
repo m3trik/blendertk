@@ -405,7 +405,7 @@ class BlenderEmissiveGroups(_BlenderEmissiveGroupsInternal, ptk.PureEmissiveGrou
 
                 bm = bmesh.from_edit_mesh(obj.data)
                 # Every face off first: turning one off after a wanted
-                # neighbour takes their shared vertices with it.
+                # neighbor takes their shared vertices with it.
                 for face in bm.faces:
                     face.select_set(False)
                 for face in bm.faces:

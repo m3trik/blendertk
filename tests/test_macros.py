@@ -279,7 +279,7 @@ try:
 
         # A stale press (the user framed, then worked for a while) frames AGAIN — it must never
         # restore the pre-frame view: bound to a frame key that teleported the user to a stale
-        # view and left the orbit centre nowhere near the selection.
+        # view and left the orbit center nowhere near the selection.
         class _Clock:
             now = 0.0
             def __call__(self):

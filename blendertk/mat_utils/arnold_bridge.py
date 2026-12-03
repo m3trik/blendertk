@@ -45,7 +45,7 @@ class ArnoldBridge(ptk.LoggingMixin):
         """
         Parameters:
             ambient_occlusion: mayatk's switch for multiplying an AO map into the
-                bridge's base colour. Kept so the same call runs here; there is
+                bridge's base color. Kept so the same call runs here; there is
                 no bridge to apply it to.
         """
         super().__init__()

@@ -10,7 +10,7 @@ store's scene walks against a real headless Blender scene:
 - a baked hold *inside* a channel splits the object's segment (motion-rate
   static-interval splitting — the Maya ``SegmentKeys`` property);
 - ``objects`` filter, ``ignore`` channel patterns, ``min_duration`` and
-  ``motion_rate`` are honoured;
+  ``motion_rate`` are honored;
 - ``regions_from_selected_keys`` builds boundaries from selected keys and prunes
   flat objects (``_filter_flat_objects``);
 - ``resolve_to_transform`` maps Object / object-data / name / Material owners;

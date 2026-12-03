@@ -977,7 +977,7 @@ class SequencerHost:
         *obj_name*.
 
         Matches by ``SegmentCollector.attr_label`` -- the *same* forward
-        function the sub-rows are labelled with -- so resolution is always
+        function the sub-rows are labeled with -- so resolution is always
         consistent with the label the user sees, works for
         ``rotation_quaternion`` (a hand-kept reverse ``translateX->(location,0)``
         map missed it and silently returned ``[]``), and can't drift from

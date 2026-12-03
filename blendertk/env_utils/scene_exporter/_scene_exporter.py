@@ -245,7 +245,7 @@ class SceneExporter(ptk.SceneExporterBase):
         *tasks* is EXACT (mirror of mayatk): only the entries it names run, and
         an absent task or check is off -- there are no implicit defaults. The
         panel sends every row (tentacle's ``SceneExporterSlots`` reads them), so a headless
-        caller that wants the panel's behaviour passes every row it wants on.
+        caller that wants the panel's behavior passes every row it wants on.
 
         ``tasks["version"]``, the retired Version input, was removed in
         pythontk 0.19.0: a run that still sends it is refused before anything
@@ -865,7 +865,7 @@ class SceneExporter(ptk.SceneExporterBase):
         scene = basename or "untitled"
         return ptk.StrUtils.name_pattern_context(
             # DEPRECATED alias (``ExportProfile.NAME_KEY_ALIASES``), still
-            # honoured -- no removal release is set yet -- and deliberately
+            # honored -- no removal release is set yet -- and deliberately
             # absent from NAME_TOKENS: a saved pattern spelling the name {name}
             # keeps resolving instead of baking a literal "{name}" into a
             # filename.

@@ -503,7 +503,7 @@ class _CoreUtilsInternal(object):
         The naive form (``sum(max(len(p.vertices) - 2, 0) for p in me.polygons)``) pays a
         Python-level RNA property read per polygon and was reimplemented at five call sites.
         ``polygons.foreach_get("loop_total", buf)`` pulls every per-face corner count in ONE
-        call, so the arithmetic vectorises: measured 6-12x faster on 10k-100k-poly meshes
+        call, so the arithmetic vectorizes: measured 6-12x faster on 10k-100k-poly meshes
         (see the fan-count parity test in ``tests/test_core_utils.py``).
 
         The counts are exactly those of the loop form: a polygon fan-triangulates into
@@ -936,7 +936,7 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
 
     @staticmethod
     def get_scene_info(objects=None):
-        """Scene audit record — the Blender analogue of Maya's Get Scene Info (a focused
+        """Scene audit record — the Blender analog of Maya's Get Scene Info (a focused
         object/poly/material summary, not Maya's adaptive game-ready tri-budget profiler).
 
         ``objects`` defaults to every object in the current scene. Returns a dict with object

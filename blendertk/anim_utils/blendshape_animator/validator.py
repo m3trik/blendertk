@@ -40,7 +40,7 @@ class Validator(ptk.LoggingMixin):
 
     @classmethod
     def validate_shape_setup(cls, base_obj, key_name: str) -> bool:
-        """Validate the master shape key exists (Blender analogue of mayatk's blendShape
+        """Validate the master shape key exists (Blender analog of mayatk's blendShape
         node/envelope validation — a shape key has no separate "envelope" attribute to check,
         so this validates the piece that actually exists: the key itself and its mute state)."""
         shape_keys = getattr(base_obj.data, "shape_keys", None)

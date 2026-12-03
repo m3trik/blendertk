@@ -144,7 +144,7 @@ def _run_checks():
         not Behaviors.verify_behavior("nope_geo", "show", 10, 100),
     )
 
-    # exact mode via a custom template dir: keys must sit at the modelled anchor
+    # exact mode via a custom template dir: keys must sit at the modeled anchor
     tmpl_dir = os.path.join(TEMP, "templates")
     os.makedirs(tmpl_dir, exist_ok=True)
     with open(os.path.join(tmpl_dir, "exact_in.json"), "w", encoding="utf-8") as f:

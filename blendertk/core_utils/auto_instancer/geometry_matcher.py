@@ -122,9 +122,9 @@ class GeometryMatcher(_GeometryMatcherInternal):
         """Cached object-space per-vertex averaged shading normals (N, 3).
 
         ``corner_normals`` is the SHADING truth (honors custom split
-        normals and sharp edges — the analogue of Maya's ``getNormals``);
+        normals and sharp edges — the analog of Maya's ``getNormals``);
         the per-corner normals are scatter-accumulated per vertex and unit-
-        normalized. Fully-cancelling vertices stay zero — their dot
+        normalized. Fully-canceling vertices stay zero — their dot
         contributes rejection, which is correct (contradictory shading).
         """
         key = me.name_full

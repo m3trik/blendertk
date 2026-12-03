@@ -6,7 +6,7 @@ Mirror of mayatk's ``ShotSequencer`` (name + behavior): manual definition,
 auto-detection, per-object segment collection, the unified anim+audio
 *sequence* model (``collect_shot_sequences`` / ``move_sequences_to_shot``),
 fit/trim/extend, per-object key motion, ripple editing, reorder, respace,
-gap application and serialisation.  Every collision-safe multi-shot plan is
+gap application and serialization.  Every collision-safe multi-shot plan is
 built by the pure pythontk planner (``shot_plan``) and committed by
 ``ShotApply.apply``; this class injects the two Blender writer strategies
 (:meth:`_move_keys` for fcurve keys, :meth:`_shift_audio_envelope` for VSE
@@ -82,11 +82,11 @@ _FLAT_SPAN_INTERPOLATIONS = ("CONSTANT", "LINEAR")
 _DERIVED_HANDLES = ("AUTO", "AUTO_CLAMPED")
 
 # Every handle type a neighbour moving re-computes: the auto ones and VECTOR,
-# which points at its neighbours.  What a freeze or a hold puts back.
+# which points at its neighbors.  What a freeze or a hold puts back.
 _NEIGHBOUR_HANDLES = _DERIVED_HANDLES + ("VECTOR",)
 
 # Handle types whose position Blender keeps as authored (VECTOR is re-derived
-# from the neighbours on every update, like an auto handle).
+# from the neighbors on every update, like an auto handle).
 _POSITIONED_HANDLES = ("FREE", "ALIGNED")
 
 # Blender holds no two keys of an fcurve closer than this (frames): an insert
@@ -310,7 +310,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
             found.extend(self._animator_key_times(obj, fc, window))
         return found
 
-    # ---- Blender-specific behaviour (differs from mayatk; kept deliberately) --
+    # ---- Blender-specific behavior (differs from mayatk; kept deliberately) --
 
     def slide_shot(
         self,
@@ -1062,7 +1062,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
 
     @classmethod
     def _insert_in_place(cls, fc, frame: float, value: float):
-        """``fc.keyframe_points.insert`` without reshaping the neighbours.
+        """``fc.keyframe_points.insert`` without reshaping the neighbors.
 
         Blender inserts INTO the segment: it subdivides the bezier there so
         the curve keeps its shape, shortening the facing handle of the key on
@@ -1163,10 +1163,10 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
 
         *retimes* names the gaps a later stage RESCALES into their new width:
         a key strictly inside one lands strictly inside the new gap, disjoint
-        from every shot, so it cannot collide with a shot's sample (analysed
+        from every shot, so it cannot collide with a shot's sample (analyzed
         with the rest, a shrinking gap's key read as landing on the next shot
         and refused the respace).  Open intervals: a shot's own bookend ON a
-        bound is still analysed.
+        bound is still analyzed.
         """
         windows = ShotPlanner.move_windows(plan)
         if not windows:
@@ -1868,7 +1868,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
 
         The Blender form of mayatk's ``_hold_interior_tangents`` for an edit
         that changes the distance between keys (a gap retime): an AUTO /
-        AUTO_CLAMPED / VECTOR handle is re-derived from its neighbours, so a
+        AUTO_CLAMPED / VECTOR handle is re-derived from its neighbors, so a
         bound key's handle follows the gap key beside it as that key is
         retimed, and the shot it bounds plays differently.  Under the default
         ``CONT_ACCEL`` smoothing a run of auto keys is solved TOGETHER, so
@@ -1981,7 +1981,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         """Insert a key at *t* into the segment after point *i*, exactly.
 
         For a curve whose handles are FREE (:meth:`_insert_shape_keys` freezes
-        them): the new key and the two neighbours' facing handles are written
+        them): the new key and the two neighbors' facing handles are written
         where the de Casteljau split puts them.  Returns ``False`` (inserting
         nothing) when that split would not reproduce the curve's own value at
         *t* -- the segment is shaped by something this cannot model, and a pin
@@ -2036,7 +2036,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         Mirror of mayatk's ``ShotApply.retime_gaps``: called twice around the
         shot moves -- SHRINKING gaps before them (the content compresses
         toward the gap's left edge, inside the gap it is already in) and
-        GROWING gaps after them (by then the content has travelled with the
+        GROWING gaps after them (by then the content has traveled with the
         preceding shot and the following one has opened the room).  Only the
         keys strictly inside the gap move, so a shot's own bookend is never
         touched, and their claims travel with them.  A gap collapsed to zero
@@ -2111,7 +2111,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
     def _absorb_holds(cls, crv, times: list, eps: float, ledger, ledger_key: str):
         """Remove every flat HOLD at *times*; return the times that stayed.
 
-        A hold carries no pose -- both neighbours already sit at its value --
+        A hold carries no pose -- both neighbors already sit at its value --
         so removing it cannot change what the curve plays, and the frames
         between two clips are exactly where holds pile up.  Never removes
         below two points.
@@ -2344,7 +2344,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         """Remove the stationary points of *crv* that a point in *moved* landed on.
 
         mayatk's sparse move recreates each key with ``setKeyframe``, which
-        OVERWRITES a key already on the frame (the Graph Editor's behaviour);
+        OVERWRITES a key already on the frame (the Graph Editor's behavior);
         a direct ``co`` write here would otherwise leave two points on one
         frame.  The replaced key's claims go with it -- ALL of them, as with
         every key the system cuts: its step and a behavior's authored claim
@@ -2439,7 +2439,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         """Shift keys of *obj* by *delta* frames -- one attribute's, or all.
 
         Mirror of mayatk's: the key-level primitive a key selection's Move to
-        Shot sends.  *attr* narrows the fcurves to the channel labelled so
+        Shot sends.  *attr* narrows the fcurves to the channel labeled so
         (``curves_for_attr``); ``None`` takes every fcurve on the object.
         *times* names the keys outright (matched within a frame tolerance);
         otherwise every key inside *window* moves.  Every fcurve goes through
@@ -2635,7 +2635,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
     def _scale_keys(self, objects, old_start, old_end, new_start, new_end) -> None:
         """Linearly remap each object's keys in ``[old_start, old_end]`` onto ``[new_start, new_end]``.
 
-        The Blender analogue of Maya's ``scaleKey``; bezier handles are remapped
+        The Blender analog of Maya's ``scaleKey``; bezier handles are remapped
         the same way so tangents scale with the clip.
         """
         span = old_end - old_start
@@ -2871,14 +2871,14 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
 
         Two conditions, and equal values alone is NOT one of them:
 
-        1. the point sits in a flat plateau — both immediate neighbours carry
+        1. the point sits in a flat plateau — both immediate neighbors carry
            its value; and
         2. the segment its removal leaves behind is flat too.
 
         (2) is what a released boundary sample satisfies: it was created as a
         duplicate of the pose across the seam, on a curve that was already
         holding.  Anything else carries shape, and shape is never cut to tidy
-        up — with BEZIER neighbours the middle point is what PINS the plateau,
+        up — with BEZIER neighbors the middle point is what PINS the plateau,
         so absorbing it bows the surviving segment and recomputes both AUTO
         handles with it, silently editing a curve the drag never touched.
 
@@ -3095,7 +3095,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         """Delete every key inside *shot_id*'s owned window.
 
         The window comes from :meth:`_shot_envelope`, so a sample shared with
-        a contiguous NEIGHBOUR stays with the neighbour that owns it.  Sound
+        a contiguous NEIGHBOR stays with the neighbour that owns it.  Sound
         strips are out of scope: they are a separate store, and clearing whole
         strips would take more than the shot.
 
@@ -3168,7 +3168,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         restore()
 
     def _hold_retimed_bounds(self, objects, old_start, old_end, new_start, new_end):
-        """Before a retime of ``[old_start, old_end]``: what the neighbours
+        """Before a retime of ``[old_start, old_end]``: what the neighbors
         play across its bounds, to put back once it is done (mirror of
         mayatk's, which carries the measurements).  The key on each bound
         faces OUT of the shot with one handle -- the next shot's opening on

@@ -294,7 +294,7 @@ try:
 
     # --- the alpha mode the file authors (_alpha_mode_of) ---------------------
     # The FBX cannot say which glTF ``alphaMode`` a material wants and FBX2glTF
-    # decides from the base colour's alpha alone, so a transparent material
+    # decides from the base color's alpha alone, so a transparent material
     # reached WebXR OPAQUE -- its silhouette embedded, a solid square. The
     # boundary is the point: Blender's defaults are not neutral -- a brand-new
     # material already reads ``blend_method='HASHED'`` /
@@ -320,7 +320,7 @@ try:
         f"came back {shim.blend_method!r}",
     )
 
-    # MatUtils marks a cutout with a labelled GREATER_THAN node on the alpha,
+    # MatUtils marks a cutout with a labeled GREATER_THAN node on the alpha,
     # which is what actually cuts in EEVEE, Cycles and the exporters.
     gated = fresh("ThresholdGate")
     tree = gated.node_tree
@@ -339,7 +339,7 @@ try:
         found,
     )
 
-    # An UNLABELLED math node is somebody's own graph, not a cutout marker.
+    # An UNLABELED math node is somebody's own graph, not a cutout marker.
     plain_math = fresh("PlainMath")
     tree = plain_math.node_tree
     noise = tree.nodes.new("ShaderNodeTexNoise")

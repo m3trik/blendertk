@@ -6,7 +6,7 @@ Maya's ``NurbsUtils`` is a thick layer over ``cmds`` NURBS commands (loft / plan
 / extrude / MASH). Blender ships those capabilities as object properties (curve ``bevel_depth`` /
 ``fill_mode``) + one evaluated-mesh bake, so this holds only the **two primitives the curve tools
 share**: build a curve object from a point list, and bake a curve (its evaluated bevel / 2D-fill)
-to a mesh. Tool-specific behaviour (image-contour tracing, tube bevel/RDP) lives in each tool module.
+to a mesh. Tool-specific behavior (image-contour tracing, tube bevel/RDP) lives in each tool module.
 
 ``import bpy`` is deferred into the call bodies (no import side effects).
 """
@@ -27,7 +27,7 @@ class NurbsUtils(ptk.LoggingMixin):
             curve (bpy.types.Object | bpy.types.Curve): The curve object or its data.
             points (list): ``(x, y, z)`` control points.
             cyclic (bool): Close the spline (``use_cyclic_u``).
-            kind (str): ``"POLY"`` (linear — Blender's analogue of Maya ``degree=1``) or ``"NURBS"``.
+            kind (str): ``"POLY"`` (linear — Blender's analog of Maya ``degree=1``) or ``"NURBS"``.
 
         Returns:
             bpy.types.Spline: The new spline.
@@ -86,7 +86,7 @@ class NurbsUtils(ptk.LoggingMixin):
     @staticmethod
     def duplicate_curve(curve_obj, name=None, link=True):
         """A curve-data duplicate of ``curve_obj``, linked into the same collection(s) — the
-        curve-domain analogue of ``bpy.ops.object.duplicate`` usable without a viewport/selection
+        curve-domain analog of ``bpy.ops.object.duplicate`` usable without a viewport/selection
         context (mirrors mayatk's ``cmds.duplicate``-driven curve copies).
 
         Parameters:
@@ -115,7 +115,7 @@ class NurbsUtils(ptk.LoggingMixin):
         link=True,
         collection=None,
     ):
-        """Build a simple rectangular mesh plane centered at ``location`` — Blender analogue of
+        """Build a simple rectangular mesh plane centered at ``location`` — Blender analog of
         Maya's ``nurbsPlane`` (used e.g. as a projection/backing surface under traced curves).
 
         Parameters:
@@ -147,7 +147,7 @@ class NurbsUtils(ptk.LoggingMixin):
         curve_obj, name=None, link=True, keep_curve=False, collection=None
     ):
         """Bake a curve object's **evaluated** geometry (its bevel sweep / 2D fill) to a new mesh
-        object — Blender's analogue of Maya's ``nurbsToPoly``.
+        object — Blender's analog of Maya's ``nurbsToPoly``.
 
         Parameters:
             curve_obj (bpy.types.Object): The (beveled or 2D-fill) curve object.

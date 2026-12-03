@@ -147,7 +147,7 @@ try:
           space.shading.type == "SOLID", space.shading.type)
     space.shading.type = "SOLID"
 
-    # ── outliner TEXT color (Maya outlinerColor analogue) ────────────────────
+    # ── outliner TEXT color (Maya outlinerColor analog) ────────────────────
     # Stored as a plain custom property so it saves with the .blend; the overlay that paints
     # it is GUI-only (draw handlers never fire under --background), so these checks cover the
     # data + the fail-closed contract, and outliner_tint_gui_check.py covers the painting.

@@ -255,14 +255,14 @@ try:
 
     # ---- optimize repacks in-tile instead of rescaling to the 3D metric -----------
     # Backlog 2026-08-05: the preset shipped KeepMetric=true (which rescales the
-    # optimised result to the mesh's 3D metric) on top of a hand-rolled
+    # optimized result to the mesh's 3D metric) on top of a hand-rolled
     # ZomIslandGroups + ZomPack tail that no-opped for want of an island selection --
     # so its hardcoded preserve-scale invariants never reached the packer. Measured
     # through a real 2020.1 on three projection-UV spheres: UV area 0.8100 in-tile ->
     # 29.0800 spanning u[0.004,5.686] v[0.004,6.835] (~6x7 UDIM tiles; 84x / ~9x9
     # through the Maya path). With pack.lua's selection opener, the shared pack block
     # and KeepMetric=false the same input lands at area 0.6142 inside u[0.002,0.828]
-    # v[0.002,0.998], and the optimisation itself is unchanged (per-face UV/3D area
+    # v[0.002,0.998], and the optimization itself is unchanged (per-face UV/3D area
     # spread, coefficient of variation 0.9301 -> 0.4269, identical either way).
     optimize = (_SCRIPT_DIR / "optimize.lua").read_text(encoding="utf-8")
     opt_code = code_lines(optimize)

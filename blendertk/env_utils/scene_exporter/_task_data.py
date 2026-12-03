@@ -528,7 +528,7 @@ class _TaskDataMixin:
     def _get_export_images(self, materials=None) -> List:
         """Deduplicated image datablocks feeding ``materials`` (default: :meth:`_get_all_materials`).
 
-        The Blender analogue of mayatk's ``_get_export_file_nodes`` (Maya ``file`` nodes).
+        The Blender analog of mayatk's ``_get_export_file_nodes`` (Maya ``file`` nodes).
         """
         from blendertk.mat_utils._mat_utils import _MatUtilsInternal
 
@@ -544,7 +544,7 @@ class _TaskDataMixin:
 
     @staticmethod
     def _workspace_dir() -> str:
-        """The saved .blend's directory -- the Blender analogue of Maya's workspace root."""
+        """The saved .blend's directory -- the Blender analog of Maya's workspace root."""
         import bpy
 
         return os.path.dirname(bpy.data.filepath) if bpy.data.filepath else ""

@@ -846,8 +846,8 @@ try:
         f"{ticks}",
     )
 
-    # ---- units: a size in centimetres is Units.metres_per's, the FBX writer's
-    # factor -- under a unit system of None a BU is one metre, whatever
+    # ---- units: a size in centimeters is Units.metres_per's, the FBX writer's
+    # factor -- under a unit system of None a BU is one meter, whatever
     # scale_length still holds. Added: 2026-10-19
     reset()
     bpy.ops.mesh.primitive_cube_add(size=2.0)  # diagonal 2*sqrt(3) BU

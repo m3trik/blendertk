@@ -168,7 +168,7 @@ try:
         f"points={len(read['uvs'])} shells={np.unique(read['shell_ids'])}",
     )
     # Island by island, the way a pack moves them: the cut-off island crosses
-    # to the other side of its neighbour, so ordering points by coordinate
+    # to the other side of its neighbor, so ordering points by coordinate
     # would number the seam's points the other way round.
     moved = read["uvs"].copy()
     cut = read["shell_ids"] == read["shell_ids"][read["uv_ids"][0]]

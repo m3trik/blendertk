@@ -13,7 +13,7 @@ needed, unlike Maya's blendShape weight); the harder-to-mirror piece — Maya's 
 Divergence from mayatk (by design):
     * **Recovery of a "corrupted blendShape node"** (mayatk's ``Recovery``/``recover_setup``,
       which rebuilds a fresh blendShape node when Maya's deformer graph gets corrupted) has no
-      Blender analogue: a shape key is data on the mesh, not a separate node that can end up in
+      Blender analog: a shape key is data on the mesh, not a separate node that can end up in
       a broken position in a deformation stack. The one genuinely portable piece — recovering a
       LOST keyframe range — is kept as :meth:`recover_animation`.
     * ``target_obj``/the joined-in mesh is tracked via a custom property on the base object
@@ -95,7 +95,7 @@ class BlendshapeAnimator(ptk.LoggingMixin):
 
     @property
     def blendshape(self) -> Optional[str]:
-        """The master shape key's name -- the analogue of mayatk's blendShape node name."""
+        """The master shape key's name -- the analog of mayatk's blendShape node name."""
         return self.key_name
 
     # =============================================================================
@@ -130,7 +130,7 @@ class BlendshapeAnimator(ptk.LoggingMixin):
                 )
                 return False
             # Active object receives the new shape key (mirrors bpy.ops.object.join_shapes'
-            # own "active = destination" selection convention) -- the Blender analogue of
+            # own "active = destination" selection convention) -- the Blender analog of
             # Maya's base_mesh (the one that gets the blendShape node).
             active = CoreUtils.active_object()
             if active in sel:

@@ -7,7 +7,7 @@ build a chain of segments that telescopes — extends and retracts — between a
 the middle segments distributed evenly along the line and scaling with the base→end distance.
 
 Maya wires this with a ``distanceBetween`` node + aim/point/parent constraints + driven keys; the
-Blender analogue is idiomatic constraints + a single clamped linear driver (the "relax the mirror
+Blender analog is idiomatic constraints + a single clamped linear driver (the "relax the mirror
 where concepts diverge" rule). Each handle ``Damped Track``s the other; the two END segments ride
 their handle with a ``Child Of`` (Maya's ``parentConstraint(maintainOffset=True)``, scale channels
 off); each *middle* segment is a base→end lerp built from a pair of ``Copy Location`` constraints
@@ -23,7 +23,7 @@ that is also stamped onto the base handle as JSON, so ``teardown`` works in a la
 
 The panel is tentacle's (``slots/tools/telescope_rig.py``, shared with Maya); it reads its roles
 from :meth:`TelescopeRig.partition_selection`. Maya's strict click-order selection has no Blender
-analogue (selection order isn't reliably preserved), so that uses Blender's own idiom instead:
+analog (selection order isn't reliably preserved), so that uses Blender's own idiom instead:
 Empties are handles, everything else is a segment, and the segments are ordered by distance from
 the **active** object.
 
@@ -579,7 +579,7 @@ class TelescopeRig(ptk.LoggingMixin):
         self._build_log.append("Segments constrained.")
 
         # Middle segments telescope: the aim axis' scale tracks the live base->end distance,
-        # clamped at the collapsed distance (Blender's continuous-driver analogue of Maya's
+        # clamped at the collapsed distance (Blender's continuous-driver analog of Maya's
         # two-key driven curve + constant pre-infinity).
         if has_interiors:
             index = bundle.scale_index

@@ -468,7 +468,7 @@ try:
     # --- A keyed value moved off its curve reads keyframe_changed ----------
     # Mirror of mayatk's TestOffCurveState. Repro (Channels, Blender 5.1): a keyed
     # channel moved without a key -- lost on the next frame change, orange in
-    # Blender's own fields -- kept the plain keyed colour (measured before the fix:
+    # Blender's own fields -- kept the plain keyed color (measured before the fix:
     # "keyframe_active" on its key, "keyframe" between keys).
     reset()
     A = cube("A")

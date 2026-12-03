@@ -59,7 +59,7 @@ _TEMPLATE_DIR = _PKG_DIR / "templates"
 # Declarative RizomUV discovery. ONE AppSpec carries the candidate names, the
 # install-dir fallback (the Rizom installer doesn't register the exe with the Windows App-Paths
 # key; newest ``Rizom Lab\<version>`` folder wins) AND the user-facing "couldn't find it"
-# sentence -- so launch, the availability gate that greys the panel's launch button, and the
+# sentence -- so launch, the availability gate that grays the panel's launch button, and the
 # message explaining why all read one declaration. Mirrors mayatk's ``APP``.
 #
 # Glob ORDER is load-bearing: ``resolve_app_path`` treats pattern order as priority, so
@@ -226,7 +226,7 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
         Both used to be FIXED tempdir names (``rizomuv_exported.fbx`` / ``riz_uv_script.lua``) --
         the *same* two the Maya bridge used, so the twin panels raced each other for one script
         file. RizomUV keeps re-reading the ``-cfi`` script *after* launch (the mtime-watch
-        behaviour the send flow designs around), so whichever run got overwritten mid-flight
+        behavior the send flow designs around), so whichever run got overwritten mid-flight
         exited 0 without ever reaching ``ZomSave`` (reproduced; a user-reported failure).
 
         ``"scoped"`` is this flow's exact shape: the run blocks until RizomUV exits, so a clean
@@ -444,7 +444,7 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
                 receives; every other shell of *objects* stays exactly where it is and is packed
                 around. Mirror of mayatk.
             skip_instances: When True (default), collapse linked duplicates (objects sharing one
-                mesh datablock) to a single representative before export -- the Blender analogue of
+                mesh datablock) to a single representative before export -- the Blender analog of
                 mayatk's shared-shape instances. RizomUV would otherwise unwrap each independently
                 and the UV transfer back onto the shared datablock is last-write-wins. The subset
                 tag is keyed by datablock, so it survives whichever duplicate stays.

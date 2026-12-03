@@ -2,7 +2,7 @@
 Run: blender --background --factory-startup --python blendertk/tests/test_data_nodes.py
 
 One suite per module (root CLAUDE.md): mirror of mayatk/tests/test_data_nodes.py at the
-behaviour level.  Covers the two carriers (the ``data_internal`` scene property group,
+behavior level.  Covers the two carriers (the ``data_internal`` scene property group,
 the ``data_export`` Empty), the ``ptk.SceneStoreBase`` contract, the fold of a file saved
 before the group, the record layer, and the retired channel methods.
 """

@@ -282,7 +282,7 @@ class TaskManager(
             built = ptk.GlbPipeline.build(
                 src,
                 # Where the maps are NOW: the manifest's recorded authoring
-                # folder goes stale the moment the project is reorganised.
+                # folder goes stale the moment the project is reorganized.
                 lightmap_dirs=self._lightmap_search_dirs(),
                 # Blender's own image I/O encodes the lightmaps and the probe:
                 # its Python ships no cv2, and without a codec the GLB shipped

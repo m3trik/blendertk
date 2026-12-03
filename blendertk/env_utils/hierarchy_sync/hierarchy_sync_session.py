@@ -47,7 +47,7 @@ class HierarchySyncSession(ptk.LoggingMixin):
 
     #: The local collection the linked reference objects live in: excluded from
     #: the view layer, so the reference never clutters the outliner or the
-    #: viewport -- the Blender analogue of Maya's reference namespace.
+    #: viewport -- the Blender analog of Maya's reference namespace.
     REFERENCE_SANDBOX_COLLECTION = "__hierarchy_sync_reference__"
 
     def __init__(self):

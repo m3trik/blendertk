@@ -202,7 +202,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         Derivation from :attr:`maya_path` WINS, so an explicit user path (or
         ``$MAYA_EXE``) drives both routes -- picking Maya 2024 for the send and 2025 for
         the save would be a silent version mismatch, and version consistency is worth
-        more here than honouring a second, separately-set variable. The headless
+        more here than honoring a second, separately-set variable. The headless
         AppSpec's own discovery (``$MAYAPY_EXE`` / ``$MAYA_LOCATION`` / PATH / install
         scan) is the fallback, reached when the GUI binary is unresolvable OR when no
         ``mayapy`` sits beside it.

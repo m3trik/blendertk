@@ -2,7 +2,7 @@
 # coding=utf-8
 """Node / datablock utilities — instancing via shared object data.
 
-Maya "instances" = multiple transforms sharing one shape node. Blender's analogue is a
+Maya "instances" = multiple transforms sharing one shape node. Blender's analog is a
 **linked duplicate**: multiple objects pointing at the same ``obj.data`` datablock. So this
 mirrors mayatk's ``node_utils`` instance helpers (``btk.replace_with_instances`` ↔
 ``mtk.replace_with_instances``, ``get_instances``, ``uninstance``) onto ``obj.data`` sharing.
@@ -139,7 +139,7 @@ class NodeUtils(_NodeUtilsInternal):
     #: transformable, and showing its origin dot when selected, like a Maya group's
     #: pivot. Unlike a Maya group, a click on its origin can select it: Blender cycles
     #: a repeat click through everything under it (a locator rig can draw its group
-    #: clear of the centre instead -- :attr:`RigUtils.LOCATOR_RING_SCALE`). A locator
+    #: clear of the center instead -- :attr:`RigUtils.LOCATOR_RING_SCALE`). A locator
     #: keeps its size: Maya draws those. Deliberately NOT
     #: ``hide_viewport`` / ``hide_set``: both make the Empty untransformable and would
     #: fight the animated ``hide_viewport`` keys the Maya pull's visibility replay stamps.
@@ -426,7 +426,7 @@ class NodeUtils(_NodeUtilsInternal):
         retain_bbox_per_axis=False,
     ):
         """Make ``objects[1:]`` instances of ``objects[0]`` by sharing its data — Blender's linked
-        duplicate, the analogue of Maya's shared-shape instancing (mirror of ``mtk.replace_with_instances``).
+        duplicate, the analog of Maya's shared-shape instancing (mirror of ``mtk.replace_with_instances``).
 
         Targets adopt the source's datablock (only same-type, data-bearing objects). ``freeze_transforms``
         / ``center_pivot`` pre-clean the objects via the xform helpers; ``delete_history`` is a no-op in
@@ -750,7 +750,7 @@ class NodeUtils(_NodeUtilsInternal):
 
     @staticmethod
     def get_shape(obj):
-        """The object's data datablock (mesh/curve/…) — the Blender analogue of Maya's shape node
+        """The object's data datablock (mesh/curve/…) — the Blender analog of Maya's shape node
         under a transform (mirror of ``mtk.get_shape``). Returns ``None`` for data-less objects
         (e.g. Empties)."""
         return getattr(obj, "data", None)

@@ -590,7 +590,7 @@ class SceneAnalyzer:
         # Scene-wide: the authored meshes wearing each material, and the materials
         # reading each image file -- "is this texture set unique to one mesh?" must
         # see the meshes (and a trim sheet's other materials) outside the scope too.
-        # Only that judgement reads them, and it is a texture finding.
+        # Only that judgment reads them, and it is a texture finding.
         wearers: Dict[int, set] = {}
         readers: Dict[str, set] = {}
         if collect_textures:
@@ -844,7 +844,7 @@ class SceneAnalyzer:
         name: str, label: Optional[str] = None
     ) -> "ptk.ReportDoc.Inline":
         """*label* (``name_full``: a linked material shows its library) opening material
-        *name* in the Shader Editor -- Blender's analogue of selecting a shader node."""
+        *name* in the Shader Editor -- Blender's analog of selecting a shader node."""
         return _Doc.action(label or name, "graph", node=name)
 
     @classmethod

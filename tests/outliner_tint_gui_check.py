@@ -1,7 +1,7 @@
 """Manual GUI harness for ``OutlinerTint`` (``display_utils/outliner_tint.py``).
 
 **GUI-only** — the overlay is a ``SpaceOutliner`` draw handler, and draw handlers never fire
-under ``--background``, so ``test_color_id.py`` can only cover the stored colours and the
+under ``--background``, so ``test_color_id.py`` can only cover the stored colors and the
 enable/disable contract. This proves the part that needs a real draw loop: offset calibration
 against the live process, the tree walk resolving objects, and the repaint landing on the right
 rows. The non-``test_``/non-``*_slot_check`` name keeps it out of the headless runner.
@@ -58,7 +58,7 @@ def run():
             bpy.context.scene.collection.objects.link(ob)
             OutlinerTint.set_color([ob], col)
 
-        # select one and make another active, so the mask must use the row highlight colours
+        # select one and make another active, so the mask must use the row highlight colors
         red = bpy.data.objects["TINT_RED"]
         blue = bpy.data.objects["TINT_BLUE"]
         red.select_set(True)  # selected, not active -> selected_highlight mask

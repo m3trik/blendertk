@@ -48,7 +48,7 @@ Divergence from mayatk (by design):
       twin's one-time QSettings → JSON migration is N/A (Blender never had
       QSettings prefs), as is its legacy ``shotStore`` carrier-node fold.
     * **Framerate-change hook rides ``bpy.msgbus``.** Maya's ``timeUnitChanged``
-      scriptJob has no ``bpy.app.handlers`` analogue; the persistence backend
+      scriptJob has no ``bpy.app.handlers`` analog; the persistence backend
       subscribes ``RenderSettings.fps`` / ``fps_base`` via ``bpy.msgbus``
       (owner = the backend, so ``remove_callbacks`` clears it).  msgbus
       subscriptions are dropped on file load, so the backend re-subscribes in
@@ -1833,7 +1833,7 @@ class _BlenderShotTransfer(object):
 
     @classmethod
     def curve_key(cls, obj_name: str, label: str) -> Optional[str]:
-        """The ledger key of the fcurve labelled *label* on *obj_name*, or ``None``.
+        """The ledger key of the fcurve labeled *label* on *obj_name*, or ``None``.
 
         Exact matches only: the sequencer's label (``translateX`` for
         ``location[0]``, ``opacity`` for the custom property) or a transfer

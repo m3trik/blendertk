@@ -37,7 +37,7 @@ try:
         return e
 
     def cube(name, loc, height):
-        """A 2x2 cube stretched to *height* along Y, centred on *loc*."""
+        """A 2x2 cube stretched to *height* along Y, centered on *loc*."""
         bpy.ops.mesh.primitive_cube_add(size=2, location=loc)
         o = bpy.context.view_layer.objects.active
         o.name = name

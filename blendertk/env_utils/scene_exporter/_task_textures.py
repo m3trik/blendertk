@@ -36,7 +36,7 @@ class _TextureTasksMixin(_TaskDataMixin):
     def convert_to_relative_paths(self):
         """Convert texture paths inside the project to ``//``-relative form.
 
-        The Blender analogue of mayatk's sourceimages relative-path task, and
+        The Blender analog of mayatk's sourceimages relative-path task, and
         scoped the same way: only textures that already live inside the project
         are rewritten. A texture stored anywhere else keeps its absolute path —
         an external reference is usually deliberate (a shared library, another
@@ -77,7 +77,7 @@ class _TextureTasksMixin(_TaskDataMixin):
         (:meth:`LightmapRecords.heal_lightmap_paths`, mirror of mayatk): a
         committed lightmap is a texture dependency with no Image datablock --
         its marker records the folder the bake was committed FROM -- so a
-        project reorganised since leaves the FBX manifest pointing at nothing
+        project reorganized since leaves the FBX manifest pointing at nothing
         while the EXR sits one folder away. A map found by the unique-match
         rule gets its recorded folder rewritten and the manifest republished;
         files are never touched.

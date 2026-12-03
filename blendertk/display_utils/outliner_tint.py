@@ -1,18 +1,18 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Per-object **outliner text colour** for Blender — the true analogue of Maya's
+"""Per-object **outliner text color** for Blender — the true analog of Maya's
 ``outlinerColor`` / ``useOutlinerColor``, which blendertk otherwise has no counterpart for.
 
-Blender exposes no per-object outliner colour through Python: ``bpy.types.Object`` has no
+Blender exposes no per-object outliner color through Python: ``bpy.types.Object`` has no
 ``color_tag``/``outliner_color``, and ``SpaceOutliner`` publishes no tree, row, or expansion
 state (verified live on 5.1.2 — its whole RNA surface is filters and display toggles). The only
-row colouring Blender ships is ``Collection.color_tag``, which tints a *collection* row, not an
+row coloring Blender ships is ``Collection.color_tag``, which tints a *collection* row, not an
 object's text.
 
-So the colour is painted. A ``POST_PIXEL`` draw handler on ``SpaceOutliner`` (which Blender does
+So the color is painted. A ``POST_PIXEL`` draw handler on ``SpaceOutliner`` (which Blender does
 accept) walks the outliner's internal ``TreeElement`` tree through the ``SpaceOutliner`` struct
 pointer, masks each tinted object's label with the theme background, and repaints it in the
-object's colour at Blender's own layout position.
+object's color at Blender's own layout position.
 
 **This reads Blender's internal C structs**, which carry no API stability guarantee
 (``TreeElement`` is runtime state, not versioned DNA). Everything here is therefore built to
@@ -24,14 +24,14 @@ fail *closed*:
 * Every dereference goes through :func:`_readable`, an OS memory-protection query, so a wrong
   offset yields ``None`` instead of a segfault in the user's session.
 * Any failure anywhere disables the overlay and leaves the outliner exactly as Blender drew it.
-  A disabled overlay costs nothing and loses no data — the colours live on the objects.
+  A disabled overlay costs nothing and loses no data — the colors live on the objects.
 
-The colour itself is ordinary, fully-supported data: a ``btk_outliner_color`` custom property on
+The color itself is ordinary, fully-supported data: a ``btk_outliner_color`` custom property on
 the object, so it saves with the .blend, survives reload, and is readable without any of the
 above. The overlay is only how it becomes *visible*.
 
 Platform: the memory guard is implemented for Windows (``VirtualQuery``); elsewhere the overlay
-stays off and the stored colours are simply not drawn (see ``is_supported``).
+stays off and the stored colors are simply not drawn (see ``is_supported``).
 """
 
 import ctypes
@@ -42,7 +42,7 @@ import pythontk as ptk
 
 Color = Tuple[float, float, float]
 
-#: Custom property holding an object's outliner colour (saves with the .blend).
+#: Custom property holding an object's outliner color (saves with the .blend).
 COLOR_PROP = "btk_outliner_color"
 
 
@@ -265,15 +265,15 @@ class _Row:
 
 
 class OutlinerTint(_OutlinerTintInternal):
-    """Per-object outliner text colour (Maya ``outlinerColor`` analogue).
+    """Per-object outliner text color (Maya ``outlinerColor`` analog).
 
     ``set_color`` / ``get_color`` / ``clear`` store plain custom-property data; :meth:`enable`
-    turns on the overlay that makes it visible. Applying a colour enables the overlay for you."""
+    turns on the overlay that makes it visible. Applying a color enables the overlay for you."""
 
-    # ── stored colour (plain, fully-supported data) ────────────────────────
+    # ── stored color (plain, fully-supported data) ────────────────────────
     @staticmethod
     def set_color(objects: Sequence, color: Color) -> int:
-        """Stamp ``color`` as each object's outliner colour; returns how many were stamped."""
+        """Stamp ``color`` as each object's outliner color; returns how many were stamped."""
         n = 0
         for obj in objects or ():
             if obj is None:
@@ -286,7 +286,7 @@ class OutlinerTint(_OutlinerTintInternal):
 
     @staticmethod
     def get_color(obj) -> Optional[Color]:
-        """The object's stored outliner colour, or None."""
+        """The object's stored outliner color, or None."""
         try:
             v = obj.get(COLOR_PROP)
         except (AttributeError, TypeError):
@@ -295,7 +295,7 @@ class OutlinerTint(_OutlinerTintInternal):
 
     @staticmethod
     def clear(objects: Sequence) -> int:
-        """Remove the outliner colour from each object; returns how many were cleared."""
+        """Remove the outliner color from each object; returns how many were cleared."""
         n = 0
         for obj in objects or ():
             if obj is None:
@@ -310,7 +310,7 @@ class OutlinerTint(_OutlinerTintInternal):
 
     @classmethod
     def tinted_objects(cls) -> List:
-        """Every object in the file carrying an outliner colour."""
+        """Every object in the file carrying an outliner color."""
         import bpy
 
         return [o for o in bpy.data.objects if COLOR_PROP in o]
@@ -333,7 +333,7 @@ class OutlinerTint(_OutlinerTintInternal):
     @classmethod
     def enable(cls) -> bool:
         """Register the outliner overlay (idempotent). False when unavailable — the stored
-        colours are still intact, they simply aren't drawn."""
+        colors are still intact, they simply aren't drawn."""
         import bpy
 
         if cls._handle is not None:
@@ -355,7 +355,7 @@ class OutlinerTint(_OutlinerTintInternal):
 
     @classmethod
     def disable(cls) -> None:
-        """Remove the overlay; the stored colours are untouched."""
+        """Remove the overlay; the stored colors are untouched."""
         import bpy
 
         cls._disarming = False
@@ -400,7 +400,7 @@ class OutlinerTint(_OutlinerTintInternal):
     # ── the overlay ────────────────────────────────────────────────────────
     @classmethod
     def _draw(cls) -> None:
-        """POST_PIXEL callback: mask each tinted object's label and repaint it in its colour.
+        """POST_PIXEL callback: mask each tinted object's label and repaint it in its color.
 
         Wrapped whole in a bare except and self-disabling: this runs inside Blender's draw loop,
         where a raised exception would spam the console every frame."""
@@ -443,7 +443,7 @@ class OutlinerTint(_OutlinerTintInternal):
         ui = prefs.system.ui_scale
         dx = cls._TEXT_DX_UNITS * (20.0 * ui) + cls._TEXT_DX_PAD * ui
         dy = cls._TEXT_DY_PAD * ui
-        # Mask colours must match the row background Blender actually drew, or the mask punches
+        # Mask colors must match the row background Blender actually drew, or the mask punches
         # a visible patch. The row is highlighted only when the object is SELECTED (``active``
         # is just the brighter variant of that) — an active-but-unselected row has the plain
         # back, so keying the mask on "is active" alone paints a box where there is no
@@ -456,7 +456,7 @@ class OutlinerTint(_OutlinerTintInternal):
         except Exception:
             back = back_sel = back_active = (0.156, 0.156, 0.156)
         try:
-            points = prefs.ui_styles[0].widget.points  # honour the user's UI font size
+            points = prefs.ui_styles[0].widget.points  # honor the user's UI font size
         except Exception:
             points = 11.0
 

@@ -73,7 +73,7 @@ class _LightUtilsInternal(object):
 
     @staticmethod
     def _world_center(obj):
-        """Centre of the object's world-space bounding box."""
+        """Center of the object's world-space bounding box."""
         from mathutils import Vector
 
         corners = _LightUtilsInternal._world_corners(obj)
@@ -81,10 +81,10 @@ class _LightUtilsInternal(object):
 
     @staticmethod
     def _scene_center():
-        """World bounding-box centre of the scene's meshes, or the origin: what
+        """World bounding-box center of the scene's meshes, or the origin: what
         an ``auto`` aim points at (mayatk's ``_scene_center``), so a ceiling
         plate faces down and a wall plate inward with no per-object setup --
-        a coplanar set's own centre lies in its own plane."""
+        a coplanar set's own center lies in its own plane."""
         import bpy
         from mathutils import Vector
 
@@ -254,7 +254,7 @@ class LightUtils(_LightUtilsInternal):
     @staticmethod
     def set_world_ray_visibility(diffuse=None, glossy=None):
         """Toggle whether the world environment contributes to **diffuse** / **glossy** lighting — the
-        Cycles (boolean) analogue of Arnold's ``aiDiffuse`` / ``aiSpecular`` skydome contribution
+        Cycles (boolean) analog of Arnold's ``aiDiffuse`` / ``aiSpecular`` skydome contribution
         (float in Maya). Only the given components change (``None`` = leave as-is).
 
         Cycles-only (EEVEE has no per-world ray visibility). Returns the applied ``{diffuse, glossy}``
@@ -286,7 +286,7 @@ class LightUtils(_LightUtilsInternal):
 
     @staticmethod
     def set_world_importance_resolution(resolution):
-        """Set the world environment's importance-sampling **map resolution** — the Cycles analogue of
+        """Set the world environment's importance-sampling **map resolution** — the Cycles analog of
         Arnold's skydome importance-sampling Resolution.
 
         Setting a positive value switches the world to manual sampling (``world.cycles.sampling_method
@@ -325,7 +325,7 @@ class LightUtils(_LightUtilsInternal):
     def clear_world_hdri():
         """Remove the btk-managed HDRI environment (env / mapping / coord nodes) from the world.
 
-        Blender analogue of mayatk's ``HdrManager.clear`` (which deletes the skydome + file /
+        Blender analog of mayatk's ``HdrManager.clear`` (which deletes the skydome + file /
         place2d network): drops only the nodes this module creates, leaving any Background → World
         Output the user had. Returns True when a managed environment was present and cleared,
         False when there was nothing to clear.
@@ -345,7 +345,7 @@ class LightUtils(_LightUtilsInternal):
     def world_emits(world=_SCENE_WORLD) -> bool:
         """True when *world* can light a render/bake (a non-black background).
 
-        The world is Cycles' analogue of an ``aiSkyDomeLight``, so "is anything lit here?"
+        The world is Cycles' analog of an ``aiSkyDomeLight``, so "is anything lit here?"
         cannot be answered from the ``LIGHT`` objects alone -- an HDRI-only scene has none.
         Omitting *world* asks about the scene's; passing ``None`` explicitly means "no world"
         and is answered False (the two must stay distinguishable -- a caller forwarding a
@@ -354,7 +354,7 @@ class LightUtils(_LightUtilsInternal):
         Deliberately CONSERVATIVE, because callers use it to decide whether to warn: anything
         it cannot read statically (a linked Strength/Color -- HDRI texture, driver, node
         group) counts as lit rather than risk crying "unlit" at a correctly lit setup. The
-        one exception is a readable zero strength, which is definitive -- no colour, however
+        one exception is a readable zero strength, which is definitive -- no color, however
         it is driven, emits through it.
         """
         import bpy
@@ -367,7 +367,7 @@ class LightUtils(_LightUtilsInternal):
         # Note ``use_nodes`` is NOT consulted: it is deprecated on 5.x (where it is pinned
         # True, so it decides nothing) and removed in 6.0 (where READING it would raise).
         # The tree's presence is the one test that holds on every supported version -- and
-        # the flat-colour fallback below is live, not dead: on the 4.x we also support a
+        # the flat-color fallback below is live, not dead: on the 4.x we also support a
         # world can genuinely carry no tree.
         node_tree = world.node_tree
         if node_tree is None:
@@ -419,7 +419,7 @@ class LightUtils(_LightUtilsInternal):
         passes -- and is one undo step.
 
         An emissive map is an **appearance**, not a light source: it makes a fixture look
-        lit without emitting anything an artist can aim, colour-temperature or re-time, and
+        lit without emitting anything an artist can aim, color-temperature or re-time, and
         driving a bake from emissive geometry instead couples the room's illumination to a
         texture's exposure. This builds actual lights from the fixture geometry that is
         already correctly placed and sized in the scene, so a module authored without
@@ -444,7 +444,7 @@ class LightUtils(_LightUtilsInternal):
             intensity: (keyword-only) mayatk's name for the light's intensity:
                 given, it is the *power* (Watts here; Maya's is unitless).
             color: Light RGB (a tint on top of *kelvin* when both are given).
-            kelvin: (keyword-only) Colour temperature. ``None`` leaves the light white.
+            kelvin: (keyword-only) Color temperature. ``None`` leaves the light white.
                 Office troffers are 3500-4100K, which against a warm interior is the
                 cue that most decides whether a bake reads as a room or as CG. Needs
                 Blender >= 4.2; silently ignored on older builds (no such property).
@@ -453,11 +453,11 @@ class LightUtils(_LightUtilsInternal):
                 per-object setup. Pass an explicit ``(x, y, z)`` to force one direction
                 for all of them.
             toward: (keyword-only) World point the plates should face. Defaults to the
-                centre of the scene's meshes (mayatk's rule): the room, so ceiling AND
-                wall fixtures aim correctly in the same call. (The centre of *objects*
-                alone is **ambiguous for a coplanar set** — a ceiling grid's own centre
+                center of the scene's meshes (mayatk's rule): the room, so ceiling AND
+                wall fixtures aim correctly in the same call. (The center of *objects*
+                alone is **ambiguous for a coplanar set** — a ceiling grid's own center
                 lies in the ceiling.)
-            offset: Metres of clearance between the fixture's surface and the light.
+            offset: Meters of clearance between the fixture's surface and the light.
             spread: Beam spread in degrees (``None`` keeps Blender's 180° default).
             prefix: Name prefix, also the handle :meth:`remove_lights` deletes by.
             diffuse_only: Drop the light's specular contribution (the default, as
@@ -567,7 +567,7 @@ class LightUtils(_LightUtilsInternal):
         color=None,
         rotation=0.0,
     ) -> str:
-        """Light the world with an equirect HDRI, or a flat ambient colour.
+        """Light the world with an equirect HDRI, or a flat ambient color.
 
         Thin adapter over :meth:`set_world_hdri` (which owns the managed env / mapping /
         coord node rig and the HDR Manager panel's contract) -- this only adds the no-HDRI
@@ -626,7 +626,7 @@ class LightUtils(_LightUtilsInternal):
         places correctly. So the sender ships parameters as data and this attaches a
         light datablock to the empty already sitting in the right place: the format
         keeps doing placement, and no coordinate or unit conversion is written by
-        hand (an empty that arrived through a cm-to-m import is already in metres).
+        hand (an empty that arrived through a cm-to-m import is already in meters).
 
         Records are plain dicts so any sender can produce them::
 
@@ -649,8 +649,8 @@ class LightUtils(_LightUtilsInternal):
         (Maya/Arnold with normalize off) rather than at a fixed total power. It
         replaces ``energy``, and is converted here -- ``energy = radiance * pi *
         area`` -- because only this side knows the lamp's area in the scene's own
-        metres. A sender must NOT pre-multiply by an area it measured itself: area is
-        a squared length, so a sender working in centimetres would be out by 1e4 with
+        meters. A sender must NOT pre-multiply by an area it measured itself: area is
+        a squared length, so a sender working in centimeters would be out by 1e4 with
         nothing to show for it (this is a fixed bug, not a hypothetical).
 
         ``aim`` overrides the empty's own orientation, and senders should provide it:
@@ -748,7 +748,7 @@ class LightUtils(_LightUtilsInternal):
                 # ``radiance`` instead of ``energy``: a sender whose area light emits
                 # per unit area (Maya/Arnold with normalize off) cannot state watts,
                 # because watts depend on the emitting AREA and the area is only known
-                # once the lamp has been sized -- here, in the scene's own metres,
+                # once the lamp has been sized -- here, in the scene's own meters,
                 # from the empty the import placed. A sender that computed it on its
                 # own side would be squaring a length in ITS units (a cm scene puts
                 # the factor out by 1e4), which is precisely the bug this field
@@ -889,7 +889,7 @@ class LightUtils(_LightUtilsInternal):
         **This controls an appearance, not the lighting.** An emissive map makes a fixture
         read as switched-on; it is not the room's light source, and driving a bake from it
         would tie the illumination to a texture's exposure and give the artist nothing to
-        aim or re-colour. Real lights come from :meth:`lights_from_geometry` (or from the
+        aim or re-color. Real lights come from :meth:`lights_from_geometry` (or from the
         scene's own light objects); this just keeps the glow looking right alongside them.
 
         Because emission still contributes to a Cycles bake, keep it modest -- push it only

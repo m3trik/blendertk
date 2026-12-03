@@ -126,7 +126,7 @@ class ColorId:
     # ── outliner text color ────────────────────────────────────────────────
     @staticmethod
     def set_outliner_color(objects: Sequence, color: Color) -> int:
-        """Set the objects' outliner **text** color (Maya's ``outlinerColor`` analogue)."""
+        """Set the objects' outliner **text** color (Maya's ``outlinerColor`` analog)."""
         return OutlinerTint.set_color(objects, color)
 
     @staticmethod

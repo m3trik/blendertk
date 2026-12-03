@@ -79,7 +79,7 @@ try:
     for n in names[:2]:
         skinned.vertex_groups.new(name=n)
     skinned.modifiers.new("Armature", "ARMATURE").object = arm
-    # An unrecognised driver shape: a scripted driver with TWO variables -> opaque.
+    # An unrecognized driver shape: a scripted driver with TWO variables -> opaque.
     fc2 = RigUtils.add_transform_driver(
         driven, "scale", 2, ctrl_a, "LOC_Y", expression="a + b", var_name="a"
     )
@@ -170,7 +170,7 @@ try:
     # The fixture above is ours, so it can only test what we already thought of.
     # Rigify is the de-facto standard Blender rig and is generated headless in
     # seconds -- real-world complexity (measured when written: 706 bones, 533
-    # constraints, 114 drivers) with no asset to download, no licence to carry
+    # constraints, 114 drivers) with no asset to download, no license to carry
     # and no vendored binary to drift. `coverage()` is the bar, not the plan: a
     # rig we cannot BUILD must still be read completely enough to bake honestly.
     from collections import Counter as _Counter

@@ -33,7 +33,7 @@ scene hooks:
   camera (a picture's) or empty (a viewpoint's, an arrow's) a placing row
   happens at, made where the scene has none, as mayatk's;
 - ``rewire_audio`` → no-op (a VSE strip is its own playback node; Maya needs
-  the compositor to materialise DG audio nodes from keyed tracks);
+  the compositor to materialize DG audio nodes from keyed tracks);
 - ``_sequencer`` → Blender's ``ShotSequencer``, which ``insert_planned``
   inserts through: the shots an insert moves take their keys and VSE strips
   with them.
@@ -186,7 +186,7 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
     def rewire_audio(tracks: Optional[List[str]] = None) -> Dict[str, List[str]]:
         """Reconcile audio playback nodes with keyed track state — no-op in Blender.
 
-        Maya materialises DG audio nodes from keyed ``audio_clips`` tracks via
+        Maya materializes DG audio nodes from keyed ``audio_clips`` tracks via
         the compositor; a VSE sound strip is already both the track and its
         playback node, so there is nothing to reconcile.  Kept for name parity
         so callers stay branch-free.

@@ -194,7 +194,7 @@ class CurtainRig:
     Maya rigs the cloth with three pieces: a driver **NURBS curve**, a **wire deformer** binding
     the curve to the curtain (its ``dropoffDistance`` sets how far the pull reaches into the drop),
     and per-CV **cluster** handles to grab. **Blender has no wire deformer and no curve→mesh
-    proximity deform**, so the faithful analogue collapses all three into the native **Hook
+    proximity deform**, so the faithful analog collapses all three into the native **Hook
     modifier with smooth falloff**:
 
     - the hook ``falloff_radius`` **is** Maya's wire ``dropoffDistance`` (how far the pull bleeds
@@ -202,7 +202,7 @@ class CurtainRig:
     - the **control Empties** collapse Maya's curve-CVs *and* its clusters into one grabbable
       handle per pin — animate by moving an empty and the cloth follows with a smooth localized
       pull, exactly like dragging a cluster on a wire-driven rail;
-    - a root **Empty** parents the controls (and the curtain) — the analogue of Maya's rig group.
+    - a root **Empty** parents the controls (and the curtain) — the analog of Maya's rig group.
 
     So Maya's two build steps (``_add_wire`` + ``_add_clusters``) **fuse** into one
     control-empty-plus-hook step (:meth:`_add_hook`); there is no separate driver curve or hidden

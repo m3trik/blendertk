@@ -49,7 +49,7 @@ class UnityBridge(ptk.SceneExportHandoff, BlenderExportMixin, ptk.HandoffBridge)
     scoped_scratch_modes = ("",)
     # No Scene Exporter row is changed from a fresh panel's (``SCENE_EXPORT_OVERRIDES``
     # stays empty): mayatk's switches its Set Workspace row off, which Blender's exporter
-    # has no analogue for (a declared parity gap; the .blend's folder is the workspace).
+    # has no analog for (a declared parity gap; the .blend's folder is the workspace).
     #: The exporter the send runs, imported on use.
     SCENE_EXPORTER = "blendertk.env_utils.scene_exporter._scene_exporter:SceneExporter"
 

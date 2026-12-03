@@ -15,7 +15,7 @@ AnimationClip per declared take). Two intentional divergences from mayatk:
   ``bake_anim_use_all_actions``) null every object's active action and emit one stack *per
   strip/action*, so they cannot express a multi-object scene-time window (see
   ``export_fbx_bin.fbx_animations``). ``apply_takes`` therefore arms a pending-takes list
-  (the Blender analogue of Maya's armed exporter state), and :meth:`FbxUtils.export`
+  (the Blender analog of Maya's armed exporter state), and :meth:`FbxUtils.export`
   consumes it right after the ``bpy.ops`` write by replacing the file's single scene-range
   AnimStack with one windowed AnimStack per take -- one take per shot and no whole-timeline
   take, the form Maya's write takes once its ``Take 001`` is dropped
@@ -23,7 +23,7 @@ AnimationClip per declared take). Two intentional divergences from mayatk:
   ``encode_bin``; the same pass writes the keyed visibility the exporter cannot -- see
   ``_add_visibility_curves``). Like Maya's, the armed state applies to
   every export until ``reset_takes`` — the Scene Exporter's ``apply_declared_takes`` task
-  stages that reset. What has **no** Blender analogue is the kBeforeExport auto-export hook:
+  stages that reset. What has **no** Blender analog is the kBeforeExport auto-export hook:
   ``bpy.app.handlers`` has no before-FBX-export event (the same reason ``ScriptJobManager``
   has no ``add_om_callback``), so producers publish at authoring time and the Scene
   Exporter's tasks are the pre-write refresh/arming point.
@@ -131,7 +131,7 @@ class _FbxUtilsInternal(object):
                 # and flips green to compensate. Blender needs the UV map that
                 # feeds it, which is what ``use_tspace`` asserts.
                 passthrough["use_tspace"] = bool(value)
-            # else: Maya MEL option with no Blender analogue — intentionally dropped.
+            # else: Maya MEL option with no Blender analog — intentionally dropped.
         return passthrough
 
     # ------------------------------------------------------------------
@@ -2193,7 +2193,7 @@ class FbxUtils(_FbxUtilsInternal):
         mayatk's). The *writer* (``"fbx"``, ``"gltf"``) and its
         *writer_options* (the exporter's keyword arguments:
         ``apply_unit_scale``, ``global_scale``) state the unit every record
-        is labelled with (``unit_scale``: ``ptk.ExportContext.WRITER_UNITS``);
+        is labeled with (``unit_scale``: ``ptk.ExportContext.WRITER_UNITS``);
         ``writer=None`` states none, and each record keeps the scene's. The
         FBX writer's options also say whether it carries animation at all
         (``animated``: ``bake_anim``, which Blender's writer defaults on);
@@ -2244,7 +2244,7 @@ class FbxUtils(_FbxUtilsInternal):
     def _writer_unit(
         cls, writer: Optional[str], options: Optional[Dict[str, Any]] = None
     ) -> Optional[float]:
-        """The metres one Blender unit is in the file Blender's *writer*
+        """The meters one Blender unit is in the file Blender's *writer*
         writes with *options* (``ptk.ExportContext.writer_unit``); ``None``
         for no writer, or outside Blender."""
         if writer is None:
@@ -2610,7 +2610,7 @@ class FbxUtils(_FbxUtilsInternal):
     # ------------------------------------------------------------------
 
     #: Armed take definitions consumed by the next :meth:`export` write(s) —
-    #: the Blender analogue of Maya's sticky global exporter state (MEL
+    #: the Blender analog of Maya's sticky global exporter state (MEL
     #: ``FBXExportSplitAnimationIntoTakes``): applies to EVERY export until
     #: :meth:`reset_takes`, which is why the Scene Exporter's takes task
     #: stages that reset (see the module docstring's takes divergence note).
@@ -2837,7 +2837,7 @@ class FbxUtils(_FbxUtilsInternal):
         keyframe of *fcurve* (interpolation copied per key) and stamped with
         every *markers* custom property -- always including
         ``ptk.MeshConvert.CURVE_PROXY_MARKER``, which the GLB conversion strips
-        on and the Unity importer recognises. *value* maps each key's value
+        on and the Unity importer recognizes. *value* maps each key's value
         (``hide_render`` -> the transport's visible-at-1); *interpolation*
         gives every key one (``"CONSTANT"`` for a stepped channel).
 

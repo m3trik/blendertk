@@ -16,7 +16,7 @@ Categories mirror mayatk's shape 1:1 (same category + leaf names) so the shared 
 stay branch-free; only the callable BODIES differ, using Blender-native primitives instead of
 string-node lookups. Maya deformer leaves map to their nearest Blender modifier via the
 modifier-carrier idiom (Clusters -> Hook, Wires -> Curve — select the meshes carrying that
-modifier, exactly like nCloths -> CLOTH / Fluids -> FLUID). Leaves with no Blender analogue at
+modifier, exactly like nCloths -> CLOTH / Fluids -> FLUID). Leaves with no Blender analog at
 all (bone/sub-object/brush-datablock concepts — IK Handles, Joints, Brushes, Dynamic Constraints,
 Sculpts, Templated Geometry, UV Front/Back-Facing) are intentionally NOT built here; they're
 tracked as ``na`` in ``tentacle/docs/parity_map.py`` (``HANDLERS["selection"]``) instead of
@@ -69,7 +69,7 @@ class Selection:
         "Animation": {
             "Animated Objects": lambda objs: Selection._select_animated_objects(objs),
             # Maya's cluster deformer has no standalone Object in Blender; the Hook modifier is
-            # its direct analogue (a control-object-driven per-vertex deformer), so the idiom
+            # its direct analog (a control-object-driven per-vertex deformer), so the idiom
             # translation selects the meshes carrying a Hook modifier -- same pattern as the
             # Dynamics leaves (nCloths -> CLOTH, Fluids -> FLUID).
             "Clusters": lambda objs: Selection._select_by_modifier(objs, "HOOK"),
@@ -79,7 +79,7 @@ class Selection:
         },
         "Dynamics": {
             "Fluids": lambda objs: Selection._select_by_modifier(objs, "FLUID"),
-            # Hair-root attachment -- the closest Blender analogue of a Maya follicle.
+            # Hair-root attachment -- the closest Blender analog of a Maya follicle.
             "Follicles": lambda objs: Selection._select_by_particle_type(objs, "HAIR"),
             "Lattices": lambda objs: [o for o in objs if o.type == "LATTICE"],
             "nCloths": lambda objs: Selection._select_by_modifier(objs, "CLOTH"),
@@ -426,7 +426,7 @@ class Selection:
     @staticmethod
     def _select_uv_face_orientation(objects, want_flipped):
         """Objects containing at least one flipped (``want_flipped=True``, negative signed UV
-        area) / front-facing (``want_flipped=False``, positive) UV face — object-level analogue
+        area) / front-facing (``want_flipped=False``, positive) UV face — object-level analog
         of Maya's ``selectUVFaceOrientationComponents`` Back-/Front-Facing. Reads the mesh copy
         (no Edit Mode needed), so it composes with ``select_by_type``'s object selection like the
         other UV leaves."""
@@ -989,7 +989,7 @@ class Selection:
 
     @staticmethod
     def _uv_island_select_mode():
-        """True with the UV editor in Island select mode, the analogue of Maya's
+        """True with the UV editor in Island select mode, the analog of Maya's
         UV-shell selection type: Blender 5's ``use_uv_select_island`` toggle,
         4.x's ``uv_select_mode`` ``ISLAND`` value."""
         import bpy

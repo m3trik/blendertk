@@ -60,7 +60,7 @@ DEFAULT_INCLUDE = {
     "xform_utils._xform_utils": "*",
     # Matrix helpers — mirror of mayatk's ``xform_utils.matrices.Matrices`` (the portable
     # compose/decompose/space-conversion + object-matrix IO subset over ``mathutils.Matrix``;
-    # the Maya rigging node-graph builders have no Blender analogue — see the module docstring).
+    # the Maya rigging node-graph builders have no Blender analog — see the module docstring).
     "xform_utils.matrices": [
         "Matrices",
     ],
@@ -961,7 +961,7 @@ MOVED_NAMES = {
     "EditUtils.STANDOFF_SAMPLES": ("blendertk.Components.STANDOFF_SAMPLES", "0.23.0"),
     # Scene Cleanup's hand-rolled purge: Blender's own one (Optimize's) instead.
     "cleanup_scene": ("blendertk.CoreUtils.purge_unused_data", "0.23.0"),
-    # The library answers the colour; the Materials panel paints the icon.
+    # The library answers the color; the Materials panel paints the icon.
     "get_mat_swatch_icon": ("blendertk.MatUtils.get_mat_swatch_color", "0.23.0"),
     # Blender's parenting operation, named apart from mayatk's ``reparent``
     # (``CoreUtils.reparent``, a decorator): one flat name, one behavior.

@@ -1196,7 +1196,7 @@ try:
 
     # 3b. OpenPBR lobe sockets resolve to the shared lobe channels, and the
     #     specular LEVEL is specularWeight -- it was filed under `specular`,
-    #     which the Maya side reads as the specular COLOUR (tint).
+    #     which the Maya side reads as the specular COLOR (tint).
     for socket, expected in (
         ("Coat Roughness", "coatRoughness"),
         ("Sheen Tint", "sheenColor"),

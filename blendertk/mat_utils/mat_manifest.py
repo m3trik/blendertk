@@ -31,7 +31,7 @@ from blendertk.mat_utils._mat_utils import _PRINCIPLED_LOBES
 # included, taken from the Game Shader's Principled table so the two cannot drift.
 # ``specular`` is the TINT (``Specular Tint``), as on Maya's surfaces; the level that
 # ``Specular IOR Level`` holds -- and Blender < 4.0's ``Specular`` -- is ``specularWeight``.
-# Filed under ``specular``, a level map crossed into Maya's specular COLOUR.
+# Filed under ``specular``, a level map crossed into Maya's specular COLOR.
 _SLOT_SOCKETS: Dict[str, tuple] = {
     "baseColor": ("Base Color",),
     "emission": ("Emission Color", "Emission"),
@@ -190,7 +190,7 @@ class MatManifest(ptk.HelpMixin):
             objects: Blender objects (or object names).
 
         Returns:
-            Manifest dict ready for serialisation.
+            Manifest dict ready for serialization.
         """
         from blendertk.mat_utils._mat_utils import MatUtils
 

@@ -290,7 +290,7 @@ try:
 
     # A test run names its own packages dir (run_tests.py pins BLENDERTK_PACKAGES_DIR
     # inside its temp root) so a provisioning under test never writes the user's
-    # profile: the profile default is read with the pin lifted, the pin honoured.
+    # profile: the profile default is read with the pin lifted, the pin honored.
     _pin = _os.environ.pop("BLENDERTK_PACKAGES_DIR", None)
     try:
         profile_dir, legacy_dir = _cu_mod._CoreUtilsInternal._engine_install_dirs()

@@ -5,7 +5,7 @@
 
 Divergence from mayatk (by design): Maya tags a tween mesh with plain node attributes
 (``addAttr``/``setAttr``); Blender custom properties (``obj["key"] = value``) are the direct
-analogue for a plain mesh OBJECT. A Blender ``ShapeKey`` itself does **not** support custom
+analog for a plain mesh OBJECT. A Blender ``ShapeKey`` itself does **not** support custom
 properties (id-properties are only valid on ID datablocks / objects), which is why tween
 "mesh" metadata lives on the duplicated tween mesh object rather than the corrective shape key
 that :mod:`applicator` later writes from it. ``Target.mesh`` mirrors mayatk's string-name
@@ -19,7 +19,7 @@ import pythontk as ptk
 
 from pythontk import Weights
 
-#: Name of the Empty that parents every tween mesh object (Blender's analogue of Maya's
+#: Name of the Empty that parents every tween mesh object (Blender's analog of Maya's
 #: ``_morphInbetweens_GRP`` — an Empty is the closest Blender equivalent of a Maya group
 #: transform node, matching the pattern already used by ``env_utils.hierarchy_sync``'s
 #: quarantine group).

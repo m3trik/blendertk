@@ -52,7 +52,7 @@ OUT_FBX = r"__OUT_FBX__"
 EMBED_TEXTURES = __EMBED_TEXTURES__
 INCLUDE_ANIMATION = __INCLUDE_ANIMATION__
 # "auto" = bake only if the cheap probe finds driven animation; True = always try;
-# False = never (the pre-smart-bake behaviour).
+# False = never (the pre-smart-bake behavior).
 SMART_BAKE = __SMART_BAKE__
 # "rig" carries the rig logic as a RigGraph planned against the CONSUMER's
 # capability (sent in as RIG_CAPABILITY, a JSON string); the whole-scene smart
@@ -80,9 +80,9 @@ _CONSTRAINT_TYPES = (
 # Modern surface shaders whose textures FBX cannot carry (classic model only).
 MODERN_SHADER_TYPES = ("standardSurface", "aiStandardSurface", "openPBRSurface")
 # Each modern surface's emission weight, ``{node type: (attribute, mode)}``:
-# a ``multiply`` weight scales the colour as it is (above 1 a strength), a
+# a ``multiply`` weight scales the color as it is (above 1 a strength), a
 # ``gate`` switches it on or off -- openPBR's emissionLuminance is in nits, so
-# read as a multiplier it blew the colour out. mayatk's ShaderAttributeMap
+# read as a multiplier it blew the color out. mayatk's ShaderAttributeMap
 # table (EMISSION_WEIGHT_ATTRS, the SSoT), spelled out: this template is
 # dependency-free by contract. Its rows for the modern surfaces only:
 # StingrayPBS's weight (emissive_intensity) is read in _translate_stingray,
@@ -93,7 +93,7 @@ EMISSION_WEIGHT_ATTRS = {
     "standardSurface": ("emission", "multiply"),
     "openPBRSurface": ("emissionLuminance", "gate"),
 }
-# Each modern surface's opacity: a colour, except openPBR's geometryOpacity, a
+# Each modern surface's opacity: a color, except openPBR's geometryOpacity, a
 # scalar (mayatk's ShaderAttributeMap ``opacity`` slot).
 OPACITY_ATTRS = {"openPBRSurface": "geometryOpacity"}
 # ShaderFX game shaders: FBX writes them as a "Maya|TEX_*" custom-property set
@@ -160,7 +160,7 @@ def _emission_weight(cmds, mat):
 
 def _opacity(cmds, mat):
     """*mat*'s opacity as an RGB triple: openPBR's scalar geometryOpacity on
-    every channel, else the opacity colour (OPACITY_ATTRS)."""
+    every channel, else the opacity color (OPACITY_ATTRS)."""
     try:
         attr = OPACITY_ATTRS.get(cmds.nodeType(mat))
     except Exception:
@@ -955,7 +955,7 @@ def _inherited_visibility_targets(cmds):
     an object is excluded from the BAKE and collected verbatim instead;
     excluding it from BOTH is how its animation silently stopped arriving. An
     UNKEYED child under a keyed ancestor is the other case: its visibility exists
-    only at evaluation time, so only a bake can materialise it.
+    only at evaluation time, so only a bake can materialize it.
 
     Returns long names, the form ``SmartBake`` reports its results under."""
     transforms = cmds.ls(type="transform", long=True) or []

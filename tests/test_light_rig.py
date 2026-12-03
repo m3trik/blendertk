@@ -2,7 +2,7 @@
 
 The engine (normalize, compare, the record, the swap) is pythontk's and tested
 there; this holds what Blender adds: collections as groups, the payload's
-centimetres / degrees / Y-up against Blender units / radians / Z-up, the
+centimeters / degrees / Y-up against Blender units / radians / Z-up, the
 overrides, and the honest report of what Blender cannot build.
 
 Run: blender --background --factory-startup --python blendertk/tests/test_light_rig.py
@@ -193,7 +193,7 @@ try:
 
     # ------------------------------------------------------------- units
     rig = fresh()
-    bpy.context.scene.unit_settings.scale_length = 0.01  # one Blender unit is a centimetre
+    bpy.context.scene.unit_settings.scale_length = 0.01  # one Blender unit is a centimeter
     rig.apply({"version": 1, "lights": [{"name": "C", "type": "point", "pos": [100, 0, 0], "radius": 5}]})
     c = bpy.data.objects["C"]
     check(

@@ -931,7 +931,7 @@ try:
     )
 
     # The translation test is PHYSICAL: a local delta times the parent's world
-    # scale times metersPerUnit, against ``distance`` metres. A single unitless
+    # scale times metersPerUnit, against ``distance`` meters. A single unitless
     # threshold failed on production: a static child of a moving parent carried
     # float noise with a 1.22e-4 spread in its cm-scaled local space -- 1.2 um --
     # which a 1e-4 bound read as motion and mayaUsd keyed (hop6: +6 curves).
@@ -952,8 +952,8 @@ try:
         # (mpu, parent scale, spread in the child's local numbers, expect held)
         (0.01, 1.0, 1.22e-4, True),  # production: cm layer, 1.2 um of noise
         (0.01, 1.0, 0.5, False),  # a real 5 mm slide in the same layer
-        (1.0, 1.0, 2e-6, True),  # metre layer: 2 um of noise
-        (1.0, 1.0, 1e-3, False),  # metre layer: a real 1 mm slide
+        (1.0, 1.0, 2e-6, True),  # meter layer: 2 um of noise
+        (1.0, 1.0, 1e-3, False),  # meter layer: a real 1 mm slide
         (0.01, 100.0, 1.22e-4, False),  # x100 parent: the same numbers are 0.12 mm
     )
     for index, (mpu, scale, spread, held) in enumerate(cases):

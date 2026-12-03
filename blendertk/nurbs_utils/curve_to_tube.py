@@ -9,7 +9,7 @@ curve properties + the shared :meth:`~blendertk.nurbs_utils._nurbs_utils.NurbsUt
 bake:
 
   * **NURBS Tube** → a **beveled curve** (``bevel_mode='ROUND'``) — smooth and inherently *live*
-    (edit the curve and the tube updates), Blender's analogue of Maya's NURBS surface.
+    (edit the curve and the tube updates), Blender's analog of Maya's NURBS surface.
   * **Polygon Tube** → a **mesh**: a ``bevel_object`` profile **circle of exactly ``sections``
     points** gives exactly ``sections`` sides, ``resolution_u`` the ring density, ``use_fill_caps``
     the caps; baked to a mesh via ``curve_to_mesh``.

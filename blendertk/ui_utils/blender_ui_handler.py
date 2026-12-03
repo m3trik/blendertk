@@ -8,7 +8,7 @@ from blendertk.ui_utils.blender_native_menus import BlenderNativeMenus
 class BlenderUiHandler(UiHandler):
     """UI Handler for Blender applications.
 
-    The Blender analogue of :class:`mayatk.ui_utils.maya_ui_handler.MayaUiHandler`.
+    The Blender analog of :class:`mayatk.ui_utils.maya_ui_handler.MayaUiHandler`.
     blendertk ships no panels (every tool's UI is tentacle's), so it registers no
     UI source of its own; tentacle's launcher registers its tools on the same
     switchboard.
@@ -193,7 +193,7 @@ class BlenderUiHandler(UiHandler):
     _NATIVE_MENU_ATTR = "_blender_native_menu"
 
     def can_resolve(self, name: str) -> bool:
-        """Recognise the native Blender menus this handler wraps on demand.
+        """Recognize the native Blender menus this handler wraps on demand.
 
         The Blender mirror of :meth:`MayaUiHandler.can_resolve`: a both-button-menu ``MenuButton``
         whose bare ``target`` is a native menu (``"mesh"``, ``"select"`` …) is not a ``.ui`` file

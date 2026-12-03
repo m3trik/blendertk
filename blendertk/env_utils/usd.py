@@ -735,7 +735,7 @@ class UsdUtils(_UsdUtilsInternal):
         Judged on the COMPOSED local matrix, not on the op values: a rotation that
         flips between -180 and 180 deg is one orientation, and a gimbal pose can
         trade values between channels. Its rotation/scale block is held to
-        *tolerance* (unitless); its translation to *distance* METRES, measured
+        *tolerance* (unitless); its translation to *distance* METERS, measured
         physically -- the local delta times the parent's world scale times the
         stage's ``metersPerUnit``. One unitless bound for both read a child's local
         numbers in whatever its parent's space happened to be (Blender's cm export
@@ -1223,7 +1223,7 @@ class UsdUtils(_UsdUtilsInternal):
         ops come from the stage, because a top-level object's ``matrix_basis`` IS
         its world (no parent, identity parent-inverse) and so cannot supply them --
         measured the hard way: dividing by ``matrix_basis`` yields the identity
-        every time, which left a production pull sitting at its raw centimetre,
+        every time, which left a production pull sitting at its raw centimeter,
         Y-up coordinates, 190 m out. It is frame-independent because both factors
         move together when the root itself is animated.
 

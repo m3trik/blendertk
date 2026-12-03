@@ -43,7 +43,7 @@ class LodUtils(ptk.HelpMixin):
     #: the one ``io_scene_fbx`` reads an Empty's node type from.
     FBX_TYPE = "fbx_type"
     HEIGHTS = "lod_heights"
-    #: The :meth:`generate` keywords this host honours (a shared panel greys
+    #: The :meth:`generate` keywords this host honors (a shared panel grays
     #: the rest): Blender's COLLAPSE decimation takes no border flags.
     GENERATE_OPTIONS = ("levels", "ratio")
 

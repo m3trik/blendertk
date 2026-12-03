@@ -196,7 +196,7 @@ class _AnimationTasksMixin(_TaskDataMixin):
 
         Blender's FBX exporter bakes over the *scene's* frame range (``bake_anim=True``
         in ``_scene_exporter.py`` -- there is no separate "bake complex start/end" knob
-        the way Maya's FBX plugin exposes via MEL), so the analogue of mayatk's Bake
+        the way Maya's FBX plugin exposes via MEL), so the analog of mayatk's Bake
         Range dial is to set the scene's own range for the export.
 
         Mirror of mayatk's redesign: this task now OWNS the range and runs LAST in

@@ -2,8 +2,8 @@
 Run: blender --background --factory-startup --python blendertk/tests/test_mat_manifest.py
 
 Mirror of mayatk's ``test_mat_manifest`` opacity contract: opacity is the image's
-ALPHA where it has one (never colour-managed, so it never retags an image another
-slot reads for colour), and an image with no alpha drives opacity off its value as
+ALPHA where it has one (never color-managed, so it never retags an image another
+slot reads for color), and an image with no alpha drives opacity off its value as
 data -- in either key order.
 """
 
@@ -88,9 +88,9 @@ try:
         rgba = png(os.path.join(work, "cutout.png"), alpha=True)
         rgb = png(os.path.join(work, "opacity.png"), alpha=False)
 
-        # A cutout: ONE image is the base colour and, through its alpha, the
+        # A cutout: ONE image is the base color and, through its alpha, the
         # opacity. Restored opacity-last the image read as Non-Color, so the
-        # base colour was gamma-wrong; opacity-first it came out right.
+        # base color was gamma-wrong; opacity-first it came out right.
         for order in (("baseColor", "opacity"), ("opacity", "baseColor")):
             mat, count = restore(f"cut_{order[0]}", {k: rgba for k in order})
             image = bpy.data.images["cutout.png"]
