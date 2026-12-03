@@ -357,8 +357,8 @@ try:
     # A source texture past the ceiling is downsized for the export and reloaded
     # after. The lightmaps are never among the export's images: they ride the
     # GLB as the record's media, at the size the bake wrote them.
-    def write_png(name, size):
-        img = bpy.data.images.new(name, width=size, height=size)
+    def write_png(name, size, height=None):
+        img = bpy.data.images.new(name, width=size, height=height or size)
         path = os.path.join(tmp_dir, f"{name}.png")
         img.filepath_raw = path
         img.file_format = "PNG"
@@ -374,6 +374,16 @@ try:
         str(tuple(source_img.size)),
     )
     bpy.data.images.remove(source_img)
+    # Its short edge rounds as every texture ceiling's does
+    # (ptk.ImgUtils.fit_within): truncated, 100x45 came out 64x28.
+    wide_img = write_png("budget_wide", 100, 45)
+    LightmapWebExport(resolution=64, samples=1, device=None)._downsize_images(64)
+    check(
+        "web budget keeps a texture's aspect, its short edge rounded",
+        tuple(wide_img.size) == (64, 29),
+        str(tuple(wide_img.size)),
+    )
+    bpy.data.images.remove(wide_img)
 
     # --- denoise post-pass -------------------------------------------------
     from blendertk.mat_utils.texture_baker import TextureBaker

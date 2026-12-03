@@ -471,8 +471,7 @@ class LightmapWebExport(ptk.LoggingMixin):
                 continue
             if not image.filepath:  # no file to reload from — never scale destructively
                 continue
-            scale = max_size / float(max(width, height))
-            image.scale(max(1, int(width * scale)), max(1, int(height * scale)))
+            image.scale(*ptk.ImgUtils.fit_within((width, height), max_size))
             touched.append(image)
             self.logger.info(
                 "Downsized %s %dx%d -> %dx%d for the web deliverable.",
