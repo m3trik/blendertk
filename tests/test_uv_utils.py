@@ -1117,6 +1117,33 @@ try:
         [layer.name for layer in detailed.data.uv_layers],
     )
 
+    # ---- an unwrap that fails leaves the mesh as it was found (mirror of
+    # mayatk's). Bug: the layers made for it stayed, the lightmap one empty
+    # under the lightmap's name, where the next bake and every export read
+    # it. Fixed: 2026-12-03. The unwrap's own entry stands in for any
+    # failure past the layers' creation (bpy.ops cannot be patched: each
+    # access builds a new operator object).
+    from unittest import mock
+    from blendertk.core_utils._core_utils import CoreUtils as _CoreUtils
+
+    bpy.ops.mesh.primitive_cube_add()
+    refused = bpy.context.object
+    while refused.data.uv_layers:  # no layers: the base one is made too
+        refused.data.uv_layers.remove(refused.data.uv_layers[0])
+    with mock.patch.object(
+        _CoreUtils, "visible_override", side_effect=RuntimeError("refused")
+    ):
+        try:
+            _UvUtils.create_lightmap_uvs([refused], quiet=True)
+            raised = False
+        except RuntimeError:
+            raised = True
+    check(
+        "lightmap: a failed unwrap raises and keeps no layer made for it",
+        raised and len(refused.data.uv_layers) == 0,
+        [layer.name for layer in refused.data.uv_layers],
+    )
+
     # ---- the UV reads behind every lightmap bake take bpy's float32 path. A
     # float64 buffer makes foreach_get convert per element -- measured 3-4x
     # slower on 'uv' / 'co' (Blender 5.1), three passes per bake over every mesh.

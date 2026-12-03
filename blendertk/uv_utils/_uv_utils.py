@@ -1733,11 +1733,12 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
                         me.uv_layers[name].active = True
                         done.append(o.name)
                         continue
+                    made = []  # the layers this call adds to the mesh
                     if name is None:
                         if len(me.uv_layers) == 0:
                             # A lightmap is the *second* channel — keep an empty base (texture) layer
                             # so the lightmap lands on index 1 (Unity uv2), matching the manifest.
-                            me.uv_layers.new(name="UVMap")
+                            made.append(me.uv_layers.new(name="UVMap").name)
                         layer = me.uv_layers.new(name=uv_set)
                         if layer is None:
                             raise RuntimeError(
@@ -1745,40 +1746,52 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
                                 "cannot add a lightmap layer"
                             )
                         name = layer.name
-                    # A new layer lands last: the second UV map is its slot.
-                    UvUtils._to_second_uv_map(o, name)
-                    me.uv_layers[name].active = True
+                        made.append(name)
+                    try:
+                        # A new layer lands last: the second UV map is its slot.
+                        UvUtils._to_second_uv_map(o, name)
+                        me.uv_layers[name].active = True
 
-                    # Linked duplicates share one mesh datablock and therefore ONE
-                    # lightmap layer -- unwrap it once per call, not once per instance
-                    # (identical result, N-1 redundant smart_projects saved).
-                    if me.name_full in seen_data:
-                        done.append(o.name)
-                        continue
-                    seen_data.add(me.name_full)
+                        # Linked duplicates share one mesh datablock and therefore ONE
+                        # lightmap layer -- unwrap it once per call, not once per instance
+                        # (identical result, N-1 redundant smart_projects saved).
+                        if me.name_full in seen_data:
+                            done.append(o.name)
+                            continue
+                        seen_data.add(me.name_full)
 
-                    for x in CoreUtils.selected_objects():
-                        x.select_set(False)
-                    # Hidden is not a reason to refuse an unwrap: mode_set's poll
-                    # rejects a hidden object outright, so one hidden mesh in the
-                    # batch used to abort the whole call (and, through the bake, the
-                    # whole lightmap job) rather than costing only itself.
-                    with CoreUtils.visible_override(o):
-                        o.select_set(True)
-                        bpy.context.view_layer.objects.active = o
-                        bpy.ops.object.mode_set(mode="EDIT")
-                        bpy.ops.mesh.select_all(action="SELECT")
-                        try:
-                            bpy.ops.uv.smart_project(
-                                angle_limit=1.15,
-                                island_margin=margin,
-                                scale_to_bounds=True,
-                            )
-                        finally:
-                            bpy.ops.object.mode_set(mode="OBJECT")
-                    # Marked as made here (mayatk's ``lightmapUVSet`` tag, its
-                    # key): the baker may re-lay it to fill its atlas cell.
-                    me[LIGHTMAP_UV_TAG] = name
+                        for x in CoreUtils.selected_objects():
+                            x.select_set(False)
+                        # Hidden is not a reason to refuse an unwrap: mode_set's poll
+                        # rejects a hidden object outright, so one hidden mesh in the
+                        # batch used to abort the whole call (and, through the bake, the
+                        # whole lightmap job) rather than costing only itself.
+                        with CoreUtils.visible_override(o):
+                            o.select_set(True)
+                            bpy.context.view_layer.objects.active = o
+                            bpy.ops.object.mode_set(mode="EDIT")
+                            bpy.ops.mesh.select_all(action="SELECT")
+                            try:
+                                bpy.ops.uv.smart_project(
+                                    angle_limit=1.15,
+                                    island_margin=margin,
+                                    scale_to_bounds=True,
+                                )
+                            finally:
+                                bpy.ops.object.mode_set(mode="OBJECT")
+                        # Marked as made here (mayatk's ``lightmapUVSet`` tag, its
+                        # key): the baker may re-lay it to fill its atlas cell.
+                        me[LIGHTMAP_UV_TAG] = name
+                    except BaseException:
+                        # An unwrap that fails leaves the mesh as it was found
+                        # (mirror of mayatk's): a layer made for it would sit
+                        # empty under the lightmap's name, where the next bake
+                        # and every export read it.
+                        for made_name in reversed(made):
+                            made_layer = me.uv_layers.get(made_name)
+                            if made_layer is not None:
+                                me.uv_layers.remove(made_layer)
+                        raise
                     # The regenerated layout answers to the check that sent it
                     # here (mirror of mayatk's): an unwrap can still overlap, and
                     # faces sharing texels mix each other's light. Named loudly.
