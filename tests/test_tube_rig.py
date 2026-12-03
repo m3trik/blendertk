@@ -267,6 +267,35 @@ try:
         f"max-y {mx0.y:.2f} -> {mx1.y:.2f}",
     )
 
+    # A scale above the rig: the controls' world distance against a world rest length read
+    # a parent scaled down after the build as compression, and bowed the hose at rest. The
+    # distance is read in the rig root's space now, as mayatk's reads its rig group's.
+    reset()
+    t = tube("ScaledBend", depth=8.0)
+    b = TubeRig(t, rig_name="scaledbend").build(
+        "spline",
+        num_joints=12,
+        num_controls=3,
+        radius=0.6,
+        enable_stretch=True,
+        enable_squash=False,
+        enable_auto_bend=True,
+    )
+    home = bpy.data.objects.new("ScaledBend_home", None)
+    bpy.context.scene.collection.objects.link(home)
+    b.controls[0].parent.parent = home
+    home.scale = (0.5, 0.5, 0.5)
+    bpy.context.view_layer.update()
+    mid = b.controls[len(b.controls) // 2]
+    rest_bulge = mid.delta_location[1]
+    b.controls[-1].location.z -= 4.0  # the same compression, in the rig's own units
+    bpy.context.view_layer.update()
+    check(
+        "spline auto_bend: a parent scaled after the build leaves the hose straight at rest",
+        abs(rest_bulge) < 1e-4 and mid.delta_location[1] > 0.3,
+        f"rest bulge {rest_bulge:.3f}, compressed {mid.delta_location[1]:.3f}",
+    )
+
     # TWIST (chk_twist): Blender Spline IK ignores the curve's point tilt, so enable_twist builds a
     # roll-control bone + per-bone Copy Rotation (constant 1/N influence) that composes AFTER the solve.
     # Rolling the control twists the hose PROGRESSIVELY — the tip cross-section rotates ~fully, the

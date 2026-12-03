@@ -1411,11 +1411,21 @@ class RigUtils:
 
     @staticmethod
     def add_distance_driver(
-        obj, data_path, index, a, b, expression="dist", var_name="dist"
+        obj,
+        data_path,
+        index,
+        a,
+        b,
+        expression="dist",
+        var_name="dist",
+        space="WORLD_SPACE",
     ):
         """Drive ``obj.<data_path>[index]`` from the live distance between objects ``a`` and ``b``
-        (a ``LOC_DIFF`` variable named ``var_name``). Replaces a Maya ``distanceBetween`` + driven
-        key. ``expression`` is evaluated with that variable in scope (default just the distance).
+        (a ``LOC_DIFF`` variable named ``var_name``), each read in *space*, a target
+        ``transform_space``: ``"LOCAL_SPACE"`` reads each in its parent's space, so two siblings'
+        distance ignores any scale above their parent. Replaces a Maya ``distanceBetween`` +
+        driven key. ``expression`` is evaluated with that variable in scope (default just the
+        distance).
 
         Call :meth:`refresh_drivers` once after building all of a rig's drivers — script-built
         drivers don't compile correctly until then (see that method)."""
@@ -1427,6 +1437,8 @@ class RigUtils:
         var.type = "LOC_DIFF"
         var.targets[0].id = a
         var.targets[1].id = b
+        for target in var.targets:
+            target.transform_space = space
         fc.driver.expression = expression
         return fc
 

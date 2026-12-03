@@ -337,8 +337,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         distance-driven mirror of Maya's ``setup_auto_bend`` (its ``multiplyDivide`` on the mid
         offset). +Y follows Maya's up-axis convention, which is perpendicular to the axis for the
         common Z/X-aligned tube. Uses ``delta_location`` so the bulge is ADDITIVE to the user's
-        manual handle position (like Maya's separate auto-bend offset group). No-op for fewer than 3
-        controls (nothing between the two ends to bulge)."""
+        manual handle position (like Maya's separate auto-bend offset group). The distance is read
+        in the rig root's space, the controls' parent (as mayatk's reads its rig group's): a world
+        distance read a parent scaled down after the build as compression and bowed the hose at
+        rest. No-op for fewer than 3 controls (nothing between the two ends to bulge)."""
         import bpy
 
         if len(controls) < 3:
@@ -346,7 +348,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         start, end = controls[0], controls[-1]
         mid = controls[len(controls) // 2]
         bpy.context.view_layer.update()
-        rest = (start.matrix_world.translation - end.matrix_world.translation).length
+        rest = (start.matrix_local.translation - end.matrix_local.translation).length
         RigUtils.add_distance_driver(
             mid,
             "delta_location",
@@ -355,6 +357,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             end,
             expression=f"max(0.0, ({rest:.5f} - dist)) * {factor}",
             var_name="dist",
+            space="LOCAL_SPACE",
         )
         RigUtils.refresh_drivers([mid])
 
