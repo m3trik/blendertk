@@ -1980,6 +1980,29 @@ try:
     )
     ShadowRig.delete_rigs(None, delete_textures=True)
 
+    # A map the delete cannot remove (held open elsewhere, read-only) stays on
+    # disk, named in a warning, where it passed in silence.
+    from unittest import mock as _held_mock
+
+    reset()
+    c = cube("Box")
+    bpy.context.view_layer.update()
+    rig = ShadowRig.create([c], light_pos=(5, 5, 10), texture_res=32)
+    held = rig.texture_path
+    grab = _Grab()
+    ShadowRig.logger.addHandler(grab)
+    try:
+        with _held_mock.patch("os.remove", side_effect=PermissionError(13, "in use")):
+            ShadowRig.delete_rigs([rig.shadow_plane], delete_textures=True)
+    finally:
+        ShadowRig.logger.removeHandler(grab)
+    check(
+        "a map the delete cannot remove stays, named in a warning",
+        os.path.exists(held) and any(os.path.basename(held) in m for m in grab.messages),
+        grab.messages,
+    )
+    ptk.FileUtils.remove_files([held])
+
     # ============================ PER OBJECT + ATLAS ============================
     reset()
     c = cube("Box")
@@ -2103,6 +2126,21 @@ try:
     check(
         "the plane's cell is its tile after that Recalculate",
         cells()[0].shape == tile(box).shape and bool((cells()[0] == tile(box)).all()),
+    )
+    # With the atlas gone from disk the re-bake cannot rewrite the tile, and
+    # says so, naming it, where it passed in silence.
+    os.replace(atlas, atlas + ".aside")
+    grab = _Grab()
+    ShadowRig.logger.addHandler(grab)
+    try:
+        ShadowRig.refresh_silhouette([box])
+    finally:
+        ShadowRig.logger.removeHandler(grab)
+        os.replace(atlas + ".aside", atlas)
+    check(
+        "Recalculate with the atlas gone names it in a warning",
+        any(os.path.basename(atlas) in m for m in grab.messages),
+        grab.messages,
     )
     # Unpack restores unit UVs and the plane's own image.
     ShadowRig.unpack_atlas([box, crate])

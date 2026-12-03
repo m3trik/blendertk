@@ -599,8 +599,9 @@ class ShadowRig(ptk.LoggingMixin):
     def delete_orphaned_textures(cls, paths):
         """Delete each of *paths* -- a shadow plane's own silhouette or horizon PNG -- that
         no shadow plane in the file uses any more: what a discarded preview pass, or one a
-        later pass renamed, leaves on disk. A path a plane still uses, a missing one and a
-        locked one are left (mirror of mayatk's). ``normcase``: ``bpy.path.abspath`` and a
+        later pass renamed, leaves on disk. A path a plane still uses and a missing one are
+        left, and so is a locked one, named in a warning (mirror of mayatk's). ``normcase``:
+        ``bpy.path.abspath`` and a
         plain join can differ in slash style / case on Windows, and a miss would delete a
         live texture.
 
@@ -613,18 +614,14 @@ class ShadowRig(ptk.LoggingMixin):
             for t in (cls._plane_texture_path(plane), cls._plane_horizon_path(plane))
             if t
         }
-        removed = []
-        for path in dict.fromkeys(p for p in paths or [] if p):
-            if os.path.normcase(os.path.normpath(path)) in live:
-                continue
-            if not os.path.exists(path):
-                continue
-            try:
-                os.remove(path)
-            except OSError:
-                continue  # locked / read-only: the file is right either way
-            removed.append(path)
-        return removed
+        return ptk.FileUtils.remove_files(
+            (
+                p
+                for p in paths or []
+                if p and os.path.normcase(os.path.normpath(p)) not in live
+            ),
+            warn=cls.logger.warning,
+        )
 
     # ------------------------------------------------------------------ measure
     def _world_bounds(self):
@@ -2098,13 +2095,15 @@ class ShadowRig(ptk.LoggingMixin):
                 for p in (cls._plane_texture_path(plane), cls._plane_horizon_path(plane))
                 if p
             }
-            for tex in dict.fromkeys(p for p in maps if p):
-                if os.path.normcase(os.path.abspath(tex)) in kept or not os.path.exists(tex):
-                    continue
-                try:
-                    os.remove(tex)
-                except OSError:
-                    pass  # locked/read-only — datablock teardown already done
+            # One held open stays, named; the datablock teardown has happened.
+            ptk.FileUtils.remove_files(
+                (
+                    p
+                    for p in maps
+                    if p and os.path.normcase(os.path.abspath(p)) not in kept
+                ),
+                warn=cls.logger.warning,
+            )
         if repack:
             cls._repack_atlased(previous)
         if deleted:
@@ -3510,11 +3509,7 @@ class ShadowRig(ptk.LoggingMixin):
         for kind, path in previous.items():
             if kind in out:
                 continue
-            if os.path.exists(path):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+            ptk.FileUtils.remove_files([path], warn=cls.logger.warning)
             img = bpy.data.images.get(os.path.splitext(cls.ATLAS_BASENAMES[kind])[0])
             if img is not None and img.users == 0:
                 bpy.data.images.remove(img)
@@ -3686,11 +3681,9 @@ class ShadowRig(ptk.LoggingMixin):
             if not members:
                 # Only this file's own atlas goes: a free name is one nothing
                 # on disk holds.
-                if sampled.get(kind) and os.path.exists(sampled[kind]):
-                    try:
-                        os.remove(sampled[kind])
-                    except OSError:
-                        pass
+                ptk.FileUtils.remove_files(
+                    [sampled.get(kind)], warn=cls.logger.warning
+                )
                 continue
             atlas_path = cls._atlas_path(
                 kind, os.path.dirname(members[0][1]), sampled=sampled
@@ -3786,7 +3779,9 @@ class ShadowRig(ptk.LoggingMixin):
     @classmethod
     def _write_atlas_tile(cls, plane, kind):
         """Rewrite one packed tile in place from the plane's own PNG and return
-        the atlas path (no repack: the rect is the stamped one)."""
+        the atlas path (no repack: the rect is the stamped one). With the PNG
+        or the atlas gone from disk, or unreadable, it cannot, and says so: the
+        plane keeps showing the atlas as it was (mirror of mayatk's)."""
         if kind == "projected":
             tex, props, atlas_name = (
                 cls._plane_texture_path(plane),
@@ -3799,16 +3794,20 @@ class ShadowRig(ptk.LoggingMixin):
                 cls._HORIZON_PIXEL_PROPS,
                 cls._plane_prop(plane, cls._HORIZON_ATLAS_PROP, ""),
             )
-        if not (tex and atlas_name and os.path.exists(tex)):
+        if not (tex and atlas_name):
             return None
         atlas_path = os.path.join(os.path.dirname(tex), atlas_name)
-        if not os.path.exists(atlas_path):
+        atlas = cls._read_png(atlas_path) if os.path.exists(atlas_path) else None
+        tile = cls._read_png(tex) if os.path.exists(tex) else None
+        unread = [p for p, px in ((tex, tile), (atlas_path, atlas)) if px is None]
+        if unread:
+            cls.logger.warning(
+                f"{plane.name}: its packed tile was not rewritten, "
+                f"{ptk.StrUtils.listed(unread)} missing or unreadable; the plane "
+                "shows the atlas as it was. Pack Atlas rebuilds it."
+            )
             return None
         rect = tuple(int(cls._plane_prop(plane, p, 0) or 0) for p in props)
-        atlas = cls._read_png(atlas_path)
-        tile = cls._read_png(tex)
-        if atlas is None or tile is None:
-            return None
         ptk.ShadowAtlas.write_tile(atlas, rect, tile)
         image = cls._save_image(
             os.path.splitext(cls.ATLAS_BASENAMES[kind])[0],
@@ -3925,12 +3924,9 @@ class ShadowRig(ptk.LoggingMixin):
                         data.remove(d)
                     except (ReferenceError, RuntimeError):
                         pass  # already cascaded away
-            for stale in (rig.texture_path, rig.horizon_path):
-                if stale and os.path.exists(stale):
-                    try:
-                        os.remove(stale)
-                    except OSError:
-                        pass
+            ptk.FileUtils.remove_files(
+                (rig.texture_path, rig.horizon_path), warn=cls.logger.warning
+            )
             raise
 
         # Publish the engine hand-off record onto the data_export carrier
