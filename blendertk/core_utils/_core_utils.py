@@ -1336,6 +1336,43 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
                         pass
 
     @staticmethod
+    @contextmanager
+    def preserved_frame(scene=None):
+        """Put the scene's current frame back after a block that walks the timeline --
+        mirror of ``mtk.CoreUtils.preserved_frame``.
+
+        Sampling over frames moves the playhead, and a tool that leaves it moved has changed
+        the user's scene for nothing -- a block that raises part-way too, so the frame comes
+        back from ``finally``, its subframe with it. It is set again only when the block left
+        it elsewhere: every ``frame_set`` re-evaluates the scene. The restore is guarded --
+        logged, never raised -- as :meth:`preserved_selection`'s is. Decorates a function too
+        (``@CoreUtils.preserved_frame()``).
+
+        Parameters:
+            scene: The scene whose frame is kept (default: the context's).
+
+        Yields:
+            (int): The captured frame.
+
+        Example:
+            >>> with CoreUtils.preserved_frame():
+            ...     for frame in frames:
+            ...         bpy.context.scene.frame_set(frame)
+        """
+        import logging
+
+        import bpy
+
+        scene = scene if scene is not None else bpy.context.scene
+        frame, subframe = scene.frame_current, scene.frame_subframe
+        try:
+            yield frame
+        finally:
+            with ptk.CoreUtils.teardown_guard(logging.getLogger(__name__), "frame"):
+                if (scene.frame_current, scene.frame_subframe) != (frame, subframe):
+                    scene.frame_set(frame, subframe=subframe)
+
+    @staticmethod
     def reorder_objects(objects=None, method="name", reverse=False):
         """Reorder a set of objects by a sorting method — mirror of ``mtk.reorder_objects``
         (``name`` / ``hierarchy`` / ``x``/``y``/``z`` / ``distance`` / ``volume`` /

@@ -1810,24 +1810,23 @@ class ShadowRig(ptk.LoggingMixin):
         scene = bpy.context.scene
         start = int(scene.frame_start if start is None else start)
         end = int(scene.frame_end if end is None else end)
-        cur = scene.frame_current
 
         samples = []
         prev_rz = None
-        for f in range(start, end + 1):
-            scene.frame_set(f)
-            ev = plane.evaluated_get(CoreUtils._evaluated_depsgraph())
-            rot = list(ev.rotation_euler)
-            # Unroll Z: atan2 wraps at ±pi when the light crosses behind the target, and a
-            # keyed -179 -> +179 pair would interpolate as a spin.
-            if prev_rz is not None:
-                while rot[2] - prev_rz > math.pi:
-                    rot[2] -= 2.0 * math.pi
-                while rot[2] - prev_rz < -math.pi:
-                    rot[2] += 2.0 * math.pi
-            prev_rz = rot[2]
-            samples.append((f, tuple(ev.location), tuple(rot), tuple(ev.scale)))
-        scene.frame_set(cur)
+        with CoreUtils.preserved_frame(scene):
+            for f in range(start, end + 1):
+                scene.frame_set(f)
+                ev = plane.evaluated_get(CoreUtils._evaluated_depsgraph())
+                rot = list(ev.rotation_euler)
+                # Unroll Z: atan2 wraps at ±pi when the light crosses behind the target,
+                # and a keyed -179 -> +179 pair would interpolate as a spin.
+                if prev_rz is not None:
+                    while rot[2] - prev_rz > math.pi:
+                        rot[2] -= 2.0 * math.pi
+                    while rot[2] - prev_rz < -math.pi:
+                        rot[2] += 2.0 * math.pi
+                prev_rz = rot[2]
+                samples.append((f, tuple(ev.location), tuple(rot), tuple(ev.scale)))
 
         cls._strip_drivers(plane)
 

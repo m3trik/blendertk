@@ -1169,7 +1169,10 @@ class UsdUtils(_UsdUtilsInternal):
             for fc in muted:
                 fc.mute = False
             _UsdUtilsInternal._restore_hidden(revealed)
-        scene.frame_set(previous_frame)
+            # The user's frame, after a bake that raised too: the engine puts it back
+            # only when it ends. Set even when unmoved, so the restored visibility
+            # evaluates.
+            scene.frame_set(previous_frame)
         if clean:
             from blendertk.anim_utils._anim_utils import AnimUtils
 

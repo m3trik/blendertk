@@ -78,10 +78,9 @@ class _ScaleKeysInternal(object):
         times = [start + span * i / (samples - 1) for i in range(samples)]
 
         scene = bpy.context.scene
-        orig_frame = scene.frame_current
         positions = []
         rotations = []
-        try:
+        with CoreUtils.preserved_frame(scene):
             for t in times:
                 scene.frame_set(int(t), subframe=t - int(t))
                 positions.append(obj.matrix_world.translation.copy())
@@ -90,8 +89,6 @@ class _ScaleKeysInternal(object):
                     rotations.append(
                         (math.degrees(e.x), math.degrees(e.y), math.degrees(e.z))
                     )
-        finally:
-            scene.frame_set(orig_frame)
 
         total = 0.0
         for i in range(1, len(positions)):

@@ -3610,20 +3610,21 @@ class AnimUtils(_AnimUtilsInternal):
         # 1. Sample each non-reference key's evaluated value per frame.
         frames = list(range(int(start), int(end) + 1, max(1, step)))
         samples = {}  # (obj, key_name) -> [(frame, value), ...]
-        orig_frame = scene.frame_current
-        for f in frames:
-            scene.frame_set(f)
-            depsgraph = CoreUtils._evaluated_depsgraph()  # the window layer's
-            for o, sk in targets:
-                sk_eval = o.evaluated_get(depsgraph).data.shape_keys
-                if sk_eval is None:
-                    continue
-                ref = sk.reference_key
-                for kb_orig, kb_eval in zip(sk.key_blocks, sk_eval.key_blocks):
-                    if kb_orig == ref:
+        with CoreUtils.preserved_frame(scene):
+            for f in frames:
+                scene.frame_set(f)
+                depsgraph = CoreUtils._evaluated_depsgraph()  # the window layer's
+                for o, sk in targets:
+                    sk_eval = o.evaluated_get(depsgraph).data.shape_keys
+                    if sk_eval is None:
                         continue
-                    samples.setdefault((o, kb_orig.name), []).append((f, kb_eval.value))
-        scene.frame_set(orig_frame)
+                    ref = sk.reference_key
+                    for kb_orig, kb_eval in zip(sk.key_blocks, sk_eval.key_blocks):
+                        if kb_orig == ref:
+                            continue
+                        samples.setdefault((o, kb_orig.name), []).append(
+                            (f, kb_eval.value)
+                        )
 
         # 2. Remove the drivers (a property can't carry both a driver and an fcurve — the driver wins).
         for o, sk in targets:

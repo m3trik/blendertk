@@ -2897,6 +2897,35 @@ try:
     var.targets[0].id_type = "SCENE"
     var.targets[0].id = sc
     var.targets[0].data_path = "frame_current"
+    # A raise mid-walk left the scene on the frame it was sampling: the walk set the frame
+    # back only when it ended.
+    sc.frame_set(4)
+    _own = btk.CoreUtils.__dict__.get("_evaluated_depsgraph")
+    _real = btk.CoreUtils._evaluated_depsgraph
+    _seen = []
+
+    def _depsgraph_then_fail(*a, **k):
+        _seen.append(sc.frame_current)
+        if sc.frame_current == 3:  # the walk runs 1..10 from 4: 3 is mid-walk
+            raise RuntimeError("mid-walk")
+        return _real(*a, **k)
+
+    btk.CoreUtils._evaluated_depsgraph = staticmethod(_depsgraph_then_fail)
+    try:
+        btk.bake_blend_shapes([shp], frame_range=(1, 10), step=1)
+        _raised = False
+    except RuntimeError:
+        _raised = True
+    finally:
+        if _own is None:
+            del btk.CoreUtils._evaluated_depsgraph
+        else:
+            btk.CoreUtils._evaluated_depsgraph = _own
+    check(
+        "bake_blend_shapes: a raise mid-walk puts the frame back",
+        _raised and sc.frame_current == 4,
+        f"raised {_raised}, frame {sc.frame_current}, walked {_seen}",
+    )
     baked = btk.bake_blend_shapes([shp], frame_range=(1, 10), step=1)
     sk = shp.data.shape_keys
     has_drivers = bool(sk.animation_data and sk.animation_data.drivers)

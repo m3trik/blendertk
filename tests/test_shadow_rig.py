@@ -990,6 +990,41 @@ try:
     p.update_tag()
     bpy.context.view_layer.update()
     driven = (tuple(ev(p).matrix_world.translation), float(opacity_value(rig)))
+    # A raise mid-walk left the scene on the frame it was sampling: the walk set the frame
+    # back only when it ended.
+    from blendertk.core_utils._core_utils import CoreUtils as _CU
+
+    _prior = bpy.context.scene.frame_current
+    bpy.context.scene.frame_set(7)
+    _own = _CU.__dict__.get("_evaluated_depsgraph")
+    _real = _CU._evaluated_depsgraph
+    _seen = []
+
+    def _depsgraph_then_fail(*a, **k):
+        _seen.append(bpy.context.scene.frame_current)
+        if bpy.context.scene.frame_current == 2:  # the walk runs 1..3 from 7
+            raise RuntimeError("mid-walk")
+        return _real(*a, **k)
+
+    _CU._evaluated_depsgraph = staticmethod(_depsgraph_then_fail)
+    try:
+        rig.bake(1, 3)
+        _raised = False
+    except RuntimeError:
+        _raised = True
+    finally:
+        if _own is None:
+            del _CU._evaluated_depsgraph
+        else:
+            _CU._evaluated_depsgraph = _own
+    check(
+        "bake: a raise mid-walk puts the frame back, the drivers kept",
+        _raised
+        and bpy.context.scene.frame_current == 7
+        and bool(p.animation_data and p.animation_data.drivers),
+        f"raised {_raised}, frame {bpy.context.scene.frame_current}, walked {_seen}",
+    )
+    bpy.context.scene.frame_set(_prior)
     baked = rig.bake(1, 3)
     check("bake returns the plane", baked == [p])
     check(

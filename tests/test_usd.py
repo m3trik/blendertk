@@ -1218,6 +1218,39 @@ try:
         str([p.GetName() for p in boxed.GetPseudoRoot().GetChildren()]),
     )
 
+    # ---- bake_transform_caches: a bake that raises puts the frame back --------
+    # The Bake Action engine walks the frames and sets the user's back only when it
+    # ends; the frame was restored after the visibility ``finally``, so a raise left
+    # the scene on the frame the bake had reached.
+    from bpy_extras import anim_utils as _bake_engine
+
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    _cached = bpy.context.active_object
+    _cached.constraints.new("TRANSFORM_CACHE")
+    _scene = bpy.context.scene
+    _scene.frame_set(4)
+    _real_bake = _bake_engine.bake_action_objects
+
+    def _bake_then_fail(*_a, **_k):
+        _scene.frame_set(9)
+        raise RuntimeError("mid-bake")
+
+    _bake_engine.bake_action_objects = _bake_then_fail
+    try:
+        UsdUtils.bake_transform_caches([_cached], frame_range=(1, 10), clean=False)
+        _raised = False
+    except RuntimeError:
+        _raised = True
+    finally:
+        _bake_engine.bake_action_objects = _real_bake
+    check(
+        "bake_transform_caches: a bake that raises puts the frame back",
+        _raised and _scene.frame_current == 4,
+        f"raised {_raised}, frame {_scene.frame_current}",
+    )
+    _scene.frame_set(1)
+
     import shutil
 
     shutil.rmtree(tmp, ignore_errors=True)

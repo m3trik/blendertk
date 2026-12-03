@@ -515,6 +515,45 @@ try:
             _raised and _sel_state() == (None, []),
         )
 
+    # --- preserved_frame: mtk.CoreUtils.preserved_frame's mirror ----------------------------
+    # The frame, and its subframe, come back after a block that walked the timeline, after one
+    # that raised part-way, and around each call of a decorated function.
+    _scn = bpy.context.scene
+    _scn.frame_set(3, subframe=0.25)
+    with btk.CoreUtils.preserved_frame() as _frame:
+        _scn.frame_set(9)
+    check(
+        "preserved_frame: yields the frame and puts it back, its subframe too",
+        (_frame, _scn.frame_current, round(_scn.frame_subframe, 4)) == (3, 3, 0.25),
+        f"{(_frame, _scn.frame_current, _scn.frame_subframe)}",
+    )
+    try:
+        with btk.CoreUtils.preserved_frame(_scn):
+            _scn.frame_set(12)
+            raise ValueError("mid-walk")
+    except ValueError:
+        _raised = True
+    else:
+        _raised = False
+    check(
+        "preserved_frame: a raising body still puts the frame back, and re-raises",
+        _raised and _scn.frame_current == 3,
+        f"raised {_raised}, frame {_scn.frame_current}",
+    )
+
+    @btk.CoreUtils.preserved_frame()
+    def _walk(to):
+        bpy.context.scene.frame_set(to)
+
+    _walk(5)
+    _walk(7)
+    check(
+        "preserved_frame: decorates a function, the frame back after each call",
+        _scn.frame_current == 3,
+        f"frame {_scn.frame_current}",
+    )
+    _scn.frame_set(1)
+
     # --- select: Blender's cmds.select (replace / add / remove, the first one active) -------
     reset()
     bpy.ops.mesh.primitive_cube_add()
