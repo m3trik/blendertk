@@ -145,6 +145,17 @@ try:
         "scene_settings: no preview range -> playback == anim",
         (rec["frame_start"], rec["frame_end"]) == (rec["anim_start"], rec["anim_end"]) == (1, 48),
     )
+    # A record naming only the animation range (a USD stage's time-code range)
+    # sets the scene range and turns a stale preview range off, as Maya's twin
+    # sets its playback range to it.
+    scene.use_preview_range = True
+    scene.frame_preview_start, scene.frame_preview_end = 20, 30
+    btk.apply_scene_settings({"anim_start": 1, "anim_end": 60})
+    check(
+        "apply_scene_settings: an animation range alone turns a stale preview range off",
+        not scene.use_preview_range and (scene.frame_start, scene.frame_end) == (1, 60),
+        f"preview={scene.use_preview_range} range={(scene.frame_start, scene.frame_end)}",
+    )
     check(
         "apply_scene_settings: a partial / empty record applies nothing and never raises",
         btk.apply_scene_settings({}) == [] and btk.apply_scene_settings({"fps": 0}) == [],

@@ -1222,7 +1222,9 @@ class EnvUtils(_EnvUtilsInternal):
         30 / 1.001, the FBX importer's own formula). A playback range narrower than the
         animation range becomes an enabled preview range — Blender's one inner range, so
         a Maya scene with ast/aet ⊋ min/max shows the same two-range time slider here and
-        round-trips back losslessly; identical ranges leave the preview range off.
+        round-trips back losslessly; identical ranges leave the preview range off. A record
+        naming one range sets the other to it, so an animation range alone (a USD stage's)
+        turns a preview range left from before off.
         """
         scene = EnvUtils._scene(scene)
         settings = settings or {}
@@ -1243,6 +1245,7 @@ class EnvUtils(_EnvUtilsInternal):
 
         playback = _frames("frame_start", "frame_end")
         anim = _frames("anim_start", "anim_end") or playback
+        playback = playback or anim
         if anim:
             scene.frame_start, scene.frame_end = anim
             applied += ["anim_start", "anim_end"]
