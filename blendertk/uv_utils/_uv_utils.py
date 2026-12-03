@@ -880,7 +880,7 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
 
         The pool is every mesh whose **active UV layer name** matches the input's:
         that name is what makes two meshes share one UV space, so a mesh on a
-        different layer (a lightmap channel, say) is not a neighbour even where
+        different layer (a lightmap channel, say) is not a neighbor even where
         its UVs occupy the same numbers. Visibility is deliberately not consulted
         — a hidden mesh still owns its place in the layout.
 
@@ -893,7 +893,7 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
             objects: Mesh object(s) — the UVs that are about to move.
 
         Returns:
-            list: ``(u_min, v_min, u_max, v_max)`` per neighbouring island,
+            list: ``(u_min, v_min, u_max, v_max)`` per neighboring island,
             unordered. Empty when the input is alone in its UV layer.
         """
         import bpy
@@ -955,10 +955,10 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
         by bounding-box volume + vertex count).
 
         Linked duplicates of the source are excluded (they share its mesh datablock, so their
-        UVs already match — Blender's analogue of Maya's true instances), and each candidate
+        UVs already match — Blender's analog of Maya's true instances), and each candidate
         linked-duplicate group receives one transfer via a single representative (the shared
         datablock covers the rest). The transfer itself is the native Data-Transfer op with
-        **TOPOLOGY** loop mapping — the Blender analogue of the component-based
+        **TOPOLOGY** loop mapping — the Blender analog of the component-based
         ``sampleSpace=4`` mtk's transfer uses: the targets are duplicates, so matching by
         topology (not spatial proximity) survives them being moved apart. Run under
         ``window_context_override`` so it works headless / from the Qt-pump state.

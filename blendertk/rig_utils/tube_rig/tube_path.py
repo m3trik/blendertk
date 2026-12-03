@@ -6,7 +6,7 @@ Pure geometry analysis: given a tube-shaped mesh, produce an ordered list of cen
 (ring centers) the rig's bone chain / driver curve follow. Creates **no** scene objects.
 
 The robust core — slicing the tube's world-space vertices along their dominant axis into ring
-centers — is the DCC-neutral ``ptk.Polyline.from_point_cloud`` (shared SSoT, the analogue of
+centers — is the DCC-neutral ``ptk.Polyline.from_point_cloud`` (shared SSoT, the analog of
 mayatk's bounding-box slicing). This module only gathers the world vertices (via the evaluated
 mesh) and offers the explicit **edge-selection** override (mayatk's ``get_centerline_using_edges``)
 for tubes the auto slice can't resolve (sharp curves that double back along the dominant axis).

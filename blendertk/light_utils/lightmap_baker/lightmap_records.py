@@ -857,7 +857,7 @@ class LightmapRecords(ptk.LoggingMixin):
         edit pushes none of its own. When no marker is left, the reflection
         probe's record and the bake baseline (:meth:`bake_state`) go too; a
         partial revert leaves the baseline, which then reads the objects it
-        took out as gone from the room, so their neighbours read as changed.
+        took out as gone from the room, so their neighbors read as changed.
         Returns the names cleared.
         """
         from blendertk.core_utils._core_utils import CoreUtils
@@ -903,8 +903,8 @@ class LightmapRecords(ptk.LoggingMixin):
         (``[[min], [max]]``, or ``None`` for an open scene), in Blender units
         and in the probe's Y-up axes -- glTF's, which Blender's Z-up ones are
         read as ``(x, z, -y)`` (``LightmapBaker.bake_probe``) -- what
-        :meth:`commit_probe` recorded. ``unit_scale`` is the metres per unit
-        at the BAKE; the manifest publishes the probe labelled with the
+        :meth:`commit_probe` recorded. ``unit_scale`` is the meters per unit
+        at the BAKE; the manifest publishes the probe labeled with the
         export's own (:meth:`_record`), which the geometry is written in.
         """
         data = ptk.SceneRecords.LIGHTMAP_PROBE.load(cls._data_nodes(), None)
@@ -950,7 +950,7 @@ class LightmapRecords(ptk.LoggingMixin):
             "map": name,
             "position": [float(c) for c in position],
             "box": [[float(c) for c in corner] for corner in box] if box else None,
-            # Metres per Blender unit at the bake: what the numbers were read
+            # Meters per Blender unit at the bake: what the numbers were read
             # under. An export labels them with its own (:meth:`_record`).
             "unit_scale": Units.metres_per("internal"),
         }
@@ -1561,7 +1561,7 @@ class LightmapRecords(ptk.LoggingMixin):
         One entry per marked object, or ``None`` when no lightmapped object
         remains; *objects* scopes it like :meth:`_marker_records` (``None`` =
         the file). *unit_scale* labels its lengths, which stay in Blender
-        units (the writer's metres per BU, ``ExportContext.unit``); ``None``
+        units (the writer's meters per BU, ``ExportContext.unit``); ``None``
         labels them with the scene's. camelCase keys match unitytk's ``LightmapRecord``. Each
         entry carries its object's ``hierarchy`` (:meth:`_hierarchy`), as
         mayatk's carries its DAG path: Blender names are unique in a file, but
@@ -1606,11 +1606,11 @@ class LightmapRecords(ptk.LoggingMixin):
         from blendertk.core_utils.units import Units
 
         probe = cls.probe()
-        # The probe in its Blender units, labelled with the metres per BU the
+        # The probe in its Blender units, labeled with the meters per BU the
         # WRITER gives the file (``ptk.ExportContext.WRITER_UNITS``: the FBX
         # writer's scale_length with apply_unit_scale on), else the scene's
-        # NOW -- never the bake's: a centimetre bake exported in metres
-        # labelled its probe 100x too near.
+        # NOW -- never the bake's: a centimeter bake exported in meters
+        # labeled its probe 100x too near.
         payload = ptk.LightmapRecord.payload(
             entries,
             probe=probe,

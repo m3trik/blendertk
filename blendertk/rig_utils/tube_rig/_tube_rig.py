@@ -568,7 +568,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
     def _end_control(self, armature, bones, index):
         """Resolve the rig's start (``0``) / end (``-1``/last) control Empty, or ``None``
-        for a bare chain — the Blender analogue of mayatk's ``_end_control``.
+        for a bare chain — the Blender analog of mayatk's ``_end_control``.
 
         Scene-derived (no build registry, so post-restart rigs still resolve): the
         Spline IK constraint on the chain carries the driver curve, and each of the
@@ -648,7 +648,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         to the anchor, so the whole end assembly (curve hook + IK-driven bones) follows
         coherently; the falloff blend alone would drag only the near-end skin while the
         IK curve stayed put. Bare bound chains (no controls) keep the direct falloff-only
-        behaviour. *bone_index* picks the end (0 = start, -1 = end). Returns the created
+        behavior. *bone_index* picks the end (0 = start, -1 = end). Returns the created
         anchor-bone name.
 
         Re-anchoring the same end REPLACES its previous anchor (:meth:`_clear_end_anchor`),

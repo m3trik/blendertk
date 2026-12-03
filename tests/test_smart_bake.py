@@ -1095,7 +1095,7 @@ def _run_preserve_outside_and_optimize_checks():
 
 
 def _run_skip_reason_checks():
-    """Every analysed key ends in ``baked`` or ``skipped``, and every skipped one says why
+    """Every analyzed key ends in ``baked`` or ``skipped``, and every skipped one says why
     (``BakeResult.skip_reasons``, mirror of mayatk's). mayatk's twin once lost a keyed AND
     constrained object from BOTH lists: Maya routes that object through a ``pairBlend`` and
     its driver walk read the object's own curve as the driver (backlog 2026-09-15). Blender
