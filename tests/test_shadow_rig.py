@@ -67,7 +67,18 @@ try:
     if not EnvUtils.workspace_root():
         EnvUtils.set_current_workspace(_workspace_store.dir_path())
 
+    # A section's maps go with it: the next one's rig would find a map in the
+    # texture folder that no plane reads -- another file's, to it -- and take
+    # a ``_<k>`` name (ShadowRig._free_path).
+    _maps_dir = ShadowRig.default_texture_dir()
+    _maps_before = set(os.listdir(_maps_dir))
+
     def reset():
+        for name in set(os.listdir(_maps_dir)) - _maps_before:
+            try:
+                os.remove(os.path.join(_maps_dir, name))
+            except OSError:
+                pass  # a folder, or held open
         bpy.ops.object.select_all(action="DESELECT")
         for o in list(bpy.data.objects):
             bpy.data.objects.remove(o, do_unlink=True)
@@ -2141,13 +2152,109 @@ try:
         f"{hz['rect']}",
     )
     ShadowRig.delete_rigs(None, delete_textures=True)
-    for kind in ShadowRig.RIG_TYPES:
-        path = ShadowRig._atlas_path(kind)
+    for kind, path in packed.items():
         check(
             f"the {kind} atlas is removed once nothing samples it",
             not os.path.exists(path),
             path,
         )
+
+    # ---- a map of the name no plane reads is another file's ----
+    # Bug: a rig wrote its maps under fixed names into the project's texture
+    # folder, which the project's files share: a second file's Box rig wrote
+    # over the first's Box_shadow.png and its atlases, and an unpack or a
+    # delete then removed the atlas the first file samples. Fixed: 2026-12-02
+    reset()
+    _folder = ShadowRig.default_texture_dir()
+    theirs = [
+        os.path.join(_folder, n)
+        for n in ("Box_shadow.png", "Box_horizon.png", *ShadowRig.ATLAS_BASENAMES.values())
+    ]
+    for path in theirs:
+        with open(path, "wb") as fh:
+            fh.write(b"another file's map")
+    c = cube("Box")
+    bpy.context.view_layer.update()
+    rig = ShadowRig.create(
+        [c],
+        light_pos=(5, 5, 10),
+        texture_res=32,
+        rig_type="horizon",
+        horizon_size=32,
+        horizon_spans=2,
+    )
+    plane = rig.shadow_plane
+    check(
+        "a new rig's maps take the first free names",
+        (os.path.basename(rig.texture_path), os.path.basename(rig.horizon_path))
+        == ("Box_shadow_1.png", "Box_horizon_1.png"),
+        f"{rig.texture_path} {rig.horizon_path}",
+    )
+    packed = ShadowRig.pack_atlas([plane])
+    check(
+        "a new atlas takes the first free names",
+        sorted(os.path.basename(p) for p in packed.values())
+        == ["shadow_atlas_horizon_1.png", "shadow_atlas_projected_1.png"],
+        f"{packed}",
+    )
+    check("a repack rewrites the file's own atlases", ShadowRig.pack_atlas([plane]) == packed)
+    # Recalculate re-rasters, and re-bakes a changed target, over the rig's own maps.
+    c.scale.z = 1.5
+    bpy.context.view_layer.update()
+    ShadowRig.refresh_silhouette([plane])
+    check(
+        "Recalculate writes over the rig's own maps",
+        (
+            os.path.basename(ShadowRig._plane_texture_path(plane)),
+            os.path.basename(ShadowRig._plane_horizon_path(plane)),
+        )
+        == ("Box_shadow_1.png", "Box_horizon_1.png"),
+    )
+    ShadowRig.unpack_atlas([plane])
+    check(
+        "the file's own atlases go once nothing samples them",
+        not any(os.path.exists(p) for p in packed.values()),
+        f"{packed}",
+    )
+    ShadowRig.delete_rigs([plane], delete_textures=True)
+    check("delete_textures removes the rig's own maps", not os.path.exists(rig.texture_path))
+    _intact = []
+    for path in theirs:
+        with open(path, "rb") as fh:
+            _intact.append(fh.read() == b"another file's map")
+    check(
+        "another file's maps of those names are never written over or removed",
+        all(_intact),
+        f"{_intact}",
+    )
+
+    # ---- delete_textures spares a map another plane reads ----
+    # A duplicated rig reads its source's maps: deleting one with its textures
+    # left the other's silhouette gone. Fixed: 2026-12-02
+    reset()
+    c = cube("Box")
+    bpy.context.view_layer.update()
+    rig = ShadowRig.create([c], light_pos=(5, 5, 10), texture_res=32)
+    twin = rig.shadow_plane.copy()
+    bpy.context.collection.objects.link(twin)
+
+    def _same(a, b):
+        return bool(a and b) and os.path.normcase(os.path.abspath(a)) == os.path.normcase(
+            os.path.abspath(b)
+        )
+
+    check(
+        "a duplicated plane reads its source's silhouette",
+        _same(ShadowRig._plane_texture_path(twin), rig.texture_path),
+        f"{ShadowRig._plane_texture_path(twin)} {rig.texture_path}",
+    )
+    ShadowRig.delete_rigs([rig.shadow_plane], delete_textures=True)
+    check(
+        "delete_textures spares a map another plane reads",
+        os.path.exists(rig.texture_path),
+        rig.texture_path,
+    )
+    ShadowRig.delete_rigs(None, delete_textures=True)
 
     # ========== PREVIEW HYGIENE: a pass never packs; a discard spares the atlas ==========
     # What tentacle's Shadow Rig panel runs (its panel half: tentacle's

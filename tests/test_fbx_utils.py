@@ -2437,11 +2437,20 @@ try:
         payload["unit_scale"] = 1.0
         return payload
 
+    ru_shadow_maps = []
+
     def ru_shadows():
-        """A horizon shadow rig on a box, its ground raised off the world's."""
+        """A horizon shadow rig on a box, its ground raised off the world's.
+        The last build's maps go first: its file is gone, and to this one they
+        are another file's, which a rig never writes over
+        (``ShadowRig._free_path``) -- a ``_1`` name, a record unlike the last."""
+        for path in ru_shadow_maps:
+            if os.path.exists(path):
+                os.remove(path)
+        ru_shadow_maps.clear()
         box = ru_cube("Box", (0.0, 0.0, 1.5))
         bpy.context.view_layer.update()
-        ShadowRig.create(
+        rig = ShadowRig.create(
             [box],
             light_pos=(5.0, 5.0, 10.0),
             texture_res=32,
@@ -2450,6 +2459,7 @@ try:
             horizon_size=32,
             horizon_spans=2,
         )
+        ru_shadow_maps.extend(p for p in (rig.texture_path, rig.horizon_path) if p)
 
     def ru_shadow_metres(payload, factor=None):
         s = payload["unit_scale"] if factor is None else factor
