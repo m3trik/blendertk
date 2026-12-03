@@ -2793,31 +2793,39 @@ try:
         # section, its shot section's channel keys (when the scene data lands)
         # -- the FBX's own curves must not land as well; whatever it does not
         # carry, they do (FbxUtils.import_fbx's ``channels``).
-        for _sections, _scene_data, _want in (
-            ({"transforms": {"grp": "group"}}, True, ("visibility", "properties")),
-            ({"visibility": {"grp": [[1, 0]]}}, True, ("properties",)),
-            ({"shots": _shots_section}, True, ("visibility",)),
-            ({"shots": _shots_section}, False, ("visibility", "properties")),
-        ):
-            with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-                _json_pl.dump({"version": 1, **_sections}, fh)
-            _pl_seen.clear()
-            try:  # stop right after the import: only its options are asked for
-                MayaSceneImport().import_payload(
-                    _pl_fbx,
-                    reduce_keys=False,
-                    scene_data=_scene_data,
-                    progress=lambda d, t, m: d == 0,
+        class _OptionsRead(Exception):
+            """Ends the run at the import: only its options are asked for."""
+
+        def _pl_import_options_only(filepath, **opts):
+            _pl_seen["opts"] = opts
+            raise _OptionsRead()
+
+        _fbx_pl.FbxUtils.import_fbx = staticmethod(_pl_import_options_only)
+        try:
+            for _sections, _scene_data, _want in (
+                ({"transforms": {"grp": "group"}}, True, ("visibility", "properties")),
+                ({"visibility": {"grp": [[1, 0]]}}, True, ("properties",)),
+                ({"shots": _shots_section}, True, ("visibility",)),
+                ({"shots": _shots_section}, False, ("visibility", "properties")),
+            ):
+                with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
+                    _json_pl.dump({"version": 1, **_sections}, fh)
+                _pl_seen.clear()
+                try:
+                    MayaSceneImport().import_payload(
+                        _pl_fbx, reduce_keys=False, scene_data=_scene_data
+                    )
+                except _OptionsRead:
+                    pass
+                _got = (_pl_seen.get("opts") or {}).get("channels")
+                check(
+                    f"import_payload: the FBX lands {_want} of what its importer drops "
+                    f"(manifest {sorted(_sections)}, scene_data={_scene_data})",
+                    _got == _want,
+                    str(_got),
                 )
-            except ptk.OperationCancelled:
-                pass
-            _got = (_pl_seen.get("opts") or {}).get("channels")
-            check(
-                f"import_payload: the FBX lands {_want} of what its importer drops "
-                f"(manifest {sorted(_sections)}, scene_data={_scene_data})",
-                _got == _want,
-                str(_got),
-            )
+        finally:
+            _fbx_pl.FbxUtils.import_fbx = staticmethod(_pl_import)
         _pl_seen.clear()
         try:
             MayaSceneImport().import_payload(
@@ -2839,6 +2847,85 @@ try:
                 "import_payload: an unknown reduce level raises before importing",
                 "opts" not in _pl_seen,
             )
+        # Once the payload has landed, a stop is logged and the landing finishes:
+        # honored there, it left half an import (mirror of mayatk's).
+        with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
+            _json_pl.dump({"version": 1, "transforms": {"grp": "group"}}, fh)
+        _reports_late = []
+
+        def _late_stop(d, t, m):
+            _reports_late.append(m)
+            return d == 0
+
+        try:
+            MayaSceneImport().import_payload(
+                _pl_fbx, reduce_keys=False, progress=_late_stop
+            )
+            _late = "finished"
+        except ptk.OperationCancelled as error:
+            _late = f"stopped: {error}"
+        check(
+            "import_payload: a stop once the payload lands finishes the landing",
+            _late == "finished"
+            and _reports_late
+            == ["Importing the FBX", "Tagging groups and locators", "Imported"],
+            f"{_late} | {_reports_late}",
+        )
+        # A step that fails after the landing is said and skipped: only the import
+        # itself and the USD instance replay raise (the method's own contract).
+        from unittest import mock as _mock_pl
+
+        _failed = []
+        with _mock_pl.patch.object(
+            MayaSceneImport,
+            "_apply_scene_manifest",
+            side_effect=RuntimeError("bad fps"),
+        ), _mock_pl.patch.object(
+            MayaSceneImport,
+            "_section_failed",
+            side_effect=lambda what, error: _failed.append(what),
+        ):
+            try:
+                MayaSceneImport().import_payload(
+                    _pl_fbx, reduce_keys=False, scene_settings=True
+                )
+                _clock = "finished"
+            except RuntimeError as error:
+                _clock = f"raised: {error}"
+        check(
+            "import_payload: a clock adoption that fails is said, not raised",
+            _clock == "finished" and "Adopting the scene clock" in _failed,
+            f"{_clock} | {_failed}",
+        )
+        # The import is ONE undo step: Ctrl+Z takes it out whole and keeps what came
+        # before it (with no step of its own, it went with the user's last one).
+        try:
+            import bpy as _bpy_undo
+        except ImportError:
+            _bpy_undo = None
+        if _bpy_undo is not None:
+
+            def _pl_import_object(filepath, **opts):
+                ob = _bpy_undo.data.objects.new("PayloadObject", None)
+                _bpy_undo.context.scene.collection.objects.link(ob)
+                return [ob]
+
+            _fbx_pl.FbxUtils.import_fbx = staticmethod(_pl_import_object)
+            _before = _bpy_undo.data.objects.new("BeforeTheImport", None)
+            _bpy_undo.context.scene.collection.objects.link(_before)
+            _bpy_undo.ops.ed.undo_push(message="before the import")
+            MayaSceneImport().import_payload(_pl_fbx, reduce_keys=False)
+            _bpy_undo.ops.ed.undo()
+            _names = set(_bpy_undo.data.objects.keys())
+            check(
+                "import_payload: the import is one undo step",
+                "BeforeTheImport" in _names and "PayloadObject" not in _names,
+                str(sorted(_names)),
+            )
+            for _name in ("BeforeTheImport", "PayloadObject"):
+                _left = _bpy_undo.data.objects.get(_name)
+                if _left is not None:
+                    _bpy_undo.data.objects.remove(_left, do_unlink=True)
     finally:
         _fbx_pl.FbxUtils.import_fbx = _pl_orig
         _shutil_pl.rmtree(_pl_dir, ignore_errors=True)

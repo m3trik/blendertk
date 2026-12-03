@@ -799,6 +799,11 @@ class MayaSceneImport(ptk.LoggingMixin):
         its armature. Fidelity steps log and move on when they fail; the import
         itself and the instance replay raise.
 
+        The import is one undo step (:meth:`CoreUtils.undo_chunk`), and never left
+        half done: a stop is honored until the payload lands, and from then on the
+        landing finishes, the request logged. Honored there, it left half an import
+        that no single undo took out.
+
         Parameters:
             payload_path: The ``.fbx`` / ``.usd*`` intermediate.
             fbx_options: ``bpy.ops.import_scene.fbx`` kwargs over
@@ -816,8 +821,10 @@ class MayaSceneImport(ptk.LoggingMixin):
                 groups -- from the manifest's ``shots`` / ``records`` sections (on
                 by default; the producer decides what travels). Was ``shots``.
             progress: ``progress(done, total, text) -> bool``, called before each step
-                and once at the end; ``False`` stops the import between steps with
-                :class:`pythontk.OperationCancelled` (what was imported stays).
+                and once at the end; ``False`` asks to stop. Before the payload
+                lands that raises :class:`pythontk.OperationCancelled` with nothing
+                imported; once it has landed, the landing finishes and the request
+                is logged.
             stream_home: Where a USD payload in temp is copied when deforming objects
                 still stream their points from it (a Mesh Sequence Cache no key can
                 own), the cache repointed there (:meth:`_rehome_stream`) -- a saved
@@ -833,9 +840,11 @@ class MayaSceneImport(ptk.LoggingMixin):
                 (``ptk.HandoffManifest.refused``, naming both numbers; nothing was
                 imported), or a USD instance replay failed (the import was rolled
                 back).
-            pythontk.OperationCancelled: *progress* returned ``False``.
+            pythontk.OperationCancelled: *progress* returned ``False`` before the
+                payload landed; nothing was imported.
         """
         from blendertk.anim_utils._anim_utils import AnimUtils
+        from blendertk.core_utils._core_utils import CoreUtils
 
         src = os.path.abspath(os.path.expanduser(os.path.expandvars(str(payload_path))))
         if not os.path.isfile(src):
@@ -875,9 +884,11 @@ class MayaSceneImport(ptk.LoggingMixin):
             if not carried
         )
         imported: List[Any] = []
+        landed = False
 
         def import_file():
-            nonlocal imported
+            nonlocal imported, landed
+            landed = True
             if is_usd:
                 from blendertk.env_utils.usd import UsdUtils
 
@@ -974,12 +985,19 @@ class MayaSceneImport(ptk.LoggingMixin):
             replay_instances,
             when=is_usd and manifest.INSTANCES in manifest,
         )
-        plan.add(None, "Removing the materials scope", strip_scope, when=is_usd)
+        plan.add(
+            None,
+            "Removing the materials scope",
+            strip_scope,
+            when=is_usd,
+            best_effort=True,
+        )
         plan.add(
             None,
             "Freeing parent-independent prims",
             lambda: self._honor_reset_xform_stack(src, imported),
             when=is_usd,
+            best_effort=True,
         )
         # A reduction that follows removes what the clean would, in one pass.
         plan.add(
@@ -989,12 +1007,14 @@ class MayaSceneImport(ptk.LoggingMixin):
                 src, imported, clean=not reduction, stream_home=stream_home
             ),
             when=is_usd,
+            best_effort=True,
         )
         plan.add(
             None,
             "Rebuilding materials",
             lambda: self._apply_usd_materials(manifest_path, imported),
             when=is_usd and bool(manifest),
+            best_effort=True,
         )
         plan.add(
             manifest.TRANSFORMS,
@@ -1021,7 +1041,9 @@ class MayaSceneImport(ptk.LoggingMixin):
         )
         # Neither carrier stores a bone length, and the flatten that makes a skin
         # exportable is what breaks the length both importers infer.
-        plan.add(manifest.BONES, "Sizing the skeletons", size_skeletons)
+        plan.add(
+            manifest.BONES, "Sizing the skeletons", size_skeletons, best_effort=True
+        )
         # Both carriers bind a skin and deform it linearly whatever the file says:
         # a USD payload authors the method itself, an FBX one needs the section.
         plan.add(
@@ -1055,6 +1077,7 @@ class MayaSceneImport(ptk.LoggingMixin):
                 manifest_path, src, frame_offset=frame_offset
             ),
             when=bool(scene_settings),
+            best_effort=True,
         )
         # Before the reduction: a stepped key holds again, and the reducer
         # leaves a curve with one as it is (it refit the ramp as a bezier).
@@ -1067,9 +1090,13 @@ class MayaSceneImport(ptk.LoggingMixin):
             when=not is_usd,
             best_effort=True,
         )
-        plan.add(None, "Reducing baked keys", reduce, when=bool(reduction))
+        plan.add(
+            None, "Reducing baked keys", reduce, when=bool(reduction), best_effort=True
+        )
         # The light rebuild replaces objects the steps above still hold.
-        plan.add(manifest.LIGHTS, "Rebuilding lights", rebuild_lights)
+        plan.add(
+            manifest.LIGHTS, "Rebuilding lights", rebuild_lights, best_effort=True
+        )
         # Last of all: memberships and claims name the objects and curves every
         # step above may have replaced, reduced or re-keyed. Gated on either
         # section the records ride (``pythontk.RecordTransfer``).
@@ -1085,7 +1112,28 @@ class MayaSceneImport(ptk.LoggingMixin):
             ),
             best_effort=True,
         )
-        plan.run(progress=progress, done_label="Imported")
+        stop_asked = False
+
+        def report(done: int, total: int, text: str) -> Optional[bool]:
+            nonlocal stop_asked
+            answer = progress(done, total, text) if progress is not None else None
+            if answer is not False or not landed:
+                return answer
+            if not stop_asked:
+                stop_asked = True
+                self.logger.warning(
+                    "Asked to stop after the payload landed; finishing the import "
+                    "(a stop would leave half of it)."
+                )
+            return None
+
+        with CoreUtils.undo_chunk("Import Maya scene") as undo:
+            try:
+                plan.run(progress=report, done_label="Imported")
+            except ptk.OperationCancelled:
+                if not landed:
+                    undo.cancel()  # nothing changed: no empty step in the history
+                raise
         self.hide_relationship_lines()
         return imported
 
