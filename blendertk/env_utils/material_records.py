@@ -17,9 +17,10 @@ the written file: Blender's FBX writer turns a Principled BSDF into a Phong
 shininess), which no reader of the file can tell from an authored one.
 
 This module only GATHERS: a Principled BSDF's sockets in the ``pbr``
-vocabulary, an Emission-only surface as ``unlit``, and the maps by logical
-channel (:class:`~blendertk.mat_utils.mat_manifest.MatManifest`). What they
-mean in glTF's terms is the model's. It is the one reader of the file's
+vocabulary, an Emission-only surface as ``unlit``, and the material's reading
+(:meth:`~blendertk.mat_utils.mat_manifest.MatManifest.reading`: each map by
+logical channel and how it reaches it). What they mean in glTF's terms is the
+model's. It is the one reader of the file's
 materials -- the alpha mode a graph authors, Blender's unlit model, the
 opacity's scalar part -- and the export's compatibility check asks it too.
 
@@ -120,9 +121,13 @@ class MaterialRecords(ptk.HelpMixin):
         found: List[Dict[str, Any]] = []
         for material in materials:
             node = cls._principled(material)
+            # Read once: its maps, and the image nodes their placement is read
+            # from. A stored image is stated by a copy written out for it,
+            # which the export embeds.
+            reading, images = MatManifest._read(material, stored=True)
             if node is not None:
                 family, values = "pbr", cls._principled_values(material, node)
-                values.update(cls._uv_values(material, notes))
+                values.update(cls._uv_values(material, notes, images))
             elif cls._is_unlit(material):
                 family, values = "unlit", cls._emission_values(material)
             else:
@@ -134,14 +139,13 @@ class MaterialRecords(ptk.HelpMixin):
                     )
                 continue
             found.append(
-                ptk.MaterialFamilies.entry(
-                    family,
-                    material.name,
-                    values,
-                    # Its maps by channel, read off this material alone
-                    # (``MatManifest.build`` would resolve the objects again).
-                    MatManifest._process_material(material),
-                    unlit=material.name in unlit,
+                ptk.MaterialFamilies.statement(
+                    {
+                        **reading,
+                        "family": family,
+                        "props": values,
+                        "unlit": material.name in unlit,
+                    },
                     notes=notes,
                 )
             )
@@ -150,7 +154,10 @@ class MaterialRecords(ptk.HelpMixin):
     # ---------------------------------------------------------------- values
     @classmethod
     def _uv_values(
-        cls, material: Any, notes: Optional[List[str]] = None
+        cls,
+        material: Any,
+        notes: Optional[List[str]] = None,
+        images: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """The UV transform *material*'s maps share, in the family's
         vocabulary (``uv_offset``, ``uv_scale``: Blender's UV space, which the
@@ -158,16 +165,20 @@ class MaterialRecords(ptk.HelpMixin):
         Texture nodes' Vector, its Location and Scale. Empty with none, or one
         that changes nothing. Maps placed differently state the first one's,
         and a rotation, another mapping type or a driven input -- which the
-        record has no term for -- is said in *notes*. Mirror of mayatk's
-        ``place2dTexture`` reader."""
+        record has no term for -- is said in *notes*. *images* is the
+        material's ``{channel: Image Texture node}`` where the caller has read
+        it already. Mirror of mayatk's ``place2dTexture`` reader."""
         from blendertk.mat_utils.mat_manifest import MatManifest
+
+        if images is None:
+            images = MatManifest._channel_image_nodes(material)
 
         def said(sentence: str) -> None:
             if notes is not None:
                 notes.append(f"Material {material.name}: {sentence}")
 
         found = None
-        for image in MatManifest._channel_image_nodes(material).values():
+        for image in images.values():
             socket = image.inputs.get("Vector")
             if socket is None or not socket.is_linked:
                 continue

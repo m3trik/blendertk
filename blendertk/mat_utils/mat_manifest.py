@@ -6,13 +6,20 @@ Blender's PBR materials funnel through one universal shader (Principled BSDF), u
 many shader types (lambert / blinn / aiStandardSurface / ...), so this needs no per-shader-type
 registry like mayatk's ``ShaderAttributeMap`` -- one socket map covers every material.
 
+A material is read by the one walk every reader shares (``ptk.MaterialWalk``):
+its graph is captured as data (``GraphCollector``), mapped onto the walk's form
+by :attr:`MatManifest.NODE_TABLE`, and read into a ``ptk.MaterialReading``
+(:meth:`MatManifest.reading`). The manifest, the delivery's record and the
+bridge's hand-off are views of that reading, so a network one reads the others
+read.
+
 ``import bpy`` is deferred into the methods so the module resolves headlessly (mirrors the rest
 of blendertk); the Qt-only bridge slots that call this stay Qt-free too.
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pythontk as ptk
 
@@ -43,6 +50,19 @@ _SLOT_SOCKETS: Dict[str, tuple] = {
 # Slots whose input is a tangent-space normal: restored through a Normal Map node.
 _NORMAL_SLOTS = ("normal", "coatNormal")
 
+# Nodes that hand on what they are given, by the input and output that do it: a
+# reroute, and the corrections no reading states.
+_PASS_NODES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
+    "NodeReroute": ("Input", ("Output",)),
+    "ShaderNodeGamma": ("Color", ("Color",)),
+    "ShaderNodeBrightContrast": ("Color", ("Color",)),
+    "ShaderNodeHueSaturation": ("Color", ("Color",)),
+    "ShaderNodeRGBCurve": ("Color", ("Color",)),
+    "ShaderNodeValToRGB": ("Fac", ("Color", "Alpha")),
+    "ShaderNodeClamp": ("Value", ("Result",)),
+    "ShaderNodeMapRange": ("Value", ("Result",)),
+}
+
 
 class MatManifest(ptk.HelpMixin):
     """Builds and restores a material-to-texture manifest for bridge workflows.
@@ -50,8 +70,80 @@ class MatManifest(ptk.HelpMixin):
     The output is a plain dict suitable for ``json.dump`` and consumption by external tools
     (Marmoset Toolbag, Substance Painter, Unreal, Unity, ...). Same manifest shape as mayatk's
     :class:`mayatk.mat_utils.mat_manifest.MatManifest` -- slot keys match
-    :data:`_SLOT_SOCKETS` / mayatk's ``ShaderAttrs`` fields.
+    :data:`_SLOT_SOCKETS` / mayatk's ``ShaderAttrs`` fields, plus ``bump`` for a
+    height map behind a Bump node.
     """
+
+    #: Blender's node types in the walk's terms (``ptk.MaterialWalk.graph``):
+    #: what each is, and its sockets' identifiers by the walk's names. Plain
+    #: data, so a script that runs where blendertk is not installed carries a
+    #: copy of it, held equal under test. A Separate Color is a channel split
+    #: in RGB alone; an Invert inverts at a factor of 1 alone; a Mix (or the
+    #: legacy MixRGB) that mixes or multiplies, and a Math node that multiplies
+    #: or thresholds (the cutout ``MatUtils`` builds), is its one image's map.
+    NODE_TABLE: Dict[str, Dict[str, Any]] = {
+        "ShaderNodeTexImage": {"kind": "image", "outputs": {"Color": "rgb", "Alpha": "a"}},
+        "ShaderNodeSeparateColor": {
+            "kind": {"by": "mode", "kinds": {"RGB": "separate"}},
+            "inputs": {"Color": "in"},
+            "outputs": {"Red": "r", "Green": "g", "Blue": "b"},
+        },
+        "ShaderNodeSeparateRGB": {
+            "kind": "separate",
+            "inputs": {"Image": "in"},
+            "outputs": {"R": "r", "G": "g", "B": "b"},
+        },
+        "ShaderNodeSeparateXYZ": {
+            "kind": "separate",
+            "inputs": {"Vector": "in"},
+            "outputs": {"X": "r", "Y": "g", "Z": "b"},
+        },
+        "ShaderNodeInvert": {
+            "kind": {"by": "Fac", "kinds": {"1.0": "invert"}},
+            "inputs": {"Color": "in"},
+            "outputs": {"Color": "out"},
+        },
+        "ShaderNodeNormalMap": {"kind": "normal_map", "inputs": {"Color": "in"}, "outputs": {"Normal": "out"}},
+        "ShaderNodeBump": {
+            "kind": "bump",
+            "inputs": {"Height": "in", "Normal": "normal"},
+            "outputs": {"Normal": "out"},
+        },
+        "ShaderNodeMix": {
+            "kind": {"by": "blend_type", "kinds": {"MIX": "mix", "MULTIPLY": "mix"}},
+            "inputs": {
+                "Factor_Float": "factor",
+                "Factor_Vector": "factor",
+                "A_Float": "a",
+                "B_Float": "b",
+                "A_Vector": "a",
+                "B_Vector": "b",
+                "A_Color": "a",
+                "B_Color": "b",
+            },
+            "outputs": {"Result_Float": "out", "Result_Vector": "out", "Result_Color": "out"},
+        },
+        "ShaderNodeMixRGB": {
+            "kind": {"by": "blend_type", "kinds": {"MIX": "mix", "MULTIPLY": "mix"}},
+            "inputs": {"Fac": "factor", "Color1": "a", "Color2": "b"},
+            "outputs": {"Color": "out"},
+        },
+        "ShaderNodeMath": {
+            "kind": {"by": "operation", "kinds": {"MULTIPLY": "mix", "GREATER_THAN": "mix"}},
+            "inputs": {"Value": "a", "Value_001": "b"},
+            "outputs": {"Value": "out"},
+        },
+        **{
+            node_type: {"kind": "pass", "inputs": {taken: "in"}, "outputs": {given: "out" for given in gives}}
+            for node_type, (taken, gives) in _PASS_NODES.items()
+        },
+        "NodeGroupInput": {"kind": ptk.MaterialWalk.GROUP_INPUT},
+        "NodeGroupOutput": {"kind": ptk.MaterialWalk.GROUP_OUTPUT},
+        "ShaderNodeBsdfPrincipled": {
+            "kind": "shader",
+            "inputs": {socket: channel for channel, sockets in _SLOT_SOCKETS.items() for socket in sockets},
+        },
+    }
 
     @classmethod
     def build(cls, objects: List) -> Dict[str, Any]:
@@ -73,71 +165,92 @@ class MatManifest(ptk.HelpMixin):
         return manifest
 
     @classmethod
-    def _process_material(cls, mat) -> Dict[str, str]:
-        """Resolve texture paths for every mapped slot of a single material's Principled BSDF."""
-        from blendertk.mat_utils._mat_utils import _MatUtilsInternal
+    def reading(cls, mat, stored: bool = False) -> Dict[str, Any]:
+        """*mat* read into a ``ptk.MaterialReading``'s mapping: each image by
+        the channel of its Principled BSDF it drives and how it reaches it
+        (the output read, a scale and bias), and, in ``unread``, each channel
+        no one image drives, with why.
 
-        data: Dict[str, str] = {}
-        for slot, img_node in cls._channel_image_nodes(mat).items():
-            path = _MatUtilsInternal._abspath(img_node.image)
-            if path:
-                data[slot] = path
-        return data
+        The one read of a Blender material (``ptk.MaterialWalk`` over its
+        graph as data): through a reroute or a correction, a channel split, an
+        invert, a normal map or a bump (its height map is the ``bump``
+        channel, never the normal), a mix one image feeds, and node groups.
+
+        Parameters:
+            mat: A Blender material. One with no Principled BSDF reads as no maps.
+            stored: State an image stored in the .blend, whose file is not on
+                disk, by a copy of its bytes written out for it
+                (``_MatUtilsInternal._stored_image_file``: a temp artifact, so
+                only for a reader that takes the bytes now, a delivery; never
+                one that keeps the path). Off, an image is stated by its own
+                path, on disk or not.
+        """
+        return cls._read(mat, stored)[0]
+
+    @classmethod
+    def _process_material(cls, mat) -> Dict[str, str]:
+        """``{slot: texture path}`` for every channel of *mat* its
+        :meth:`reading` states a map for."""
+        return {stated["channel"]: stated["file"] for stated in cls.reading(mat)["maps"]}
 
     @classmethod
     def _channel_image_nodes(cls, mat) -> Dict[str, Any]:
-        """``{slot: Image Texture node}`` feeding each mapped slot of *mat*'s
-        Principled BSDF -- what :meth:`_process_material` reads its paths from
-        (mirror of mayatk's ``MatManifest._channel_file_nodes``)."""
+        """``{slot: Image Texture node}`` behind each map :meth:`reading`
+        states of *mat*: where a caller finds a map's placement in the graph;
+        a node inside a group is that group tree's own (mirror of mayatk's
+        ``MatManifest._channel_file_nodes``)."""
+        return cls._read(mat)[1]
+
+    @classmethod
+    def _read(cls, mat, stored: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """``(reading, {channel: Image Texture node})`` of *mat*, from one
+        capture of its graph (:meth:`reading`)."""
+        graph, nodes = cls._graph(mat, stored)
+        found = ptk.MaterialWalk.images(graph)
+        return (
+            ptk.MaterialWalk.read(graph, name=mat.name),
+            {channel: nodes[node_id] for channel, node_id in found.items() if node_id in nodes},
+        )
+
+    @classmethod
+    def _graph(cls, mat, stored: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+        """``(graph, {id: Image Texture node})``: *mat*'s node graph in the
+        walk's form (``ptk.MaterialWalk.graph`` over ``GraphCollector``'s
+        capture, by :attr:`NODE_TABLE`), each image stated by its file as a
+        path of this machine, and the image nodes it lists by their ids there."""
+        from blendertk.mat_utils._mat_utils import MatUtils, _MatUtilsInternal
+        from blendertk.mat_utils.shader_templates.graph_collector import GraphCollector
+
+        shader = _MatUtilsInternal._principled_node(mat)
+        if shader is None:
+            return {"nodes": [], "links": []}, {}
+        document = GraphCollector.collect(mat, files=True)
+        nodes: Dict[str, Any] = {}
+        cls._state_files(document, MatUtils.get_node_tree(mat), "", stored, nodes)
+        return ptk.MaterialWalk.graph(document, cls.NODE_TABLE, shader=shader.name), nodes
+
+    @classmethod
+    def _state_files(cls, document, tree, prefix: str, stored: bool, nodes: Dict[str, Any]) -> None:
+        """State each image of *document* (a capture of *tree*) by its file as
+        this machine opens it, a group's images too, and list its node in
+        *nodes* under the id the walk gives it (``group/inner``)."""
         from blendertk.mat_utils._mat_utils import _MatUtilsInternal
 
-        node = _MatUtilsInternal._principled_node(mat)
-        if node is None:
-            return {}
-        nodes: Dict[str, Any] = {}
-        for slot, socket_names in _SLOT_SOCKETS.items():
-            img_node = cls._trace_image_node(node, socket_names)
-            if img_node is not None and img_node.image is not None:
-                nodes[slot] = img_node
-        return nodes
-
-    @staticmethod
-    def _trace_image_node(node, socket_names):
-        """Walk back from the first matching input socket to its feeding Image
-        Texture node, if any.
-
-        Handles a direct Image Texture link, or one hop through a Normal Map / Bump node
-        (the usual Normal-input shape), or through a Separate Color (or the
-        legacy Separate RGB) node: a packed map -- an ORM wired G to Roughness,
-        B to Metallic -- is the map of each channel it feeds, and the record's
-        packer reads a packed source by its channels.
-        """
-        socket = next(
-            (node.inputs[name] for name in socket_names if name in node.inputs), None
-        )
-        if socket is None or not socket.is_linked:
-            return None
-        src = socket.links[0].from_node
-        if src.type == "TEX_IMAGE":
-            return src
-        if src.type in ("SEPARATE_COLOR", "SEPRGB"):
-            # Only the packed (ORM) layout the record's packer reads: G to
-            # Roughness, B to Metallic, split in RGB (a channel wired otherwise
-            # would be read as the wrong one, so it states no map).
-            wanted = {"Roughness": ("Green", "G"), "Metallic": ("Blue", "B")}.get(socket.name)
-            if not wanted or getattr(src, "mode", "RGB") != "RGB" or socket.links[0].from_socket.name not in wanted:
-                return None
-            inner = src.inputs.get("Color") or src.inputs.get("Image")
-            if inner is not None and inner.is_linked and inner.links[0].from_node.type == "TEX_IMAGE":
-                return inner.links[0].from_node
-            return None
-        if src.type in ("NORMAL_MAP", "BUMP"):
-            inner = src.inputs.get("Color") or src.inputs.get("Height")
-            if inner is not None and inner.is_linked:
-                up = inner.links[0].from_node
-                if up.type == "TEX_IMAGE":
-                    return up
-        return None
+        file_of = _MatUtilsInternal._stored_image_file if stored else _MatUtilsInternal._abspath
+        for entry in document.get("nodes") or ():
+            node = tree.nodes.get(entry.get("id"))
+            if node is None:
+                continue
+            node_id = f"{prefix}{entry['id']}"
+            if isinstance(entry.get("tree"), dict):
+                cls._state_files(entry["tree"], node.node_tree, f"{node_id}/", stored, nodes)
+            elif isinstance(entry.get("image"), dict):
+                nodes[node_id] = node
+                path = file_of(node.image)
+                if path:
+                    entry["image"]["file"] = path
+                else:
+                    entry["image"].pop("file", None)
 
     # ------------------------------------------------------------------
     # Restore
@@ -176,7 +289,8 @@ class MatManifest(ptk.HelpMixin):
         nt = mat.node_tree
         restored = 0
         for slot, tex_path in mat_data.items():
-            socket_names = _SLOT_SOCKETS.get(slot)
+            # A height map is the normal input's, through a Bump node.
+            socket_names = _SLOT_SOCKETS.get("normal" if slot == "bump" else slot)
             if not socket_names:
                 continue
             socket = next(
@@ -215,6 +329,10 @@ class MatManifest(ptk.HelpMixin):
                 norm_node = nt.nodes.new("ShaderNodeNormalMap")
                 nt.links.new(img_node.outputs["Color"], norm_node.inputs["Color"])
                 nt.links.new(norm_node.outputs["Normal"], socket)
+            elif slot == "bump":
+                bump_node = nt.nodes.new("ShaderNodeBump")
+                nt.links.new(img_node.outputs["Color"], bump_node.inputs["Height"])
+                nt.links.new(bump_node.outputs["Normal"], socket)
             else:
                 out_key = "Alpha" if from_alpha else "Color"
                 nt.links.new(img_node.outputs[out_key], socket)

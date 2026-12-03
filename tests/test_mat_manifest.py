@@ -126,6 +126,157 @@ try:
             image.colorspace_settings.name,
         )
 
+        # --- the reader: one walk of the graph (ptk.MaterialWalk), 2026-12-02 ---
+        # The manifest, the delivery and the bridge read a material through it,
+        # so a network one reads the others read.
+        from blendertk.mat_utils.mat_manifest import _SLOT_SOCKETS
+
+        def graphed(name):
+            mat = bpy.data.materials.new(name)
+            MatUtils.get_node_tree(mat, create=True)
+            tree = mat.node_tree
+            return mat, tree, next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+
+        def image_node(tree, path):
+            node = tree.nodes.new("ShaderNodeTexImage")
+            node.image = bpy.data.images.load(path, check_existing=True)
+            return node
+
+        mat, tree, bsdf = graphed("read_cutout")
+        tex = image_node(tree, rgba)
+        tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        tree.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
+        reading = MatManifest.reading(mat)
+        check(
+            "reading: a cutout is its colour and its alpha, each stated",
+            reading["maps"]
+            == [
+                {"channel": "baseColor", "file": os.path.normpath(rgba)},
+                {"channel": "opacity", "file": os.path.normpath(rgba), "output": "a"},
+            ],
+            reading,
+        )
+        check(
+            "reading: it is a valid ptk.MaterialReading",
+            ptk.MaterialReading.check(reading) == [] and reading["name"] == mat.name,
+            ptk.MaterialReading.check(reading),
+        )
+
+        mat, tree, bsdf = graphed("read_packed")
+        orm = image_node(tree, rgb)
+        split = tree.nodes.new("ShaderNodeSeparateColor")
+        tree.links.new(orm.outputs["Color"], split.inputs["Color"])
+        tree.links.new(split.outputs["Green"], bsdf.inputs["Roughness"])
+        tree.links.new(split.outputs["Blue"], bsdf.inputs["Metallic"])
+        check(
+            "reading: a split image states the component each channel reads",
+            MatManifest.reading(mat)["maps"]
+            == [
+                {"channel": "roughness", "file": os.path.normpath(rgb), "output": "g"},
+                {"channel": "metallic", "file": os.path.normpath(rgb), "output": "b"},
+            ],
+            MatManifest.reading(mat),
+        )
+        check(
+            "the manifest names the file of every channel the reading states",
+            MatManifest._process_material(mat)
+            == {"roughness": os.path.normpath(rgb), "metallic": os.path.normpath(rgb)},
+            MatManifest._process_material(mat),
+        )
+        check(
+            "each channel names the image node behind it",
+            MatManifest._channel_image_nodes(mat) == {"roughness": orm, "metallic": orm},
+            MatManifest._channel_image_nodes(mat),
+        )
+        split.mode = "HSV"
+        hsv = MatManifest.reading(mat)
+        check(
+            "reading: a split in another mode is no component of the image, and is said",
+            hsv["maps"] == [] and len(hsv.get("unread", [])) == 2,
+            hsv,
+        )
+
+        mat, tree, bsdf = graphed("read_grouped")
+        group = bpy.data.node_groups.new("read_group", "ShaderNodeTree")
+        inner = image_node(group, rgb)
+        out = group.nodes.new("NodeGroupOutput")
+        group.interface.new_socket(name="Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+        group.links.new(inner.outputs["Color"], out.inputs[0])
+        holder = tree.nodes.new("ShaderNodeGroup")
+        holder.node_tree = group
+        tree.links.new(holder.outputs[0], bsdf.inputs["Base Color"])
+        check(
+            "reading: an image inside a node group is read",
+            MatManifest._process_material(mat) == {"baseColor": os.path.normpath(rgb)},
+            MatManifest.reading(mat),
+        )
+        check(
+            "an image inside a node group is found as its node",
+            MatManifest._channel_image_nodes(mat) == {"baseColor": inner},
+            MatManifest._channel_image_nodes(mat),
+        )
+
+        mat, tree, bsdf = graphed("read_partial_invert")
+        tex = image_node(tree, rgb)
+        invert = tree.nodes.new("ShaderNodeInvert")
+        invert.inputs["Fac"].default_value = 0.5
+        tree.links.new(tex.outputs["Color"], invert.inputs["Color"])
+        tree.links.new(invert.outputs["Color"], bsdf.inputs["Roughness"])
+        partial = MatManifest.reading(mat)
+        check(
+            "reading: a partial invert is no inversion a reading states, and is said",
+            partial["maps"] == [] and any("roughness" in s for s in partial.get("unread", [])),
+            partial,
+        )
+
+        mat, tree, bsdf = graphed("read_bumped")
+        tex = image_node(tree, rgb)
+        bump = tree.nodes.new("ShaderNodeBump")
+        tree.links.new(tex.outputs["Color"], bump.inputs["Height"])
+        tree.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+        bumped = MatManifest._process_material(mat)
+        check(
+            "a height map behind a Bump is the bump channel, never the normal",
+            bumped == {"bump": os.path.normpath(rgb)},
+            bumped,
+        )
+        target, _, _ = graphed("read_bumped_restored")
+        restored = MatManifest.restore(
+            target.name, {"materials": {mat.name: bumped}}, source_mat_name=mat.name
+        )
+        check(
+            "a manifest's bump map is restored through a Bump node",
+            restored == 1 and MatManifest._process_material(target) == bumped,
+            MatManifest.reading(target),
+        )
+
+        check(
+            "a material with no Principled BSDF reads as no maps",
+            MatManifest.reading(bpy.data.materials.new("read_bare"))["maps"] == [],
+        )
+
+        table = MatManifest.NODE_TABLE
+        kinds = set(ptk.MaterialWalk.KINDS) | {ptk.MaterialWalk.GROUP_INPUT, ptk.MaterialWalk.GROUP_OUTPUT}
+        stray = {
+            node_type: entry["kind"]
+            for node_type, entry in table.items()
+            for kind in (
+                list((entry["kind"].get("kinds") or {}).values())
+                if isinstance(entry.get("kind"), dict)
+                else [entry.get("kind")]
+            )
+            if kind not in kinds
+        }
+        check("the node table names only the walk's kinds", not stray, stray)
+        shader_inputs = table["ShaderNodeBsdfPrincipled"]["inputs"]
+        missing = {
+            socket: channel
+            for channel, sockets in _SLOT_SOCKETS.items()
+            for socket in sockets
+            if shader_inputs.get(socket) != channel
+        }
+        check("the node table's shader inputs are the manifest's socket table", not missing, missing)
+
 except Exception as e:
     traceback.print_exc()
     check("test harness raised", False, repr(e))

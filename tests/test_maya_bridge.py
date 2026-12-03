@@ -1167,23 +1167,28 @@ try:
             str(slots),
         )
 
-    # 3c. the table is a literal (mayatk's pull templates copy it verbatim), so
-    #     pin it to the Game Shader's Principled lobe table it mirrors.
+    # 3c. the slots are the material's reading (one walk, shared with the
+    #     delivery), whose shader inputs are the manifest's socket table: pin
+    #     that to the Game Shader's Principled lobe table, so a lobe it wires
+    #     is a channel the hand-off states.
     from blendertk.mat_utils._mat_utils import _PRINCIPLED_LOBES
+    from blendertk.mat_utils.mat_manifest import MatManifest
 
+    shader_inputs = MatManifest.NODE_TABLE["ShaderNodeBsdfPrincipled"]["inputs"]
     drift = {
         socket: channel
         for channel, socket in _PRINCIPLED_LOBES.items()
-        if channel != "coatNormal"
-        and MayaBridge._PRINCIPLED_CHANNELS.get(socket) != channel
+        if shader_inputs.get(socket) != channel
     }
     check(
-        "slot trace: the channel table mirrors the Principled lobe table",
+        "slot trace: the reader's shader inputs mirror the Principled lobe table",
         not drift,
         str(drift),
     )
 
-    # 4. one image reaching SEVERAL channels (packed) records nothing
+    # 4. a packed map: the older entry states a channel only where the receiver
+    #    would read the file the same way (a scalar from its FIRST component);
+    #    a channel read from another component stays the file name's.
     m, nt, bsdf = _mat("slotPacked")
     packed = _img(nt, "orm")
     sep = nt.nodes.new("ShaderNodeSeparateColor")
@@ -1192,20 +1197,53 @@ try:
     nt.links.new(sep.outputs[1], bsdf.inputs["Roughness"])
     slots = MayaBridge._material_slots(m)
     check(
-        "slot trace: a packed map records NO channel (filename owns it)",
-        slots == {},
+        "slot trace: of a packed map, only the channel read from its first component is stated",
+        list(slots) == ["metallic"],
         str(slots),
     )
 
-    # 5. a raw image straight into the Principled Normal input is ambiguous
+    # 5. a raw image straight into the Principled Normal input is the normal's
+    #    map, as the delivery has always read it: one walk, one answer.
     m, nt, bsdf = _mat("slotRawNormal")
     nt.links.new(_img(nt, "raw").outputs["Color"], bsdf.inputs["Normal"])
     slots = MayaBridge._material_slots(m)
     check(
-        "slot trace: raw image into Normal is ambiguous -> no channel",
-        slots == {},
+        "slot trace: a raw image into Normal is the normal's map",
+        list(slots) == ["normal"],
         str(slots),
     )
+
+    # 5b. what the forward trace could not follow: a reroute, a tint, a node group
+    m, nt, bsdf = _mat("slotRerouted")
+    dot = nt.nodes.new("NodeReroute")
+    nt.links.new(_img(nt, "rerouted").outputs["Color"], dot.inputs[0])
+    nt.links.new(dot.outputs[0], bsdf.inputs["Base Color"])
+    slots = MayaBridge._material_slots(m)
+    check("slot trace: a map behind a reroute resolves", list(slots) == ["baseColor"], str(slots))
+
+    m, nt, bsdf = _mat("slotGrouped")
+    grp = _bpy.data.node_groups.new("slotGroup", "ShaderNodeTree")
+    inner = _img(grp, "grouped")
+    grp_out = grp.nodes.new("NodeGroupOutput")
+    grp.interface.new_socket(name="Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+    grp.links.new(inner.outputs["Color"], grp_out.inputs[0])
+    holder = nt.nodes.new("ShaderNodeGroup")
+    holder.node_tree = grp
+    nt.links.new(holder.outputs[0], bsdf.inputs["Roughness"])
+    slots = MayaBridge._material_slots(m)
+    check(
+        "slot trace: an image inside a node group resolves",
+        list(slots) == ["roughness"] and slots["roughness"] in MayaBridge._material_files(m)[0],
+        str(slots),
+    )
+
+    # 5c. an inverted map is not what the older entry can state: left to its name
+    m, nt, bsdf = _mat("slotInverted")
+    inv = nt.nodes.new("ShaderNodeInvert")
+    nt.links.new(_img(nt, "gloss").outputs["Color"], inv.inputs["Color"])
+    nt.links.new(inv.outputs["Color"], bsdf.inputs["Roughness"])
+    slots = MayaBridge._material_slots(m)
+    check("slot trace: an inverted map states no channel", slots == {}, str(slots))
 
     # 6. an unconnected image records nothing
     m, nt, bsdf = _mat("slotOrphan")

@@ -485,162 +485,54 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         walk(cls._node_tree(mat), set())
         return files, node_count
 
-    # Principled input -> the manifest's logical-channel vocabulary (resolved
-    # Maya-side via ``ptk.MapRegistry.resolve_type_from_channel``). Both the 4.x/5.x
-    # and legacy socket spellings are listed so this survives a Blender rename.
-    # ``Normal`` is absent deliberately -- see :meth:`_material_slots` -- and so is
-    # ``Coat Normal``, for the same reason. A LITERAL, not derived: mayatk's pull
-    # templates carry a verbatim copy (the target's Blender may lack blendertk) under
-    # a drift guard. The OpenPBR lobe sockets mirror the Game Shader's
-    # ``_PRINCIPLED_LOBES`` (pinned by test_maya_bridge). The specular LEVEL --
-    # ``Specular IOR Level``, and Blender < 4.0's ``Specular`` (0.5 = neutral) -- is
-    # ``specularWeight``; filed under ``specular`` (the tint) as it was, the Maya
-    # side read a level map as the specular COLOUR.
-    _PRINCIPLED_CHANNELS = {
-        "Base Color": "baseColor",
-        "Metallic": "metallic",
-        "Roughness": "roughness",
-        "Alpha": "opacity",
-        "Emission Color": "emission",
-        "Emission": "emission",
-        "Specular IOR Level": "specularWeight",
-        "Specular": "specularWeight",
-        "Specular Tint": "specular",
-        "Diffuse Roughness": "diffuseRoughness",
-        "Anisotropic": "anisotropy",
-        "Transmission Weight": "transmission",
-        "Subsurface Weight": "subsurface",
-        "Subsurface Scale": "subsurfaceRadius",
-        "Coat Weight": "coat",
-        "Coat Tint": "coatColor",
-        "Coat Roughness": "coatRoughness",
-        "Sheen Weight": "sheen",
-        "Sheen Tint": "sheenColor",
-        "Sheen Roughness": "sheenRoughness",
-    }
-
     @classmethod
     def _material_slots(cls, mat) -> Dict[str, str]:
-        """``{logical channel: file}`` for images whose destination is UNAMBIGUOUS.
+        """``{logical channel: file}``: where the graph puts each image, as the
+        older manifest entry states it.
 
-        The Maya side rebuilds manifest materials by classifying FILENAMES, which
-        fails for a texture named after a product rather than a map type. Maya's
-        own shaders declare their inputs, so the send/pull directions from Maya
-        just read them; a Blender material has to be traced -- each image node is
-        walked FORWARD through its links to a Principled input, crossing the
-        converter nodes the wiring emits (Normal Map, Bump, Invert, Separate
-        Color, AO multiply).
+        The Maya side rebuilds manifest materials by classifying FILENAMES,
+        which fails for a texture named after a product rather than a map
+        type; these are what let it wire such a file anyway. They are the
+        material's reading (``MatManifest.reading``: one walk of the graph,
+        shared with the delivery) in the terms this entry has
+        (``ptk.MaterialReading.slots``): a map that drives its channel with
+        the whole image, a scalar read from its first component, or an opacity
+        from its alpha. A map read any other way (a packed map's other
+        components, an inversion) is left to its file's name, which the Maya
+        side reads first; a channel two images are mixed into states nothing.
 
-        Traced per OUTPUT SOCKET, not per node: an image's ``Color`` and
-        ``Alpha`` outputs are different data and must be followed separately.
-        The canonical Blender cutout material wires one image's ``Color`` into
-        Base Color AND its ``Alpha`` into the Principled ``Alpha`` -- read
-        node-wide that is two channels, i.e. indistinguishable from a packed
-        map, so BOTH were dropped and a real production material arrived with
-        neither its color nor its cutout. Per socket each chain resolves to one
-        channel and both are recorded; the Maya side then binds baseColor from
-        ``outColor`` and opacity from ``outAlpha`` off the same file node,
-        exactly as ``ShaderAttributeMap`` declares.
-
-        Only a socket reaching EXACTLY ONE channel is recorded. Zero means it
-        feeds nothing resolvable; several means it is packed (an ORM whose
-        ``Color`` reaches Metallic + Roughness + AO through a Separate Color),
-        and a packed map's identity lives in its filename, which the Maya side
-        already reads correctly. Guessing a single channel for it would be worse
-        than staying silent.
-
-        ``Normal`` is resolved by WHICH converter got there: a Normal Map node
-        means a normal map, a Bump node means a bump/height map. A raw image wired
-        straight into the Principled ``Normal`` input is ambiguous and skipped.
-
-        Scope: the material's own node tree. An image inside a node group (or one
-        feeding into a group) is not traced -- it simply yields no slot, which
-        degrades to today's filename-only behavior rather than to a wrong answer.
+        Each file is spelled as :meth:`_material_files` spells it (a tile set
+        by its first tile on disk), and one not on disk is left out.
         """
-        tree = cls._node_tree(mat)
-        if tree is None:
-            return {}
-        # Interior hops stay node-keyed (a converter's outputs are one signal);
-        # only the SEED hop is socket-keyed, which is where Color vs Alpha
-        # diverge.
-        outgoing: Dict[str, list] = {}
-        by_socket: Dict[tuple, list] = {}
-        for link in tree.links:
-            outgoing.setdefault(link.from_node.name, []).append(link)
-            by_socket.setdefault(
-                (link.from_node.name, link.from_socket.name), []
-            ).append(link)
+        from blendertk.mat_utils.mat_manifest import MatManifest
 
-        def follow(links, via_bump, via_normal_map, seen):
-            found = set()
-            for link in links:
-                to_node = link.to_node
-                if to_node.bl_idname == "ShaderNodeBsdfPrincipled":
-                    socket = link.to_socket.name
-                    if socket == "Normal":
-                        if via_normal_map:
-                            found.add("normal")
-                        elif via_bump:
-                            found.add("bump")
-                        # else: raw image into Normal -- ambiguous, contribute nothing
-                    else:
-                        channel = cls._PRINCIPLED_CHANNELS.get(socket)
-                        if channel:
-                            found.add(channel)
-                    continue
-                if to_node.name in seen:
-                    continue
-                found |= follow(
-                    outgoing.get(to_node.name, []),
-                    via_bump or to_node.bl_idname == "ShaderNodeBump",
-                    via_normal_map or to_node.bl_idname == "ShaderNodeNormalMap",
-                    seen | {to_node.name},
-                )
-            return found
-
-        # Ambiguity is symmetric and both directions must be rejected: one socket
-        # reaching several channels is packed, and several images reaching ONE
-        # channel is equally unresolvable -- an AO multiply feeds the AO map and
-        # the color map into the same Base Color input, so picking by node order
-        # would hand Maya the AO map as the base color. Collect candidates first,
-        # then keep only the channels exactly one image claims.
-        candidates: Dict[str, List[str]] = {}
-        for node in tree.nodes:
-            if node.bl_idname != "ShaderNodeTexImage" or node.image is None:
-                continue
-            path = cls._resolved_image_file(node.image)
-            if not path:
-                continue
-            for socket in node.outputs:
-                links = by_socket.get((node.name, socket.name))
-                if not links:
-                    continue
-                channels = follow(links, False, False, {node.name})
-                if len(channels) == 1:
-                    candidates.setdefault(next(iter(channels)), []).append(path)
-
-        return {
-            channel: paths[0]
-            for channel, paths in candidates.items()
-            if len(set(paths)) == 1
-        }
+        found: Dict[str, str] = {}
+        for channel, file in ptk.MaterialReading.slots(MatManifest.reading(mat)).items():
+            path = cls._file_on_disk(file)
+            if path:
+                found[channel] = path
+        return found
 
     @classmethod
     def _resolved_image_file(cls, image) -> Optional[str]:
         """Absolute on-disk path of *image*, or None (packed-only / missing / generated).
 
+        A stored image is never written out for this hand-off: the Maya scene
+        would keep a path into a temp store that is swept, so it stays a named
+        warning on the Maya side.
+        """
+        from blendertk.mat_utils._mat_utils import _MatUtilsInternal
+
+        return cls._file_on_disk(_MatUtilsInternal._abspath(image)) if image is not None else None
+
+    @staticmethod
+    def _file_on_disk(path: Optional[str]) -> Optional[str]:
+        """*path* as a file that is on disk, or None.
+
         UDIM/UVTILE sets flatten to their lowest existing tile -- neither FBX nor
         the manifest's per-file classification has a tiling concept, and one real
         tile beats an unresolvable token (mirror of the pull collector's rule).
         """
-        import bpy
-
-        if image is None:
-            return None
-        try:
-            path = bpy.path.abspath(image.filepath, library=image.library)
-        except Exception:
-            return None
         if not path:
             return None
         path = os.path.abspath(path)

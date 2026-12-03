@@ -153,7 +153,8 @@ try:
         (entry.get("roughnessTexture"), entry.get("metallicTexture")) == ("OrmSplit_ORM.png", "OrmSplit_ORM.png"),
         entry,
     )
-    # Another channel order would be read as the packer's G and B: no map.
+    # Another channel order is stated with the component read: the pack reads
+    # the map as the graph does (2026-12-02; it stated no map before).
     swapped = fresh("OrmSwapped")
     tree = swapped.node_tree
     orm = tree.nodes.new("ShaderNodeTexImage")
@@ -163,9 +164,88 @@ try:
     tree.links.new(split.outputs["Red"], principled(swapped).inputs["Roughness"])
     entry = entries([worn(swapped, "OrmSwappedCube")])["OrmSwapped"]
     check(
-        "a channel the packer would read as another states no map",
-        entry.get("roughnessTexture") is None,
+        "a channel read from another component is stated with that read",
+        (entry.get("roughnessTexture"), entry.get("reads"))
+        == ("OrmSwapped_ORM.png", {"roughness": {"output": "r"}}),
         entry,
+    )
+
+    # --- one walk reads the graph (ptk.MaterialWalk), 2026-12-02: what the
+    # delivery reader did not follow, or read wrong, in files already shipped --
+    def wired(name, build):
+        """A material whose image reaches the Principled BSDF as *build* wires it."""
+        mat = fresh(name)
+        tex = mat.node_tree.nodes.new("ShaderNodeTexImage")
+        tex.image = image(name + "_Map")
+        build(mat.node_tree, tex, principled(mat))
+        notes = []
+        found = {e["name"]: e for e in MaterialRecords.entries([worn(mat, name + "Cube")], notes=notes)}
+        return found[name], notes, tex
+
+    def through(node_type, source, target, into, setup=None):
+        def build(tree, tex, bsdf):
+            node = tree.nodes.new(node_type)
+            if setup:
+                setup(node)
+            # By identifier: a Mix node names three of its inputs "A".
+            tree.links.new(tex.outputs["Color"], next(s for s in node.inputs if s.identifier == source))
+            tree.links.new(next(s for s in node.outputs if s.identifier == target), bsdf.inputs[into])
+
+        return build
+
+    entry, _, _ = wired("Bumped", through("ShaderNodeBump", "Height", "Normal", "Normal"))
+    check("a height map behind a Bump is no normal map of the record", "normalTexture" not in entry, entry)
+
+    entry, _, _ = wired("Glossy", through("ShaderNodeInvert", "Color", "Color", "Roughness"))
+    check(
+        "a gloss map behind an Invert is stated inverted",
+        (entry.get("roughnessTexture"), entry.get("reads"))
+        == ("Glossy_Map.png", {"roughness": {"scale": -1.0, "bias": 1.0}}),
+        entry,
+    )
+
+    entry, _, _ = wired("Rerouted", through("NodeReroute", "Input", "Output", "Base Color"))
+    check("a map behind a reroute is the map", entry.get("baseColorTexture") == "Rerouted_Map.png", entry)
+
+    def tint(node):
+        node.data_type = "RGBA"
+        node.blend_type = "MULTIPLY"
+
+    entry, _, _ = wired("Tinted", through("ShaderNodeMix", "A_Color", "Result_Color", "Base Color", tint))
+    check("a map mixed with a constant is the map", entry.get("baseColorTexture") == "Tinted_Map.png", entry)
+
+    def in_a_group(tree, tex, bsdf):
+        group = bpy.data.node_groups.new("GroupedMaps", "ShaderNodeTree")
+        inner = group.nodes.new("ShaderNodeTexImage")
+        inner.image = tex.image
+        out = group.nodes.new("NodeGroupOutput")
+        group.interface.new_socket(name="Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+        group.links.new(inner.outputs["Color"], out.inputs[0])
+        tree.nodes.remove(tex)
+        node = tree.nodes.new("ShaderNodeGroup")
+        node.node_tree = group
+        tree.links.new(node.outputs[0], bsdf.inputs["Base Color"])
+
+    entry, _, _ = wired("Grouped", in_a_group)
+    check("an image inside a node group is delivered", entry.get("baseColorTexture") == "Grouped_Map.png", entry)
+
+    def stored(tree, tex, bsdf):
+        tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+        path = bpy.path.abspath(tex.image.filepath)
+        tex.image.pack()
+        os.remove(path)
+
+    entry, _, _ = wired("Stored", stored)
+    source = (entry.get("sources") or {}).get("Stored_Map.png", "")
+    check(
+        "an image stored in the file is delivered from a file written out for it",
+        entry.get("baseColorTexture") == "Stored_Map.png" and os.path.isfile(source),
+        entry,
+    )
+    check(
+        "the stored image's file is a temp artifact, never beside the scene",
+        bool(source) and ptk.TempArtifacts.contains(source),
+        source,
     )
 
     # --- opacity and its mode -------------------------------------------------
@@ -699,15 +779,17 @@ try:
         not hasattr(MaterialRecords, "LIGHTMAPPED")
         and ptk.SceneRecords.MATERIALS.after == ("lightmaps",),
     )
-    real_maps = MatManifest._process_material
+    real_read = MatManifest._read
 
-    def with_occlusion(material):
-        found = dict(real_maps(material))
-        found["ambientOcclusion"] = os.path.join(folder, f"{material.name}_AO.png")
-        return found
+    def with_occlusion(material, stored=False):
+        """The material's reading with an occlusion map: a Principled BSDF
+        has no input for one, so no graph of Blender's states it."""
+        reading, images = real_read(material, stored)
+        occlusion = {"channel": "ambientOcclusion", "file": os.path.join(folder, f"{material.name}_AO.png")}
+        return {**reading, "maps": [*reading["maps"], occlusion]}, images
 
     def shipped_materials(ctx):
-        with _mock.patch.object(MatManifest, "_process_material", side_effect=with_occlusion):
+        with _mock.patch.object(MatManifest, "_read", side_effect=with_occlusion):
             snapshot = ptk.ExportSnapshot.assemble(
                 {
                     ptk.SceneRecords.LIGHTMAPS: LightmapRecords.export_record,

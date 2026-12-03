@@ -478,6 +478,68 @@ class _MatUtilsInternal:
         except Exception:
             return os.path.normpath(fp)
 
+    #: The extension a file of each of Blender's ``file_format`` values carries:
+    #: what a stored image with no file name of its own is written out under.
+    _IMAGE_EXTENSIONS = {
+        "PNG": ".png",
+        "JPEG": ".jpg",
+        "JPEG2000": ".jp2",
+        "TARGA": ".tga",
+        "TARGA_RAW": ".tga",
+        "TIFF": ".tif",
+        "OPEN_EXR": ".exr",
+        "OPEN_EXR_MULTILAYER": ".exr",
+        "HDR": ".hdr",
+        "BMP": ".bmp",
+        "WEBP": ".webp",
+    }
+    #: Where a stored image's bytes are written out for a reader that needs a
+    #: file (:meth:`_stored_image_file`): a ``ptk.TempArtifacts`` prefix, one
+    #: folder per content, swept by age.
+    _STORED_IMAGE_STORE = "stored_images"
+    _STORED_IMAGE_DAYS = 7
+
+    @staticmethod
+    def _stored_image_file(image):
+        """The file of *image* for a reader that takes its bytes now (a
+        delivery, which embeds them): its own (:meth:`_abspath`; a tile set
+        keeps its token), or, for an image stored in the .blend whose file is
+        not on disk, its stored bytes written out under its own file name.
+
+        The copy is a temp artifact (``ptk.TempArtifacts``: one folder per
+        content, written once, never beside the scene) and the datablock is
+        left as it is. It is swept by age, so it is never for a reader that
+        keeps the path (a hand-off another scene will reference). '' when the
+        image has neither a file nor stored bytes."""
+        import hashlib
+
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        path = _MatUtilsInternal._abspath(image)
+        stored = getattr(image, "packed_file", None)
+        if stored is None or image.source == "TILED" or (path and os.path.isfile(path)):
+            return path
+        data = bytes(stored.data)
+        name = os.path.basename(path) if path else CoreUtils.strip_dup_suffix(image.name)
+        if not os.path.splitext(name)[1]:
+            name += _MatUtilsInternal._IMAGE_EXTENSIONS.get(image.file_format, ".png")
+        folder = ptk.TempArtifacts(
+            _MatUtilsInternal._STORED_IMAGE_STORE,
+            policy="detached",  # read after this call: by the export's embed
+            max_age_days=_MatUtilsInternal._STORED_IMAGE_DAYS,
+            sweep_interval=3600.0,
+        ).dir_path(name=hashlib.blake2b(data, digest_size=8).hexdigest())
+        target = os.path.join(folder, name)
+        if os.path.isfile(target) and os.path.getsize(target) == len(data):
+            try:
+                os.utime(target)  # in use: its age starts again
+            except OSError:
+                pass
+        else:
+            with open(target, "wb") as handle:
+                handle.write(data)
+        return target
+
     # Tiled-image tokens are ``ptk.TiledPath``'s one table. A ``u#_v#`` set is
     # stored as ``<UVTILE>``: Blender rewrites the path when a tile of one is
     # loaded TILED (measured, 5.1).
