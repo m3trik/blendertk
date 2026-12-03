@@ -1285,8 +1285,10 @@ class RigUtils:
     ):
         """Distance-falloff vertex weights — the Blender (vertex-group) analog of mayatk's
         ``SkinUtils.apply_falloff`` (skinCluster ``skinPercent``). Every *mesh* vertex within
-        *radius* world units of *center* gets ``group_name`` weight ``w = 1 - d/radius``
-        (``profile='linear'``) or a smoothstep (``'smooth'``), and its EXISTING group weights are
+        *radius* world units of *center* gets ``group_name`` weight ``w = profile(1 - d/radius)``,
+        clamped to [0, 1] -- mayatk's profiles (``ptk.MathUtils.resolve_falloff_profile``:
+        ``"linear"`` is ``1 - d/radius``, ``"smoothstep"`` the C1 curve, any
+        ``ProgressionCurves`` name, or a callable) -- and its EXISTING group weights are
         scaled by ``(1 - w)`` so the row stays normalized — the group claims ``w`` and the remainder
         REDISTRIBUTES across the vertex's current influences (Maya's ``skinPercent`` semantics), not
         stolen from one bone. Vertices at/beyond the radius are left untouched (``w -> 0`` is
@@ -1299,6 +1301,7 @@ class RigUtils:
         group would corrupt non-skin data (cloth pin groups, selection sets, shape-key masks)."""
         from mathutils import Vector
 
+        profile_fn = ptk.MathUtils.resolve_falloff_profile(profile)
         vg = mesh.vertex_groups.get(group_name)
         if vg is None:
             if not add_group:
@@ -1317,13 +1320,11 @@ class RigUtils:
         center = Vector(center)
         mw = mesh.matrix_world
         r = max(float(radius), 1e-6)
-        smooth = profile == "smooth"
         for v in mesh.data.vertices:
             d = (mw @ v.co - center).length
             if d >= r:
                 continue
-            t = d / r
-            w = 1.0 - t * t * (3.0 - 2.0 * t) if smooth else 1.0 - t
+            w = min(max(float(profile_fn(1.0 - d / r)), 0.0), 1.0)
             # snapshot the vertex's other INFLUENCES before mutating (add() invalidates v.groups)
             others = [
                 (g.group, g.weight) for g in v.groups if g.group in influence_indices

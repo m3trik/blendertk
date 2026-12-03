@@ -52,7 +52,8 @@ class TubePath:
     @staticmethod
     def estimate_radius(mesh, centerline):
         """Estimate the tube's radius -- mirror of mayatk's ``TubePath.estimate_radius``: the
-        median distance from the interior centerline points to the mesh surface.
+        median distance from the interior centerline points to the mesh surface
+        (``ptk.Polyline.tube_radius`` over :meth:`_wall_query`, as mayatk's).
 
         Points within one probe length (half the mesh's smallest dimension, about the radius
         upper bound) of either end are skipped: their nearest surface is the end cap, which
@@ -66,42 +67,47 @@ class TubePath:
         Returns:
             float: The radius, or ``None`` when no mesh / centerline is usable.
         """
-        from mathutils import Vector
-
         if getattr(mesh, "type", None) != "MESH" or not centerline or len(centerline) < 2:
             return None
-        pts = [Vector((float(p[0]), float(p[1]), float(p[2]))) for p in centerline]
-        arc = [0.0]
-        for a, b in zip(pts, pts[1:]):
-            arc.append(arc[-1] + (b - a).length)
-        total = arc[-1]
-        if total < 1e-6:
-            return None
-        dims = [d for d in mesh.dimensions if d > 1e-6]
-        probe = 0.5 * min(dims) if dims else 1.0
-        interior = [p for p, d in zip(pts, arc) if d >= probe and total - d >= probe]
-        if not interior:  # shorter than ~2 radii: the arc midpoint
-            half = total / 2.0
-            i = next(i for i in range(1, len(arc)) if arc[i] >= half)
-            t = (half - arc[i - 1]) / max(arc[i] - arc[i - 1], 1e-9)
-            interior = [pts[i - 1].lerp(pts[i], t)]
+        return ptk.Polyline.tube_radius(
+            centerline, TubePath._wall_query(mesh), TubePath._radius_bound(mesh)
+        )
 
-        mw = mesh.matrix_world
-        inv = mw.inverted_safe()
-        dists = []
-        for p in interior[:: max(1, len(interior) // 15)]:
-            try:
-                hit, location, _normal, _index = mesh.closest_point_on_mesh(inv @ p)
-            except RuntimeError:  # no mesh data to query (e.g. the mesh is in Edit Mode)
+    @staticmethod
+    def _radius_bound(mesh) -> float:
+        """An upper bound on the tube's radius: half the mesh's smallest dimension (about
+        the tube's diameter)."""
+        dims = [d for d in mesh.dimensions if d > 1e-6]
+        return 0.5 * min(dims) if dims else 1.0
+
+    @staticmethod
+    def _wall_query(mesh):
+        """``point -> (wall point, wall normal)`` on *mesh*, world space: the query
+        ``ptk.Polyline``'s tube methods take (mayatk's runs it over ``closestPointOnMesh``).
+        Read from the edit mesh in Edit Mode, where an edge path is picked and the object has no
+        evaluated mesh to ask; else from the evaluated mesh, as :meth:`_world_vertices` reads."""
+        from mathutils import Vector
+        from mathutils.bvhtree import BVHTree
+
+        if getattr(mesh, "mode", None) == "EDIT":
+            import bmesh
+
+            tree = BVHTree.FromBMesh(bmesh.from_edit_mesh(mesh.data))
+        else:
+            from blendertk.core_utils._core_utils import CoreUtils
+
+            tree = BVHTree.FromObject(mesh, CoreUtils._evaluated_depsgraph())
+        to_world = mesh.matrix_world.copy()
+        to_local = to_world.inverted_safe()
+        normals = to_local.transposed().to_3x3()
+
+        def closest(point):
+            location, normal, _index, _distance = tree.find_nearest(to_local @ Vector(point))
+            if location is None:
                 return None
-            if hit:
-                d = (mw @ location - p).length
-                if d > 1e-6:
-                    dists.append(d)
-        if not dists:
-            return None
-        dists.sort()
-        return dists[len(dists) // 2]
+            return tuple(to_world @ location), tuple((normals @ normal).normalized())
+
+        return closest
 
     @staticmethod
     def _world_vertices(mesh):
@@ -136,33 +142,31 @@ class TubePath:
     @staticmethod
     def get_centerline_using_edges(mesh, edges):
         """Centerline from an explicit edge selection — mirror of mayatk's
-        ``get_centerline_using_edges``. Each edge contributes its two endpoints (world space); the
-        union (deduped by position) is ordered into a continuous path via the shared
-        ``Polyline.order_points``. Accepts ``bmesh`` edges (``.verts``), mesh edges (``.vertices``),
+        ``get_centerline_using_edges``. The edges lie on the tube's wall, so each one's midpoint
+        is moved onto the axis (``ptk.Polyline.center_in_tube``); the path is walked from one of
+        its ends (``order_points``' *from_end*) and near-coincident points -- a ring's edges --
+        collapse to one. Accepts ``bmesh`` edges (``.verts``), mesh edges (``.vertices``),
         or integer edge indices (resolved against ``mesh.data.edges``) — an edit-mode selection
         hands over ``bmesh`` edges, an object-mode one hands over mesh edges."""
         mw = mesh.matrix_world
         data_verts = mesh.data.vertices
-        seen = {}
+        seeds = []
         for e in edges:
             if hasattr(e, "verts"):  # bmesh BMEdge — verts carry .co directly
-                cos = [v.co for v in e.verts]
-            elif hasattr(
-                e, "vertices"
-            ):  # mesh MeshEdge — indices into mesh.data.vertices
-                cos = [data_verts[i].co for i in e.vertices]
+                a, b = (v.co for v in e.verts)
+            elif hasattr(e, "vertices"):  # mesh MeshEdge — indices into mesh.data.vertices
+                a, b = (data_verts[i].co for i in e.vertices)
             else:  # integer edge index
-                cos = [data_verts[i].co for i in mesh.data.edges[int(e)].vertices]
-            for co in cos:
-                key = (round(co[0], 6), round(co[1], 6), round(co[2], 6))
-                if key not in seen:
-                    seen[key] = tuple(mw @ co)
-        if len(seen) < 2:
+                a, b = (data_verts[i].co for i in mesh.data.edges[int(e)].vertices)
+            seeds.append(tuple(mw @ ((a + b) * 0.5)))
+        if not seeds:
             return []
-        return [
-            [float(c) for c in p]
-            for p in ptk.Polyline.order_points(list(seen.values()))
-        ]
+        centers = ptk.Polyline.center_in_tube(
+            seeds, TubePath._wall_query(mesh), TubePath._radius_bound(mesh)
+        )
+        return ptk.Polyline.dedupe_consecutive(
+            ptk.Polyline.order_points(centers, from_end=True)
+        )
 
 
 # -----------------------------------------------------------------------------

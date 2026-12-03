@@ -554,6 +554,45 @@ try:
         f"pin={gw2.get(pin.index)}",
     )
 
+    # The profiles are mayatk's (ptk.MathUtils.resolve_falloff_profile), and an
+    # end anchor paints smoothstep by default as mayatk's does: C1 at the
+    # radius, where linear leaves a crease ring. Blender hand-rolled 'linear'
+    # and 'smooth', and anchored linear. Added: 2026-12-03
+    RigUtils.apply_falloff_weights(
+        t2, "rd_smooth", vpos + Vector((0, 0, 1.0)), 4.0, profile="smoothstep"
+    )  # d=1, r=4 -> smoothstep(0.75) = 0.84375
+    gw3 = {g.group: g.weight for g in t2.data.vertices[vidx].groups}
+    w_smooth = gw3.get(t2.vertex_groups["rd_smooth"].index, 0.0)
+    try:
+        RigUtils.apply_falloff_weights(t2, "rd_bad", vpos, 4.0, profile="smooth")
+        refused = False
+    except ValueError:
+        refused = "rd_bad" not in t2.vertex_groups
+    check(
+        "apply_falloff takes mayatk's profiles: smoothstep(1 - d/r); a name it "
+        "does not know is refused before anything is painted",
+        abs(w_smooth - 0.84375) < 0.02 and refused,
+        (round(w_smooth, 4), refused),
+    )
+    from unittest import mock as _mock
+
+    painted = []
+    real_falloff = RigUtils.apply_falloff_weights
+
+    def _spy(*args, **kwargs):
+        painted.append(kwargs.get("profile"))
+        return real_falloff(*args, **kwargs)
+
+    with _mock.patch.object(RigUtils, "apply_falloff_weights", _spy):
+        r2.constrain_end_with_falloff(
+            arm2, list(arm2.data.bones.keys()), empty("A_prof", vpos), t2, falloff=2.0
+        )
+    check(
+        "an end anchor paints smoothstep by default, as mayatk's",
+        painted == ["smoothstep"],
+        painted,
+    )
+
     # b004 on a SPLINE-BUILT rig: the end CONTROL auto-resolves + routes through
     # the anchor (mirror of Maya's route-through-the-end-control). Pre-fix the
     # `control` parameter was dead — nothing ever passed it — so the falloff
@@ -911,6 +950,62 @@ try:
             root = rig.create_root()
             arm, bones = rig.create_armature([(0, 0, 0), (0, 0, 4)])
             return TubeRigBundle(root, arm, bones)
+
+    # A step refuses a name no strategy registers before it makes anything, as
+    # build does: Create Controls built FK for any such name, and Create Joints
+    # a chain. Added: 2026-12-03
+    reset()
+    t = tube("TypoHose", depth=8.0)
+    typo_rig = TubeRig.for_build(t, rig_name="typo")
+    typo_rig.create_joints("fk", num_joints=6)
+    arm = an_armature()
+    anchor = mk_empty("TypoAnchor", (0, 0, 0))
+
+    def typo_names():
+        return sorted(o.name for o in bpy.data.objects)
+
+    before = typo_names()
+    refused = []
+    for label, selection, call in (
+        ("create_joints", [t], lambda: typo_rig.create_joints("splin")),
+        (
+            "create_controls_from_selection",
+            [arm],
+            lambda: TubeRig.create_controls_from_selection("splin"),
+        ),
+        (
+            "bind_from_selection",
+            [t, arm],
+            lambda: TubeRig.bind_from_selection("splin"),
+        ),
+        (
+            "constrain_ends_from_selection",
+            [arm, anchor],
+            lambda: TubeRig.constrain_ends_from_selection("splin"),
+        ),
+    ):
+        select_only(selection, active=selection[-1])
+        try:
+            call()
+        except ValueError as e:
+            if "Available:" in str(e):
+                refused.append(label)
+    check(
+        "a step refuses a strategy no one registered, before it makes anything",
+        len(refused) == 4 and typo_names() == before,
+        f"refused={refused} new={sorted(set(typo_names()) - set(before))}",
+    )
+    select_only([arm], active=arm)
+    try:
+        TubeRig.create_controls_from_selection("custom_test")
+        refused_custom = ""
+    except ValueError as e:
+        refused_custom = str(e)
+    check(
+        "a strategy registered for the one-click build has no Step 2 controls",
+        "no step-by-step controls" in refused_custom and typo_names() == before,
+        refused_custom,
+    )
 
     # ========================== PROGRESS ===============================
     # A build suspends global undo and redraws nothing until it ends, so a

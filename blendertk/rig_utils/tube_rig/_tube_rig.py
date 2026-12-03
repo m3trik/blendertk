@@ -285,6 +285,22 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             self.create_root()
         return self.create_armature(pts, radius=radius)
 
+    @staticmethod
+    def _strategy(name):
+        """The strategy class *name* registers (``TUBE_STRATEGIES``): the check every
+        entry point makes before it makes anything, so a name no strategy registers is
+        refused, never built as a chain or as FK -- mirror of mayatk's.
+
+        Raises:
+            ValueError: No strategy registers *name*; the message names the ones that do.
+        """
+        strategy_cls = TUBE_STRATEGIES.get(name)
+        if strategy_cls is None:
+            raise ValueError(
+                f"Unknown tube rig strategy '{name}'. Available: {sorted(TUBE_STRATEGIES)}"
+            )
+        return strategy_cls
+
     @CoreUtils.undoable
     def create_joints(
         self, strategy="spline", num_joints=-1, radius=-1.0, reverse=False, edges=None
@@ -305,8 +321,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             list: The bone names, root first.
 
         Raises:
-            ValueError: No centerline could be read from the mesh.
+            ValueError: No strategy registers *strategy*, or no centerline could be read
+                from the mesh.
         """
+        self._strategy(strategy)
         if strategy == "anchor":
             num_joints = 2
         centerline = self.resolve_centerline(num_joints, edges=edges)
@@ -631,7 +649,15 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                     ebones.remove(eb)
 
     def constrain_end_with_falloff(
-        self, armature, bones, anchor, mesh, falloff=5.0, bone_index=-1, control=None
+        self,
+        armature,
+        bones,
+        anchor,
+        mesh,
+        falloff=5.0,
+        bone_index=-1,
+        control=None,
+        profile="smoothstep",
     ):
         """Constrain one end of a BOUND tube rig to an external *anchor* object with a distance-falloff
         weight blend — Blender mirror of mayatk's ``constrain_end_with_falloff`` (the granular Step-4
@@ -653,6 +679,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
         Re-anchoring the same end REPLACES its previous anchor (:meth:`_clear_end_anchor`),
         matching mayatk.
+
+        *profile* shapes the blend (:meth:`RigUtils.apply_falloff_weights`): smoothstep by
+        default, as mayatk's -- C1 at the radius, so the blend meets the untouched weights
+        without the crease ring a linear falloff leaves.
 
         Divergence vs Maya: Maya's parentConstraint copies position AND orientation; the Blender port
         copies translation only (``COPY_LOCATION``) to stay bind-time-stable headlessly — anchor
@@ -715,7 +745,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 control, anchor, name=f"{bone_name}_child_of"
             )  # coherent end-assembly follow (curve hook + bones)
         RigUtils.apply_falloff_weights(
-            mesh, anchor_bone, anchor_pos, falloff, profile="linear"
+            mesh, anchor_bone, anchor_pos, falloff, profile=profile
         )
         return anchor_bone
 
@@ -845,9 +875,17 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             "Anchor" / "FK"), the chain's bone names and the controls' names.
 
         Raises:
-            ValueError: No armature is selected, its chain does not fit the mode, or the chain
-                already has controls (the message says what to do instead).
+            ValueError: No strategy registers *strategy* or it has no step-by-step controls
+                (one registered for the one-click build), no armature is selected, its
+                chain does not fit the mode, or the chain already has controls (the
+                message says what to do instead).
         """
+        cls._strategy(strategy)
+        if strategy not in ("spline", "anchor", "fk"):  # the branches below
+            raise ValueError(
+                f"Strategy '{strategy}' has no step-by-step controls; build it in one "
+                "click (TubeRig.build)."
+            )
         arm = cls._selected_armature()
         if arm is None:
             raise ValueError("Select the joint chain (armature) created in Step 1.")
@@ -890,7 +928,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 arm, bones, size=size, enable_stretch=bool(enable_stretch)
             )
             kind = "Anchor"
-        else:
+        else:  # "fk"
             controls = rig.attach_fk_rig(arm, bones, size=size)
             kind = "FK"
         return kind, list(bones), [getattr(c, "name", c) for c in controls]
@@ -907,8 +945,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             tuple: ``(mesh, bone_count, modifier)`` — names, for a report.
 
         Raises:
-            ValueError: The selection lacks the mesh or the armature.
+            ValueError: No strategy registers *strategy*, or the selection lacks the
+                mesh or the armature.
         """
+        cls._strategy(strategy)
         sel = CoreUtils.selected_objects()
         mesh = next((o for o in sel if o.type == "MESH"), None)
         arm = next((o for o in sel if o.type == "ARMATURE"), None)
@@ -934,11 +974,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             list: ``(end, anchor, anchor_bone)`` per anchor.
 
         Raises:
-            ValueError: The selection is not an armature plus one or two anchors at different
-                ends, or the chain is not bound yet.
+            ValueError: No strategy registers *strategy*, the selection is not an
+                armature plus one or two anchors at different ends, or the chain is not
+                bound yet.
         """
         import bpy
 
+        cls._strategy(strategy)
         sel = list(CoreUtils.selected_objects())
         arm = next((o for o in sel if o.type == "ARMATURE"), None)
         anchors = [o for o in sel if o != arm and o.type != "MESH"]
@@ -1062,14 +1104,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 tool is working rather than hung. Wire a footer with
                 ``sb.progress_adapter(update)``.
         """
-        cls = TUBE_STRATEGIES.get(strategy)
-        if cls is None:
-            raise ValueError(
-                f"Unknown tube rig strategy '{strategy}'. Available: {sorted(TUBE_STRATEGIES)}"
-            )
+        strategy_cls = self._strategy(strategy)
         with self._reporting(progress):
             try:
-                return cls().build(self, **opts)
+                return strategy_cls().build(self, **opts)
             except BaseException:
                 self._remove_partial_build()
                 raise
