@@ -134,6 +134,28 @@ try:
     check("teardown: stamp removed", "telescope_rig_data" not in base)
     check("teardown: nothing left to do on a second call", rig.teardown(bundle) is not None)
 
+    # ---- a scaled parent: the interior scales once, as the ends do ----
+    # The driver read the WORLD distance, which grows with a scaled parent the segments
+    # inherit already: an assembly scaled 2x after the build scaled the interior 4x.
+    reset()
+    assembly = empty("assembly", (0, 0, 0))
+    base = empty("base", (0, 0, 0))
+    end = empty("end", (0, 10, 0))
+    segs = [empty(f"seg{i}", (0, i * 5, 0)) for i in range(3)]
+    for o in (base, end, *segs):
+        o.parent = assembly
+    sbundle = TelescopeRig().setup_telescope_rig(base, end, segs)
+    assembly.scale = (2.0, 2.0, 2.0)
+    bpy.context.view_layer.update()
+    world = [eval_obj(s).matrix_world.to_scale().y for s in segs]
+    check("a parent scaled 2x scales every segment 2x, the interior once",
+          all(approx(w, 2.0, 2e-3) for w in world), f"{[round(w, 3) for w in world]}")
+    end.location = (0, 20, 0)  # extended 2x, in the assembly's space
+    bpy.context.view_layer.update()
+    check("under the scaled parent the interior tracks the strut in its space",
+          approx(eval_obj(segs[1]).scale.y, 2.0, 2e-3), f"scale.y={eval_obj(segs[1]).scale.y:.4f}")
+    check("teardown of the scaled-parent build", TelescopeRig().teardown(sbundle) is True)
+
     # ---- build pose is PRESERVED (Maya's maintainOffset mirror) ----
     reset()
     base = empty("base", (0, 0, 0))

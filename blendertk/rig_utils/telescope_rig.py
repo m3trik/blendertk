@@ -588,17 +588,29 @@ class TelescopeRig(ptk.LoggingMixin):
                     continue
                 build_scale = seg.scale[index]
                 bundle.original_scales[seg.name] = build_scale
-                RigUtils.add_distance_driver(
+                # The distance is read where the scale applies: in the segment's
+                # parent space (world at the root). A world distance grows with a
+                # scaled parent the segment inherits already, so it was scaled
+                # twice; the parent's world scale (``space``) divides it out.
+                initial = bundle.initial_distance
+                collapsed = bundle.collapsed_distance
+                dist = "dist"
+                if seg.parent is not None:
+                    at_build = sum(seg.parent.matrix_world.to_scale()) / 3.0
+                    initial, collapsed = initial / at_build, collapsed / at_build
+                    dist = "dist / space"
+                fc = RigUtils.add_distance_driver(
                     seg,
                     "scale",
                     index,
                     base,
                     end,
                     expression=(
-                        f"{build_scale!r} * max(dist, {bundle.collapsed_distance!r})"
-                        f" / {bundle.initial_distance!r}"
+                        f"{build_scale!r} * max({dist}, {collapsed!r}) / {initial!r}"
                     ),
                 )
+                if seg.parent is not None:
+                    RigUtils.add_transform_var(fc, "space", seg.parent, "SCALE_AVG")
                 bundle.drivers.append([seg.name, "scale", index])
             self._build_log.append("Driven keys set.")
         else:
