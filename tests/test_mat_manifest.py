@@ -436,7 +436,7 @@ try:
 
         def new_material(name):
             made = bpy.data.materials.new(name)
-            made.use_nodes = True
+            MatUtils.get_node_tree(made, create=True)
             return made, next(n for n in made.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
 
         plain, shader = new_material("val_plain")
