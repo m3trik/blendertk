@@ -297,7 +297,7 @@ class DisplayUtils(_DisplayUtilsInternal):
             visibility (bool): Show (True) or hide.
             include_ancestors (bool): Their parents too.
             affect_layers (bool): Every collection of the view layer too --
-                Blender's analogue of Maya's display layers.
+                Blender's analog of Maya's display layers.
         """
         vl = CoreUtils.active_view_layer()
         if vl is None:
@@ -470,8 +470,8 @@ class DisplayUtils(_DisplayUtilsInternal):
 
     @staticmethod
     def toggle_material_override():
-        """Toggle the 3D viewports' solid colour between Material and a flat
-        Single colour: Maya's default-material override. Any viewport already
+        """Toggle the 3D viewports' solid color between Material and a flat
+        Single color: Maya's default-material override. Any viewport already
         on Single turns them all back. Twin of mayatk's.
 
         Returns:

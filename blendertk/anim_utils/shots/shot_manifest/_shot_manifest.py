@@ -33,7 +33,7 @@ scene hooks:
   camera (a picture's) or empty (a viewpoint's, an arrow's) a placing row
   happens at, made where the scene has none, as mayatk's;
 - ``rewire_audio`` → no-op (a VSE strip is its own playback node; Maya needs
-  the compositor to materialise DG audio nodes from keyed tracks);
+  the compositor to materialize DG audio nodes from keyed tracks);
 - ``_sequencer`` → Blender's ``ShotSequencer``, which ``insert_planned``
   inserts through: the shots an insert moves take their keys and VSE strips
   with them.
@@ -186,7 +186,7 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
     def rewire_audio(tracks: Optional[List[str]] = None) -> Dict[str, List[str]]:
         """Reconcile audio playback nodes with keyed track state — no-op in Blender.
 
-        Maya materialises DG audio nodes from keyed ``audio_clips`` tracks via
+        Maya materializes DG audio nodes from keyed ``audio_clips`` tracks via
         the compositor; a VSE sound strip is already both the track and its
         playback node, so there is nothing to reconcile.  Kept for name parity
         so callers stay branch-free.
@@ -329,16 +329,14 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
         """The frame as it was, once the helpers are placed (they are made through
         ``bpy.data``: the selection is never touched)."""
         try:
-            import bpy
+            import bpy  # noqa: F401 -- outside Blender there is no frame to keep
         except ImportError:
             yield
             return
-        scene = bpy.context.scene
-        was = scene.frame_current
-        try:
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        with CoreUtils.preserved_frame():
             yield
-        finally:
-            scene.frame_set(was)
 
     @staticmethod
     def _shown_bounds(obj) -> Optional[Tuple[Tuple[float, ...], Tuple[float, ...]]]:

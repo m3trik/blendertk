@@ -469,7 +469,7 @@ class GameShader(ptk.LoggingMixin, _GameShaderInternal):
                 title=f"Material: {name}",
             )
 
-        # Clickable link — opens the material in the Shader Editor (the Blender analogue of
+        # Clickable link — opens the material in the Shader Editor (the Blender analog of
         # mayatk's "select the shader node in the Hypershade").
         link = self.logger.log_link(mat.name, "graph", node=mat.name)
         tail = f"{converted} converted"

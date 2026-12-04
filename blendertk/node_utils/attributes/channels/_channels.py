@@ -126,7 +126,7 @@ class Channels:
 
     Encapsulates channel querying, filtering, connection classification, and mutation so that
     ``ChannelsSlots`` only handles UI wiring. Operates on ``bpy.types.Object`` references (the
-    Blender analogue of Maya node-name strings).
+    Blender analog of Maya node-name strings).
 
     Every mutation is one undo step (:meth:`CoreUtils.undo_chunk`), as each is one undo chunk
     in mayatk: the panel writes through RNA from the Qt pump, which pushes no step of its own.
@@ -984,7 +984,7 @@ class Channels:
     def select_connections(cls, objects, descriptor):
         """Select the object(s) driving *descriptor* on the primary object.
 
-        Blender analogue of Maya's "Select Connection" (which selects the upstream source
+        Blender analog of Maya's "Select Connection" (which selects the upstream source
         node): selects the driver's variable target object(s); failing that, a constrained
         transform channel's constraint target(s). Returns ``True`` if anything was selected.
         *descriptor* may be a channel name.
@@ -1042,8 +1042,8 @@ class Channels:
 
         Parameters mirror the Maya tool's create-attribute form (numeric range + default). Maya's
         ``double3`` compound maps to a 3-element float ARRAY property (``vector``) — the direct
-        Blender analogue (subtype ``'XYZ'``), which the table already displays/keys/edits per-index.
-        Maya's ``enum`` has no arbitrary-object Blender analogue and is not offered. Skips objects
+        Blender analog (subtype ``'XYZ'``), which the table already displays/keys/edits per-index.
+        Maya's ``enum`` has no arbitrary-object Blender analog and is not offered. Skips objects
         that already carry the property.
         """
         with CoreUtils.undo_chunk(f"Create Attr: {name}"):

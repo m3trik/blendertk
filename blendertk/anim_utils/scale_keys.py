@@ -62,7 +62,7 @@ class _ScaleKeysInternal(object):
     @staticmethod
     def _sample_motion_distance(obj, start, end, samples=64, include_rotation=False):
         """Sample ``obj``'s world-space motion across ``[start, end]`` and return the total distance
-        traveled — the Blender analogue of mayatk's ``_compute_motion_progress`` (used only for its
+        traveled — the Blender analog of mayatk's ``_compute_motion_progress`` (used only for its
         ``total_distance``; see the module docstring). ``include_rotation`` mirrors mayatk's tri-state:
         ``False`` = translation only, ``True`` = translation + rotation (per-step max of the two,
         matching mayatk), ``"only"`` = rotation only. Rotation is measured in degrees (mayatk's
@@ -78,10 +78,9 @@ class _ScaleKeysInternal(object):
         times = [start + span * i / (samples - 1) for i in range(samples)]
 
         scene = bpy.context.scene
-        orig_frame = scene.frame_current
         positions = []
         rotations = []
-        try:
+        with CoreUtils.preserved_frame(scene):
             for t in times:
                 scene.frame_set(int(t), subframe=t - int(t))
                 positions.append(obj.matrix_world.translation.copy())
@@ -90,8 +89,6 @@ class _ScaleKeysInternal(object):
                     rotations.append(
                         (math.degrees(e.x), math.degrees(e.y), math.degrees(e.z))
                     )
-        finally:
-            scene.frame_set(orig_frame)
 
         total = 0.0
         for i in range(1, len(positions)):

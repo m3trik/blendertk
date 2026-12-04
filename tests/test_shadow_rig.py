@@ -67,7 +67,18 @@ try:
     if not EnvUtils.workspace_root():
         EnvUtils.set_current_workspace(_workspace_store.dir_path())
 
+    # A section's maps go with it: the next one's rig would find a map in the
+    # texture folder that no plane reads -- another file's, to it -- and take
+    # a ``_<k>`` name (ShadowRig._free_path).
+    _maps_dir = ShadowRig.default_texture_dir()
+    _maps_before = set(os.listdir(_maps_dir))
+
     def reset():
+        for name in set(os.listdir(_maps_dir)) - _maps_before:
+            try:
+                os.remove(os.path.join(_maps_dir, name))
+            except OSError:
+                pass  # a folder, or held open
         bpy.ops.object.select_all(action="DESELECT")
         for o in list(bpy.data.objects):
             bpy.data.objects.remove(o, do_unlink=True)
@@ -965,6 +976,17 @@ try:
         and len(ShadowRig.find_shadow_planes()) == 1,
         f"{getattr(getattr(new, 'shadow_plane', None), 'name', None)} h={new.shadow_plane.get('objectHeight') if new else None}",
     )
+    # Each Rebuild wrote Box_shadow_1.png, _2... beside the old map and left it.
+    folder = os.path.dirname(tex_before) if tex_before else ""
+    check(
+        "rebuild keeps its map's name and leaves no old map beside it",
+        new is not None
+        and os.path.normcase(new.texture_path or "") == os.path.normcase(tex_before or "")
+        and sorted(f for f in os.listdir(folder) if f.startswith("Box_shadow"))
+        == ["Box_shadow.png"],
+        f"{tex_before} -> {getattr(new, 'texture_path', None)}; "
+        f"{sorted(f for f in os.listdir(folder) if f.startswith('Box_shadow')) if folder else None}",
+    )
     for t in (tex_before, new.texture_path if new else None):
         if t and os.path.exists(t):
             os.remove(t)
@@ -979,6 +1001,41 @@ try:
     p.update_tag()
     bpy.context.view_layer.update()
     driven = (tuple(ev(p).matrix_world.translation), float(opacity_value(rig)))
+    # A raise mid-walk left the scene on the frame it was sampling: the walk set the frame
+    # back only when it ended.
+    from blendertk.core_utils._core_utils import CoreUtils as _CU
+
+    _prior = bpy.context.scene.frame_current
+    bpy.context.scene.frame_set(7)
+    _own = _CU.__dict__.get("_evaluated_depsgraph")
+    _real = _CU._evaluated_depsgraph
+    _seen = []
+
+    def _depsgraph_then_fail(*a, **k):
+        _seen.append(bpy.context.scene.frame_current)
+        if bpy.context.scene.frame_current == 2:  # the walk runs 1..3 from 7
+            raise RuntimeError("mid-walk")
+        return _real(*a, **k)
+
+    _CU._evaluated_depsgraph = staticmethod(_depsgraph_then_fail)
+    try:
+        rig.bake(1, 3)
+        _raised = False
+    except RuntimeError:
+        _raised = True
+    finally:
+        if _own is None:
+            del _CU._evaluated_depsgraph
+        else:
+            _CU._evaluated_depsgraph = _own
+    check(
+        "bake: a raise mid-walk puts the frame back, the drivers kept",
+        _raised
+        and bpy.context.scene.frame_current == 7
+        and bool(p.animation_data and p.animation_data.drivers),
+        f"raised {_raised}, frame {bpy.context.scene.frame_current}, walked {_seen}",
+    )
+    bpy.context.scene.frame_set(_prior)
     baked = rig.bake(1, 3)
     check("bake returns the plane", baked == [p])
     check(
@@ -1096,6 +1153,13 @@ try:
         and len([n for n in _n1.notes if "no horizon map" in n]) == 1
         and not [n for n in _n2.notes if "no horizon map" in n],
         f"{_n1.notes} / {_n2.notes}",
+    )
+    # Bug: the bake's error was dropped, and the note guessed the cause.
+    # Fixed: 2026-12-03
+    check(
+        "the left-out note carries the bake's own error",
+        any("none could be baked: its targets are gone" in n for n in _n1.notes),
+        f"{_n1.notes}",
     )
 
     # ---- detach bakes a baked plane's fade where it stands ----
@@ -1769,6 +1833,28 @@ try:
         approx(rec["max_stretch"], 3.0, 1e-6),
         f"record {rec['max_stretch']}",
     )
+    # Bug: the map's key was the targets' world geometry, while the bake reads
+    # them in the contact's frame and from the ground: a moved ground never
+    # re-baked the map, and a prop carried whole with its contact re-baked an
+    # identical one (ShadowHorizon.bake_key). Added: 2026-12-03
+    _baked = os.path.getmtime(rig.horizon_path)
+    c.location = (3.0, -2.0, 0.0)
+    bpy.context.view_layer.update()
+    ShadowRig.refresh_silhouette([rig.shadow_plane])
+    _carried = os.path.getmtime(rig.horizon_path)
+    ShadowRig.set_ground_height([rig.shadow_plane], -0.5)
+    bpy.context.view_layer.update()
+    ShadowRig.refresh_silhouette([rig.shadow_plane])
+    check(
+        "a moved ground re-bakes the horizon map",
+        os.path.getmtime(rig.horizon_path) > _carried,
+        f"{os.path.getmtime(rig.horizon_path)} vs {_carried}",
+    )
+    check(
+        "a prop carried whole with its contact keeps its horizon map",
+        _carried == _baked,
+        f"{_carried} vs {_baked}",
+    )
 
     # ---- rebuild keeps the type and the horizon params ----
     rebuilt = ShadowRig.rebuild(rig.shadow_plane)
@@ -1885,7 +1971,17 @@ try:
     )
     check("combined: the map re-baked", os.path.getmtime(loose.horizon_path) > baked)
     check("combined: fresh after", not ShadowRig.silhouette_is_stale(plane))
-    ShadowRig.delete_rigs(None, delete_textures=True)
+    # The group held the contact too, so it was kept, empty (mirror of Maya's).
+    plane_name = plane.name
+    deleted = ShadowRig.delete_rigs([plane], delete_textures=True)
+    left = [o.name for o in bpy.data.objects]
+    check(
+        "combined: deleting it over targets sharing no parent leaves no group",
+        deleted == [plane_name]
+        and not [n for n in left if n.endswith(("_shadow_grp", "_contact_loc"))]
+        and {"Left", "Right"} <= set(left),
+        left,
+    )
 
     reset()
     import logging as _combined_logging
@@ -1916,6 +2012,29 @@ try:
         grab.messages,
     )
     ShadowRig.delete_rigs(None, delete_textures=True)
+
+    # A map the delete cannot remove (held open elsewhere, read-only) stays on
+    # disk, named in a warning, where it passed in silence.
+    from unittest import mock as _held_mock
+
+    reset()
+    c = cube("Box")
+    bpy.context.view_layer.update()
+    rig = ShadowRig.create([c], light_pos=(5, 5, 10), texture_res=32)
+    held = rig.texture_path
+    grab = _Grab()
+    ShadowRig.logger.addHandler(grab)
+    try:
+        with _held_mock.patch("os.remove", side_effect=PermissionError(13, "in use")):
+            ShadowRig.delete_rigs([rig.shadow_plane], delete_textures=True)
+    finally:
+        ShadowRig.logger.removeHandler(grab)
+    check(
+        "a map the delete cannot remove stays, named in a warning",
+        os.path.exists(held) and any(os.path.basename(held) in m for m in grab.messages),
+        grab.messages,
+    )
+    ptk.FileUtils.remove_files([held])
 
     # ============================ PER OBJECT + ATLAS ============================
     reset()
@@ -2018,6 +2137,43 @@ try:
     check(
         "the material still samples the atlas",
         ShadowRig._plane_texture_image(box).name == "shadow_atlas_projected",
+    )
+    # A packed plane is drawn at its tile's size, whatever size is asked (Set
+    # Source passes the panel's resolution): said, and its PNG and its cell
+    # stay alike. Bug: drawn at the size asked, the atlas refused the tile.
+    grab = _Grab()
+    ShadowRig.logger.addHandler(grab)
+    try:
+        sized = ShadowRig.refresh_silhouette([box], size=64)
+    except ValueError as error:
+        sized = error
+    finally:
+        ShadowRig.logger.removeHandler(grab)
+    check(
+        "Recalculate at another size draws a packed tile at its packed size, and says so",
+        sized == [box]
+        and tile(box).shape[:2] == (32, 32)
+        and any("32" in m for m in grab.messages),
+        f"{sized} {tile(box).shape} {grab.messages}",
+    )
+    check(
+        "the plane's cell is its tile after that Recalculate",
+        cells()[0].shape == tile(box).shape and bool((cells()[0] == tile(box)).all()),
+    )
+    # With the atlas gone from disk the re-bake cannot rewrite the tile, and
+    # says so, naming it, where it passed in silence.
+    os.replace(atlas, atlas + ".aside")
+    grab = _Grab()
+    ShadowRig.logger.addHandler(grab)
+    try:
+        ShadowRig.refresh_silhouette([box])
+    finally:
+        ShadowRig.logger.removeHandler(grab)
+        os.replace(atlas + ".aside", atlas)
+    check(
+        "Recalculate with the atlas gone names it in a warning",
+        any(os.path.basename(atlas) in m for m in grab.messages),
+        grab.messages,
     )
     # Unpack restores unit UVs and the plane's own image.
     ShadowRig.unpack_atlas([box, crate])
@@ -2141,13 +2297,109 @@ try:
         f"{hz['rect']}",
     )
     ShadowRig.delete_rigs(None, delete_textures=True)
-    for kind in ShadowRig.RIG_TYPES:
-        path = ShadowRig._atlas_path(kind)
+    for kind, path in packed.items():
         check(
             f"the {kind} atlas is removed once nothing samples it",
             not os.path.exists(path),
             path,
         )
+
+    # ---- a map of the name no plane reads is another file's ----
+    # Bug: a rig wrote its maps under fixed names into the project's texture
+    # folder, which the project's files share: a second file's Box rig wrote
+    # over the first's Box_shadow.png and its atlases, and an unpack or a
+    # delete then removed the atlas the first file samples. Fixed: 2026-12-02
+    reset()
+    _folder = ShadowRig.default_texture_dir()
+    theirs = [
+        os.path.join(_folder, n)
+        for n in ("Box_shadow.png", "Box_horizon.png", *ShadowRig.ATLAS_BASENAMES.values())
+    ]
+    for path in theirs:
+        with open(path, "wb") as fh:
+            fh.write(b"another file's map")
+    c = cube("Box")
+    bpy.context.view_layer.update()
+    rig = ShadowRig.create(
+        [c],
+        light_pos=(5, 5, 10),
+        texture_res=32,
+        rig_type="horizon",
+        horizon_size=32,
+        horizon_spans=2,
+    )
+    plane = rig.shadow_plane
+    check(
+        "a new rig's maps take the first free names",
+        (os.path.basename(rig.texture_path), os.path.basename(rig.horizon_path))
+        == ("Box_shadow_1.png", "Box_horizon_1.png"),
+        f"{rig.texture_path} {rig.horizon_path}",
+    )
+    packed = ShadowRig.pack_atlas([plane])
+    check(
+        "a new atlas takes the first free names",
+        sorted(os.path.basename(p) for p in packed.values())
+        == ["shadow_atlas_horizon_1.png", "shadow_atlas_projected_1.png"],
+        f"{packed}",
+    )
+    check("a repack rewrites the file's own atlases", ShadowRig.pack_atlas([plane]) == packed)
+    # Recalculate re-rasters, and re-bakes a changed target, over the rig's own maps.
+    c.scale.z = 1.5
+    bpy.context.view_layer.update()
+    ShadowRig.refresh_silhouette([plane])
+    check(
+        "Recalculate writes over the rig's own maps",
+        (
+            os.path.basename(ShadowRig._plane_texture_path(plane)),
+            os.path.basename(ShadowRig._plane_horizon_path(plane)),
+        )
+        == ("Box_shadow_1.png", "Box_horizon_1.png"),
+    )
+    ShadowRig.unpack_atlas([plane])
+    check(
+        "the file's own atlases go once nothing samples them",
+        not any(os.path.exists(p) for p in packed.values()),
+        f"{packed}",
+    )
+    ShadowRig.delete_rigs([plane], delete_textures=True)
+    check("delete_textures removes the rig's own maps", not os.path.exists(rig.texture_path))
+    _intact = []
+    for path in theirs:
+        with open(path, "rb") as fh:
+            _intact.append(fh.read() == b"another file's map")
+    check(
+        "another file's maps of those names are never written over or removed",
+        all(_intact),
+        f"{_intact}",
+    )
+
+    # ---- delete_textures spares a map another plane reads ----
+    # A duplicated rig reads its source's maps: deleting one with its textures
+    # left the other's silhouette gone. Fixed: 2026-12-02
+    reset()
+    c = cube("Box")
+    bpy.context.view_layer.update()
+    rig = ShadowRig.create([c], light_pos=(5, 5, 10), texture_res=32)
+    twin = rig.shadow_plane.copy()
+    bpy.context.collection.objects.link(twin)
+
+    def _same(a, b):
+        return bool(a and b) and os.path.normcase(os.path.abspath(a)) == os.path.normcase(
+            os.path.abspath(b)
+        )
+
+    check(
+        "a duplicated plane reads its source's silhouette",
+        _same(ShadowRig._plane_texture_path(twin), rig.texture_path),
+        f"{ShadowRig._plane_texture_path(twin)} {rig.texture_path}",
+    )
+    ShadowRig.delete_rigs([rig.shadow_plane], delete_textures=True)
+    check(
+        "delete_textures spares a map another plane reads",
+        os.path.exists(rig.texture_path),
+        rig.texture_path,
+    )
+    ShadowRig.delete_rigs(None, delete_textures=True)
 
     # ========== PREVIEW HYGIENE: a pass never packs; a discard spares the atlas ==========
     # What tentacle's Shadow Rig panel runs (its panel half: tentacle's

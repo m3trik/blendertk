@@ -104,7 +104,7 @@ class TexturePathEditor(ptk.LoggingMixin):
     # ------------------------------------------------------------------
 
     def texture_dir(self) -> str:
-        """The project's texture folder -- Blender analogue of Maya's sourceimages:
+        """The project's texture folder -- Blender analog of Maya's sourceimages:
         the workspace's ``sourceImages`` rule (or an existing ``sourceimages`` /
         ``textures`` folder), else the workspace root. ``""`` until the file has
         been saved (or a workspace is pinned)."""

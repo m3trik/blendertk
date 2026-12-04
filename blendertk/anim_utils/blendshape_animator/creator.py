@@ -4,7 +4,7 @@
 mayatk's ``anim_utils.blendshape_animator.creator.Creator``.
 
 A tween is a plain, history-free duplicate mesh object frozen at the base+target mix for a
-given weight (or frame) — the Blender analogue of Maya's
+given weight (or frame) — the Blender analog of Maya's
 ``cmds.duplicate(...); cmds.delete(dup, constructionHistory=True)``. It carries no shape keys
 or modifiers of its own; the user hand-sculpts it, then :class:`~.applicator.Applicator` reads
 its final vertex positions back into a driver-driven corrective shape key (see that module's

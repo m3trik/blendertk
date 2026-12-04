@@ -245,7 +245,7 @@ class SceneExporter(ptk.SceneExporterBase):
         *tasks* is EXACT (mirror of mayatk): only the entries it names run, and
         an absent task or check is off -- there are no implicit defaults. The
         panel sends every row (tentacle's ``SceneExporterSlots`` reads them), so a headless
-        caller that wants the panel's behaviour passes every row it wants on.
+        caller that wants the panel's behavior passes every row it wants on.
 
         ``tasks["version"]``, the retired Version input, was removed in
         pythontk 0.19.0: a run that still sends it is refused before anything
@@ -800,11 +800,24 @@ class SceneExporter(ptk.SceneExporterBase):
             )
         self.logger.info(f"USD written: {written}")
         self._author_lod_variants(written, export_objects)
+        # The record's materials over Blender's own conversion (which drops a
+        # map read through Separate Color); its render-active UV map is ``st``.
+        from blendertk.env_utils._env_utils import EnvUtils
+        from blendertk.env_utils.fbx_utils import FbxUtils
+        from blendertk.env_utils.material_records import MaterialRecords
+
+        def read_inputs():
+            # A USD names every map (an FBX embeds its material maps itself):
+            # each found as the file the scene uses, else where the delivery looks.
+            dirs, walk_root, _ = FbxUtils._dependency_inputs(written, None, None, (), self.logger)
+            return MaterialRecords.entries(export_objects), list(dirs) + EnvUtils.texture_search_dirs(), walk_root
+
+        self._state_usd_materials(written, ("st",), read_inputs)
         return written
 
     def _author_lod_variants(self, written: str, export_objects: List) -> None:
         """State the written LOD groups as USD variant sets ``LOD`` -- mirror of
-        mayatk's (``UsdUtils.author_lod_variants``); a ``.usdz`` is said and
+        mayatk's (``ptk.UsdLayers.author_lod_variants``); a ``.usdz`` is said and
         left as is."""
         from blendertk.edit_utils.lods import LodUtils
 
@@ -818,7 +831,7 @@ class SceneExporter(ptk.SceneExporterBase):
             for g in LodUtils.groups(roots)
         ]
         plan = ptk.LodChain.variant_plan(groups)
-        self._state_lod_variants(written, plan, UsdUtils.author_lod_variants)
+        self._state_lod_variants(written, plan, ptk.UsdLayers.author_lod_variants)
 
     #: Token -> meaning for every placeholder the Output Filename accepts, in
     #: tooltip order (meanings are tooltip markup). A subclass extends the
@@ -852,7 +865,7 @@ class SceneExporter(ptk.SceneExporterBase):
         scene = basename or "untitled"
         return ptk.StrUtils.name_pattern_context(
             # DEPRECATED alias (``ExportProfile.NAME_KEY_ALIASES``), still
-            # honoured -- no removal release is set yet -- and deliberately
+            # honored -- no removal release is set yet -- and deliberately
             # absent from NAME_TOKENS: a saved pattern spelling the name {name}
             # keeps resolving instead of baking a literal "{name}" into a
             # filename.

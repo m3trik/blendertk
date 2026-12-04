@@ -741,7 +741,7 @@ class _AnimUtilsInternal(object):
         Every per-key property (position, both handles and their types, interpolation,
         easing, key type, the dynamic easings' back/amplitude/period, selection) is read
         in bulk and written back for the survivors, so a kept key is unchanged -- only
-        its neighbours are gone. One ``clear`` + ``add`` instead of a ``remove`` per
+        its neighbors are gone. One ``clear`` + ``add`` instead of a ``remove`` per
         dropped key, each of which shifts the rest of the curve. Returns the kept count.
         """
         pts = fc.keyframe_points
@@ -787,7 +787,7 @@ class _AnimUtilsInternal(object):
         scan per key). Values are float32, as Blender stores them.
 
         One departure, deliberate: an insert between two keys SUBDIVIDES their
-        segment to keep its shape, cutting the neighbours' facing FREE / ALIGNED
+        segment to keep its shape, cutting the neighbors' facing FREE / ALIGNED
         handles; a key landing a value of its own has no shape to keep, so those
         handles stay as authored. Auto handles re-derive alike either way.
 
@@ -891,7 +891,7 @@ class _AnimUtilsInternal(object):
 
     @staticmethod
     def _remove_flat_keys(fc, tolerance, candidate=None):
-        """Remove interior keys that sit on a flat segment (value equal to both neighbours within
+        """Remove interior keys that sit on a flat segment (value equal to both neighbors within
         ``tolerance``); keeps the boundary keys. Returns the number removed.
 
         ``candidate(key)`` narrows WHICH interior keys may go; a key it refuses
@@ -998,12 +998,12 @@ class _AnimUtilsInternal(object):
     @staticmethod
     def _simplify_fcurve(fc, tolerance, candidate=None):
         """Greedy collinear reduction — drop an interior key when its value is within ``tolerance``
-        of the straight line between its neighbours (a light decimate). Returns the number removed.
+        of the straight line between its neighbors (a light decimate). Returns the number removed.
         The caller (:func:`optimize_keys`) runs ``fc.update()`` once afterward (as for
         :func:`_remove_flat_keys`).
 
         ``candidate(key)`` narrows WHICH interior keys may go — a key it refuses is
-        kept and becomes a neighbour the rest are measured against, which is how a
+        kept and becomes a neighbor the rest are measured against, which is how a
         windowed or selection-scoped pass keeps its two ends and everything outside
         it (:func:`AnimUtils.simplify_curve`). The first and last key of the curve are
         never candidates whatever it says."""
@@ -1056,6 +1056,116 @@ class _AnimUtilsInternal(object):
                     end = t1 if end is None else max(end, t1)
         return (start, end) if start is not None else None
 
+    @staticmethod
+    def _moving_key_blocks(shape_keys) -> dict:
+        """The non-reference key blocks of *shape_keys* whose weight a driver or
+        the Key's own curves move, as ``{name: data_path}``: what a blend-shape
+        bake samples, keys and takes the drivers off. A weight nothing moves,
+        and a driver on another property (a slider's range), are left alone."""
+        ad = getattr(shape_keys, "animation_data", None) if shape_keys else None
+        if ad is None:
+            return {}
+        paths = {fc.data_path for fc in ad.drivers}
+        action, slot = _AnimUtilsInternal._animating(ad)
+        if action is not None:
+            paths.update(
+                fc.data_path for fc in _AnimUtilsInternal._slot_fcurves(action, slot)
+            )
+        ref = shape_keys.reference_key
+        moving = {}
+        for kb in shape_keys.key_blocks:
+            path = kb.path_from_id("value")
+            if kb != ref and path in paths:
+                moving[kb.name] = path
+        return moving
+
+    @staticmethod
+    def _sample_blend_shapes(
+        objects=None, frame_range=None, step=1, progress_callback=None
+    ):
+        """:meth:`bake_blend_shapes`' first half, which changes nothing: the meshes
+        with a driven or keyed weight, as ``(object, shape_keys)``, and each such
+        weight's evaluated value per frame (:meth:`_moving_key_blocks`), as
+        ``{(object, key_name): [(frame, value), ...]}``.
+
+        Each frame is a checkpoint (``ptk.CancelScope.report``): Esc, or a
+        ``False`` from *progress_callback* (``(current, total, message)``), stops
+        it there. A caller that records what the write will change (Smart Bake's
+        rollback) samples first, so a stop leaves nothing to reverse.
+        """
+        import bpy
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        scene = bpy.context.scene
+        start, end = (
+            frame_range
+            if frame_range is not None
+            else (scene.frame_start, scene.frame_end)
+        )
+
+        pool = (
+            ptk.make_iterable(objects)
+            if objects is not None
+            else CoreUtils.selected_objects()
+        )
+        targets = []  # (obj, shape_keys) for meshes with a driven or keyed weight
+        moving = {}  # obj -> the names of the key blocks sampled on it
+        for o in pool:
+            if getattr(o, "type", None) != "MESH":
+                continue
+            sk = getattr(o.data, "shape_keys", None)
+            names = _AnimUtilsInternal._moving_key_blocks(sk)
+            if names:
+                targets.append((o, sk))
+                moving[o] = names
+        samples = {}  # (obj, key_name) -> [(frame, value), ...]
+        if not targets:
+            return targets, samples
+
+        frames = list(range(int(start), int(end) + 1, max(1, step)))
+        with CoreUtils.preserved_frame(scene):
+            for i, f in enumerate(frames):
+                ptk.CancelScope.report(
+                    progress_callback,
+                    i,
+                    len(frames),
+                    f"Sampling shape keys: frame {f}",
+                )
+                scene.frame_set(f)
+                depsgraph = CoreUtils._evaluated_depsgraph()  # the window layer's
+                for o, sk in targets:
+                    sk_eval = o.evaluated_get(depsgraph).data.shape_keys
+                    if sk_eval is None:
+                        continue
+                    for kb_orig, kb_eval in zip(sk.key_blocks, sk_eval.key_blocks):
+                        if kb_orig.name in moving[o]:
+                            samples.setdefault((o, kb_orig.name), []).append(
+                                (f, kb_eval.value)
+                            )
+        return targets, samples
+
+    @staticmethod
+    def _write_blend_shapes(targets, samples):
+        """:meth:`bake_blend_shapes`' second half: remove the drivers on the
+        weights :meth:`_sample_blend_shapes` sampled on its *targets*, then key
+        its *samples*. Returns the baked mesh objects."""
+        # A property can't carry both a driver and an fcurve — the driver wins.
+        for o, sk in targets:
+            ad = sk.animation_data
+            paths = set(_AnimUtilsInternal._moving_key_blocks(sk).values())
+            for drv in [fc for fc in ad.drivers if fc.data_path in paths]:
+                ad.drivers.remove(drv)
+
+        for (o, key_name), vals in samples.items():
+            kb = o.data.shape_keys.key_blocks.get(key_name)
+            if kb is None:
+                continue
+            for f, v in vals:
+                kb.value = v
+                kb.keyframe_insert("value", frame=f)
+
+        return [o for o, _ in targets]
+
 
 class AnimUtils(_AnimUtilsInternal):
     """Namespace mirror (helpers also exposed module-level)."""
@@ -1079,8 +1189,8 @@ class AnimUtils(_AnimUtilsInternal):
         # ... plus the redundant interior keys of a flat run.  What every caller
         # got before levels existed (see DEFAULT_OPTIMIZE_LEVEL).
         "flat": {"remove_static_curves": True, "remove_flat_keys": True},
-        # ... plus dropping keys that lie on the line between their neighbours.
-        # Lossy by construction: that judgement is only as good as the tolerance.
+        # ... plus dropping keys that lie on the line between their neighbors.
+        # Lossy by construction: that judgment is only as good as the tolerance.
         "simplify": {
             "remove_static_curves": True,
             "remove_flat_keys": True,
@@ -1358,7 +1468,7 @@ class AnimUtils(_AnimUtilsInternal):
         """Linearly remap *fc*'s keys (and handles) in ``[lo, hi]`` from one span to another.
 
         A key at *t* lands at ``new_start + (t - old_start) * scale``; the Blender
-        analogue of Maya's ``scaleKey``.  Returns the number of keys remapped.
+        analog of Maya's ``scaleKey``.  Returns the number of keys remapped.
         """
         span = old_end - old_start
         if abs(span) < 1e-9:
@@ -1559,7 +1669,7 @@ class AnimUtils(_AnimUtilsInternal):
           ``"aggressive"`` alias for ``"aggressive_preferred"``. ``None``/``"none"`` skips snapping.
         * ``invert_snap`` — swap directional snapping (``floor`` <-> ``ceil``).
         * ``update`` — ``True`` (default) forces a depsgraph re-evaluation (``frame_set``); ``False``
-          only writes the integer property (``frame_current``) — Blender's analogue of Maya's "change
+          only writes the integer property (``frame_current``) — Blender's analog of Maya's "change
           the current time, but do not update the world" flag.
 
         Returns the frame that was set.
@@ -2127,7 +2237,7 @@ class AnimUtils(_AnimUtilsInternal):
         on_move=None,
         time=None,
     ):
-        """Mirror keys to reverse motion — Blender analogue of Maya's invert (modes mirror its X/Y/both
+        """Mirror keys to reverse motion — Blender analog of Maya's invert (modes mirror its X/Y/both
         time/value/both, plus the reversed-copy semantics of Maya's ``time``/``relative``/
         ``delete_original``).
 
@@ -2514,7 +2624,7 @@ class AnimUtils(_AnimUtilsInternal):
     @staticmethod
     def set_interpolation(objects, interpolation="CONSTANT", handle=None):
         """Set fcurve key ``interpolation`` (``CONSTANT`` / ``LINEAR`` / ``BEZIER`` / ``SINE`` …) on
-        every key of the selection — the Blender analogue of Maya's per-key tangent type. ``handle``
+        every key of the selection — the Blender analog of Maya's per-key tangent type. ``handle``
         (``AUTO`` / ``AUTO_CLAMPED`` / ``VECTOR`` / ``ALIGNED`` / ``FREE``) optionally sets both bezier
         handle types too. Returns the number of fcurves touched."""
         interp = interpolation.upper()
@@ -3032,7 +3142,7 @@ class AnimUtils(_AnimUtilsInternal):
     ):
         """Interior keys of a flat run — mirror of ``mtk.AnimUtils.get_redundant_flat_keys``.
 
-        A key whose value matches both neighbours within *value_tolerance* is
+        A key whose value matches both neighbors within *value_tolerance* is
         redundant: the boundary pair alone reproduces the hold. Returns
         ``[(fcurve, [times]), ...]``; ``remove=True`` deletes them.
 
@@ -3043,7 +3153,7 @@ class AnimUtils(_AnimUtilsInternal):
 
         Parameters:
             objects: Objects (or their names) whose curves are read, or fcurves.
-            value_tolerance: How close a key's value must be to its neighbours'.
+            value_tolerance: How close a key's value must be to its neighbors'.
             remove: Delete the redundant keys.
             time_range: ``(start, end)`` window a key must fall inside; ``None`` is every
                 interior key.
@@ -3146,8 +3256,8 @@ class AnimUtils(_AnimUtilsInternal):
 
         Maya reduces through ``filterCurve(keyReducer)``, which weighs a key against the
         whole curve's shape; this is the greedy collinear pass, which weighs it against
-        its two neighbours. Same verb and same scope rules, different engine — the
-        parity contract is behaviour, not the arithmetic.
+        its two neighbors. Same verb and same scope rules, different engine — the
+        parity contract is behavior, not the arithmetic.
 
         ``on_delete(fcurve, frames)`` hears the frames of the keys removed, per fcurve
         (what the shot system releases its claims on).
@@ -3167,7 +3277,7 @@ class AnimUtils(_AnimUtilsInternal):
             Measured against Maya, which is the reference here: reducing the
             selected keys 3-7 and 13-17 of a 0-20 ramp leaves 3, 7, 13 and 17
             standing.  Without this the greedy pass eats a run whole -- its
-            out-of-scope neighbours anchor the line -- and the motion OUTSIDE
+            out-of-scope neighbors anchor the line -- and the motion OUTSIDE
             the selection changes, which is the one thing a scoped edit must
             not do.
             """
@@ -3228,7 +3338,7 @@ class AnimUtils(_AnimUtilsInternal):
         * ``remove_static_curves`` — a curve whose values are constant within ``value_tolerance`` is
           dropped after writing its held value back to the property (lossless).
         * ``remove_flat_keys`` — interior keys on a flat segment are removed (boundaries kept).
-        * ``simplify_keys`` — additionally drop keys that lie on the line between their neighbours.
+        * ``simplify_keys`` — additionally drop keys that lie on the line between their neighbors.
 
         A negative ``value_tolerance`` (``-1``) selects **extremes** mode: after the static pass every
         smooth curve is reduced to its extrema with refit handles (:meth:`reduce_to_extremes`); stepped
@@ -3505,7 +3615,7 @@ class AnimUtils(_AnimUtilsInternal):
         use_current_action=True,
         bake_types=None,
     ):
-        """Bake animation to plain keyframes — the Blender analogue of Maya's Smart Bake (wraps the
+        """Bake animation to plain keyframes — the Blender analog of Maya's Smart Bake (wraps the
         native ``nla.bake``, which resolves constraints/drivers/parenting via ``visual_keying``).
 
         ``objects`` defaults to the current selection; armatures bake their pose, others bake object
@@ -3574,73 +3684,16 @@ class AnimUtils(_AnimUtilsInternal):
         depsgraph, so driver results are captured — the original datablock value would not reflect a
         driver), removes the drivers, then writes the sampled keyframes so the weights export.
 
-        Only meshes whose shape keys are actually driven/animated are touched. ``frame_range`` defaults
+        Only the weights a driver or the Key's own curves move are sampled and keyed; a still weight,
+        and a driver on another property (a slider's range), are left alone. ``frame_range`` defaults
         to the scene playback range. Returns the baked mesh objects.
+
+        Esc, in a panel's armed ``ptk.CancelScope``, stops the sampling walk before
+        a driver goes or a key is written.
         """
-        import bpy
-        from blendertk.core_utils._core_utils import CoreUtils
-
-        scene = bpy.context.scene
-        start, end = (
-            frame_range
-            if frame_range is not None
-            else (scene.frame_start, scene.frame_end)
+        return _AnimUtilsInternal._write_blend_shapes(
+            *_AnimUtilsInternal._sample_blend_shapes(objects, frame_range, step)
         )
-
-        pool = (
-            ptk.make_iterable(objects)
-            if objects is not None
-            else CoreUtils.selected_objects()
-        )
-        targets = []  # (obj, shape_keys) for meshes with driven/animated shape keys
-        for o in pool:
-            if getattr(o, "type", None) != "MESH":
-                continue
-            sk = getattr(o.data, "shape_keys", None)
-            ad = getattr(sk, "animation_data", None) if sk else None
-            # slot-aware fcurve check — Blender 5.x drops the flat action.fcurves (slotted actions).
-            if ad and (
-                ad.drivers
-                or (ad.action and _AnimUtilsInternal._slot_fcurves(ad.action))
-            ):
-                targets.append((o, sk))
-        if not targets:
-            return []
-
-        # 1. Sample each non-reference key's evaluated value per frame.
-        frames = list(range(int(start), int(end) + 1, max(1, step)))
-        samples = {}  # (obj, key_name) -> [(frame, value), ...]
-        orig_frame = scene.frame_current
-        for f in frames:
-            scene.frame_set(f)
-            depsgraph = CoreUtils._evaluated_depsgraph()  # the window layer's
-            for o, sk in targets:
-                sk_eval = o.evaluated_get(depsgraph).data.shape_keys
-                if sk_eval is None:
-                    continue
-                ref = sk.reference_key
-                for kb_orig, kb_eval in zip(sk.key_blocks, sk_eval.key_blocks):
-                    if kb_orig == ref:
-                        continue
-                    samples.setdefault((o, kb_orig.name), []).append((f, kb_eval.value))
-        scene.frame_set(orig_frame)
-
-        # 2. Remove the drivers (a property can't carry both a driver and an fcurve — the driver wins).
-        for o, sk in targets:
-            ad = sk.animation_data
-            for drv in list(ad.drivers):
-                ad.drivers.remove(drv)
-
-        # 3. Write the sampled values as keyframes.
-        for (o, key_name), vals in samples.items():
-            kb = o.data.shape_keys.key_blocks.get(key_name)
-            if kb is None:
-                continue
-            for f, v in vals:
-                kb.value = v
-                kb.keyframe_insert("value", frame=f)
-
-        return [o for o, _ in targets]
 
     @staticmethod
     def get_animation_info(objects=None, by_time=False, ignore_holds=False):

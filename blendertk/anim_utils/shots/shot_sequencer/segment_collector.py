@@ -46,7 +46,7 @@ _VECTOR_PATHS = tuple(_PATH_LABELS) + ("rotation_axis_angle",)
 # Scalar channels that stand in for a Maya attribute of another name:
 # ``hide_render`` is the deliverable visibility (what a Maya ``visibility``
 # replay keys -- ``_BlenderShotTransfer._TRANSFER_LABEL_ALIASES``), so it reads as
-# Maya's channel and takes its colour.  ``hide_viewport`` is a viewport aid
+# Maya's channel and takes its color.  ``hide_viewport`` is a viewport aid
 # with no Maya twin and keeps its own name.
 _SCALAR_LABELS = {"hide_render": "visibility"}
 
@@ -65,7 +65,7 @@ class SegmentCollector:
         table mislabeled every quaternion channel by one axis.
         """
         base = _PATH_LABELS.get(data_path) or _SCALAR_LABELS.get(data_path, data_path)
-        # A custom property is labelled by its name, as Maya spells the same
+        # A custom property is labeled by its name, as Maya spells the same
         # attribute (``["opacity"]`` -> ``opacity``).
         if base.startswith('["') and base.endswith('"]'):
             base = base[2:-2]
@@ -87,7 +87,7 @@ class SegmentCollector:
         """Compact, sorted summary of channel labels (``translateX`` -> ``tx``).
 
         Twin of mayatk's ``SegmentCollector.abbreviate_attrs`` (its
-        ``Attributes.abbreviate_attrs``) for the clip centre label: first
+        ``Attributes.abbreviate_attrs``) for the clip center label: first
         character + every following uppercase letter, lowercased.
         """
         out = set()

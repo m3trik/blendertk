@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "blendertk"
-__version__ = "0.28.7"
+__version__ = "0.29.0"
 
 """blendertk — the Blender host library: each tool's API half (its operations and record
 rows), as mayatk is Maya's. tentacle holds the panels and their Slots, shared by both
@@ -60,7 +60,7 @@ DEFAULT_INCLUDE = {
     "xform_utils._xform_utils": "*",
     # Matrix helpers — mirror of mayatk's ``xform_utils.matrices.Matrices`` (the portable
     # compose/decompose/space-conversion + object-matrix IO subset over ``mathutils.Matrix``;
-    # the Maya rigging node-graph builders have no Blender analogue — see the module docstring).
+    # the Maya rigging node-graph builders have no Blender analog — see the module docstring).
     "xform_utils.matrices": [
         "Matrices",
     ],
@@ -288,7 +288,7 @@ DEFAULT_INCLUDE = {
     "light_utils.hdr_manager": ["HdrManager"],
     # The light rig engine is pythontk's; this binds Blender to it (mirror of mtk.LightRig).
     "light_utils.light_rig": ["LightRig", "BlenderLightRigHost"],
-    "mat_utils.shader_templates": ["ShaderTemplates"],
+    "mat_utils.shader_templates._shader_templates": ["ShaderTemplates"],
     # Marmoset Bridge — mirror of mayatk's ``mat_utils.marmoset_bridge._marmoset_bridge``
     # (its panel is tentacle's shared tool).
     "mat_utils.marmoset_bridge._marmoset_bridge": [
@@ -469,6 +469,16 @@ DEFAULT_INCLUDE = {
 #: read raises MovedNameError naming the new home. ``{name: (new home, version)}``;
 #: a move adds its names here in the same change set.
 MOVED_NAMES = {
+    # Pure pxr, identical in mayatk and blendertk: written once in pythontk,
+    # over the host's own USD (2026-12-02).
+    "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.29.0"),
+    "UsdUtils.expand_lod_variants": ("pythontk.UsdLayers.expand_lod_variants", "0.29.0"),
+    "UsdUtils.skinning_methods": ("pythontk.UsdLayers.skinning_methods", "0.29.0"),
+    # Aliases of their one home that nothing read (2026-12-03).
+    "MayaSceneImport.SHOTS_SECTION": ("pythontk.HandoffManifest.SHOTS", "0.29.0"),
+    "MAYA_GROUP_EMPTY_DISPLAY_SIZE": ("blendertk.NodeUtils.MAYA_GROUP_DISPLAY_SIZE", "0.29.0"),
+    # mayatk's name and value for the bake-level line (2026-12-03).
+    "LightmapBaker.BLACK_BAKE_MEAN": ("blendertk.LightmapBaker.UNLIT_BAKE_MEAN", "0.29.0"),
     # The Scene Exporter's informational LOD listing retired with its row
     # (2026-11-10): every export reads the LOD groups, and the LODs row
     # decides what ships.
@@ -956,7 +966,7 @@ MOVED_NAMES = {
     "EditUtils.STANDOFF_SAMPLES": ("blendertk.Components.STANDOFF_SAMPLES", "0.23.0"),
     # Scene Cleanup's hand-rolled purge: Blender's own one (Optimize's) instead.
     "cleanup_scene": ("blendertk.CoreUtils.purge_unused_data", "0.23.0"),
-    # The library answers the colour; the Materials panel paints the icon.
+    # The library answers the color; the Materials panel paints the icon.
     "get_mat_swatch_icon": ("blendertk.MatUtils.get_mat_swatch_color", "0.23.0"),
     # Blender's parenting operation, named apart from mayatk's ``reparent``
     # (``CoreUtils.reparent``, a decorator): one flat name, one behavior.

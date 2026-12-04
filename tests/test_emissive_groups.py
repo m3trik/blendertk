@@ -544,7 +544,7 @@ try:
     # Emission Strength), so the published strength is the scalar itself (the
     # Pure default) -- pinned, per surface, against the materials record's
     # statement of the base. An Emission shader delivers unlit (its glow is
-    # its base colour, which glTF's unlit model shades alone), so a weight on
+    # its base color, which glTF's unlit model shades alone), so a weight on
     # it plays nowhere: it is refused by name, as Maya refuses a
     # surfaceShader (2026-11-08; measured before: its entry animated an
     # emissive factor the unlit delivery never shows).
@@ -693,7 +693,7 @@ try:
         _refused = str(e)
     check("a mapped emission colour is refused a tint by name", "map" in _refused, _refused)
     check("its defaults are its weight's", sorted(EmissiveGroups.set_states("lamp")) == ["off", "on"])
-    # A colour with a black channel: no tint lights it (review 2026-11-24: an
+    # A color with a black channel: no tint lights it (review 2026-11-24: an
     # amber base read a stored 0 as 1, so a joining copy glowed cyan).
     _amber = material("amberMat", color=(1.0, 0.5, 0.0))
     panel.data.materials.append(_amber)

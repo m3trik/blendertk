@@ -143,7 +143,7 @@ class _TaskChecksMixin(_TaskDataMixin):
 
     def check_duplicate_names(self, scope=None) -> tuple:
         """Nodes sharing a base name once Blender's auto ``.001``-style suffix is stripped --
-        the Blender analogue of Maya's same-short-name-under-different-parents collision
+        the Blender analog of Maya's same-short-name-under-different-parents collision
         (Blender itself force-uniques ``bpy.data.objects`` names, so the exact Maya failure
         mode can't occur; this catches the case that motivated the check).
 
@@ -305,7 +305,7 @@ class _TaskChecksMixin(_TaskDataMixin):
         fails only for a mask map the conversion could not bring to the
         template, naming the residuals rather than blocking the fix.
 
-        The judgement is pythontk's (``MapFactory.foreign_packings``), asked
+        The judgment is pythontk's (``MapFactory.foreign_packings``), asked
         of the maps the export's materials record names
         (:meth:`MaterialRecords.entries`, the one reader of the file's
         materials) and keyed by the registry workflow the combobox named --
@@ -556,7 +556,7 @@ class _TaskChecksMixin(_TaskDataMixin):
         flagged maps that never ship: the World/Environment-Texture HDR (never
         part of the object export set at all) and the zero-user images left
         behind after a duplicate-material cleanup.  Linked libraries stay
-        whole-file — they are the analogue of Maya's scene references, not of a
+        whole-file — they are the analog of Maya's scene references, not of a
         texture.
 
         Storage-aware (mirrors mayatk's ``resolve_path`` semantics):

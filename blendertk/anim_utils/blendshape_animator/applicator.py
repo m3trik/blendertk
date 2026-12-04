@@ -14,16 +14,16 @@ idiomatic Blender substitute (a well-known rigging technique, not invented for t
 **additive corrective shape keys driven by "tent" (triangular) drivers**: one extra, purely
 additive shape key per tween, each driven by the *same* master value through a
 ``SINGLE_PROP`` scripted driver that peaks at the tween's own weight and decays linearly to
-zero at its neighbours. This reproduces Maya's piecewise-linear in-between interpolation
+zero at its neighbors. This reproduces Maya's piecewise-linear in-between interpolation
 exactly:
 
 Let ``P(v) = Basis + v * (Target - Basis)`` be the plain two-point master-key mix, and for
 each tween at weight ``w_i`` let its stored corrective delta be
 ``corrective_i = sculpted_i - P(w_i)`` (the amount the user's sculpt differs from the
 uncorrected linear blend at that weight). Give ``corrective_i`` a driver
-``tent_i(v)`` that is ``1`` at ``v = w_i``, ramps linearly to ``0`` at the neighbouring control
+``tent_i(v)`` that is ``1`` at ``v = w_i``, ramps linearly to ``0`` at the neighboring control
 weights (using the virtual endpoints ``0`` / ``1`` — Basis / Target — when there is no closer
-neighbour), and ``0`` outside that span. Then for any ``v`` between two adjacent control
+neighbor), and ``0`` outside that span. Then for any ``v`` between two adjacent control
 points ``w_k`` and ``w_(k+1)``:
 
     ``P(v) + tent_k(v)*corrective_k + tent_(k+1)(v)*corrective_(k+1)``
@@ -33,7 +33,7 @@ points ``w_k`` and ``w_(k+1)``:
 in ``v``, so interpolating its argument commutes with interpolating its value; expand and the
 ``P`` terms cancel to exactly the lerp of the two sculpted shapes). Verified in
 ``tests/test_blendshape_animator.py``. Every corrective's tent must be rebuilt whenever the set
-of applied weights changes (adding/removing a tween shifts its neighbours' spans) — see
+of applied weights changes (adding/removing a tween shifts its neighbors' spans) — see
 :meth:`Applicator._rebuild_all_tents`, called once per :meth:`apply_tweens` batch.
 
 Reuses ``blendertk.rig_utils.RigUtils.add_prop_var`` / ``refresh_drivers`` for driver
@@ -242,7 +242,7 @@ class Applicator(ptk.LoggingMixin):
     def _rebuild_all_tents(self) -> None:
         """Recompute every corrective's tent driver against the CURRENT full control-point set.
 
-        Must run after any apply — adding/removing a control weight shifts its neighbours'
+        Must run after any apply — adding/removing a control weight shifts its neighbors'
         spans, exactly like Maya recalculating a blendShape's piecewise curve whenever an
         in-between target is added or removed.
         """

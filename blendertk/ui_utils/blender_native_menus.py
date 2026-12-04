@@ -2,7 +2,7 @@
 # coding=utf-8
 """Symbolic-name -> Blender native-menu resolution + Qt wrapping for the both-button chord menu.
 
-The Blender analogue of :class:`mayatk.ui_utils.maya_native_menus.MayaNativeMenus`. Maya wraps
+The Blender analog of :class:`mayatk.ui_utils.maya_native_menus.MayaNativeMenus`. Maya wraps
 its live menu by lifting the real ``QAction`` rows off the menu bar into an
 ``EmbeddedMenuWidget``; Blender draws its menus in OpenGL, so :meth:`get_menu` builds the same
 widget by *harvesting* the menu's Python ``draw`` (see :mod:`.menu_harvest`) — always the live
@@ -92,7 +92,7 @@ class BlenderNativeMenus(ptk.LoggingMixin):
     _SELECT_FALLBACK = "VIEW3D_MT_select_object"
 
     # "Rigging" fronts the armature domain: the Pose menu while posing, the Edit Armature
-    # menu otherwise (out of mode it opens poll-greyed via the harvest's edit_object
+    # menu otherwise (out of mode it opens poll-grayed via the harvest's edit_object
     # injection — Maya's Skeleton menu is likewise always openable).
     RIG_BY_MODE = {
         "POSE": "VIEW3D_MT_pose",

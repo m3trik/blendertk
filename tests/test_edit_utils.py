@@ -1675,7 +1675,7 @@ try:
         check("ungroup: duplicate group in input is tolerated", False, repr(exc))
 
     # ---- detach_components separate_each: the explode must return exactly what the
-    # pre-optimisation nested per-iteration diff returned. The loop now takes ONE
+    # pre-optimization nested per-iteration diff returned. The loop now takes ONE
     # bpy.data.objects snapshot before it and ONE difference after, instead of a
     # set() + full RNA walk per source object.
 

@@ -13,7 +13,7 @@ move together:
 - ``move_shot_to_position`` reorders via the pure ``plan_reorder`` + apply park/land,
   teleporting each shot's keys to the reordered slot;
 - ``trim_shot_to_content`` shrinks a padded shot's bounds inward to its keyed content
-  WITHOUT moving the shot's own keys, rippling the neighbour.
+  WITHOUT moving the shot's own keys, rippling the neighbor.
 
 It also checks the host half the shared Shot Sequencer panel reaches the scene
 through (``SequencerHost``).  The panel's own checks -- its drag, delete, key
@@ -435,7 +435,7 @@ def _run_sequencer_checks():
 
     # ---- resize_shot_bounds: boundary moves, keys stay -------------------
     # Audit contract: a plain edge drag moves the BOUNDARY only.  EVERY edge
-    # move ripples the neighbours on that side, so a gap keeps its width —
+    # move ripples the neighbors on that side, so a gap keeps its width —
     # growing pushes them away, shrinking pulls them in behind the bound —
     # while the pivot's own keys, stranded ones included, never move.
     build_scene()
@@ -624,7 +624,7 @@ def _run_sequencer_checks():
     )
 
     # A slide ripples ONE side; the other has to hold.  Without the clamp a
-    # slide TOWARD the un-rippled side went straight over the neighbour and
+    # slide TOWARD the un-rippled side went straight over the neighbor and
     # the store held two shots claiming one span.  (mayatk parity: an outer
     # gap drag pulled "Step 4.8" 212 frames earlier onto "Step 4.4".)
     bpy.ops.object.select_all(action="SELECT")
@@ -663,7 +663,7 @@ def _run_sequencer_checks():
         == (100, 200),
         f"{[(s.name, s.start, s.end) for s in store.sorted_shots()]}",
     )
-    # Open room still absorbs a slide — the clamp only holds at a neighbour.
+    # Open room still absorbs a slide — the clamp only holds at a neighbor.
     store.update_shot(sb_id, start=140, end=240)
     seq.slide_shot(sb_id, 120, direction="downstream")
     check(
@@ -934,7 +934,7 @@ def _run_sequencer_checks():
 
     # ---- the panel's key / clip drags are tentacle's --------------------------
     # The Shot Sequencer panel's handlers -- chained and batched key moves, key
-    # and clip drags onto keyed neighbours, contiguous / split / keyless seams,
+    # and clip drags onto keyed neighbors, contiguous / split / keyless seams,
     # the closing rule, Move to Shot's head landing, a Shift retime and a plain
     # edge shrink through the drag -- moved with the panel:
     # tentacle's ``tests/blender/shot_sequencer_panel_check.py``
@@ -979,8 +979,8 @@ def _run_sequencer_checks():
     # ---- Move to Shot keeps what stays in the source (mirror of mayatk's
     # TestMoveToShotKeepsWhatStaysInTheSource; BACKLOG 2026-10-11): the source
     # plays the same up to its last stayed key (from its first, for a head
-    # run).  75 is no extreme: its handles come from both neighbours.  No
-    # shot on the source's far side: a neighbour pin there freezes the whole
+    # run).  75 is no extreme: its handles come from both neighbors.  No
+    # shot on the source's far side: a neighbor pin there freezes the whole
     # curve's handles (``_insert_shape_keys``), which would hide the case.
     _tail_keys = ((55, 0), (65, 2), (75, 4), (85, 6), (95, 1), (110, 5), (140, 0))
     _head_keys = ((10, 3), (55, 6), (65, 5), (75, 3), (85, 1), (95, 0))
@@ -1192,7 +1192,7 @@ def _run_sequencer_checks():
         _pinned == 1 and _run_end == 50.0 and _d < 1e-4 and _first == 50.0,
         f"pinned={_pinned} run_end={_run_end} C {_d:.5f} first={_first}",
     )
-    # (3) Content leaving a shot keeps its neighbours' poses (gap 10): the
+    # (3) Content leaving a shot keeps its neighbors' poses (gap 10): the
     # value its last key held over every shot after it, the ramp out of the
     # previous shot's last key, a step held into the next shot, an object
     # keyed only in the shot that goes.
@@ -2141,21 +2141,7 @@ def _run_sequencer_checks():
         seq.detect_next_shot(gap_threshold=5.0) is None,
     )
 
-    # ---- expand_shot / set_shot_start --------------------------------------
-    build_scene()
-    store = fresh_store()
-    seq = ShotSequencer(store)
-    a_id = store.shot_by_name("A").shot_id
-    d = seq.expand_shot(a_id, 15)
-    a, b = store.shot_by_name("A"), store.shot_by_name("B")
-    check(
-        "expand_shot: A end ->15 (+5), B rippled +5",
-        d == 5 and a.end == 15 and (b.start, b.end) == (25, 35),
-        f"d={d} A.end={a.end} B={(b.start, b.end)}",
-    )
-    check(
-        "expand_shot: never contracts", seq.expand_shot(a_id, 12) == 0.0 and a.end == 15
-    )
+    # ---- set_shot_start -------------------------------------------------------
     build_scene()
     store = fresh_store()
     seq = ShotSequencer(store)
@@ -2571,7 +2557,7 @@ def _run_sequencer_checks():
         f"{found}",
     )
 
-    # -- a bounds grow moves the neighbour WHOLE (a plain drag never claims) --
+    # -- a bounds grow moves the neighbor WHOLE (a plain drag never claims) --
     st, sq, obs = fresh(
         {"leadOut": {10: 0, 20: 1, 40: 1, 50: 0}, "bOwn": {55: 0, 60: 1, 80: 1, 90: 5}}
     )
@@ -2615,7 +2601,7 @@ def _run_sequencer_checks():
         f"{times_of(obs['aTail'])} A={(a.start, a.end)}",
     )
     # Every-frame content across a shared seam: the only new key is the
-    # neighbour's opening pose re-keyed at its new start (the fencepost split).
+    # neighbor's opening pose re-keyed at its new start (the fencepost split).
     st, sq, obs = fresh({"baked": {t: float(t) for t in range(0, 121)}})
     a = sq.define_shot("A", 0, 50, objects=["baked"])
     b = sq.define_shot("B", 50, 100, objects=["baked"])
@@ -2783,7 +2769,7 @@ def _run_sequencer_checks():
 
     # -- a moving bound takes the system's own samples with it -------------
     # Mirror of mayatk's Step 3.1 -> Shot 3.3 case: the trim rippled the
-    # neighbour back onto the frames the shot gave up and only then
+    # neighbor back onto the frames the shot gave up and only then
     # reconciled, leaving the pivot's end sample mid-content ("the plug
     # animation now jumps").  mayatk's tests carry the production numbers.
     def play(ob, frames):
@@ -3092,9 +3078,9 @@ def _run_sequencer_checks():
     st, sq, obs = fresh({"rtA": {10: 0, 40: 5}, "rtB": {70: 0, 90: 5}})
     a = sq.define_shot("A", 0, 50, objects=["rtA"])
     b = sq.define_shot("B", 60, 100, objects=["rtB"])
-    sq.set_shot_duration(a.shot_id, 100)
+    sq.resize_shot(a.shot_id, 0, 100)
     check(
-        "retime order: set_shot_duration keeps the scaled key out of the ripple",
+        "retime order: resize_shot keeps the scaled key out of the ripple",
         times_of(obs["rtA"]) == [20.0, 80.0]
         and times_of(obs["rtB"]) == [120.0, 140.0]
         and (b.start, b.end) == (110, 150),
@@ -3114,8 +3100,8 @@ def _run_sequencer_checks():
 
     # -- a SHRINKING retime scales first, then ripples (mirror of mayatk's
     # TestAShrinkingRetimeNeverScalesItsNeighbour, 2026-09-19).  Rippled first,
-    # a shrink wider than the gap landed the neighbour inside the pivot's span
-    # and the scale then retimed the neighbour's keys with the pivot's.
+    # a shrink wider than the gap landed the neighbor inside the pivot's span
+    # and the scale then retimed the neighbor's keys with the pivot's.
     def shrink_scene():
         st_, sq_, obs_ = fresh(
             {"srA": {5: 0, 20: 4, 35: 1, 48: 6}, "srB": {62: 0, 72: 7, 90: 2}}
@@ -3128,15 +3114,6 @@ def _run_sequencer_checks():
     sq.resize_shot(sa.shot_id, 0, 25)  # halved; the gap is only 10 wide
     check(
         "shrink retime: the neighbour moves rigidly, the pivot scales",
-        bounds(sa, sb) == (0, 25, 35, 75)
-        and times_of(obs["srA"]) == [2.5, 10.0, 17.5, 24.0]
-        and times_of(obs["srB"]) == [37.0, 47.0, 65.0],
-        f"bounds={bounds(sa, sb)} A={times_of(obs['srA'])} B={times_of(obs['srB'])}",
-    )
-    sq, obs, sa, sb = shrink_scene()
-    sq.set_shot_duration(sa.shot_id, 25)
-    check(
-        "shrink duration: the neighbour moves rigidly, the pivot scales",
         bounds(sa, sb) == (0, 25, 35, 75)
         and times_of(obs["srA"]) == [2.5, 10.0, 17.5, 24.0]
         and times_of(obs["srB"]) == [37.0, 47.0, 65.0],
@@ -3185,7 +3162,7 @@ def _run_sequencer_checks():
         f"steps={sq.ledger.step_times(rkey)}",
     )
 
-    # (A Ctrl edge drag moving no sample, and Ctrl past the neighbour, are the
+    # (A Ctrl edge drag moving no sample, and Ctrl past the neighbor, are the
     # panel's gesture:
     # tentacle's ``tests/blender/shot_sequencer_panel_check.py``.)
 
@@ -3553,7 +3530,7 @@ def _run_sequencer_checks():
         f"{times_of(obs['padG'])}",
     )
 
-    # -- extend: the reached key stays enclosed, the neighbour ripples ------
+    # -- extend: the reached key stays enclosed, the neighbor ripples ------
     st, sq, obs = fresh({"extA": {0: 0, 40: 5, 55: 6}, "extB": {80: 0, 100: 5}})
     s0 = sq.define_shot("S0", 0, 50, objects=["extA"])
     s1 = sq.define_shot("S1", 70, 120, objects=["extB"])
@@ -3694,7 +3671,7 @@ def _run_sequencer_checks():
         f"{ov}",
     )
 
-    # -- redundancy: a neighbour whose derived handle would re-derive holds ----
+    # -- redundancy: a neighbor whose derived handle would re-derive holds ----
     st, sq, obs = fresh({"rdA": {-10: 0, 0: 5, 10: 5, 20: 5}})
     rd_fc = fc_of(obs["rdA"])
     for kp in rd_fc.keyframe_points:
@@ -3728,7 +3705,7 @@ def _run_sequencer_checks():
     # -- respace retimes gap content and leaves every shot playing as it did ----
     # BACKLOG 2026-08-29 (blendertk): mayatk's pin + gap retime.  Keys sit
     # BETWEEN the bounds, so the pin has to split segments, and AUTO handles,
-    # which re-derive from neighbours, are the hard case.
+    # which re-derive from neighbors, are the hard case.
     for rt_handle in ("AUTO", "AUTO_CLAMPED"):
         st, sq, obs = fresh(
             {
@@ -4577,8 +4554,9 @@ def _run_sequencer_checks():
     # its action slot's: with LinkA keyed 10/20 and an Alt+D LinkB sharing its
     # action, every op walking owner by owner moved, scaled or pinned the
     # shared curve once per sharer -- LinkB a member or not (measured 7 of 15
-    # ops: a slide landed [20, 30] for [15, 25], set_shot_duration [10, 12.5]
-    # for [10, 15]).  Ledger format 2 keys a claim by the curve's identity.
+    # ops: a slide landed [20, 30] for [15, 25], set_shot_duration (since
+    # removed) [10, 12.5] for [10, 15]).  Ledger format 2 keys a claim by the
+    # curve's identity.
     # Each op runs on a control (LinkA alone) and with LinkB sharing.
     def ld_scene(share, member):
         st, sq, obs = fresh({"ldA": {10: 0.0, 20: 5.0}, "ldOther": {30: 1.0, 40: 7.0}})
@@ -4611,7 +4589,6 @@ def _run_sequencer_checks():
         "move_shot": lambda sq, a, b: sq.move_shot(a.shot_id, 15),
         "slide_shot": lambda sq, a, b: sq.slide_shot(a.shot_id, 15),
         "ripple_downstream": lambda sq, a, b: sq.ripple_downstream(a.shot_id, 10, 5),
-        "set_shot_duration": lambda sq, a, b: sq.set_shot_duration(a.shot_id, 5),
         "resize_shot": lambda sq, a, b: sq.resize_shot(a.shot_id, 10, 15),
         "add_shot_space": lambda sq, a, b: sq.add_shot_space(a.shot_id, 5, "leading"),
         "split, tail slid": lambda sq, a, b: sq.slide_shot(

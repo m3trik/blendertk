@@ -13,12 +13,12 @@ in it (and in its children). Apply keeps the collection's place under its
 parent; Remove deletes the objects only the group holds and the light data
 only they used.
 
-**Units and axes.** A payload is centimetres, degrees and Y-up whatever the
+**Units and axes.** A payload is centimeters, degrees and Y-up whatever the
 scene's units (``ptk.LightRigPayload``), so a rig saved in Maya lands in
 Blender where it was: positions and orientations go through the Y-up <-> Z-up
 change of basis, lengths through the scene's ``scale_length`` (``Units``), and
 every length or angle a light's ``attrs`` hold through its property's unit
-(``LENGTH`` in centimetres, ``ROTATION`` in degrees). A light's local axes are
+(``LENGTH`` in centimeters, ``ROTATION`` in degrees). A light's local axes are
 the same in both hosts: it shines down its own -Z.
 
 **What carries.** A light's type and settings by their neutral names
@@ -123,7 +123,7 @@ class _BlenderLightRigHostInternal(object):
     def _resolve(cls, owner, attr: str) -> Optional[Tuple[Any, Any, str]]:
         """``(container, its property, name)`` for *attr* on an object's data or
         else on *owner* itself (a light's ``color`` is its data's, never the
-        object's viewport colour): a property name or a data path under it."""
+        object's viewport color): a property name or a data path under it."""
         base, _, name = attr.rpartition(".")
         for candidate in (getattr(owner, "data", None), owner):
             if candidate is None:

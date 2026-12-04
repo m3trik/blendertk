@@ -428,7 +428,7 @@ class _TaskDefinitionsMixin:
                 # Registry-derived: the item list comes from pythontk's
                 # container/format registry, so inserting a format upstream
                 # shifts every index after it and a template that stored
-                # "JPG" would silently start selecting its neighbour. Persist
+                # "JPG" would silently start selecting its neighbor. Persist
                 # the VALUE (see StateManager.restore_by); indices already on
                 # disk are migrated once by _legacy_combo_index. Mirrors mayatk.
                 "restore_by": "text",
@@ -482,7 +482,7 @@ class _TaskDefinitionsMixin:
                 # Registry-derived: the item list comes from pythontk's
                 # container/format registry, so inserting a format upstream
                 # shifts every index after it and a template that stored
-                # "JPG" would silently start selecting its neighbour. Persist
+                # "JPG" would silently start selecting its neighbor. Persist
                 # the VALUE (see StateManager.restore_by); indices already on
                 # disk are migrated once by _legacy_combo_index. Mirrors mayatk.
                 "restore_by": "text",

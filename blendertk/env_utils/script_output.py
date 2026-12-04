@@ -1,6 +1,6 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Blender script-output console — the blendertk analogue of mayatk's ``ScriptConsole``.
+"""Blender script-output console — the blendertk analog of mayatk's ``ScriptConsole``.
 
 Maya is a Qt app, so mayatk docks a syntax-highlighted ``uitk.ScriptOutput`` straight into
 Maya's layout via ``workspaceControl``. Blender is **not** a Qt app, so this host gets the
@@ -23,7 +23,7 @@ same result from two focused collaborators:
 persistence**: ``show()``/``hide()`` record the visible state (and the user's strip
 height) in a small JSON flag under Blender's user config dir, and :func:`restore` —
 called by the tentacle host at launch — re-opens the console if it was open when the
-previous session ended. This is the Blender analogue of Maya's ``workspaceControl``
+previous session ended. This is the Blender analog of Maya's ``workspaceControl``
 ``uiScript`` restore (Maya re-runs the uiScript from its workspace prefs; Blender has no
 such hook, so the host calls :func:`restore` explicitly).
 
@@ -396,7 +396,7 @@ class ScriptConsole:
         return self
 
     def _restore(self) -> "ScriptConsole":
-        """Reinstate the previous session's console — the Blender analogue of Maya's
+        """Reinstate the previous session's console — the Blender analog of Maya's
         ``workspaceControl`` ``uiScript`` restore (Maya re-runs the uiScript from its
         workspace prefs at launch; Blender has no such hook, so the tentacle host calls
         this explicitly once the Qt host is up). Starts capture unconditionally, then

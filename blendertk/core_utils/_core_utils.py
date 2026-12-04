@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 import pythontk as ptk
 
-_DUP_SUFFIX_RE = re.compile(r"\.\d{3}$")
+_DUP_SUFFIX_RE = re.compile(r"\.\d{3,}$")
 
 
 # NOTE: ``export_selection_fbx`` moved to ``env_utils/fbx_utils.py`` (consolidated into
@@ -131,6 +131,18 @@ class _CoreUtilsInternal(object):
 
         if objects is None:
             objects = [o for o in bpy.data.objects if o.animation_data]
+        # A target's evaluated copy holds what it had at its last update, and
+        # a custom property set from Python tags nothing: a driver reading one
+        # a rig just added read it as missing, divided by zero and stayed
+        # invalid (measured: a wheel rig's height). Tagged, the update below
+        # brings each target's copy current.
+        for obj in objects:
+            ad = getattr(obj, "animation_data", None)
+            for d in ad.drivers if ad else ():
+                for var in d.driver.variables:
+                    for target in var.targets:
+                        if target.id is not None:
+                            target.id.update_tag()
         bpy.context.view_layer.update()  # settle new drivers + relations first
         for obj in objects:
             ad = getattr(obj, "animation_data", None)
@@ -503,7 +515,7 @@ class _CoreUtilsInternal(object):
         The naive form (``sum(max(len(p.vertices) - 2, 0) for p in me.polygons)``) pays a
         Python-level RNA property read per polygon and was reimplemented at five call sites.
         ``polygons.foreach_get("loop_total", buf)`` pulls every per-face corner count in ONE
-        call, so the arithmetic vectorises: measured 6-12x faster on 10k-100k-poly meshes
+        call, so the arithmetic vectorizes: measured 6-12x faster on 10k-100k-poly meshes
         (see the fan-count parity test in ``tests/test_core_utils.py``).
 
         The counts are exactly those of the loop form: a polygon fan-triangulates into
@@ -562,8 +574,9 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         """Strip Blender's ``.NNN`` name-collision suffix (``Cube.001`` -> ``Cube``).
 
         Blender appends ``.001``/``.002``/… when a new datablock's name collides with an existing
-        one; this returns the base name. The single SSoT for that convention across blendertk (used
-        by the scene exporter's duplicate-name guard and the hierarchy sync's pull matching).
+        one (``.1000`` past ``.999``, measured on 5.1); this returns the base name. The single
+        SSoT for that convention across blendertk (used by the scene exporter's duplicate-name
+        guard and the hierarchy sync's pull matching).
         """
         return _DUP_SUFFIX_RE.sub("", name)
 
@@ -817,7 +830,7 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
                     pass
 
     @staticmethod
-    def undoable(fn):
+    def undoable(fn=None, *, name: str = ""):
         """Wrap ``fn`` so its changes collapse into a single Blender undo step.
 
         Decorator form of :func:`undo_chunk` — an operator, or an explicit
@@ -827,14 +840,23 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         So ``fn`` mixing raw edits with operator calls would otherwise leave several
         separate undo-stack entries instead of one.  Delegates to :func:`undo_chunk`
         so the toggle-and-push technique has a single definition.
+
+        The step is named *name* -- what Edit > Undo History reads, the phrase
+        mayatk's twin gives Maya's Edit menu (``@CoreUtils.undoable(name="Bake
+        Lightmaps")``) -- else for ``fn``.
         """
 
-        @wraps(fn)
-        def wrapper(*args, **kwargs):
-            with CoreUtils.undo_chunk(getattr(fn, "__name__", "blendertk op")):
-                return fn(*args, **kwargs)
+        def decorate(func):
+            @wraps(func)
+            def wrapper(*args, **kwargs):
+                with CoreUtils.undo_chunk(
+                    name or getattr(func, "__name__", "blendertk op")
+                ):
+                    return func(*args, **kwargs)
 
-        return wrapper
+            return wrapper
+
+        return decorate(fn) if fn is not None else decorate
 
     @staticmethod
     def undo_checkpoint(fn):
@@ -936,7 +958,7 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
 
     @staticmethod
     def get_scene_info(objects=None):
-        """Scene audit record — the Blender analogue of Maya's Get Scene Info (a focused
+        """Scene audit record — the Blender analog of Maya's Get Scene Info (a focused
         object/poly/material summary, not Maya's adaptive game-ready tri-budget profiler).
 
         ``objects`` defaults to every object in the current scene. Returns a dict with object
@@ -1334,6 +1356,43 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
                         vl.objects.active = active
                     except RuntimeError:  # left the layer inside the block
                         pass
+
+    @staticmethod
+    @contextmanager
+    def preserved_frame(scene=None):
+        """Put the scene's current frame back after a block that walks the timeline --
+        mirror of ``mtk.CoreUtils.preserved_frame``.
+
+        Sampling over frames moves the playhead, and a tool that leaves it moved has changed
+        the user's scene for nothing -- a block that raises part-way too, so the frame comes
+        back from ``finally``, its subframe with it. It is set again only when the block left
+        it elsewhere: every ``frame_set`` re-evaluates the scene. The restore is guarded --
+        logged, never raised -- as :meth:`preserved_selection`'s is. Decorates a function too
+        (``@CoreUtils.preserved_frame()``).
+
+        Parameters:
+            scene: The scene whose frame is kept (default: the context's).
+
+        Yields:
+            (int): The captured frame.
+
+        Example:
+            >>> with CoreUtils.preserved_frame():
+            ...     for frame in frames:
+            ...         bpy.context.scene.frame_set(frame)
+        """
+        import logging
+
+        import bpy
+
+        scene = scene if scene is not None else bpy.context.scene
+        frame, subframe = scene.frame_current, scene.frame_subframe
+        try:
+            yield frame
+        finally:
+            with ptk.CoreUtils.teardown_guard(logging.getLogger(__name__), "frame"):
+                if (scene.frame_current, scene.frame_subframe) != (frame, subframe):
+                    scene.frame_set(frame, subframe=subframe)
 
     @staticmethod
     def reorder_objects(objects=None, method="name", reverse=False):

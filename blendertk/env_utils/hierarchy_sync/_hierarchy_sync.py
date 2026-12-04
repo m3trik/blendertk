@@ -3,7 +3,7 @@
 """Hierarchy Sync core engine — mirror of mayatk's ``env_utils.hierarchy_sync._hierarchy_sync``.
 
 Diffs the current scene's object hierarchy against a reference object set (in practice, a
-``.blend`` linked in as a library — Blender's closest analogue of Maya's namespace-sandboxed
+``.blend`` linked in as a library — Blender's closest analog of Maya's namespace-sandboxed
 reference import; an ``.fbx`` reference is first converted to a throwaway ``.blend`` by
 :func:`stage_reference_blend` so the pipeline stays format-agnostic; see
 ``hierarchy_sync_session.HierarchySyncSession`` for how the library is staged/torn down),
@@ -50,7 +50,7 @@ _FBX_STAGE_WORKER = os.path.join(os.path.dirname(__file__), "_fbx_stage_worker.p
 
 
 # ---------------------------------------------------------------------------
-# Path building — the Blender analogue of mayatk's DAG full-path / clean-path split.
+# Path building — the Blender analog of mayatk's DAG full-path / clean-path split.
 # ---------------------------------------------------------------------------
 
 
@@ -427,7 +427,7 @@ class HierarchySync(ptk.LoggingMixin):
 
     @staticmethod
     def _finalize_stub_node(obj) -> None:
-        """Tag and colour a newly created stub Empty.
+        """Tag and color a newly created stub Empty.
 
         Informational only — unlike mayatk's ``lockNode``, Blender has no lock-from-delete
         primitive to enforce protection.

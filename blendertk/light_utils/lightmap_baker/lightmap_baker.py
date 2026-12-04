@@ -52,6 +52,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 import pythontk as ptk
 
+from blendertk.core_utils._core_utils import CoreUtils
 from blendertk.light_utils._light_utils import LightUtils
 from blendertk.mat_utils.bake_sets import LightmapExcludeSet, LightmapIsolateSet
 from blendertk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
@@ -76,7 +77,9 @@ class LightmapBakeResult:
             (:meth:`LightmapBaker.bake_targets`); mayatk's Arnold bake is the
             one that has to leave them out.
         unbaked: Objects the bake was asked for and produced nothing for (a
-            cancel, a failed render). They keep any map they already had.
+            cancel, a failed render, a re-bake's way of baking that was
+            refused while another baked: the log says why). They keep any map
+            they already had.
         moving: Objects left out because the scene's animation moves them
             (``XformUtils.moving``): a map baked in one pose is wrong in every
             other (a door baked shut shows the cabinet's dark on its inside
@@ -575,9 +578,12 @@ class LightmapBaker(ptk.LoggingMixin):
         return names - set(cls._moving(sorted(names)))
 
     def _drop_moving(self, moving) -> List[str]:
-        """Drop the maps the objects among *moving* were baked with before (a recording bake only) -- mirror of
-        mayatk's. Returns those dropped."""
-        if not moving or not self.record:
+        """Drop the maps the objects among *moving* were baked with before.
+
+        Mirror of mayatk's (every bake here records itself: there is no measuring
+        bake). Returns those dropped.
+        """
+        if not moving:
             return []
         baked = set(LightmapRecords.baked_objects())
         dropped = [n for n in moving if n in baked]
@@ -595,6 +601,7 @@ class LightmapBaker(ptk.LoggingMixin):
     # The workflow -- what the panel runs, and what a script should
     # ------------------------------------------------------------------
 
+    @CoreUtils.undoable(name="Bake Lightmaps")
     def bake(
         self,
         objects=None,
@@ -652,6 +659,14 @@ class LightmapBaker(ptk.LoggingMixin):
         objects own in an atlas they share -- and the only files it sets aside
         are ones no object reads any more.
 
+        One undo step (``CoreUtils.undoable``), as mayatk's: one Undo takes back
+        every change it made to the scene -- the markers, the records, the
+        lights preflight upgraded. The files it wrote are not the scene's to
+        undo: a map waits in the session until the save, so one the scene no
+        longer reads goes nowhere (:meth:`LightmapRecords._commit_pending`),
+        but a map an unsaved bake had written there already keeps what this
+        one wrote over it.
+
         Parameters:
             objects: Mesh objects; ``None`` for the selection. Anything without
                 a mesh of its own (an Empty, a light) bakes nothing; a light
@@ -685,8 +700,6 @@ class LightmapBaker(ptk.LoggingMixin):
         # Read once: the Scope's lights are found in what the bake was handed,
         # and the bake itself selects along the way.
         if objects is None:
-            from blendertk.core_utils._core_utils import CoreUtils
-
             objects = CoreUtils.selected_objects()
         # The Exclude set comes off BEFORE anything else touches the scene.
         targets, result.excluded, result.moving = self._targets(objects)
@@ -696,6 +709,13 @@ class LightmapBaker(ptk.LoggingMixin):
         self._drop_moving(result.moving)
         if not targets:
             count = len(result.excluded) or len(result.moving)
+            if result.excluded and result.moving:
+                # Each reason with its count, as mayatk's _nothing_to_bake.
+                result.refused = (
+                    f"Nothing to bake: {len(result.excluded)} in the Exclude set, "
+                    f"{len(result.moving)} moved by the animation."
+                )
+                return result
             result.refused = (
                 "Nothing to bake: "
                 + ("the object is" if count == 1 else f"all {count} objects are")
@@ -948,6 +968,7 @@ class LightmapBaker(ptk.LoggingMixin):
             names = [n for n in names if n in wanted]
         return sorted(names)
 
+    @CoreUtils.undoable(name="Re-bake Changed Lightmaps")
     def rebake_changed(
         self,
         packing: Optional[str] = None,
@@ -970,7 +991,7 @@ class LightmapBaker(ptk.LoggingMixin):
         material keeps ONE atlas and every other cell keeps its texels; each
         way of baking is one :meth:`bake` call, the reflection probe captured
         after the last. A lighting change stales everything lit by it, said
-        before anything renders.
+        before anything renders. One undo step, as :meth:`bake` is.
 
         Parameters:
             packing: ``"atlas"`` or ``"per_object"`` for every target;
@@ -1037,6 +1058,7 @@ class LightmapBaker(ptk.LoggingMixin):
                 output_dir,
             )
 
+    @CoreUtils.undoable(name="Re-bake Lightmaps")
     def rebake(
         self,
         objects=None,
@@ -1051,7 +1073,7 @@ class LightmapBaker(ptk.LoggingMixin):
         :meth:`rebake_changed` redoes what it can see: each packed, lit and
         placed as recorded (:meth:`_rebake`), an atlas member written back
         into its own cell where it fits. Objects with no lightmap yet are left
-        out: :meth:`bake` bakes them.
+        out: :meth:`bake` bakes them. One undo step, as :meth:`bake` is.
 
         Parameters:
             objects: Default: the selection (:meth:`rebake_report`).
@@ -1098,9 +1120,13 @@ class LightmapBaker(ptk.LoggingMixin):
 
         One :meth:`bake` per way of baking -- packed (atlases first; *packing*
         forces one way) and lit (the recorded rule, :meth:`_lit_as`; ``None``:
-        none recorded) -- the reflection probe after the last. The shared body
-        of :meth:`rebake_changed` and :meth:`rebake`; the caller holds the
-        folders (:meth:`_keeping_folders`). Mirror of mayatk's.
+        none recorded) -- the reflection probe after the last (that way
+        refused, once after the ways, lit as the last that baked). A way refused
+        (its lights all off, say) costs only its own objects: they are
+        reported unbaked and the rest still bake; ``refused`` only when every
+        way was. The shared body of :meth:`rebake_changed` and :meth:`rebake`;
+        the caller holds the folders (:meth:`_keeping_folders`). Mirror of
+        mayatk's.
         """
         result = LightmapBakeResult(report=report)
         if not report.targets:
@@ -1134,6 +1160,9 @@ class LightmapBaker(ptk.LoggingMixin):
             return keep
 
         probe = self.reflection_probe
+        not_baked: List[str] = []
+        part = None
+        lit_last = None  # the rule of the last way that baked
         try:
             for i, (chosen, rule, targets) in enumerate(passes):
                 # One probe, of the room as the LAST bake leaves it.
@@ -1146,12 +1175,35 @@ class LightmapBaker(ptk.LoggingMixin):
                         **bake_kwargs,
                     )
                 self._merge_result(result, part)
-                if cancelled or (part.refused and not part.maps):
+                if part.maps:
+                    lit_last = rule
+                if cancelled:
                     break
+                if part.refused and not part.maps:
+                    # The objects the refusal did not already report (one
+                    # left nothing to bake names its hidden, excluded, moving).
+                    told = set(part.excluded) | set(part.hidden) | set(part.moving)
+                    missed = [t for t in targets if t not in told]
+                    if missed:
+                        self.logger.warning(
+                            "%s: %d not baked: %s", label, len(missed), part.refused
+                        )
+                    not_baked.extend(missed)
         finally:
             self.reflection_probe = probe
+        last_refused = part is not None and not part.maps
+        if probe and not cancelled and result.maps and last_refused:
+            # The probe was the last way's to take, and that way was refused:
+            # taken once, lit as the last way that baked (bake's own guard).
+            try:
+                with self._lit_as(lit_last), self._lighting(list(result.maps)):
+                    with self._staged():
+                        result.probe = self.bake_probe(result.maps)
+            except Exception as e:
+                self.logger.warning("Reflection probe not captured: %s", e)
         if result.maps:
             result.refused = None
+            result.unbaked.extend(o for o in not_baked if o not in result.unbaked)
         result.report = replace(
             report, in_place=tuple(result.in_place), repack=dict(result.repacked)
         )
@@ -1159,13 +1211,15 @@ class LightmapBaker(ptk.LoggingMixin):
 
     def map_folders(self, objects=None) -> Dict[str, List[str]]:
         """``{folder: [map file names]}`` -- where the maps *objects* (names)
-        read are on disk (default: every baked object). A missing map is in
-        none. Mirror of mayatk's."""
+        read are on disk (default: every baked object), a map waiting in the
+        session for the save by its home, the folder the save puts it in. A
+        missing map is in none. Mirror of mayatk's."""
         wanted = None if objects is None else {getattr(o, "name", o) for o in objects}
         out: Dict[str, List[str]] = {}
         for name, map_name, path in LightmapRecords._reads():
             if path and (wanted is None or name in wanted):
-                names = out.setdefault(os.path.normpath(os.path.dirname(path)), [])
+                home = os.path.dirname(LightmapRecords._home(path))
+                names = out.setdefault(os.path.normpath(home), [])
                 if map_name not in names:
                     names.append(map_name)
         return out
@@ -1808,8 +1862,6 @@ class LightmapBaker(ptk.LoggingMixin):
     def _rendered_collections() -> set:
         """:meth:`_render_collections` of the layer a bake renders: the window's
         (windowless, the scene's default layer)."""
-        from blendertk.core_utils._core_utils import CoreUtils
-
         return LightmapBaker._render_collections(CoreUtils._active_view_layer())
 
     @staticmethod
@@ -1855,13 +1907,13 @@ class LightmapBaker(ptk.LoggingMixin):
         Both directions, because a lightmap has no correct ABSOLUTE level and
         each failure is a *successful* render of a wrong scene: nothing
         upstream errors, and the artist otherwise finds out in the web preview,
-        where it reads as a pipeline bug. The black half caught an unlit room;
-        the blown half was missing until a Maya-bridge send crossed at 5.4e8 W
-        per fixture, saturated every atlas at the half-float ceiling and
-        reported success (mayatk CHANGELOG 2026-08-29). Measured by
+        where it reads as a pipeline bug. The unlit half catches a room no
+        light reached (the default world alone bakes ~0.05); the blown half was
+        missing until a Maya-bridge send crossed at 5.4e8 W per fixture,
+        saturated every atlas at the half-float ceiling and reported success
+        (mayatk CHANGELOG 2026-08-29). Measured by
         :meth:`peak_level`; logged with a light audit, so a bad result carries
-        its own diagnosis. Mirror of mayatk's, which calls its lower line UNLIT
-        (it sits higher there, where dim-but-lit maps are the failure).
+        its own diagnosis. Mirror of mayatk's, its lines and words included.
         """
         try:
             peak = self.peak_level(paths)
@@ -1870,18 +1922,19 @@ class LightmapBaker(ptk.LoggingMixin):
         if peak is None:
             return None
         _path, mean, saturated = peak
-        if mean < self.BLACK_BAKE_MEAN:
+        if mean < self.UNLIT_BAKE_MEAN:
             self.logger.warning(
-                "Bake is essentially BLACK (brightest map mean %.4f). The bake "
-                "renders the scene's own lights: check light power (W), that the "
-                "lights are visible to the RENDER (not just the viewport), and "
-                "that the world background is not black -- an emissive material "
-                "lights a Cycles bake only while its object is render-visible.\n"
+                "Bake is essentially UNLIT (brightest map mean %.4f, expected "
+                "1.0+). The bake renders the scene's own lights: check light "
+                "power (W) and that the lights are visible to the RENDER (not "
+                "just the viewport) -- the default gray world alone bakes about "
+                "0.05, and an emissive material lights a Cycles bake only while "
+                "its object is render-visible.\n"
                 "Scene lights at bake time:\n%s",
                 mean,
                 self._light_audit(getattr(self, "_last_lit", None)),
             )
-            return "bake is essentially BLACK — check light power (see the console)."
+            return "bake is essentially UNLIT — check light power (see the console)."
         if mean >= self.BLOWN_BAKE_MEAN:
             self.logger.warning(
                 "Bake is BLOWN OUT (brightest map mean %.4g%s). A lightmap is "
@@ -1958,8 +2011,6 @@ class LightmapBaker(ptk.LoggingMixin):
         rather than the whole table. *names* keeps the rows to those lights (``None``:
         every one); a light in *hidden* is marked as switched on for the bake.
         """
-        from blendertk.core_utils._core_utils import CoreUtils
-
         vl = CoreUtils._active_view_layer()  # the window's (windowless: the default)
         keep = None if names is None else set(names)
         rows: List[str] = []
@@ -2193,8 +2244,15 @@ class LightmapBaker(ptk.LoggingMixin):
         # twin heals every separated map; here only the atlas path did, so the
         # default Per-Object bake -- the panel's own default -- shipped the halo,
         # and the same object came back different depending on the packing mode.
+        # Each reported, as a render is -- a load, a fill and a write a map,
+        # seconds across a room's. Not stopped there: a render can already
+        # stand where the map its object reads stood (an unsaved bake's session
+        # copy), so a map rendered is a map finished; a cancel then stops only
+        # what would follow (the reflection probe). mayatk's twin.
         if heal:
-            for path in result.values():
+            for i, (name, path) in enumerate(list(result.items())):
+                if on_progress is not None:
+                    on_progress(i, len(result), f"{name} (finishing)")
                 self._heal_dead_texels(path)
         return result
 
@@ -4555,8 +4613,6 @@ class LightmapBaker(ptk.LoggingMixin):
         ``False`` cancels before anything is written. One undo step for the
         file's part.
         """
-        from blendertk.core_utils._core_utils import CoreUtils
-
         result = LightmapBakeResult()
         groups = self._combine_groups(maps)
         if not groups:
@@ -4797,9 +4853,10 @@ class LightmapBaker(ptk.LoggingMixin):
     # ------------------------------------------------------------------
 
     #: The brightest map's mean RGB, below which a bake is not a dark look but an
-    #: unlit render (mirrors mayatk's guard; measured there: unlit 0.008 vs properly
-    #: lit 1.0+ -- two orders of magnitude apart).
-    BLACK_BAKE_MEAN: float = 0.02
+    #: unlit render -- mayatk's line, name and value. Measured here on 5.1: no
+    #: lights under Blender's default gray world bakes a 0.047 peak, one 300 W
+    #: area light 1.42; the 0.02 this was before let the first ship unsaid.
+    UNLIT_BAKE_MEAN: float = 0.2
     #: ...and above which it is not a bright room but a unit error upstream. A
     #: lightmap is scene-relative irradiance, so a correctly translated room lands
     #: within a few multiples of 1.0 whatever its exposure; this sits ~2 orders above
@@ -4957,8 +5014,6 @@ class LightmapBaker(ptk.LoggingMixin):
         read once (its lights are the Scope's own -- :meth:`_scope_lights`)."""
         if objects is not None:
             return objects
-        from blendertk.core_utils._core_utils import CoreUtils
-
         return CoreUtils.selected_objects()
 
     def _bake_lights(self, scope=None) -> _BakeLights:
@@ -5022,8 +5077,6 @@ class LightmapBaker(ptk.LoggingMixin):
         """
         import bpy
 
-        from blendertk.core_utils._core_utils import CoreUtils
-
         def scene_meshes():
             return TextureBaker.resolve_meshes(list(bpy.context.scene.objects))
 
@@ -5054,8 +5107,6 @@ class LightmapBaker(ptk.LoggingMixin):
         or every one in the scene."""
         import bpy
 
-        from blendertk.core_utils._core_utils import CoreUtils
-
         def scene_lights():
             return [o for o in bpy.context.scene.objects if o.type == "LIGHT"]
 
@@ -5082,8 +5133,6 @@ class LightmapBaker(ptk.LoggingMixin):
         select and is left out of the objects this returns."""
         import bpy
 
-        from blendertk.core_utils._core_utils import CoreUtils
-
         found = [
             bpy.data.objects.get(obj) if isinstance(obj, str) else obj
             for obj in objects or ()
@@ -5105,8 +5154,6 @@ class LightmapBaker(ptk.LoggingMixin):
         from blendertk.node_utils._node_utils import NodeUtils
 
         if objects is None:
-            from blendertk.core_utils._core_utils import CoreUtils
-
             objects = CoreUtils.selected_objects()
         given = [
             bpy.data.objects.get(o) if isinstance(o, str) else o
@@ -5221,8 +5268,6 @@ class LightmapBaker(ptk.LoggingMixin):
         and left off, never a failed bake. Yields the lights it switched on.
         """
         import bpy
-
-        from blendertk.core_utils._core_utils import CoreUtils
 
         lights = []
         for name in names or []:

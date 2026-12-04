@@ -1143,9 +1143,9 @@ try:
         all(ptk.ArticulationModel.is_identity(j.get("anchor")) for j in entry["joints"]),
         [j.get("anchor") for j in entry["joints"]],
     )
-    # Articulation v2 is in metres as the file frames each joint: the FBX writer
+    # Articulation v2 is in meters as the file frames each joint: the FBX writer
     # puts the scene's unit on the export's root and writes every frame below it in
-    # Blender units read as centimetres, so a joint's rest is 0.01 m per Blender
+    # Blender units read as centimeters, so a joint's rest is 0.01 m per Blender
     # unit whatever the scene's unit or the writer's (ArticulatedRig._FRAME_METRES).
     units = bpy.context.scene.unit_settings
     saved_units = (units.system, units.scale_length)
@@ -2657,7 +2657,7 @@ try:
     ]
     turn = max(min(a, abs(2 * math.pi - a)) for a in angles)  # q and -q: one turn
     # The record here is the plan's (rig.record(), Blender units); the GLB's frames
-    # are the record's metres, as the producer states them (no unit is measured).
+    # are the record's meters, as the producer states them (no unit is measured).
     k = ArticulatedRig.unit_scale()
     stretch = max(
         (Vector(t) - Vector(wt) * k).length / max(Vector(wt).length * k, 1e-9)

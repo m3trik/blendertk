@@ -17,9 +17,10 @@ the written file: Blender's FBX writer turns a Principled BSDF into a Phong
 shininess), which no reader of the file can tell from an authored one.
 
 This module only GATHERS: a Principled BSDF's sockets in the ``pbr``
-vocabulary, an Emission-only surface as ``unlit``, and the maps by logical
-channel (:class:`~blendertk.mat_utils.mat_manifest.MatManifest`). What they
-mean in glTF's terms is the model's. It is the one reader of the file's
+vocabulary, an Emission-only surface as ``unlit``, and the material's reading
+(:meth:`~blendertk.mat_utils.mat_manifest.MatManifest.reading`: each map by
+logical channel and how it reaches it). What they mean in glTF's terms is the
+model's. It is the one reader of the file's
 materials -- the alpha mode a graph authors, Blender's unlit model, the
 opacity's scalar part -- and the export's compatibility check asks it too.
 
@@ -37,7 +38,7 @@ logger = logging.getLogger(__name__)
 class MaterialRecords(ptk.HelpMixin):
     """Blender's materials, stated for the ``materials`` record."""
 
-    #: How ``MatUtils`` marks a cutout in the graph -- a labelled ``GREATER_THAN``
+    #: How ``MatUtils`` marks a cutout in the graph -- a labeled ``GREATER_THAN``
     #: Math node thresholding the alpha, whose second input is the cutoff.
     MASK_NODE_LABEL = "Mask Threshold"
 
@@ -120,9 +121,13 @@ class MaterialRecords(ptk.HelpMixin):
         found: List[Dict[str, Any]] = []
         for material in materials:
             node = cls._principled(material)
+            # Read once: its maps, and the image nodes their placement is read
+            # from. A stored image is stated by a copy written out for it,
+            # which the export embeds.
+            reading, images = MatManifest._read(material, stored=True)
             if node is not None:
                 family, values = "pbr", cls._principled_values(material, node)
-                values.update(cls._uv_values(material, notes))
+                values.update(cls._uv_values(material, notes, images))
             elif cls._is_unlit(material):
                 family, values = "unlit", cls._emission_values(material)
             else:
@@ -134,14 +139,13 @@ class MaterialRecords(ptk.HelpMixin):
                     )
                 continue
             found.append(
-                ptk.MaterialFamilies.entry(
-                    family,
-                    material.name,
-                    values,
-                    # Its maps by channel, read off this material alone
-                    # (``MatManifest.build`` would resolve the objects again).
-                    MatManifest._process_material(material),
-                    unlit=material.name in unlit,
+                ptk.MaterialFamilies.statement(
+                    {
+                        **reading,
+                        "family": family,
+                        "props": values,
+                        "unlit": material.name in unlit,
+                    },
                     notes=notes,
                 )
             )
@@ -150,7 +154,10 @@ class MaterialRecords(ptk.HelpMixin):
     # ---------------------------------------------------------------- values
     @classmethod
     def _uv_values(
-        cls, material: Any, notes: Optional[List[str]] = None
+        cls,
+        material: Any,
+        notes: Optional[List[str]] = None,
+        images: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """The UV transform *material*'s maps share, in the family's
         vocabulary (``uv_offset``, ``uv_scale``: Blender's UV space, which the
@@ -158,16 +165,20 @@ class MaterialRecords(ptk.HelpMixin):
         Texture nodes' Vector, its Location and Scale. Empty with none, or one
         that changes nothing. Maps placed differently state the first one's,
         and a rotation, another mapping type or a driven input -- which the
-        record has no term for -- is said in *notes*. Mirror of mayatk's
-        ``place2dTexture`` reader."""
+        record has no term for -- is said in *notes*. *images* is the
+        material's ``{channel: Image Texture node}`` where the caller has read
+        it already. Mirror of mayatk's ``place2dTexture`` reader."""
         from blendertk.mat_utils.mat_manifest import MatManifest
+
+        if images is None:
+            images = MatManifest._channel_image_nodes(material)
 
         def said(sentence: str) -> None:
             if notes is not None:
                 notes.append(f"Material {material.name}: {sentence}")
 
         found = None
-        for image in MatManifest._channel_image_nodes(material).values():
+        for image in images.values():
             socket = image.inputs.get("Vector")
             if socket is None or not socket.is_linked:
                 continue
@@ -244,7 +255,7 @@ class MaterialRecords(ptk.HelpMixin):
     @classmethod
     def _emission_values(cls, material: Any) -> Dict[str, Any]:
         """Blender's unlit model -- an Emission surface, alone or mixed with a
-        Transparent BSDF: its colour times its strength, and the mix's factor
+        Transparent BSDF: its color times its strength, and the mix's factor
         as the opacity."""
         from blendertk.mat_utils._mat_utils import MatUtils
 
@@ -299,7 +310,7 @@ class MaterialRecords(ptk.HelpMixin):
         rig's silhouette x its plane's ``opacity`` fade, read at the current
         frame (a keyed fade also ships as a fade track, which drives the same
         factor). A texture alone states nothing: its alpha rides the base
-        colour texture -- a detached shadow plane, its fade baked into the
+        color texture -- a detached shadow plane, its fade baked into the
         PNG, whose second (inactive) output's Principled is never read. The
         FBX carries neither: a shadow plane held at 0.836 reached WebXR at
         alpha 1.0, solid black where the viewport drew it half-transparent
@@ -460,7 +471,7 @@ class MaterialRecords(ptk.HelpMixin):
         """The Principled BSDF's emission strength, or 1.0 when driven/absent.
 
         It defaults to **0** on a fresh Principled BSDF -- the same trap as
-        Maya's separate emission weight -- so reading the colour without it
+        Maya's separate emission weight -- so reading the color without it
         reports emission on a material that renders black.
         """
         socket = node.inputs.get("Emission Strength")
@@ -470,7 +481,7 @@ class MaterialRecords(ptk.HelpMixin):
 
     @staticmethod
     def _emission_color(node) -> Optional[List[float]]:
-        """The Principled BSDF's constant emission colour, or ``None``.
+        """The Principled BSDF's constant emission color, or ``None``.
 
         A socket driven by a texture has a meaningless ``default_value``, so a
         linked socket yields nothing here -- the map is carried separately.

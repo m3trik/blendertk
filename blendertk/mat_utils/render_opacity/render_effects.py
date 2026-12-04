@@ -5,7 +5,7 @@ mayatk's ``mat_utils.render_opacity.RenderEffects``: ``btk.RenderEffects`` ↔ `
 ``RenderOpacity`` is the previous name; its import alias was removed in blendertk 0.20.0).
 
 Adds a keyable custom property per channel to objects — ``opacity`` (0-1) and ``highlight`` with its
-colour ramp — the channels the deliverables carry. ``key_fade`` animates a fade and, for opacity,
+color ramp — the channels the deliverables carry. ``key_fade`` animates a fade and, for opacity,
 **mirrors it onto the object's render visibility** (stepped, hidden when opacity ≤ 0), as mayatk
 mirrors it onto ``visibility``. ``key_fade`` / ``key_pulse`` key from the scene's effect recipe
 (``scene_recipe``) unless told otherwise, as the Shot Manifest's build does through ``apply_effect``
@@ -21,7 +21,7 @@ writes no visibility mirror.
   - **No attribute-vs-material split** -- in either DCC now: the viewport material binding (Maya's
     "material" mode, the material drivers here) was retired 2026-09-05 and the mode removed
     2026-09-21; lookdev is the WebXR push.
-  - **No transform/shape split & no ``visibility`` attr.** The visibility analogue is the object's
+  - **No transform/shape split & no ``visibility`` attr.** The visibility analog is the object's
     ``hide_render`` (render visibility), keyed stepped.
 
 ``import bpy`` is deferred into the call bodies so the module resolves headless / under the .venv.
@@ -34,14 +34,14 @@ import pythontk as ptk
 
 class RenderEffects(ptk.LoggingMixin):
     """Per-object render-effect channels: the keyable ``opacity`` prop (mirrored
-    to render visibility) and the ``highlight`` prop with its colour."""
+    to render visibility) and the ``highlight`` prop with its color."""
 
     ATTR_NAME = "opacity"
     #: The highlight channel: an additive emissive intensity (0-1) plus its
-    #: colour, both custom properties on the object. Mirror of mayatk's
+    #: color, both custom properties on the object. Mirror of mayatk's
     #: ``channels.HIGHLIGHT`` row; the GLB half lives in pythontk's table.
     HIGHLIGHT_ATTR = "highlight"
-    #: The two ends of the highlight's colour ramp: the property read at
+    #: The two ends of the highlight's color ramp: the property read at
     #: intensity 1 and the one read at 0. Mirror of mayatk's
     #: ``HIGHLIGHT.color_stops``; the published keys the GLB carrier expects
     #: are pythontk's, and :data:`HIGHLIGHT_TRACK_STOPS` states them so the two
@@ -50,7 +50,7 @@ class RenderEffects(ptk.LoggingMixin):
     HIGHLIGHT_TRACK_STOPS = ptk.ColorStops("highlight_color", "highlight_color_dim")
     CHANNELS = ("opacity", "highlight")
     #: The fcurve data paths of every render-effect property (the channels
-    #: and both ends of the highlight colour) -- the mirror of mayatk's
+    #: and both ends of the highlight color) -- the mirror of mayatk's
     #: ``ChannelSpec.attrs``, what the shot system reads as content beside the
     #: transform channels.
     PROP_PATHS = tuple(f'["{n}"]' for n in CHANNELS + HIGHLIGHT_COLOR_STOPS.keys)
@@ -60,7 +60,7 @@ class RenderEffects(ptk.LoggingMixin):
     PROXY_MARKER = ptk.MeshConvert.CURVE_PROXY_MARKER
     #: ``<object>__<channel>`` (``ptk.SceneRecords.TRANSPORT``).
     PROXY_SEPARATOR = ptk.SceneRecords.TRANSPORT.separator
-    # The render-visibility channel mirrored from opacity (Blender's m_Enabled analogue).
+    # The render-visibility channel mirrored from opacity (Blender's m_Enabled analog).
     VIS_PATH = "hide_render"
 
     # ------------------------------------------------------------------ helpers
@@ -238,7 +238,7 @@ class RenderEffects(ptk.LoggingMixin):
         properties written (mirror of mayatk's).
 
         A declared channel is seeded through its own ensurer (limits and the
-        colour ramp are the channel's); any other label lands as a float, or
+        color ramp are the channel's); any other label lands as a float, or
         as one component of an existing vector property. Frames must already
         be on the scene's clock. Each label's keys land in one bulk write
         (:meth:`_land_keys`).
@@ -284,7 +284,7 @@ class RenderEffects(ptk.LoggingMixin):
         (``AnimUtils._insert_keys``): a key on a keyed frame replaces it, and
         the property ends at the last key's value. Each interpolation lands on
         its own point only (``set_key`` also restyles a subframe key's
-        whole-frame neighbour), and an artist's FREE / ALIGNED handles are not
+        whole-frame neighbor), and an artist's FREE / ALIGNED handles are not
         cut by the insert's subdivision.
 
         The curve is looked up once; a missing one is made by keying the
@@ -383,14 +383,14 @@ class RenderEffects(ptk.LoggingMixin):
 
     @classmethod
     def ensure_highlight_props(cls, obj, color=None, dim_color=None):
-        """Seed ``highlight`` (0-1, keyable) and both ends of its colour ramp.
+        """Seed ``highlight`` (0-1, keyable) and both ends of its color ramp.
 
-        An end the object already carries is kept: colours are written only
+        An end the object already carries is kept: colors are written only
         where the channel is being created. Unstated ends take the effect
         recipe's defaults (``ptk.EffectRecipe``) -- the bright end the linear
         value OF #0054DD, matching mayatk's ``highlight`` attribute preset; the
         dim end BLACK on purpose, so the published ramp collapses to the
-        one-colour shape this channel had before the end existed.
+        one-color shape this channel had before the end existed.
         """
         defaults = ptk.EffectRecipe().colors
         color = defaults[0] if color is None else color
@@ -460,8 +460,8 @@ class RenderEffects(ptk.LoggingMixin):
         """Key a repeating bright/dim pulse on *channel*'s prop over ``start..end``.
 
         The highlight by default; on the opacity channel it is a blink (no
-        render-visibility mirror, as mayatk). A colour for a channel with no
-        colour ramp is skipped.
+        render-visibility mirror, as mayatk). A color for a channel with no
+        color ramp is skipped.
 
         Mirror of mayatk's ``RenderEffects.key_pulse``: four LINEAR keys per
         cycle (bright hold, ramp down, dim hold, ramp up), because the published
@@ -471,7 +471,7 @@ class RenderEffects(ptk.LoggingMixin):
         at 24 fps beats as one keyed at 30; a lead left ``None`` beside a given
         *period* or *ramp_fraction* is that cycle's own ramp. Channel creation is owned here too
         (see :meth:`_ensure_channel`); a channel created here takes the recipe's
-        colours, and *color* / *dim_color* are written over them when given.
+        colors, and *color* / *dim_color* are written over them when given.
         The keys already in the window are replaced.
 
         The train is bracketed by dim keys at *start* and *end*, because an
@@ -549,7 +549,7 @@ class RenderEffects(ptk.LoggingMixin):
                     continue
                 try:
                     attr = cls._color_attr(channel, stop)
-                except ValueError:  # no colour ramp on this channel; mayatk skips
+                except ValueError:  # no color ramp on this channel; mayatk skips
                     continue
                 obj[attr] = [float(c) for c in value[:3]]
             keyed.append(obj.name)
@@ -562,7 +562,7 @@ class RenderEffects(ptk.LoggingMixin):
         """The WebXR-push overlay that previews one effect on *objects* at *keys*.
 
         Mirror of mayatk's ``RenderEffects.preview_channels``: nothing is
-        created, keyed or coloured. The objects' names go into
+        created, keyed or colored. The objects' names go into
         ``ptk.MeshConvert.effect_preview_channels``, and the result goes to
         ``WebXrPreview.push(data_export=...)``, which builds the GLB as if these
         keys had been authored -- with whatever the objects already carry left
@@ -651,19 +651,19 @@ class RenderEffects(ptk.LoggingMixin):
             CoreUtils.select(resolved)
         return [o.name for o in resolved]
 
-    # ------------------------------------------------------------------ colour
+    # ------------------------------------------------------------------ color
 
     @classmethod
     def _color_attr(cls, channel, stop: str = "hi") -> str:
-        """The property holding one end of *channel*'s colour ramp.
+        """The property holding one end of *channel*'s color ramp.
 
         Parameters:
             channel: The channel name; ``"highlight"``.
-            stop: ``"hi"`` (the colour at intensity 1) or ``"lo"`` (at 0).
+            stop: ``"hi"`` (the color at intensity 1) or ``"lo"`` (at 0).
 
         Raises:
             KeyError: For a channel that is not a render-effect channel.
-            ValueError: For one that owns no colour, or an unknown *stop*.
+            ValueError: For one that owns no color, or an unknown *stop*.
         """
         if stop not in ("hi", "lo"):
             raise ValueError(f"Unknown colour stop {stop!r}; expected 'hi' or 'lo'.")
@@ -703,7 +703,7 @@ class RenderEffects(ptk.LoggingMixin):
     def channel_colors(
         cls, objects=None, channel="highlight", stop: str = "hi"
     ) -> dict:
-        """What each object's channel colour is authored as right now.
+        """What each object's channel color is authored as right now.
 
         The read half of :meth:`set_channel_color` -- what a revision starts
         from, and what proves one landed.
@@ -716,7 +716,7 @@ class RenderEffects(ptk.LoggingMixin):
                 ``"lo"``.
 
         Returns:
-            ``{object name: (r, g, b)}``, skipping objects without the colour.
+            ``{object name: (r, g, b)}``, skipping objects without the color.
         """
         attr = cls._color_attr(channel, stop)
         pool = (
@@ -732,7 +732,7 @@ class RenderEffects(ptk.LoggingMixin):
 
     @classmethod
     def channel_color_stops(cls, objects=None, channel="highlight") -> dict:
-        """Both ends of each object's colour ramp, high first.
+        """Both ends of each object's color ramp, high first.
 
         Mirror of mayatk's ``RenderEffects.channel_color_stops``. What an
         editor showing the two ends side by side seeds from: reading the pair
@@ -766,12 +766,12 @@ class RenderEffects(ptk.LoggingMixin):
     def set_channel_color(
         cls, objects=None, color=None, channel="highlight", stop: str = "hi"
     ) -> list:
-        """Restate an already-authored channel colour, leaving its keys alone.
+        """Restate an already-authored channel color, leaving its keys alone.
 
         The revision path for a look signed off after the pulses were keyed.
-        The colour is its own property rather than part of the curve, so it can
+        The color is its own property rather than part of the curve, so it can
         be rewritten at any time and the animation is untouched -- which is what
-        makes a scene-wide recolour a one-liner instead of a re-key.
+        makes a scene-wide recolor a one-liner instead of a re-key.
 
         Parameters:
             objects: Objects to write. ``None`` takes the selection, and falls
@@ -787,7 +787,7 @@ class RenderEffects(ptk.LoggingMixin):
 
         Raises:
             ValueError: When *color* is missing or is not three components, or
-                the channel owns no colour.
+                the channel owns no color.
         """
         attr = cls._color_attr(channel, stop)
         if color is None:
@@ -1270,7 +1270,7 @@ class RenderEffects(ptk.LoggingMixin):
         plan :meth:`key_fade` / :meth:`key_pulse` key by hand
         (``ptk.EffectRecipe.plan``), placed where a behavior template puts it
         (``EffectRecipe.window``), written by :meth:`write_keys`. It deletes
-        nothing, and writes the recipe's colours only on a channel it creates.
+        nothing, and writes the recipe's colors only on a channel it creates.
         *curve_key* spells the returned keys' curves (:meth:`write_keys`; the
         manifest passes ``BlenderShotsHost.curve_key``). The effect is declared
         once, in ``ptk.EffectRecipe.EFFECTS``: the channel it keys
@@ -1403,7 +1403,7 @@ class RenderEffects(ptk.LoggingMixin):
                 # One published key per end the object actually carries. An
                 # object stating no dim end states nothing for it, so the
                 # reader falls back to THAT end's default (black) rather than
-                # to the bright colour.
+                # to the bright color.
                 for prop, key in zip(
                     cls.HIGHLIGHT_COLOR_STOPS.keys, cls.HIGHLIGHT_TRACK_STOPS.keys
                 ):
@@ -1425,7 +1425,7 @@ class RenderEffects(ptk.LoggingMixin):
         curves and never writes.
 
         Version 2: which objects carry which channels (:meth:`visibility_tracks`)
-        and their colours. The curves are the file's own, each on its proxy in
+        and their colors. The curves are the file's own, each on its proxy in
         each take the write bakes (:meth:`stage_export_proxies`), so no frame
         and no rate is published: a curve scopes to its clip by construction.
 

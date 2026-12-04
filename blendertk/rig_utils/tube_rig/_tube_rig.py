@@ -285,6 +285,26 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             self.create_root()
         return self.create_armature(pts, radius=radius)
 
+    @staticmethod
+    def _strategy(name):
+        """The strategy class *name* registers (``TUBE_STRATEGIES``).
+
+        The check every entry point makes before it makes anything, so a name no
+        strategy registers is refused, never built as a chain or as FK -- mirror
+        of mayatk's.
+
+        Raises:
+            ValueError: No strategy registers *name*; the message names the ones
+                that do.
+        """
+        strategy_cls = TUBE_STRATEGIES.get(name)
+        if strategy_cls is None:
+            raise ValueError(
+                f"Unknown tube rig strategy '{name}'. "
+                f"Available: {', '.join(sorted(TUBE_STRATEGIES))}."
+            )
+        return strategy_cls
+
     @CoreUtils.undoable
     def create_joints(
         self, strategy="spline", num_joints=-1, radius=-1.0, reverse=False, edges=None
@@ -305,8 +325,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             list: The bone names, root first.
 
         Raises:
-            ValueError: No centerline could be read from the mesh.
+            ValueError: No strategy registers *strategy*, or no centerline could be read
+                from the mesh.
         """
+        self._strategy(strategy)
         if strategy == "anchor":
             num_joints = 2
         centerline = self.resolve_centerline(num_joints, edges=edges)
@@ -315,20 +337,26 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         return list(bones)
 
     def _add_auto_bend(self, controls, factor=0.5):
-        """Auto-bend: the middle control bulges in +Y as the two end controls compress together — a
-        distance-driven mirror of Maya's ``setup_auto_bend`` (its ``multiplyDivide`` on the mid
-        offset). +Y follows Maya's up-axis convention, which is perpendicular to the axis for the
-        common Z/X-aligned tube. Uses ``delta_location`` so the bulge is ADDITIVE to the user's
-        manual handle position (like Maya's separate auto-bend offset group). No-op for fewer than 3
-        controls (nothing between the two ends to bulge)."""
-        import bpy
+        """Auto-bend: the middle control bulges in +Y as the end controls close in.
 
+        A distance-driven mirror of Maya's ``setup_auto_bend`` (its
+        ``multiplyDivide`` on the mid offset). +Y follows Maya's up-axis
+        convention, which is perpendicular to the axis for the common
+        Z/X-aligned tube. Uses ``delta_location`` so the bulge is ADDITIVE to the
+        user's manual handle position (like Maya's separate auto-bend offset
+        group). The distance and its rest length are both read from the
+        controls' own channels (``LOCAL_SPACE``, their ``matrix_basis``), which
+        nothing above them moves: a world distance read a parent scaled down
+        after the build as compression and bowed the hose at rest, and a rest
+        length taken through the parent-inverse of a root scaled before the
+        controls were made did the same. No-op for fewer than 3 controls
+        (nothing between the two ends to bulge).
+        """
         if len(controls) < 3:
             return
         start, end = controls[0], controls[-1]
         mid = controls[len(controls) // 2]
-        bpy.context.view_layer.update()
-        rest = (start.matrix_world.translation - end.matrix_world.translation).length
+        rest = (start.matrix_basis.translation - end.matrix_basis.translation).length
         RigUtils.add_distance_driver(
             mid,
             "delta_location",
@@ -337,6 +365,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             end,
             expression=f"max(0.0, ({rest:.5f} - dist)) * {factor}",
             var_name="dist",
+            space="LOCAL_SPACE",
         )
         RigUtils.refresh_drivers([mid])
 
@@ -568,7 +597,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
     def _end_control(self, armature, bones, index):
         """Resolve the rig's start (``0``) / end (``-1``/last) control Empty, or ``None``
-        for a bare chain — the Blender analogue of mayatk's ``_end_control``.
+        for a bare chain — the Blender analog of mayatk's ``_end_control``.
 
         Scene-derived (no build registry, so post-restart rigs still resolve): the
         Spline IK constraint on the chain carries the driver curve, and each of the
@@ -631,7 +660,15 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                     ebones.remove(eb)
 
     def constrain_end_with_falloff(
-        self, armature, bones, anchor, mesh, falloff=5.0, bone_index=-1, control=None
+        self,
+        armature,
+        bones,
+        anchor,
+        mesh,
+        falloff=5.0,
+        bone_index=-1,
+        control=None,
+        profile="smoothstep",
     ):
         """Constrain one end of a BOUND tube rig to an external *anchor* object with a distance-falloff
         weight blend — Blender mirror of mayatk's ``constrain_end_with_falloff`` (the granular Step-4
@@ -648,11 +685,15 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         to the anchor, so the whole end assembly (curve hook + IK-driven bones) follows
         coherently; the falloff blend alone would drag only the near-end skin while the
         IK curve stayed put. Bare bound chains (no controls) keep the direct falloff-only
-        behaviour. *bone_index* picks the end (0 = start, -1 = end). Returns the created
+        behavior. *bone_index* picks the end (0 = start, -1 = end). Returns the created
         anchor-bone name.
 
         Re-anchoring the same end REPLACES its previous anchor (:meth:`_clear_end_anchor`),
         matching mayatk.
+
+        *profile* shapes the blend (:meth:`RigUtils.apply_falloff_weights`):
+        smoothstep by default, as mayatk's -- C1 at the radius, so the blend meets
+        the untouched weights without the crease ring a linear falloff leaves.
 
         Divergence vs Maya: Maya's parentConstraint copies position AND orientation; the Blender port
         copies translation only (``COPY_LOCATION``) to stay bind-time-stable headlessly — anchor
@@ -715,7 +756,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 control, anchor, name=f"{bone_name}_child_of"
             )  # coherent end-assembly follow (curve hook + bones)
         RigUtils.apply_falloff_weights(
-            mesh, anchor_bone, anchor_pos, falloff, profile="linear"
+            mesh, anchor_bone, anchor_pos, falloff, profile=profile
         )
         return anchor_bone
 
@@ -845,9 +886,17 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             "Anchor" / "FK"), the chain's bone names and the controls' names.
 
         Raises:
-            ValueError: No armature is selected, its chain does not fit the mode, or the chain
+            ValueError: No strategy registers *strategy* or it has no
+                step-by-step controls (one registered for the one-click build), no
+                armature is selected, its chain does not fit the mode, or the chain
                 already has controls (the message says what to do instead).
         """
+        cls._strategy(strategy)
+        if strategy not in ("spline", "anchor", "fk"):  # the branches below
+            raise ValueError(
+                f"Strategy '{strategy}' has no step-by-step controls; build it in one "
+                "click (TubeRig.build)."
+            )
         arm = cls._selected_armature()
         if arm is None:
             raise ValueError("Select the joint chain (armature) created in Step 1.")
@@ -890,7 +939,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 arm, bones, size=size, enable_stretch=bool(enable_stretch)
             )
             kind = "Anchor"
-        else:
+        else:  # "fk"
             controls = rig.attach_fk_rig(arm, bones, size=size)
             kind = "FK"
         return kind, list(bones), [getattr(c, "name", c) for c in controls]
@@ -907,8 +956,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             tuple: ``(mesh, bone_count, modifier)`` — names, for a report.
 
         Raises:
-            ValueError: The selection lacks the mesh or the armature.
+            ValueError: No strategy registers *strategy*, or the selection lacks the
+                mesh or the armature.
         """
+        cls._strategy(strategy)
         sel = CoreUtils.selected_objects()
         mesh = next((o for o in sel if o.type == "MESH"), None)
         arm = next((o for o in sel if o.type == "ARMATURE"), None)
@@ -934,11 +985,13 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             list: ``(end, anchor, anchor_bone)`` per anchor.
 
         Raises:
-            ValueError: The selection is not an armature plus one or two anchors at different
-                ends, or the chain is not bound yet.
+            ValueError: No strategy registers *strategy*, the selection is not an
+                armature plus one or two anchors at different ends, or the chain is not
+                bound yet.
         """
         import bpy
 
+        cls._strategy(strategy)
         sel = list(CoreUtils.selected_objects())
         arm = next((o for o in sel if o.type == "ARMATURE"), None)
         anchors = [o for o in sel if o != arm and o.type != "MESH"]
@@ -1052,6 +1105,11 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         """Build the rig with the named *strategy* (``"spline"`` / ``"anchor"`` / ``"fk"`` or a
         registered custom one); *opts* override the strategy's declared option defaults.
 
+        A build that cannot finish takes down what it made before its error is
+        raised, so no half rig is left behind, and only that: a rig this handle
+        built before stays, and the tube goes back under its own parent (mayatk's
+        does the same).
+
         Parameters:
             progress: Optional ``callable(current, total, message)``. The build
                 runs with global undo suspended and no per-step redraw, so
@@ -1059,10 +1117,70 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 tool is working rather than hung. Wire a footer with
                 ``sb.progress_adapter(update)``.
         """
-        cls = TUBE_STRATEGIES.get(strategy)
-        if cls is None:
-            raise ValueError(
-                f"Unknown tube rig strategy '{strategy}'. Available: {sorted(TUBE_STRATEGIES)}"
+        strategy_cls = self._strategy(strategy)
+        prior = (self._root, self.armature, self.joints)
+        mesh = self.mesh
+        home = None
+        if mesh is not None:
+            home = (
+                mesh.parent,
+                mesh.parent_type,
+                mesh.parent_bone,
+                mesh.matrix_parent_inverse.copy(),
             )
         with self._reporting(progress):
-            return cls().build(self, **opts)
+            try:
+                return strategy_cls().build(self, **opts)
+            except BaseException:
+                self._remove_partial_build(prior, home)
+                raise
+
+    def _remove_partial_build(self, prior=(None, None, None), home=None) -> None:
+        """Delete what a failed :meth:`build` made.
+
+        The rig root it created, everything under it, and the datablocks only
+        they used. The tube is kept where it stands, unbound: back under its own
+        parent (*home*: the parent, its type, bone and inverse :meth:`build`
+        found), without the bind's modifier or the weight groups named for its
+        bones. A rig the handle held before (*prior*: its root, armature and
+        bones) is not this build's: it stays, and the handle holds it again. A
+        failure here is logged, never raised over the build's own error.
+        """
+        import bpy
+
+        root, mesh = self._root, self.mesh
+        self._root, self.armature, self.joints = prior
+        if root is None or root == prior[0]:
+            return  # the build failed before it made a root of its own
+        try:
+            doomed = {root, *root.children_recursive}
+            if mesh in doomed:  # an auto-weights bind parents it under the armature
+                world = mesh.matrix_world.copy()
+                parent, kind, bone, inverse = home or (None, "OBJECT", "", None)
+                mesh.parent = parent
+                mesh.parent_type, mesh.parent_bone = kind, bone
+                if inverse is not None:
+                    mesh.matrix_parent_inverse = inverse
+                mesh.matrix_world = world
+            arms = [o for o in doomed if o.type == "ARMATURE"]
+            bones = {b.name for arm in arms for b in arm.data.bones}
+            for mod in [
+                m for m in mesh.modifiers if m.type == "ARMATURE" and m.object in arms
+            ]:
+                mesh.modifiers.remove(mod)
+            for group in [g for g in mesh.vertex_groups if g.name in bones]:
+                mesh.vertex_groups.remove(group)
+            # Read again once the tube is out: whatever it carries goes with it. A plain
+            # objects.remove re-roots children, so the whole subtree is named.
+            leaving = {root, *root.children_recursive}
+            data = {obj.data for obj in leaving if obj.data is not None}
+            for obj in leaving:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            # Their armature and curves would stay, unused, until the file is saved.
+            orphans = [d for d in data if d.users == 0]
+            if orphans:
+                bpy.data.batch_remove(orphans)
+        except Exception as error:  # noqa: BLE001
+            self.logger.warning(
+                f"Could not remove the partial rig {self.rig_name}: {error}"
+            )

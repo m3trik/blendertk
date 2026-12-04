@@ -182,7 +182,7 @@ class AssemblyReconstructor(_AssemblyReconstructorInternal):
         transform edits below — without an explicit restore, the custom
         shading of CAD/FBX imports rotates with the transform. Meshes
         without custom normals recompute from geometry and need no
-        compensation (the analogue of Maya's locked-normal capture).
+        compensation (the analog of Maya's locked-normal capture).
         """
         me = obj.data
         if not me.has_custom_normals:
@@ -595,7 +595,7 @@ class AssemblyReconstructor(_AssemblyReconstructorInternal):
 
     @staticmethod
     def _join(parts: List[object]):
-        """Join *parts* into ``parts[0]`` (Maya's polyUnite analogue)."""
+        """Join *parts* into ``parts[0]`` (Maya's polyUnite analog)."""
         import bpy
 
         # join chokes on multi-user data — make each part single-user first.

@@ -149,10 +149,6 @@ class SceneAnalyzer:
     #: Rows a ranked table shows before folding the rest into a footer.
     TABLE_ROWS = 12
 
-    #: Principled-BSDF socket -> logical channel, for an image whose filename carries
-    #: no map-type token (the manifest's socket map, inverted).
-    _SOCKET_CHANNELS: Dict[str, str] = {}
-
     _SEVERITY_TONES = {"high": "error", "medium": "warn", "low": "dim"}
     _SEVERITY_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -243,38 +239,27 @@ class SceneAnalyzer:
     # ------------------------------------------------------------------ #
     # Collection
     # ------------------------------------------------------------------ #
-    @classmethod
-    def _socket_channels(cls) -> Dict[str, str]:
-        if not cls._SOCKET_CHANNELS:
-            from blendertk.mat_utils.mat_manifest import _SLOT_SOCKETS
+    @staticmethod
+    def _slot_map_types(material) -> Dict[Any, str]:
+        """``{Image Texture node: map type}`` for the images *material*'s reading places.
 
-            cls._SOCKET_CHANNELS = {
-                socket: channel
-                for channel, sockets in _SLOT_SOCKETS.items()
-                for socket in sockets
-            }
-        return cls._SOCKET_CHANNELS
-
-    @classmethod
-    def _slot_map_type(cls, targets: Iterable[str], node) -> Optional[str]:
-        """The map type implied by the surface inputs an image reaches.
-
-        *targets* is ``_MatUtilsInternal._texture_socket_targets``' answer (the walk
-        downstream through utility nodes and node groups). Several channels (a packed
-        map through a Separate Color) take the first in the manifest's slot order, as
-        mayatk's slot walk does. A ``Normal`` input reached through a Bump node is
-        height data, not a normal map.
+        For an image whose NAME carries no map-type token: the channel the
+        material's reading states it on (``MatManifest.reading``, the one walk
+        every reader of a network shares -- through a correction, a channel
+        split, a tint, a node group, a Bump: height data, never a normal map)
+        resolves through ``ptk.MapRegistry``. An image on several channels
+        takes the first the reading states; one it places on none (a mask, an
+        image that only moves another's coordinates, one of two mixed) is
+        absent. Mirror of mayatk's ``SceneAnalyzer._slot_map_types``.
         """
-        channels = cls._socket_channels()
-        found = {channels[t] for t in targets if t in channels}
-        if found == {"normal"} and any(
-            link.to_node.type == "BUMP" for out in node.outputs for link in out.links
-        ):
-            return ptk.MapRegistry.resolve_type_from_channel("bump")
-        for channel in dict.fromkeys(channels.values()):
-            if channel in found:
-                return ptk.MapRegistry.resolve_type_from_channel(channel)
-        return None
+        from blendertk.mat_utils.mat_manifest import MatManifest
+
+        found: Dict[Any, str] = {}
+        for channel, node in MatManifest._channel_image_nodes(material).items():
+            map_type = ptk.MapRegistry.resolve_type_from_channel(channel)
+            if map_type and node not in found:
+                found[node] = map_type
+        return found
 
     @staticmethod
     def _transparency(material) -> str:
@@ -417,15 +402,17 @@ class SceneAnalyzer:
         if not collect_textures or tree is None:
             return entry
         surface = _MatUtilsInternal._surface_shader_node(material)
+        typed = None  # read once, and only for a file name that says no type
         for chain, node in _MatUtilsInternal._iter_image_nodes(tree):
             if node.image.source not in ("FILE", "TILED"):
                 continue
-            targets = _MatUtilsInternal._texture_socket_targets(surface, node, chain)
-            if not targets:
+            if not _MatUtilsInternal._texture_socket_targets(surface, node, chain):
                 continue
             info = cls._image_info(node.image, images)
             if not info["map_type"]:
-                info["map_type"] = cls._slot_map_type(targets, node)
+                if typed is None:
+                    typed = cls._slot_map_types(material)
+                info["map_type"] = typed.get(node)
             role = "maps" if info["map_type"] else "other"
             if info["key"] not in entry[role]:
                 entry[role].append(info["key"])
@@ -603,7 +590,7 @@ class SceneAnalyzer:
         # Scene-wide: the authored meshes wearing each material, and the materials
         # reading each image file -- "is this texture set unique to one mesh?" must
         # see the meshes (and a trim sheet's other materials) outside the scope too.
-        # Only that judgement reads them, and it is a texture finding.
+        # Only that judgment reads them, and it is a texture finding.
         wearers: Dict[int, set] = {}
         readers: Dict[str, set] = {}
         if collect_textures:
@@ -857,7 +844,7 @@ class SceneAnalyzer:
         name: str, label: Optional[str] = None
     ) -> "ptk.ReportDoc.Inline":
         """*label* (``name_full``: a linked material shows its library) opening material
-        *name* in the Shader Editor -- Blender's analogue of selecting a shader node."""
+        *name* in the Shader Editor -- Blender's analog of selecting a shader node."""
         return _Doc.action(label or name, "graph", node=name)
 
     @classmethod

@@ -626,6 +626,39 @@ try:
         txt["textures"],
     )
 
+    # A tokenless image is typed by the channel the material's reading states
+    # it on (the one walk every reader shares): an image that only moves
+    # another's coordinates, or only masks a mix, is on none.
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    obj = bpy.context.active_object
+    mat = new_material("DriftMat")
+    obj.data.materials.append(mat)
+    tree = mat.node_tree
+    paint, drift, stencil = (
+        image_node(mat, bpy.data.images.load(write_png_header(os.path.join(tmp, name), 64, 64)))
+        for name in ("paint.png", "drift.png", "stencil.png")
+    )
+    tree.links.new(drift.outputs["Color"], paint.inputs["Vector"])
+    tree.links.new(paint.outputs["Color"], principled(mat).inputs["Base Color"])
+    mix = tree.nodes.new("ShaderNodeMix")
+    tree.links.new(stencil.outputs["Color"], mix.inputs["Factor"])
+    tree.links.new(mix.outputs["Result"], principled(mat).inputs["Roughness"])
+    typed = {node.image.name: map_type for node, map_type in SceneAnalyzer._slot_map_types(mat).items()}
+    check(
+        "a tokenless image is typed as the material's reading states it",
+        typed == {"paint.png": "Base_Color"},
+        typed,
+    )
+    txt = SceneAnalyzer.format_audit_text(objects=[obj], sections=["textures"])
+    check(
+        "an image the reading places on no channel is listed as no map",
+        row_of(txt["textures"], "paint.png")[1:2] == ["Base Color"]
+        and "non-surface images" in txt["textures"]
+        and txt["textures"].rstrip().endswith("drift.png, stencil.png"),
+        txt["textures"].replace("\n", " / "),
+    )
+
     # A UDIM set in a folder whose name holds glob syntax still finds its tiles.
     reset()
     bpy.ops.mesh.primitive_cube_add()
@@ -813,8 +846,8 @@ try:
         f"{ticks}",
     )
 
-    # ---- units: a size in centimetres is Units.metres_per's, the FBX writer's
-    # factor -- under a unit system of None a BU is one metre, whatever
+    # ---- units: a size in centimeters is Units.metres_per's, the FBX writer's
+    # factor -- under a unit system of None a BU is one meter, whatever
     # scale_length still holds. Added: 2026-10-19
     reset()
     bpy.ops.mesh.primitive_cube_add(size=2.0)  # diagonal 2*sqrt(3) BU

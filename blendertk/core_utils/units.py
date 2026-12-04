@@ -6,7 +6,7 @@ Mirror of mayatk's ``core_utils.units``. Where Maya answers a length in one of
 two units by how it is asked, Blender answers every length in ONE unit, the
 Blender unit (BU) -- ``bpy`` properties, ``mathutils`` matrices, ``bmesh``
 coordinates alike -- and every angle in radians: nothing converts on read. The
-scene's unit settings say what a BU is: ``scale_length`` metres (1 under a
+scene's unit settings say what a BU is: ``scale_length`` meters (1 under a
 unit system of None, which disables the scale), the factor Blender's FBX
 writer scales the geometry by (``apply_unit_scale``); ``length_unit`` and
 ``system_rotation`` only choose how the UI DISPLAYS a value. So mayatk's two
@@ -15,7 +15,7 @@ the BU, and both radians for an angle.
 
 The Scene Exporter switches the units (``set_linear_unit``) before it produces
 the records, and the FBX write then scales the geometry by them -- so a record
-reads the metres per BU (:meth:`Units.metres_per`) when it is produced, never
+reads the meters per BU (:meth:`Units.metres_per`) when it is produced, never
 when its tool ran, and a deliverable record's lengths follow the geometry
 (``ptk.SceneRecords``).
 """
@@ -96,10 +96,10 @@ class Units(ptk.HelpMixin):
 
     @classmethod
     def metres_per(cls, unit: str = "internal") -> float:
-        """Metres in one *unit* (``"internal"``, ``"working"`` or a unit name).
+        """Meters in one *unit* (``"internal"``, ``"working"`` or a unit name).
 
         ``"internal"`` and ``"working"`` are the Blender unit: the scene's
-        ``scale_length`` metres, read now, or 1 under a unit system of None --
+        ``scale_length`` meters, read now, or 1 under a unit system of None --
         the factor the FBX writer scales the geometry by
         (io_scene_fbx ``units_blender_to_fbx_factor``).
 
@@ -121,8 +121,8 @@ class Units(ptk.HelpMixin):
         """A length (or lengths) from *source* units to *target* units.
 
         Example:
-            Units.convert(obj.matrix_world.translation[:])  # in metres
-            Units.convert(1.0, "m", "internal")  # a metre, as bpy takes it
+            Units.convert(obj.matrix_world.translation[:])  # in meters
+            Units.convert(1.0, "m", "internal")  # a meter, as bpy takes it
         """
         return cls._scaled(value, cls.metres_per(source) / cls.metres_per(target))
 

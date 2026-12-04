@@ -2,13 +2,14 @@
 # coding=utf-8
 """Shader templates: save a material's node graph as a reusable template, rebuild it.
 
-:class:`ShaderTemplates` mirrors mayatk's (name + behavior): tentacle's Shader
-Templates panel saves and restores through it. Maya's templates are YAML shading
-networks (``GraphSaver`` / ``GraphRestorer``); Blender's are a material's node tree,
-captured by :meth:`MatUtils.serialize_material` and rebuilt by
-:meth:`MatUtils.restore_material` (JSON), its image nodes rebound to fresh textures
-by map type. blendertk ships no templates (mayatk's are Maya networks), so the store
-holds the user's alone, in ``<user config>/blendertk/shader_templates/``.
+:class:`ShaderTemplates` mirrors mayatk's (name + behavior): the Shader Templates
+panel saves and restores through it. A template is a ``ptk.MaterialGraph`` document,
+the one form both hosts write (JSON here), captured by
+:class:`~blendertk.mat_utils.shader_templates.graph_collector.GraphCollector` and
+rebuilt by :class:`~blendertk.mat_utils.shader_templates.graph_restorer.GraphRestorer`,
+its image nodes rebound to fresh textures by map type. blendertk ships no
+templates (mayatk's are Maya networks), so the store holds the user's alone, in
+``<user config>/blendertk/shader_templates/``.
 
 ``import bpy`` is deferred into the call bodies.
 """
@@ -78,8 +79,9 @@ class ShaderTemplates:
 
         Parameters:
             nodes: Objects and/or materials (the selection).
-            file_path: The template file to write: ``MatUtils.serialize_material``'s
-                dict, as JSON.
+            file_path: The template file to write: the material's
+                ``ptk.MaterialGraph`` document (``MatUtils.serialize_material``),
+                as JSON.
             exclude_types: Accepted for mayatk's signature (:attr:`EXCLUDE_TYPES`);
                 a material's tree holds its shader nodes only.
             logger: Destination for progress and errors (e.g. a panel's
@@ -98,7 +100,7 @@ class ShaderTemplates:
         except OSError as e:
             logger.error(f"Failed to save graph to {path}. Error: {e}")
             return
-        # The ONE announcement of the save, as mayatk's GraphSaver makes it: the
+        # The ONE announcement of the save, as mayatk's save_template makes it: the
         # node count and the path (a link that opens it, where links render;
         # the label truncated, never the href).
         shown = path
@@ -135,9 +137,13 @@ class ShaderTemplates:
         if not isinstance(data, dict):
             logger.error(f"Malformed template (expected a mapping): {file_path}")
             return {}
-        material = MatUtils.restore_material(
-            data, name=name or Path(file_path).stem, textures=list(texture_paths or [])
-        )
+        try:
+            material = MatUtils.restore_material(
+                data, name=name or Path(file_path).stem, textures=list(texture_paths or [])
+            )
+        except ValueError as e:
+            logger.error(f"Malformed template: {file_path}. {e}")
+            return {}
         if material is None:
             return {}
         objects = [o for o in CoreUtils.selected_objects() if o.type == "MESH"]

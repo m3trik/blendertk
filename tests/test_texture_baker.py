@@ -286,8 +286,8 @@ try:
     # Mirror of mayatk's TestRenderPanorama. Its layout is a contract with every
     # reader (the GLB's probe, the WebXR page's equirect lookup): u = 0.5 +
     # atan2(z, x) / 2pi, top row +Y, in glTF's Y-up axes -- which Blender's Z-up
-    # ones are read as (x, z, -y). Cycles' panorama camera centres its own -Z,
-    # so only walls of a known colour each way can see a turn.
+    # ones are read as (x, z, -y). Cycles' panorama camera centers its own -Z,
+    # so only walls of a known color each way can see a turn.
     import math as _math
 
     import numpy as _np
@@ -301,7 +301,7 @@ try:
         mat = bpy.data.materials.new(name)
         nt = btk.MatUtils.get_node_tree(mat, create=True)
         nt.nodes.clear()
-        emit = nt.nodes.new("ShaderNodeEmission")  # flat: the colour, unlit
+        emit = nt.nodes.new("ShaderNodeEmission")  # flat: the color, unlit
         emit.inputs["Color"].default_value = (*rgb, 1.0)
         emit.inputs["Strength"].default_value = strength
         out = nt.nodes.new("ShaderNodeOutputMaterial")
@@ -515,6 +515,38 @@ try:
         _fmt.media_type, _fmt.file_format = _fmt_prior
     else:
         lines.append("OK   (skipped) video output scene: no media_type before 5.0")
+    reset()
+
+    # ---- a UV layer the mesh lacks is said, the bake reading the active one
+    # (mirror of mayatk's warning). Bug: a mesh create_lightmap_uvs skipped
+    # baked through its texture layout without a word. Fixed: 2026-12-03
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    _uv_cube = bpy.context.active_object
+    _uv_cube.data.uv_layers.new(name="UV2")
+    _uv_cube.data.uv_layers[0].active = True
+    _uv_said = []
+    _uv_baker = TextureBaker(resolution=32, samples=1)
+    _uv_baker.logger.warning = lambda msg, *a, **k: _uv_said.append(msg % a)
+    try:
+        _uv_baker._target_uv_layer(_uv_cube, lambda o: "lightmapUV")
+        _uv_missing = (_uv_cube.data.uv_layers.active.name, list(_uv_said))
+        _uv_said.clear()
+        _uv_baker._target_uv_layer(_uv_cube, "UV2")
+        _uv_found = (_uv_cube.data.uv_layers.active.name, list(_uv_said))
+    finally:
+        del _uv_baker.logger.warning  # the class's one logger
+    check(
+        "a UV layer the mesh lacks is said, the active layer left to bake",
+        _uv_missing[0] == "UVMap"
+        and any("'lightmapUV' not found on" in m for m in _uv_missing[1]),
+        _uv_missing,
+    )
+    check(
+        "...and a layer it has is made active, with nothing said",
+        _uv_found == ("UV2", []),
+        _uv_found,
+    )
     reset()
 
     import shutil

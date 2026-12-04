@@ -207,6 +207,49 @@ try:
     bpy.ops.object.select_all(action="DESELECT")
     check("wheel_size: nothing selected measures nothing", WheelRig.wheel_size() is None)
 
+    # ---- a scaled parent: both spaces roll the wheel by its own size ----
+    # wheel_size reads a wheel in its parent's units (dimensions); World Space
+    # compared the world travel with that, so under a parent scaled x2 it
+    # turned the wheel twice its rolling amount. And the depsgraph evaluates
+    # right after the rig is built, as a redraw does: the driver read the
+    # control's new custom properties as missing (height 0), divided by zero
+    # and stayed invalid -- the wheel never turned until something rebuilt it.
+    def rolled(world, move):
+        reset()
+        car = empty("car", (0, 0, 0))
+        car.scale = (2, 2, 2)
+        ctrl = empty("car_ctrl", (0, 0, 0))
+        whl = empty("car_wheel", (0, 0, 0))
+        ctrl.parent = car
+        whl.parent = car
+        bpy.context.view_layer.update()
+        WheelRig(ctrl, [whl], freeze_transforms=False).rig_rotation(
+            movement_axis="translateY",
+            rotation_axis="rotateX",
+            wheel_height=1.0,  # the car's units: 2.0 across in the world
+            use_world_space=world,
+        )
+        eval_rot(whl, 0)  # the redraw after the click
+        # One world unit of travel (half of it in the car's units) turns a
+        # wheel of world radius 1.0 by 1.0 rad.
+        if move == "driver":
+            ctrl.location = (0, 0.5, 0)
+        else:
+            car.location = (0, 1.0, 0)
+        bpy.context.view_layer.update()
+        return eval_rot(whl, 0), rot_driver(whl, 0)
+
+    turned, _ = rolled(False, "driver")
+    check("scaled parent: Local rolls the wheel by its own size", approx(turned, 1.0), f"rot={turned:.4f}")
+    turned, drv = rolled(True, "driver")
+    check("scaled parent: World Space rolls the wheel by its own size", approx(turned, 1.0), f"rot={turned:.4f}")
+    check("scaled parent: the World Space driver stays a simple expression",
+          drv is not None and drv.driver.is_simple_expression,
+          drv.driver.expression if drv else None)
+    turned, _ = rolled(True, "parent")
+    check("scaled parent: World Space rolls the wheel when only the parent moves",
+          approx(turned, 1.0), f"rot={turned:.4f}")
+
 except Exception:
     lines.append("FAIL harness | " + traceback.format_exc().replace("\n", " | "))
 

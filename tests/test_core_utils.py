@@ -59,6 +59,17 @@ try:
     with btk.CoreUtils.suspended_refresh():
         held = True
     check("CoreUtils.suspended_refresh runs its block as it is", held)
+    # strip_dup_suffix: Blender's collision suffix runs past .999 to .1000
+    # (measured on 5.1); a name's own dot is not one.
+    _stripped = [
+        btk.CoreUtils.strip_dup_suffix(n)
+        for n in ("Cube.001", "Cube.1000", "ns:door.002", "v1.5", "Cube")
+    ]
+    check(
+        "CoreUtils.strip_dup_suffix: .001 and .1000 stripped, a name's own dot kept",
+        _stripped == ["Cube", "Cube", "ns:door", "v1.5", "Cube"],
+        str(_stripped),
+    )
 
     # 2. THE REGRESSION: from a window-less context (the Qt event-pump timer condition), the
     #    screen-context members go empty while the view-layer readers stay correct.
@@ -290,7 +301,7 @@ try:
 
     # A test run names its own packages dir (run_tests.py pins BLENDERTK_PACKAGES_DIR
     # inside its temp root) so a provisioning under test never writes the user's
-    # profile: the profile default is read with the pin lifted, the pin honoured.
+    # profile: the profile default is read with the pin lifted, the pin honored.
     _pin = _os.environ.pop("BLENDERTK_PACKAGES_DIR", None)
     try:
         profile_dir, legacy_dir = _cu_mod._CoreUtilsInternal._engine_install_dirs()
@@ -514,6 +525,45 @@ try:
             "preserved_selection: a raising body still restores, and re-raises",
             _raised and _sel_state() == (None, []),
         )
+
+    # --- preserved_frame: mtk.CoreUtils.preserved_frame's mirror ----------------------------
+    # The frame, and its subframe, come back after a block that walked the timeline, after one
+    # that raised part-way, and around each call of a decorated function.
+    _scn = bpy.context.scene
+    _scn.frame_set(3, subframe=0.25)
+    with btk.CoreUtils.preserved_frame() as _frame:
+        _scn.frame_set(9)
+    check(
+        "preserved_frame: yields the frame and puts it back, its subframe too",
+        (_frame, _scn.frame_current, round(_scn.frame_subframe, 4)) == (3, 3, 0.25),
+        f"{(_frame, _scn.frame_current, _scn.frame_subframe)}",
+    )
+    try:
+        with btk.CoreUtils.preserved_frame(_scn):
+            _scn.frame_set(12)
+            raise ValueError("mid-walk")
+    except ValueError:
+        _raised = True
+    else:
+        _raised = False
+    check(
+        "preserved_frame: a raising body still puts the frame back, and re-raises",
+        _raised and _scn.frame_current == 3,
+        f"raised {_raised}, frame {_scn.frame_current}",
+    )
+
+    @btk.CoreUtils.preserved_frame()
+    def _walk(to):
+        bpy.context.scene.frame_set(to)
+
+    _walk(5)
+    _walk(7)
+    check(
+        "preserved_frame: decorates a function, the frame back after each call",
+        _scn.frame_current == 3,
+        f"frame {_scn.frame_current}",
+    )
+    _scn.frame_set(1)
 
     # --- select: Blender's cmds.select (replace / add / remove, the first one active) -------
     reset()

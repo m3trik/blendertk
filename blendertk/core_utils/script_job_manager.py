@@ -19,13 +19,13 @@ Maya event          Blender backing
 ``timeChanged``     ``bpy.app.handlers.frame_change_post``
 ``SelectionChanged``  ``bpy.app.handlers.depsgraph_update_post`` (filtered by a selection diff)
 ``DepsgraphUpdated``  ``bpy.app.handlers.depsgraph_update_post`` (every update; the callback
-                      decides what changed -- Maya's analogue is an OpenMaya attribute
+                      decides what changed -- Maya's analog is an OpenMaya attribute
                       callback through ``add_om_callback``)
 ``Undo`` / ``Redo``   ``bpy.app.handlers.undo_post`` / ``redo_post``
 ==================  ==========================================================
 
 The master handlers are ``@persistent`` so they survive file loads (a non-persistent handler is
-dropped on load and would never fire again). Mirrors mayatk's ephemeral behaviour: an
+dropped on load and would never fire again). Mirrors mayatk's ephemeral behavior: an
 ``ephemeral=True`` subscription is pruned the next time a scene-change event fires.
 
 Usage::
@@ -40,7 +40,7 @@ Usage::
     with mgr.suppressed(token):  # silence listeners while mutating the scene
         ...
 
-Divergence from mayatk: there is no ``add_om_callback`` — its OpenMaya ``MMessage`` analogue is
+Divergence from mayatk: there is no ``add_om_callback`` — its OpenMaya ``MMessage`` analog is
 ``bpy.msgbus``, which has its own survival-across-load semantics; add a ``subscribe_rna`` only
 when a tool actually needs arbitrary RNA-property watching (YAGNI). ``import bpy`` is deferred
 into the call bodies (no import side effects).

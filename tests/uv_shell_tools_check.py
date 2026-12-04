@@ -8,7 +8,7 @@ name keeps it out of auto-discovery. Run it against a *fresh* Blender (never an 
 
 Drives each tool against live bmesh geometry: every Align axis + mode (a swapped axis would move U
 for V), Orient (``to_edge``), Gather, Randomize, Distribute's ``spacing`` row, Rotate about the UV
-centroid, the Flip call, ``move_to_uv_space``, Gather to Tile and the neighbour pool the move pad's
+centroid, the Flip call, ``move_to_uv_space``, Gather to Tile and the neighbor pool the move pad's
 shell snap parks against, and that each tool a panel button calls is one undo step. The panel's own
 wiring (which button passes what, the move pad's scope and snap math) is
 ``tentacle/tests/test_shell_xform_panel.py``; the engine basics are ``test_uv_utils.py``.
@@ -272,7 +272,7 @@ try:
               for r, (bu, bv) in zip(residents, resident_before)),
           f"{[(round(min(us(r)),3), round(min(vs(r)),3)) for r in residents]}")
 
-    # ---- the move pad's shell-snap pool: neighbours share the UV layer name, never the mover
+    # ---- the move pad's shell-snap pool: neighbors share the UV layer name, never the mover
     reset(); o = one_quad(QUAD, name="M")
     check("alone in its UV layer -> no blockers", UV.get_neighbor_shell_bounds([o]) == [])
     reset()

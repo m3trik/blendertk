@@ -3,7 +3,7 @@
 """Dynamic Pipe tool — Blender port of mayatk's ``edit_utils.dynamic_pipe``.
 
 Maya builds the pipe by lofting NURBS circles parented to a chain of locators; **Blender has no
-NURBS loft**, so the faithful analogue (same UX — "move a handle, the pipe follows live") is a curve
+NURBS loft**, so the faithful analog (same UX — "move a handle, the pipe follows live") is a curve
 whose control points are driven by **Hook modifiers** (one per handle object) plus a round **bevel**
 for thickness. Moving a handle in the viewport updates its hooked control point and the bevel
 re-sweeps — exactly like Maya's history-driven loft following the locators.
@@ -32,7 +32,7 @@ class DynamicPipe(ptk.LoggingMixin):
 
     Public attributes:
         handles (list): Final ordered handle objects (originals + inserted in-betweens) — the
-            Blender analogue of mayatk's ``locators``.
+            Blender analog of mayatk's ``locators``.
         curve (bpy.types.Object): The beveled curve object that *is* the pipe (mirror of mayatk's
             ``curve``; the bevel folds in mayatk's per-locator ``circles``).
     """
@@ -145,7 +145,7 @@ class DynamicPipe(ptk.LoggingMixin):
 
     def _add_hooks(self, curve, handles):
         """Bind one Hook modifier per handle to its control point so moving the handle moves the
-        point live (the faithful analogue of Maya's circle parented under its locator).
+        point live (the faithful analog of Maya's circle parented under its locator).
 
         Each control point is bound via the shared ``edit_utils.hook_curve_point`` (rigid hook +
         the gotcha-laden no-jump ``matrix_inverse`` formula), the same helper ``TubeRig`` uses for

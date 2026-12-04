@@ -267,6 +267,59 @@ try:
         f"max-y {mx0.y:.2f} -> {mx1.y:.2f}",
     )
 
+    # A scale above the rig: the controls' world distance against a world rest length read
+    # a parent scaled down after the build as compression, and bowed the hose at rest. The
+    # distance is read in the rig root's space now, as mayatk's reads its rig group's.
+    reset()
+    t = tube("ScaledBend", depth=8.0)
+    b = TubeRig(t, rig_name="scaledbend").build(
+        "spline",
+        num_joints=12,
+        num_controls=3,
+        radius=0.6,
+        enable_stretch=True,
+        enable_squash=False,
+        enable_auto_bend=True,
+    )
+    home = bpy.data.objects.new("ScaledBend_home", None)
+    bpy.context.scene.collection.objects.link(home)
+    b.controls[0].parent.parent = home
+    home.scale = (0.5, 0.5, 0.5)
+    bpy.context.view_layer.update()
+    mid = b.controls[len(b.controls) // 2]
+    rest_bulge = mid.delta_location[1]
+    b.controls[-1].location.z -= 4.0  # the same compression, in the rig's own units
+    bpy.context.view_layer.update()
+    check(
+        "spline auto_bend: a parent scaled after the build leaves the hose straight at rest",
+        abs(rest_bulge) < 1e-4 and mid.delta_location[1] > 0.3,
+        f"rest bulge {rest_bulge:.3f}, compressed {mid.delta_location[1]:.3f}",
+    )
+
+    # A root scaled BEFORE the controls are made (the granular workflow: the chain,
+    # the rig group scaled, then the controls step) binds them through a scaled
+    # parent-inverse; the rest length is read in the space the driver reads (the
+    # controls' own channels), so the hose is straight at rest there too.
+    reset()
+    t = tube("ScaledRoot", depth=8.0)
+    rig = TubeRig(t, rig_name="scaledroot")
+    armobj, bones = rig.create_joint_chain(rig.resolve_centerline(12), radius=0.3)
+    rig._root.scale = (0.5, 0.5, 0.5)
+    bpy.context.view_layer.update()
+    _curve, controls = rig.attach_spline_rig(
+        armobj, bones, num_controls=3, radius=0.6, enable_auto_bend=True
+    )
+    bpy.context.view_layer.update()
+    mid = controls[len(controls) // 2]
+    rest_bulge = mid.delta_location[1]
+    controls[-1].location.z -= 2.0  # half the scaled hose's length
+    bpy.context.view_layer.update()
+    check(
+        "spline auto_bend: a root scaled before the controls step leaves the hose straight at rest",
+        abs(rest_bulge) < 1e-4 and mid.delta_location[1] > 0.3,
+        f"rest bulge {rest_bulge:.3f}, compressed {mid.delta_location[1]:.3f}",
+    )
+
     # TWIST (chk_twist): Blender Spline IK ignores the curve's point tilt, so enable_twist builds a
     # roll-control bone + per-bone Copy Rotation (constant 1/N influence) that composes AFTER the solve.
     # Rolling the control twists the hose PROGRESSIVELY — the tip cross-section rotates ~fully, the
@@ -552,6 +605,45 @@ try:
         "b004: apply_falloff leaves non-deform groups untouched (pin keeps 0.8)",
         abs(gw2.get(pin.index, 0.0) - 0.8) < 1e-6,
         f"pin={gw2.get(pin.index)}",
+    )
+
+    # The profiles are mayatk's (ptk.MathUtils.resolve_falloff_profile), and an
+    # end anchor paints smoothstep by default as mayatk's does: C1 at the
+    # radius, where linear leaves a crease ring. Blender hand-rolled 'linear'
+    # and 'smooth', and anchored linear. Added: 2026-12-03
+    RigUtils.apply_falloff_weights(
+        t2, "rd_smooth", vpos + Vector((0, 0, 1.0)), 4.0, profile="smoothstep"
+    )  # d=1, r=4 -> smoothstep(0.75) = 0.84375
+    gw3 = {g.group: g.weight for g in t2.data.vertices[vidx].groups}
+    w_smooth = gw3.get(t2.vertex_groups["rd_smooth"].index, 0.0)
+    try:
+        RigUtils.apply_falloff_weights(t2, "rd_bad", vpos, 4.0, profile="smooth")
+        refused = False
+    except ValueError:
+        refused = "rd_bad" not in t2.vertex_groups
+    check(
+        "apply_falloff takes mayatk's profiles: smoothstep(1 - d/r); a name it "
+        "does not know is refused before anything is painted",
+        abs(w_smooth - 0.84375) < 0.02 and refused,
+        (round(w_smooth, 4), refused),
+    )
+    from unittest import mock as _mock
+
+    painted = []
+    real_falloff = RigUtils.apply_falloff_weights
+
+    def _spy(*args, **kwargs):
+        painted.append(kwargs.get("profile"))
+        return real_falloff(*args, **kwargs)
+
+    with _mock.patch.object(RigUtils, "apply_falloff_weights", _spy):
+        r2.constrain_end_with_falloff(
+            arm2, list(arm2.data.bones.keys()), empty("A_prof", vpos), t2, falloff=2.0
+        )
+    check(
+        "an end anchor paints smoothstep by default, as mayatk's",
+        painted == ["smoothstep"],
+        painted,
     )
 
     # b004 on a SPLINE-BUILT rig: the end CONTROL auto-resolves + routes through
@@ -912,6 +1004,62 @@ try:
             arm, bones = rig.create_armature([(0, 0, 0), (0, 0, 4)])
             return TubeRigBundle(root, arm, bones)
 
+    # A step refuses a name no strategy registers before it makes anything, as
+    # build does: Create Controls built FK for any such name, and Create Joints
+    # a chain. Added: 2026-12-03
+    reset()
+    t = tube("TypoHose", depth=8.0)
+    typo_rig = TubeRig.for_build(t, rig_name="typo")
+    typo_rig.create_joints("fk", num_joints=6)
+    arm = an_armature()
+    anchor = mk_empty("TypoAnchor", (0, 0, 0))
+
+    def typo_names():
+        return sorted(o.name for o in bpy.data.objects)
+
+    before = typo_names()
+    refused = []
+    for label, selection, call in (
+        ("create_joints", [t], lambda: typo_rig.create_joints("splin")),
+        (
+            "create_controls_from_selection",
+            [arm],
+            lambda: TubeRig.create_controls_from_selection("splin"),
+        ),
+        (
+            "bind_from_selection",
+            [t, arm],
+            lambda: TubeRig.bind_from_selection("splin"),
+        ),
+        (
+            "constrain_ends_from_selection",
+            [arm, anchor],
+            lambda: TubeRig.constrain_ends_from_selection("splin"),
+        ),
+    ):
+        select_only(selection, active=selection[-1])
+        try:
+            call()
+        except ValueError as e:  # worded as mayatk's: the names joined
+            if f"Available: {', '.join(sorted(TUBE_STRATEGIES))}." in str(e):
+                refused.append(label)
+    check(
+        "a step refuses a strategy no one registered, before it makes anything",
+        len(refused) == 4 and typo_names() == before,
+        f"refused={refused} new={sorted(set(typo_names()) - set(before))}",
+    )
+    select_only([arm], active=arm)
+    try:
+        TubeRig.create_controls_from_selection("custom_test")
+        refused_custom = ""
+    except ValueError as e:
+        refused_custom = str(e)
+    check(
+        "a strategy registered for the one-click build has no Step 2 controls",
+        "no step-by-step controls" in refused_custom and typo_names() == before,
+        refused_custom,
+    )
+
     # ========================== PROGRESS ===============================
     # A build suspends global undo and redraws nothing until it ends, so a
     # silent panel reads as hung. The engine reports phases indeterminately
@@ -964,6 +1112,148 @@ try:
     check(
         "progress: a hook that raises is dropped, not allowed to abort the rig",
         survived,
+    )
+
+    # ========================== FAILED BUILD ===========================
+    # A build that cannot finish raises, and takes down what it made: its root,
+    # armature and curve were left behind with no bind, a half rig. The tube is
+    # kept. Mirror of mayatk's.
+    reset()
+    t = tube("HalfHose", depth=8.0)
+    real_attach = TubeRig.attach_spline_rig
+
+    def _fail(*_a, **_k):
+        raise RuntimeError("controls failed")
+
+    TubeRig.attach_spline_rig = _fail
+    try:
+        TubeRig(t, rig_name="halfhose").build("spline", num_joints=8, num_controls=3)
+        raised = False
+    except RuntimeError:
+        raised = True
+    finally:
+        TubeRig.attach_spline_rig = real_attach
+    leftover = [o.name for o in bpy.data.objects if "halfhose" in o.name]
+    check(
+        "failed build: raises and leaves no half rig, the tube kept",
+        raised and not leftover and bpy.data.objects.get("HalfHose") is not None,
+        f"raised {raised}, leftover {leftover[:4]}",
+    )
+    # Its armature and curve datablocks stayed behind, unused, until a save.
+    orphaned = [
+        d.name
+        for d in list(bpy.data.armatures) + list(bpy.data.curves)
+        if "halfhose" in d.name
+    ]
+    check(
+        "failed build: leaves no datablock of the half rig",
+        not orphaned,
+        f"orphaned {orphaned[:4]}",
+    )
+
+    # A build that fails before it makes its root took down the rig the handle
+    # built before.
+    reset()
+    t = tube("TwiceHose", depth=8.0)
+    rig = TubeRig(t, rig_name="twicehose")
+    rig.build("fk", num_joints=6)
+    first_root, first_arm = rig._root.name, rig.armature.name
+    real_resolve = TubeRig.resolve_centerline
+
+    def _no_centerline(*_a, **_k):
+        raise ValueError("no centerline")
+
+    TubeRig.resolve_centerline = _no_centerline
+    try:
+        rig.build("fk", num_joints=6)
+        raised = False
+    except ValueError:
+        raised = True
+    finally:
+        TubeRig.resolve_centerline = real_resolve
+    kept = bpy.data.objects.get(first_root)
+    check(
+        "failed rebuild: the rig the handle built before stays, and the handle holds it",
+        raised
+        and kept is not None
+        and rig._root == kept
+        and getattr(rig.armature, "name", None) == first_arm,
+        f"raised {raised}, kept {getattr(kept, 'name', None)}, "
+        f"handle root {getattr(rig._root, 'name', None)}",
+    )
+
+    # A step that fails once the bind has put the tube under the armature: the tube stays
+    # where it stood, unbound (no parent, no Armature modifier, no bone weight groups).
+    reset()
+    t = tube("HalfBound", depth=8.0)
+    world_before = [list(row) for row in t.matrix_world]
+    groups_before = {g.name for g in t.vertex_groups}
+    real_bind = RigUtils.__dict__["bind_armature"]
+
+    def _bind_then_fail(mesh, armature, auto_weights=True):
+        real_bind.__func__(mesh, armature, auto_weights=auto_weights)
+        raise RuntimeError("bound, then failed")
+
+    RigUtils.bind_armature = staticmethod(_bind_then_fail)
+    try:
+        TubeRig(t, rig_name="halfbound").build("fk", num_joints=6)
+        raised = False
+    except RuntimeError:
+        raised = True
+    finally:
+        RigUtils.bind_armature = real_bind
+    t = bpy.data.objects.get("HalfBound")
+    leftover = [o.name for o in bpy.data.objects if "halfbound" in o.name]
+    moved = t is None or any(
+        abs(a - b) > 1e-5
+        for row_a, row_b in zip(world_before, t.matrix_world)
+        for a, b in zip(row_a, row_b)
+    )
+    check(
+        "failed build after the bind: the tube kept where it stood, unbound",
+        raised
+        and not leftover
+        and not moved
+        and t.parent is None
+        and not any(m.type == "ARMATURE" for m in t.modifiers)
+        and {g.name for g in t.vertex_groups} == groups_before,
+        f"raised {raised}, leftover {leftover[:4]}, moved {moved}, "
+        f"parent {getattr(t, 'parent', None)}, "
+        f"modifiers {[m.type for m in t.modifiers] if t else None}, "
+        f"groups {sorted(g.name for g in t.vertex_groups)[:4] if t else None}",
+    )
+
+    # The same failure under a parent of the tube's own: the bind's reparent under
+    # the armature was undone to no parent at all.
+    reset()
+    t = tube("HomedHose", depth=8.0)
+    home = bpy.data.objects.new("HomedHose_home", None)
+    bpy.context.scene.collection.objects.link(home)
+    home.location = (3.0, 1.0, 0.0)
+    bpy.context.view_layer.update()
+    t.parent = home
+    t.matrix_parent_inverse = home.matrix_world.inverted()
+    bpy.context.view_layer.update()
+    world_before = [list(row) for row in t.matrix_world]
+    RigUtils.bind_armature = staticmethod(_bind_then_fail)
+    try:
+        TubeRig(t, rig_name="homedhose").build("fk", num_joints=6)
+        raised = False
+    except RuntimeError:
+        raised = True
+    finally:
+        RigUtils.bind_armature = real_bind
+    bpy.context.view_layer.update()
+    t = bpy.data.objects.get("HomedHose")
+    moved = t is None or any(
+        abs(a - b) > 1e-5
+        for row_a, row_b in zip(world_before, t.matrix_world)
+        for a, b in zip(row_a, row_b)
+    )
+    check(
+        "failed build after the bind: the tube goes back under its own parent",
+        raised and not moved and t.parent == home,
+        f"raised {raised}, moved {moved}, parent {getattr(t.parent, 'name', None)}",
     )
 
     # ============================ UNDO =================================

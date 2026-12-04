@@ -199,50 +199,57 @@ class _MatUtilsInternal:
             return surf.links[0].from_node
         return None
 
-    #: Shader nodes an unlit surface may route through between its Emission
-    #: and the output: the shader inputs of a mix / add, or a reroute.
-    _UNLIT_ROUTES = ("MIX_SHADER", "ADD_SHADER", "REROUTE")
+    #: Nodes a surface routes through between its shaders and the output:
+    #: the shader inputs of a mix / add, or a reroute.
+    _SHADER_ROUTES = ("MIX_SHADER", "ADD_SHADER", "REROUTE")
+
+    @staticmethod
+    def _rendered_shaders(tree, limit: int = 64):
+        """The shader nodes *tree*'s ACTIVE output renders, nearest first.
+
+        Walked from its Surface back through mix / add shaders (their SHADER
+        inputs only -- a mix factor is data, a texture's alpha) and reroutes.
+        An empty list when nothing feeds the Surface; ``None`` once the walk
+        passes *limit* nodes (bounded: a tree is a graph).
+        """
+        queue = [_MatUtilsInternal._tree_surface_node(tree)]
+        seen, shaders = set(), []
+        for node in queue:  # the queue grows while walked: breadth first
+            if node is None or node.name in seen:
+                continue
+            seen.add(node.name)
+            if len(seen) > limit:
+                return None
+            if node.type not in _MatUtilsInternal._SHADER_ROUTES:
+                shaders.append(node)
+                continue
+            for socket in node.inputs:
+                if node.type == "REROUTE" or socket.type == "SHADER":
+                    queue.extend(link.from_node for link in socket.links)
+        return shaders
 
     @staticmethod
     def _is_unlit(material, limit: int = 64) -> bool:
         """Is *material* Blender's unlit model: Emission, with no other BSDF?
 
-        Walked from the ACTIVE output's Surface back through mix / add shaders
-        (their SHADER inputs only -- a mix factor is data, a texture's alpha):
-        an Emission shader must be reached, and nothing but a Transparent BSDF
-        beside it -- what the shadow rigs and a detached shadow plane build.
-        Any other shader (a Principled BSDF, a group) is lit, or unknown, and
-        leaves the material out. Bounded. The one rule the ``materials``
-        record states a surface unlit by (``MaterialRecords``) and an
-        emissive group refuses one by (``EmissiveGroups``).
+        Of the shaders its active output renders (``_rendered_shaders``), an
+        Emission must be one, and nothing but a Transparent BSDF beside it --
+        what the shadow rigs and a detached shadow plane build. Any other
+        shader (a Principled BSDF, a group) is lit, or unknown, and leaves the
+        material out, as does a walk past *limit*. The one rule the
+        ``materials`` record states a surface unlit by (``MaterialRecords``)
+        and an emissive group refuses one by (``EmissiveGroups``).
         """
-        tree = MatUtils.get_node_tree(material)
-        first = _MatUtilsInternal._tree_surface_node(tree)
-        if first is None:
-            return False
-        emits = False
-        seen, queue = set(), [first]
-        while queue:
-            node = queue.pop()
-            if node is None or node.name in seen:
-                continue
-            seen.add(node.name)
-            if len(seen) > limit:
-                return False
-            if node.type == "EMISSION":
-                emits = True
-            elif node.type in _MatUtilsInternal._UNLIT_ROUTES:
-                for socket in node.inputs:
-                    if node.type == "REROUTE" or socket.type == "SHADER":
-                        queue.extend(link.from_node for link in socket.links)
-            elif node.type != "BSDF_TRANSPARENT":
-                return False
-        return emits
+        shaders = _MatUtilsInternal._rendered_shaders(
+            MatUtils.get_node_tree(material), limit
+        )
+        types = {node.type for node in shaders or ()}
+        return "EMISSION" in types and types <= {"EMISSION", "BSDF_TRANSPARENT"}
 
     @staticmethod
     def _mat_surface_type(mat):
         """A human-readable material 'type' for the report — the surface shader node's label
-        (e.g. ``Principled BSDF``), the Blender analogue of Maya's ``cmds.nodeType``. Falls back
+        (e.g. ``Principled BSDF``), the Blender analog of Maya's ``cmds.nodeType``. Falls back
         to ``"Material"``."""
         node = _MatUtilsInternal._surface_shader_node(mat)
         return node.bl_label if node is not None else "Material"
@@ -300,7 +307,7 @@ class _MatUtilsInternal:
     @staticmethod
     def _placement_signature(tex_node):
         """UV-placement signature of whatever feeds *tex_node*'s ``Vector`` input — the
-        Blender analogue of mayatk's place2dTexture signature. Two nodes reading the same
+        Blender analog of mayatk's place2dTexture signature. Two nodes reading the same
         image with different tiling/offset produce visually different materials; this is
         what lets the duplicate verifier tell a shared atlas apart from a true duplicate.
 
@@ -477,6 +484,68 @@ class _MatUtilsInternal:
             )
         except Exception:
             return os.path.normpath(fp)
+
+    #: The extension a file of each of Blender's ``file_format`` values carries:
+    #: what a stored image with no file name of its own is written out under.
+    _IMAGE_EXTENSIONS = {
+        "PNG": ".png",
+        "JPEG": ".jpg",
+        "JPEG2000": ".jp2",
+        "TARGA": ".tga",
+        "TARGA_RAW": ".tga",
+        "TIFF": ".tif",
+        "OPEN_EXR": ".exr",
+        "OPEN_EXR_MULTILAYER": ".exr",
+        "HDR": ".hdr",
+        "BMP": ".bmp",
+        "WEBP": ".webp",
+    }
+    #: Where a stored image's bytes are written out for a reader that needs a
+    #: file (:meth:`_stored_image_file`): a ``ptk.TempArtifacts`` prefix, one
+    #: folder per content, swept by age.
+    _STORED_IMAGE_STORE = "stored_images"
+    _STORED_IMAGE_DAYS = 7
+
+    @staticmethod
+    def _stored_image_file(image):
+        """The file of *image* for a reader that takes its bytes now (a
+        delivery, which embeds them): its own (:meth:`_abspath`; a tile set
+        keeps its token), or, for an image stored in the .blend whose file is
+        not on disk, its stored bytes written out under its own file name.
+
+        The copy is a temp artifact (``ptk.TempArtifacts``: one folder per
+        content, written once, never beside the scene) and the datablock is
+        left as it is. It is swept by age, so it is never for a reader that
+        keeps the path (a hand-off another scene will reference). '' when the
+        image has neither a file nor stored bytes."""
+        import hashlib
+
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        path = _MatUtilsInternal._abspath(image)
+        stored = getattr(image, "packed_file", None)
+        if stored is None or image.source == "TILED" or (path and os.path.isfile(path)):
+            return path
+        data = bytes(stored.data)
+        name = os.path.basename(path) if path else CoreUtils.strip_dup_suffix(image.name)
+        if not os.path.splitext(name)[1]:
+            name += _MatUtilsInternal._IMAGE_EXTENSIONS.get(image.file_format, ".png")
+        folder = ptk.TempArtifacts(
+            _MatUtilsInternal._STORED_IMAGE_STORE,
+            policy="detached",  # read after this call: by the export's embed
+            max_age_days=_MatUtilsInternal._STORED_IMAGE_DAYS,
+            sweep_interval=3600.0,
+        ).dir_path(name=hashlib.blake2b(data, digest_size=8).hexdigest())
+        target = os.path.join(folder, name)
+        if os.path.isfile(target) and os.path.getsize(target) == len(data):
+            try:
+                os.utime(target)  # in use: its age starts again
+            except OSError:
+                pass
+        else:
+            with open(target, "wb") as handle:
+                handle.write(data)
+        return target
 
     # Tiled-image tokens are ``ptk.TiledPath``'s one table. A ``u#_v#`` set is
     # stored as ``<UVTILE>``: Blender rewrites the path when a tile of one is
@@ -799,11 +868,43 @@ class _MatUtilsInternal:
         return html.escape(str(s))
 
     @staticmethod
+    def _enable_alpha_blend(mat, masked: bool = False) -> None:
+        """Let *mat* show the alpha wired into it: EEVEE before 4.2 draws a
+        material opaque until its blend mode says otherwise (*masked*: a
+        cutout at one half). Later versions dither by default and keep no
+        such mode."""
+        try:
+            mat.blend_method = "CLIP" if masked else "HASHED"
+            if masked:
+                mat.alpha_threshold = 0.5
+        except (AttributeError, TypeError):
+            pass
+
+    @staticmethod
     def _principled_node(mat):
-        """The material's Principled BSDF node, or None."""
+        """The material's Principled BSDF, or None. The one its active output
+        renders (``_rendered_shaders``) comes first; else one feeding another
+        Material Output (an export view beside the render, a live shadow
+        plane's: the pairing Blender's FBX exporter reads); else, with nothing
+        wired to the active output yet or a graph past the walk's bound, the
+        first in its tree. An output that renders no Principled (an Emission,
+        a group) and no such view has none: a leftover node is not read."""
         tree = MatUtils.get_node_tree(mat)
         if tree is None:
             return None
+        rendered = _MatUtilsInternal._rendered_shaders(tree)
+        viewed = (
+            link.from_node
+            for out in tree.nodes
+            if out.type == "OUTPUT_MATERIAL" and out.inputs.get("Surface")
+            for link in out.inputs["Surface"].links
+        )
+        found = next(
+            (n for n in (*(rendered or ()), *viewed) if n.type == "BSDF_PRINCIPLED"),
+            None,
+        )
+        if found is not None or rendered:
+            return found
         return next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
 
     @staticmethod
@@ -821,19 +922,6 @@ class _MatUtilsInternal:
                 except (TypeError, ValueError):
                     pass
         return applied
-
-    @staticmethod
-    def _json_socket_value(value):
-        """Coerce a socket ``default_value`` (float / int / bool / Color / Vector) to a JSON-safe form."""
-        if hasattr(value, "__len__") and not isinstance(value, str):
-            return [float(x) for x in value]  # Color / Vector → list
-        if isinstance(value, bool):
-            return value
-        if isinstance(value, int):
-            return value
-        if isinstance(value, float):
-            return float(value)
-        return value  # str / enum
 
     @staticmethod
     def _norm(p):
@@ -1312,7 +1400,7 @@ class _FileRenameUndo:
     def rewind(cls, bookmark) -> None:
         """Back to *bookmark*: forget the renames recorded since.
 
-        For renames all put back inside one undo step that is then cancelled
+        For renames all put back inside one undo step that is then canceled
         (a sync failing part-way): they changed nothing, so an undo must not
         replay them on disk -- and Blender, handed no step, still holds the redo
         branch whose renames recording them had dropped.
@@ -1396,7 +1484,7 @@ class _FileRenameUndo:
 # ---------------------------------------------------------------------------------------------
 # Texture path management (behind ``TexturePathEditor``, the Texture Path Editor's engine) —
 # mirror of the file-node re-pathing mayatk's engine does. Blender image datablocks carry the path
-# (``img.filepath``), so this is the datablock analogue; all headless-testable (no bpy.ops).
+# (``img.filepath``), so this is the datablock analog; all headless-testable (no bpy.ops).
 # ---------------------------------------------------------------------------------------------
 
 
@@ -1406,7 +1494,7 @@ _SRGB_COLOR_SPACE = "sRGB"
 
 
 # ---------------------------------------------------------------------------------------------
-# Shader templates (backs the Shader Templates panel) — the Blender analogue of Maya's shader
+# Shader templates (backs the Shader Templates panel) — the Blender analog of Maya's shader
 # templates: quick-create / apply a Principled-BSDF preset. Input labels are matched leniently
 # (Blender 4.x renamed several) and unknown inputs are skipped — version-tolerant.
 # ---------------------------------------------------------------------------------------------
@@ -1428,25 +1516,6 @@ SHADER_TEMPLATES = {
 }
 
 
-# Curated, JSON-safe node properties captured by serialize_material (only those a node actually has
-# are stored). Enum/bool/int — all round-trip cleanly; left unset, the node keeps its created default.
-_GRAPH_NODE_PROPS = (
-    "blend_type",
-    "operation",
-    "data_type",
-    "space",
-    "invert",
-    "mode",
-    "vector_type",
-    "projection",
-    "extension",
-    "interpolation",
-    "use_clamp",
-    "clamp",
-    "distribution",
-)
-
-
 # Map-type key (``ptk.MapFactory.resolve_map_type``) → (Principled input, is_color) for the
 # single-channel maps that wire straight into one Principled BSDF input. (Opacity is handled in
 # the dedicated alpha section so an Albedo+Transparency map's alpha can take precedence.)
@@ -1460,9 +1529,9 @@ _PBR_DIRECT = {
 # ``ShaderAttributeMap`` wires openPBRSurface from) -> Principled input. Principled IS the
 # OpenPBR model (Blender's USD / MaterialX export writes it as ``open_pbr_surface``), so
 # this is the Blender half of one table rather than a parallel taxonomy. Absent channels
-# have no Principled input: transmission and subsurface take their colour from Base Color.
+# have no Principled input: transmission and subsurface take their color from Base Color.
 # Thin film is wired apart (``create_pbr_material``): Principled takes its thickness in
-# nanometres and has no weight. ``Specular IOR Level`` takes the authored level as is
+# nanometers and has no weight. ``Specular IOR Level`` takes the authored level as is
 # (0.5 = neutral), where Maya's weight slots need it doubled.
 _PRINCIPLED_LOBES = {
     "diffuseRoughness": "Diffuse Roughness",
@@ -1494,7 +1563,7 @@ _PBR_LOBE_TYPES = frozenset(
 
 # Every map-type key :meth:`MatUtils.create_pbr_material` knows how to consume. A texture that
 # classifies to a type OUTSIDE this set has no Principled input to land on, so it is *reported*
-# rather than silently ignored — the mirror of mayatk's "shader has no matching slot" row. Keep
+# rather than silently ignored — the mirror of mayatk's "no matching slot" row. Keep
 # in sync with the wiring sections of ``create_pbr_material``.
 _PBR_HANDLED = frozenset(
     {
@@ -1556,7 +1625,7 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
     def texture_root():
         """Where a run resolves a relative Output Folder and discovers sibling maps
         (``discover_sourceimages``): the current workspace (session pin -> the marked root
-        holding the .blend -> the .blend's own folder), Blender's nearest analogue of Maya's
+        holding the .blend -> the .blend's own folder), Blender's nearest analog of Maya's
         project sourceimages. Mirror of mayatk's.
 
         Returns:
@@ -1614,7 +1683,7 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
             config: preset name (str) or dict (may carry a ``preset`` key to inherit) — see
                 ``ptk.MapRegistry().get_workflow_presets()``. A truthy ``discover_sourceimages``
                 (mirrors mayatk) gap-fills each texture set from the .blend's own folder — the
-                nearest Blender analogue of Maya's project ``sourceimages`` folder — unless an
+                nearest Blender analog of Maya's project ``sourceimages`` folder — unless an
                 explicit ``discover_dir`` is already given.
             verbose: INFO-level logging (else WARNING).
             progress_callback: ``cb(current, total, message)`` invoked per material in the loop.
@@ -1659,7 +1728,7 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
 
         # Resolve opt-in sibling discovery into a concrete directory for the factory. Mirrors
         # mayatk's ``discover_sourceimages`` -> ``discover_dir`` resolution; Blender has no
-        # ``sourceimages`` project-folder convention, so the nearest analogue is the .blend's own
+        # ``sourceimages`` project-folder convention, so the nearest analog is the .blend's own
         # directory (the same "workspace" concept already used above for move_to_folder).
         if cfg.pop("discover_sourceimages", False) and not cfg.get("discover_dir"):
             workspace = cls.texture_root()
@@ -1848,7 +1917,7 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
             repathed_total += updated
             if report:
                 # Clickable, like the Maya twin. Blender has no Hypershade, so
-                # the analogue of Maya's "select" is "graph" — open the material
+                # the analog of Maya's "select" is "graph" — open the material
                 # in the Shader Editor (same action game_shader emits).
                 mat_link = cls.logger.log_link(mat.name, "graph", node=mat.name)
                 cls.logger.log_group(
@@ -2320,7 +2389,7 @@ class MatUtils(_MatUtilsInternal):
 
     @staticmethod
     def get_mat_swatch_color(mat):
-        """``mat``'s viewport display colour as ``(r, g, b)`` in 0..1 -- mirror of
+        """``mat``'s viewport display color as ``(r, g, b)`` in 0..1 -- mirror of
         ``mtk.MatUtils.get_mat_swatch_color`` (Maya reads ``baseColor``/``color``; Blender
         uses ``material.diffuse_color``, its viewport swatch). A panel paints the icon.
 
@@ -2328,7 +2397,7 @@ class MatUtils(_MatUtilsInternal):
             mat: The material, or its name.
 
         Returns:
-            tuple/None: The colour, or ``None`` for a name that no longer resolves.
+            tuple/None: The color, or ``None`` for a name that no longer resolves.
         """
         if isinstance(mat, str):
             mat = _MatUtilsInternal._material_named(mat, required=False)
@@ -2738,7 +2807,7 @@ class MatUtils(_MatUtilsInternal):
 
     @staticmethod
     def select_image_nodes(images, activate=True):
-        """Select the Image Texture nodes bound to ``images`` — the Blender analogue of Maya's
+        """Select the Image Texture nodes bound to ``images`` — the Blender analog of Maya's
         *Select File Node* (backs the Texture Path Editor's row menu).
 
         Node selection is per node-tree and only *visible* in a Shader Editor showing that tree,
@@ -2788,10 +2857,10 @@ class MatUtils(_MatUtilsInternal):
 
     @staticmethod
     def graph_materials(materials, mode=None):
-        """Open the Shader Editor focused on ``materials`` — the Blender analogue of Maya's
+        """Open the Shader Editor focused on ``materials`` — the Blender analog of Maya's
         ``graph_materials`` (Hypershade). Activates an object using the first material (with that
         material as the active slot) so the editor shows its node graph, then opens a Shader Editor
-        window. GUI-only. ``mode`` is accepted for signature parity (no Blender analogue)."""
+        window. GUI-only. ``mode`` is accepted for signature parity (no Blender analog)."""
         from blendertk.core_utils._core_utils import CoreUtils
         from blendertk.ui_utils._ui_utils import UiUtils
 
@@ -2843,7 +2912,7 @@ class MatUtils(_MatUtilsInternal):
     def image_paths_scope(cls, images, new_path=None):
         """Context manager: hold the ``filepath`` of *images* for the block, restore on exit.
 
-        The Blender ``snapshot -> mutate -> restore`` scope for texture paths — the analogue of
+        The Blender ``snapshot -> mutate -> restore`` scope for texture paths — the analog of
         mayatk's ``Attributes.pinned(file_node, fileTextureName=...)`` and, because Blender's
         Map Updater only repaths datablocks (never rewires the graph), of its
         ``MatSnapshot.network_scope`` too. With *new_path* every image is repathed to it on
@@ -2930,7 +2999,7 @@ class MatUtils(_MatUtilsInternal):
         The .blend's own folder always stays in scope, so a workspace pinned elsewhere can never
         un-relativize a texture sitting next to the .blend.
 
-        The Blender analogue of mayatk's Texture Path Editor ``_project_relative_converter`` (which
+        The Blender analog of mayatk's Texture Path Editor ``_project_relative_converter`` (which
         rewrites a path relative to *sourceimages* when it lands inside that folder). Shared by every
         workflow that (re)points an image at a resolved file — :func:`set_texture_directory`,
         the Texture Path Editor's Find & Copy, :func:`resolve_missing_textures`, and the ``"relative"`` mode
@@ -2966,7 +3035,7 @@ class MatUtils(_MatUtilsInternal):
     def resolve_missing_textures(
         search_dir, recursive=True, stem=False, texture=False, fuzzy=False, images=None
     ):
-        """Repath missing FILE images within ``search_dir`` — the Blender analogue of Maya's Texture
+        """Repath missing FILE images within ``search_dir`` — the Blender analog of Maya's Texture
         Path Editor 'Resolve Missing' and Blender's native Find Missing Files.
 
         A cascade of progressively looser strategies (safest first, shallowest match wins):
@@ -3452,162 +3521,39 @@ class MatUtils(_MatUtilsInternal):
         return mat
 
     @staticmethod
-    def serialize_material(material):
-        """Capture a material's shader node graph as a portable, JSON-safe dict — the Blender analogue of
-        mayatk's ``GraphSaver``. Records each node's type, location, curated props and *unlinked* input
-        values, plus the links by node-name + socket index. Image nodes store their resolved **map type**
-        (via the shared ``ptk.MapFactory``) rather than the absolute path, so :func:`restore_material` can
-        rebind **fresh** textures by map type. Returns ``{"nodes": [...], "links": [...]}`` (empty when the
-        material has no node tree).
-
-        Socket links use positional indices (stable within a Blender version) — see
-        :func:`restore_material` for the round-trip.
+    def serialize_material(material, files=False):
+        """Capture a material's shader node graph as a ``ptk.MaterialGraph`` document -- the Blender
+        analog of mayatk's ``GraphCollector``: every node with its settings, its unlinked values by socket
+        identifier, a ramp's stops, a curve's points, a group's tree, and the links by named sockets
+        (:class:`~blendertk.mat_utils.shader_templates.graph_collector.GraphCollector`). An image is
+        stated by its **map type** (via the shared ``ptk.MapFactory``), so :func:`restore_material` can
+        rebind **fresh** textures by map type; with *files* its file is kept too. Returns ``{}`` when the
+        material has no node tree.
         """
-        nt = MatUtils.get_node_tree(material)
-        if nt is None:
-            return {"nodes": [], "links": []}
+        from blendertk.mat_utils.shader_templates.graph_collector import GraphCollector
 
-        # The graph's images are one set, read together (a set named for a lobe,
-        # ``Hero_Coat``, records its roughness as Roughness) -- the reading
-        # :func:`restore_material` gives the textures it rebinds by type.
-        image_types = ptk.MapFactory.resolve_map_types(
-            [
-                n.image.name
-                for n in nt.nodes
-                if n.bl_idname == "ShaderNodeTexImage" and getattr(n, "image", None)
-            ]
-        )
-
-        nodes = []
-        for n in nt.nodes:
-            entry = {
-                "name": n.name,
-                "bl_idname": n.bl_idname,
-                "location": [round(n.location.x, 1), round(n.location.y, 1)],
-                "inputs": {},
-                "props": {},
-            }
-            for idx, sock in enumerate(n.inputs):
-                if sock.is_linked or not hasattr(sock, "default_value"):
-                    continue
-                entry["inputs"][str(idx)] = _MatUtilsInternal._json_socket_value(
-                    sock.default_value
-                )
-            for prop in _GRAPH_NODE_PROPS:
-                if hasattr(n, prop):
-                    entry["props"][prop] = getattr(n, prop)
-            if n.bl_idname == "ShaderNodeTexImage" and getattr(n, "image", None):
-                entry["map_type"] = image_types[n.image.name]
-                entry["colorspace"] = n.image.colorspace_settings.name
-            nodes.append(entry)
-
-        links = []
-        for lk in nt.links:
-            try:
-                fi = list(lk.from_node.outputs).index(lk.from_socket)
-                ti = list(lk.to_node.inputs).index(lk.to_socket)
-            except ValueError:
-                continue
-            links.append(
-                {
-                    "from_node": lk.from_node.name,
-                    "from_socket": fi,
-                    "to_node": lk.to_node.name,
-                    "to_socket": ti,
-                }
-            )
-        return {"nodes": nodes, "links": links}
+        return GraphCollector.collect(material, files=files)
 
     @staticmethod
     def restore_material(data, name=None, textures=None):
-        """Rebuild a material from a :func:`serialize_material` dict — the Blender analogue of mayatk's
-        ``GraphRestorer``. Recreates the nodes (type, location, props, unlinked input values) and links,
-        and **rebinds fresh textures by map type**: each ``ShaderNodeTexImage`` is matched against
-        ``textures`` (first file per map type wins, via the shared ``ptk.MapFactory``) and loaded with its
-        saved color space; an image node with no matching texture is left unbound (mirrors Maya's "missing
-        texture for X").
-
-        A parameter-preset shorthand ``{"params": {input: value, …}}`` (no ``"nodes"``) builds a plain
-        Principled material with those inputs set — so the fixed built-in presets and full saved graphs
-        share one restore path.
+        """Rebuild a material from a :func:`serialize_material` document -- the Blender analog of
+        mayatk's ``GraphRestorer``
+        (:class:`~blendertk.mat_utils.shader_templates.graph_restorer.GraphRestorer`). Each image takes
+        the fresh file of its map type from *textures* (two images of one type take two files), else the
+        file the document kept. A template saved in the older form (links by socket position) and the
+        ``{"params": {...}}`` shorthand are still built.
 
         Args:
-            data: a ``serialize_material`` dict, or a ``{"params": {...}}`` shorthand.
-            name: material name (defaults to ``"ShaderTemplate"``).
-            textures: texture file paths to rebind by map type (graph templates only).
+            data: a ``serialize_material`` document, an older-form dict, or ``{"params": {...}}``.
+            name: material name (defaults to the document's, else ``"ShaderTemplate"``).
+            textures: texture file paths to rebind by map type.
 
         Returns:
             the created material.
         """
-        import bpy
+        from blendertk.mat_utils.shader_templates.graph_restorer import GraphRestorer
 
-        nodes_data = data.get("nodes") or []
-        if not nodes_data and isinstance(data.get("params"), dict):
-            mat = MatUtils.create_mat("standard", name=name or "ShaderTemplate")
-            _MatUtilsInternal._set_principled_inputs(
-                _MatUtilsInternal._principled_node(mat), data["params"]
-            )
-            return mat
-
-        mat = bpy.data.materials.new(name or "ShaderTemplate")
-        nt = MatUtils.get_node_tree(mat, create=True)
-        nt.nodes.clear()  # drop the default Principled + Output; the snapshot is authoritative
-
-        by_type = {}  # map type -> texture path (first wins) for image rebinding
-        files = [tex for tex in textures or [] if tex and os.path.isfile(tex)]
-        # One set, read together: a set named for a lobe (``Hero_Coat``) rebinds
-        # its roughness to the template's Roughness image.
-        file_types = ptk.MapFactory.resolve_map_types(files)
-        for tex in files:
-            mt = file_types[tex]
-            if mt:
-                by_type.setdefault(mt, tex)
-
-        name_map = {}  # serialized node name -> created node (Blender may rename on collision)
-        for nd in nodes_data:
-            try:
-                node = nt.nodes.new(nd["bl_idname"])
-            except RuntimeError:
-                continue  # node type unavailable in this Blender — skip (links to it drop)
-            node.location = nd.get("location", (0, 0))
-            for prop, val in (nd.get("props") or {}).items():
-                if hasattr(node, prop):
-                    try:
-                        setattr(node, prop, val)
-                    except (TypeError, ValueError, AttributeError):
-                        pass
-            if nd["bl_idname"] == "ShaderNodeTexImage":
-                tex = by_type.get(nd.get("map_type")) if nd.get("map_type") else None
-                if tex:
-                    node.image = bpy.data.images.load(tex, check_existing=True)
-                    cs = nd.get("colorspace")
-                    if cs:
-                        try:
-                            node.image.colorspace_settings.name = cs
-                        except (TypeError, ValueError):
-                            pass
-            for idx_str, val in (nd.get("inputs") or {}).items():
-                idx = int(idx_str)
-                if idx < len(node.inputs) and hasattr(
-                    node.inputs[idx], "default_value"
-                ):
-                    try:
-                        node.inputs[idx].default_value = val
-                    except (TypeError, ValueError, AttributeError):
-                        pass
-            name_map[nd["name"]] = node
-
-        for lk in data.get("links") or []:
-            a, b = name_map.get(lk["from_node"]), name_map.get(lk["to_node"])
-            if not (a and b):
-                continue
-            fi, ti = lk["from_socket"], lk["to_socket"]
-            if fi < len(a.outputs) and ti < len(b.inputs):
-                try:
-                    nt.links.new(a.outputs[fi], b.inputs[ti])
-                except (RuntimeError, IndexError):
-                    pass
-        return mat
+        return GraphRestorer.restore(data, name=name, textures=textures)
 
     @staticmethod
     def resolve_pbr_plan(textures, config=None):
@@ -3843,20 +3789,11 @@ class MatUtils(_MatUtilsInternal):
         # still lets the maps decide.
         opaque = (config or {}).get("opacity_mode") == "none"
 
-        def _enable_alpha_blend():
-            """Alpha textures need a non-opaque blend mode to show through in EEVEE."""
-            try:
-                mat.blend_method = "CLIP" if masked else "HASHED"
-                if masked:
-                    mat.alpha_threshold = 0.5
-            except (AttributeError, TypeError):
-                pass  # EEVEE-Next / future Blender dropped blend_method
-
         def _alpha_socket(socket):
             """The alpha to wire: as-is for blending, thresholded for masked.
 
             The threshold is Stingray's ``mask_threshold`` default (0.5), on a
-            labelled Math node so an artist can dial it in the graph.
+            labeled Math node so an artist can dial it in the graph.
             """
             if not masked:
                 return socket
@@ -3888,7 +3825,7 @@ class MatUtils(_MatUtilsInternal):
             pass
         elif base_key == "Albedo_Transparency":
             _set_input("Alpha", _alpha_socket(base_node.outputs["Alpha"]))
-            _enable_alpha_blend()
+            _MatUtilsInternal._enable_alpha_blend(mat, masked)
         elif "Opacity" in by_type:
             _set_input(
                 "Alpha",
@@ -3896,7 +3833,7 @@ class MatUtils(_MatUtilsInternal):
                     _img(by_type["Opacity"], non_color=True).outputs["Color"]
                 ),
             )
-            _enable_alpha_blend()
+            _MatUtilsInternal._enable_alpha_blend(mat, masked)
 
         # --- Direct single-channel maps ------------------------------------------
         # An input an OpenPBR lobe map claims (Specular_Level's Specular IOR Level) is the
@@ -4118,7 +4055,7 @@ class MatUtils(_MatUtilsInternal):
                 _img(by_type["Anisotropy_Angle"], non_color=True).outputs["Color"],
             )
 
-        # --- Thin film: OpenPBR thickness (micrometres) x weight -> Principled nanometres ---
+        # --- Thin film: OpenPBR thickness (micrometers) x weight -> Principled nanometers ---
         # Principled has no thin-film weight (thickness 0 is off), so the weight scales the
         # thickness; a weight map alone films at OpenPBR's default 0.5 um.
         film = {"Thin_Film", "Thin_Film_Thickness"} & by_type.keys()

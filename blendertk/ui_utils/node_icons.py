@@ -41,7 +41,7 @@ _TYPE_ICONS = {
     "META": "circle_add",
 }
 
-#: Icon colour — the uitk icon grammar's neutral foreground.
+#: Icon color — the uitk icon grammar's neutral foreground.
 ICON_COLOR = "#888888"
 
 

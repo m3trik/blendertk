@@ -202,7 +202,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         Derivation from :attr:`maya_path` WINS, so an explicit user path (or
         ``$MAYA_EXE``) drives both routes -- picking Maya 2024 for the send and 2025 for
         the save would be a silent version mismatch, and version consistency is worth
-        more here than honouring a second, separately-set variable. The headless
+        more here than honoring a second, separately-set variable. The headless
         AppSpec's own discovery (``$MAYAPY_EXE`` / ``$MAYA_LOCATION`` / PATH / install
         scan) is the fallback, reached when the GUI binary is unresolvable OR when no
         ``mayapy`` sits beside it.
@@ -319,7 +319,8 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         one entry per material with its resolved image files, plus
         ``scene_materials`` naming EVERY material on the set so the Maya side's
         rename-on-clash matching can't claim an untextured sibling, plus
-        ``empties`` (see :meth:`_manifest_empties`).
+        ``empties`` (see :meth:`_manifest_empties`) and ``instances`` (see
+        :meth:`_manifest_instances`).
 
         *include_scene_data* adds the scene's portable records
         (``DataNodes.transfer_sections``): the shots under ``shots`` and every
@@ -337,6 +338,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         from blendertk.node_utils.data_nodes import DataNodes
 
         empties = self._manifest_empties(objects)
+        instances = self._manifest_instances(objects)
         scene_data = (
             DataNodes.transfer_sections(
                 objects=[o if isinstance(o, str) else o.name for o in objects]
@@ -363,33 +365,18 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                         entry["objects"].append(obj.name)
                     continue
                 files, image_nodes = self._material_files(mat)
-                if image_nodes == 0:
-                    continue  # flat colors ride the FBX fine
-                # Maya opens files through the SYSTEM ANSI code page: an image in a
-                # folder it cannot hold (Cyrillic on cp1252) became a file node
-                # reading "???" with outSize 0. Hand Maya the 8.3 form; names the
-                # code page holds (the filename classification) are kept.
-                maya_path = ptk.AppLauncher.ansi_safe_path
-                entry = {
-                    "name": mat.name,
-                    "shader_type": "principled_bsdf",
-                    "fbx_material": mat.name,
-                    "objects": [obj.name],
-                    "files": [maya_path(path) for path in files],
-                    # Rides ALONGSIDE files: the Maya side classifies by filename
-                    # first (only a filename reveals packing) and falls back to
-                    # these for images that classify to nothing.
-                    "slots": {
-                        channel: maya_path(path)
-                        for channel, path in self._material_slots(mat).items()
-                    },
-                }
+                entry = self._material_entry(mat, [obj.name], files, images=image_nodes)
+                if image_nodes == 0 and not entry.get("props"):
+                    # Nothing to state (no image, and no Principled BSDF to
+                    # read a value from): the carrier's material stands. A
+                    # material of values alone is an entry of them.
+                    continue
                 by_material[mat.name] = entry
                 # File-less entries are written too: a textured material whose
                 # image paths never resolved (packed-only / broken links) must
                 # surface as a NAMED warning Maya-side, never as gray geometry.
                 entries.append(entry)
-        if not entries and not empties and not scene_data:
+        if not entries and not empties and not instances and not scene_data:
             return
         manifest_cls = ptk.HandoffManifest
         manifest_cls.build(
@@ -398,6 +385,16 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                 manifest_cls.MATERIALS: entries,
                 manifest_cls.SCENE_MATERIALS: scene_materials,
                 manifest_cls.EMPTIES: empties,
+                # Absent = no linked duplicate in the set; the consumer gates
+                # its replay, and the spelling check, on the section.
+                **(
+                    {
+                        manifest_cls.INSTANCES: instances,
+                        manifest_cls.FORMAT_KEY: manifest_cls.FORMAT_NAMES,
+                    }
+                    if instances
+                    else {}
+                ),
                 **scene_data,
             }
         ).write(fbx_path)
@@ -405,8 +402,9 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
             scene_data.get(manifest_cls.RECORDS) or {}
         )
         self.logger.info(
-            f"Manifest: {len(entries)} textured material(s), "
-            f"{len(empties)} Empty(ies)"
+            f"Manifest: {len(entries)} material(s), "
+            f"{len(empties)} Empty(ies), "
+            f"{len(instances)} linked-duplicate set(s)"
             + (f", scene data ({', '.join(carried)})" if carried else "")
             + " sidecarred."
         )
@@ -444,13 +442,49 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         return empties
 
     @staticmethod
+    def _has_active_modifier(ob) -> bool:
+        """Whether *ob* carries an active modifier, which leaves it out of its
+        linked duplicates' instance set. One that reshapes it (an Array, a Mirror)
+        makes the exporter write it a mesh of its own; an Armature deforms it per
+        object, and one shared Maya shape carries one deformation under every
+        instance. mayatk's pull templates carry a copy, held to this by a test."""
+        return any(mod.show_viewport or mod.show_render for mod in ob.modifiers)
+
+    @staticmethod
+    def _manifest_instances(objects) -> List[List[str]]:
+        """``[[names sharing one mesh], ...]``: the export set's linked duplicates.
+
+        Maya's FBX importer honors most of the sharing a payload carries and
+        breaks the rest, and duplicates whose material slots are linked to the
+        object land as separate shapes (measured): mayatk's
+        ``BlenderSceneImport`` rebuilds the instances from this section, as it
+        does from the pull's. An object with an active modifier is left out
+        (:meth:`_has_active_modifier`). Names as Blender spells them, as in every
+        other section; each group sorted, and the groups, so one scene sent
+        twice writes one sidecar.
+        """
+        import bpy
+
+        by_mesh: Dict[int, List[str]] = {}
+        for obj in objects:
+            obj = bpy.data.objects.get(obj) if isinstance(obj, str) else obj
+            if obj is None or obj.type != "MESH" or obj.data is None:
+                continue
+            if MayaBridge._has_active_modifier(obj):
+                continue
+            names = by_mesh.setdefault(obj.data.as_pointer(), [])
+            if obj.name not in names:
+                names.append(obj.name)
+        return sorted(sorted(names) for names in by_mesh.values() if len(names) > 1)
+
+    @staticmethod
     def _node_tree(mat):
         """The tree *mat* renders through (``MatUtils.get_node_tree``).
 
-        A seam: mayatk's pull templates carry dependency-free copies of
-        :meth:`_material_files` / :meth:`_material_slots` with this gate inlined,
-        and their drift guard runs those methods lifted from this source against
-        a stub that supplies it -- so the methods themselves import nothing.
+        A seam: mayatk's pull templates carry a dependency-free copy of
+        :meth:`_material_files` with this gate inlined, and their drift guard
+        runs that method lifted from this source against a stub that supplies
+        it -- so the method itself imports nothing.
         """
         from blendertk.mat_utils._mat_utils import MatUtils
 
@@ -485,162 +519,66 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         walk(cls._node_tree(mat), set())
         return files, node_count
 
-    # Principled input -> the manifest's logical-channel vocabulary (resolved
-    # Maya-side via ``ptk.MapRegistry.resolve_type_from_channel``). Both the 4.x/5.x
-    # and legacy socket spellings are listed so this survives a Blender rename.
-    # ``Normal`` is absent deliberately -- see :meth:`_material_slots` -- and so is
-    # ``Coat Normal``, for the same reason. A LITERAL, not derived: mayatk's pull
-    # templates carry a verbatim copy (the target's Blender may lack blendertk) under
-    # a drift guard. The OpenPBR lobe sockets mirror the Game Shader's
-    # ``_PRINCIPLED_LOBES`` (pinned by test_maya_bridge). The specular LEVEL --
-    # ``Specular IOR Level``, and Blender < 4.0's ``Specular`` (0.5 = neutral) -- is
-    # ``specularWeight``; filed under ``specular`` (the tint) as it was, the Maya
-    # side read a level map as the specular COLOUR.
-    _PRINCIPLED_CHANNELS = {
-        "Base Color": "baseColor",
-        "Metallic": "metallic",
-        "Roughness": "roughness",
-        "Alpha": "opacity",
-        "Emission Color": "emission",
-        "Emission": "emission",
-        "Specular IOR Level": "specularWeight",
-        "Specular": "specularWeight",
-        "Specular Tint": "specular",
-        "Diffuse Roughness": "diffuseRoughness",
-        "Anisotropic": "anisotropy",
-        "Transmission Weight": "transmission",
-        "Subsurface Weight": "subsurface",
-        "Subsurface Scale": "subsurfaceRadius",
-        "Coat Weight": "coat",
-        "Coat Tint": "coatColor",
-        "Coat Roughness": "coatRoughness",
-        "Sheen Weight": "sheen",
-        "Sheen Tint": "sheenColor",
-        "Sheen Roughness": "sheenRoughness",
-    }
-
     @classmethod
-    def _material_slots(cls, mat) -> Dict[str, str]:
-        """``{logical channel: file}`` for images whose destination is UNAMBIGUOUS.
+    def _material_entry(cls, mat, objects=(), files=None, images=None) -> Dict[str, Any]:
+        """*mat*'s manifest entry: its reading (``MatManifest.reading``: one
+        walk of the graph, shared with the delivery) and what binds it
+        (``ptk.MaterialReading.entry``).
 
-        The Maya side rebuilds manifest materials by classifying FILENAMES, which
-        fails for a texture named after a product rather than a map type. Maya's
-        own shaders declare their inputs, so the send/pull directions from Maya
-        just read them; a Blender material has to be traced -- each image node is
-        walked FORWARD through its links to a Principled input, crossing the
-        converter nodes the wiring emits (Normal Map, Bump, Invert, Separate
-        Color, AO multiply).
-
-        Traced per OUTPUT SOCKET, not per node: an image's ``Color`` and
-        ``Alpha`` outputs are different data and must be followed separately.
-        The canonical Blender cutout material wires one image's ``Color`` into
-        Base Color AND its ``Alpha`` into the Principled ``Alpha`` -- read
-        node-wide that is two channels, i.e. indistinguishable from a packed
-        map, so BOTH were dropped and a real production material arrived with
-        neither its color nor its cutout. Per socket each chain resolves to one
-        channel and both are recorded; the Maya side then binds baseColor from
-        ``outColor`` and opacity from ``outAlpha`` off the same file node,
-        exactly as ``ShaderAttributeMap`` declares.
-
-        Only a socket reaching EXACTLY ONE channel is recorded. Zero means it
-        feeds nothing resolvable; several means it is packed (an ORM whose
-        ``Color`` reaches Metallic + Roughness + AO through a Separate Color),
-        and a packed map's identity lives in its filename, which the Maya side
-        already reads correctly. Guessing a single channel for it would be worse
-        than staying silent.
-
-        ``Normal`` is resolved by WHICH converter got there: a Normal Map node
-        means a normal map, a Bump node means a bump/height map. A raw image wired
-        straight into the Principled ``Normal`` input is ambiguous and skipped.
-
-        Scope: the material's own node tree. An image inside a node group (or one
-        feeding into a group) is not traced -- it simply yields no slot, which
-        degrades to today's filename-only behavior rather than to a wrong answer.
+        Each map is stated by the channel it drives and how it reaches it (the
+        output read, an inversion), so the Maya side builds a file whose name
+        says no map type, or says another, as the graph has it; a channel two
+        images are mixed into states nothing. Each file is spelled as Maya
+        opens it: on disk as :meth:`_material_files` spells one (a tile set by
+        its first tile), and through the SYSTEM ANSI code page (an image in a
+        folder that page cannot hold -- Cyrillic on cp1252 -- became a file
+        node reading "???" with outSize 0, so it gets the 8.3 form; a name the
+        page holds, which the filename classification reads, is kept). A map
+        whose image is not on disk is left out, and said in ``unread``.
+        *files* (every image file of the material; read where not given) no
+        map states are the entry's ``files``, placed Maya-side by name; images
+        the entry states none of (*images*, the count of its image nodes) are
+        said there too.
         """
-        tree = cls._node_tree(mat)
-        if tree is None:
-            return {}
-        # Interior hops stay node-keyed (a converter's outputs are one signal);
-        # only the SEED hop is socket-keyed, which is where Color vs Alpha
-        # diverge.
-        outgoing: Dict[str, list] = {}
-        by_socket: Dict[tuple, list] = {}
-        for link in tree.links:
-            outgoing.setdefault(link.from_node.name, []).append(link)
-            by_socket.setdefault(
-                (link.from_node.name, link.from_socket.name), []
-            ).append(link)
+        from blendertk.mat_utils.mat_manifest import MatManifest
 
-        def follow(links, via_bump, via_normal_map, seen):
-            found = set()
-            for link in links:
-                to_node = link.to_node
-                if to_node.bl_idname == "ShaderNodeBsdfPrincipled":
-                    socket = link.to_socket.name
-                    if socket == "Normal":
-                        if via_normal_map:
-                            found.add("normal")
-                        elif via_bump:
-                            found.add("bump")
-                        # else: raw image into Normal -- ambiguous, contribute nothing
-                    else:
-                        channel = cls._PRINCIPLED_CHANNELS.get(socket)
-                        if channel:
-                            found.add(channel)
-                    continue
-                if to_node.name in seen:
-                    continue
-                found |= follow(
-                    outgoing.get(to_node.name, []),
-                    via_bump or to_node.bl_idname == "ShaderNodeBump",
-                    via_normal_map or to_node.bl_idname == "ShaderNodeNormalMap",
-                    seen | {to_node.name},
-                )
-            return found
+        maya_path = ptk.AppLauncher.ansi_safe_path
 
-        # Ambiguity is symmetric and both directions must be rejected: one socket
-        # reaching several channels is packed, and several images reaching ONE
-        # channel is equally unresolvable -- an AO multiply feeds the AO map and
-        # the color map into the same Base Color input, so picking by node order
-        # would hand Maya the AO map as the base color. Collect candidates first,
-        # then keep only the channels exactly one image claims.
-        candidates: Dict[str, List[str]] = {}
-        for node in tree.nodes:
-            if node.bl_idname != "ShaderNodeTexImage" or node.image is None:
-                continue
-            path = cls._resolved_image_file(node.image)
-            if not path:
-                continue
-            for socket in node.outputs:
-                links = by_socket.get((node.name, socket.name))
-                if not links:
-                    continue
-                channels = follow(links, False, False, {node.name})
-                if len(channels) == 1:
-                    candidates.setdefault(next(iter(channels)), []).append(path)
+        def spell(file):
+            path = cls._file_on_disk(file)
+            return maya_path(path) if path else None
 
-        return {
-            channel: paths[0]
-            for channel, paths in candidates.items()
-            if len(set(paths)) == 1
-        }
+        if files is None:
+            files = cls._material_files(mat)[0]
+        return ptk.MaterialReading.entry(
+            MatManifest.reading(mat),
+            files=[maya_path(path) for path in files],
+            spell=spell,
+            objects=objects,
+            shader_type="principled_bsdf",
+            images=images,
+        )
 
     @classmethod
     def _resolved_image_file(cls, image) -> Optional[str]:
         """Absolute on-disk path of *image*, or None (packed-only / missing / generated).
 
+        A stored image is never written out for this hand-off: the Maya scene
+        would keep a path into a temp store that is swept, so it stays a named
+        warning on the Maya side.
+        """
+        from blendertk.mat_utils._mat_utils import _MatUtilsInternal
+
+        return cls._file_on_disk(_MatUtilsInternal._abspath(image)) if image is not None else None
+
+    @staticmethod
+    def _file_on_disk(path: Optional[str]) -> Optional[str]:
+        """*path* as a file that is on disk, or None.
+
         UDIM/UVTILE sets flatten to their lowest existing tile -- neither FBX nor
         the manifest's per-file classification has a tiling concept, and one real
         tile beats an unresolvable token (mirror of the pull collector's rule).
         """
-        import bpy
-
-        if image is None:
-            return None
-        try:
-            path = bpy.path.abspath(image.filepath, library=image.library)
-        except Exception:
-            return None
         if not path:
             return None
         path = os.path.abspath(path)

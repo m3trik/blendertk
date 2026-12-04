@@ -38,8 +38,10 @@ mayapy without mayatk degrades to the plain FBX bake.
 """
 
 # Dependency-free Maya Python by default: the core conversion imports only Maya's
-# own modules. The OPTIONAL smart-bake pre-pass imports mayatk, but behind a guard
-# (missing -> plain FBX bake), so this template still runs on a bare mayapy.
+# own modules. Two imports add to it, each behind a guard, so this template still
+# runs on a bare mayapy: the OPTIONAL smart-bake pre-pass imports mayatk (missing ->
+# plain FBX bake), and the material readers import the parent's pythontk (missing
+# -> no channel is stated; the texture files still cross).
 import json
 import os
 import sys
@@ -50,13 +52,16 @@ OUT_FBX = r"__OUT_FBX__"
 EMBED_TEXTURES = __EMBED_TEXTURES__
 INCLUDE_ANIMATION = __INCLUDE_ANIMATION__
 # "auto" = bake only if the cheap probe finds driven animation; True = always try;
-# False = never (the pre-smart-bake behaviour).
+# False = never (the pre-smart-bake behavior).
 SMART_BAKE = __SMART_BAKE__
 # "rig" carries the rig logic as a RigGraph planned against the CONSUMER's
 # capability (sent in as RIG_CAPABILITY, a JSON string); the whole-scene smart
 # bake is then off and only what the plan cannot build is baked. Schema 15.
 RIG_MODE = __RIG_MODE__
 RIG_CAPABILITY = __RIG_CAPABILITY__
+# The parent's pythontk root (``HandoffBridge.import_roots``), for the walk the
+# material readers share: this mayapy does not hold Blender's importable set.
+EXTRA_SYS_PATH = __EXTRA_SYS_PATH__
 
 # Concrete constraint node types (``ls`` has no reliable abstract "constraint"
 # filter across versions) — the cheap probe's first signal of driven animation.
@@ -75,9 +80,9 @@ _CONSTRAINT_TYPES = (
 # Modern surface shaders whose textures FBX cannot carry (classic model only).
 MODERN_SHADER_TYPES = ("standardSurface", "aiStandardSurface", "openPBRSurface")
 # Each modern surface's emission weight, ``{node type: (attribute, mode)}``:
-# a ``multiply`` weight scales the colour as it is (above 1 a strength), a
+# a ``multiply`` weight scales the color as it is (above 1 a strength), a
 # ``gate`` switches it on or off -- openPBR's emissionLuminance is in nits, so
-# read as a multiplier it blew the colour out. mayatk's ShaderAttributeMap
+# read as a multiplier it blew the color out. mayatk's ShaderAttributeMap
 # table (EMISSION_WEIGHT_ATTRS, the SSoT), spelled out: this template is
 # dependency-free by contract. Its rows for the modern surfaces only:
 # StingrayPBS's weight (emissive_intensity) is read in _translate_stingray,
@@ -88,7 +93,7 @@ EMISSION_WEIGHT_ATTRS = {
     "standardSurface": ("emission", "multiply"),
     "openPBRSurface": ("emissionLuminance", "gate"),
 }
-# Each modern surface's opacity: a colour, except openPBR's geometryOpacity, a
+# Each modern surface's opacity: a color, except openPBR's geometryOpacity, a
 # scalar (mayatk's ShaderAttributeMap ``opacity`` slot).
 OPACITY_ATTRS = {"openPBRSurface": "geometryOpacity"}
 # ShaderFX game shaders: FBX writes them as a "Maya|TEX_*" custom-property set
@@ -104,20 +109,6 @@ STINGRAY_TEX_SLOTS = (
     "TEX_ao_map",
     "TEX_emissive_map",
 )
-# Stingray slot -> the logical channel vocabulary the manifest speaks (the same
-# names mtk's MatManifest emits, resolved Blender-side through
-# ptk.MapRegistry.resolve_type_from_channel). Lets the applier rebuild a texture
-# whose FILENAME carries no map-type token -- a plain color map named after a
-# product would otherwise be unclassifiable. Spelled out rather than imported:
-# this template is dependency-free by contract.
-STINGRAY_SLOT_CHANNELS = {
-    "TEX_color_map": "baseColor",
-    "TEX_normal_map": "normal",
-    "TEX_metallic_map": "metallic",
-    "TEX_roughness_map": "roughness",
-    "TEX_ao_map": "ambientOcclusion",
-    "TEX_emissive_map": "emission",
-}
 
 
 def _ns_safe(name):
@@ -169,7 +160,7 @@ def _emission_weight(cmds, mat):
 
 def _opacity(cmds, mat):
     """*mat*'s opacity as an RGB triple: openPBR's scalar geometryOpacity on
-    every channel, else the opacity colour (OPACITY_ATTRS)."""
+    every channel, else the opacity color (OPACITY_ATTRS)."""
     try:
         attr = OPACITY_ATTRS.get(cmds.nodeType(mat))
     except Exception:
@@ -333,74 +324,14 @@ def _open_scene(cmds, path):
         print("scene opened with load errors (tolerated): {}".format(error))
 
 
-def _resolved_file(cmds, file_node):
-    """Absolute path of a file node's texture, workspace-resolved; None if absent."""
-    try:
-        path = cmds.getAttr(f"{file_node}.fileTextureName")
-    except Exception:
-        return None
-    if not path:
-        return None
-    if not os.path.isfile(path):
-        try:
-            expanded = cmds.workspace(expandName=path)
-            if os.path.isfile(expanded):
-                path = expanded
-        except Exception:
-            pass
-    return os.path.abspath(path) if os.path.isfile(path) else None
-
-
-def _material_slots(cmds, mat, node_type):
-    """``{logical channel: file}`` for *mat*, or ``{}`` when the slots are unknowable.
-
-    Only the Stingray family declares its inputs; the surface family is walked
-    through history, where a file node carries no reliable channel. Returned
-    alongside (never instead of) the flat file list -- see
-    ``STINGRAY_SLOT_CHANNELS``.
-    """
-    slots = {}
-    if node_type not in STINGRAY_SHADER_TYPES:
-        return slots
-    for slot, channel in STINGRAY_SLOT_CHANNELS.items():
-        src = _plug_source(cmds, f"{mat}.{slot}")
-        if not src:
-            continue
-        path = _resolved_file(cmds, src.split(".")[0])
-        if path:
-            slots[channel] = path
-    return slots
-
-
-def _material_files(cmds, mat, node_type):
-    """The texture files feeding *mat* -- the payload FBX cannot carry.
-
-    Stingray reads its declared TEX_* slots (history would drag in the env/BRDF
-    plumbing); the surface family walks history (user-built networks are free-form).
-    """
-    files = []
-    if node_type in STINGRAY_SHADER_TYPES:
-        for slot in STINGRAY_TEX_SLOTS:
-            src = _plug_source(cmds, f"{mat}.{slot}")
-            if src:
-                path = _resolved_file(cmds, src.split(".")[0])
-                if path:
-                    files.append(path)
-    else:
-        for node in cmds.listHistory(mat) or []:
-            try:
-                if cmds.nodeType(node) == "file":
-                    path = _resolved_file(cmds, node)
-                    if path:
-                        files.append(path)
-            except Exception:
-                continue
-    return sorted(set(files), key=files.index)
+__MATERIAL_READERS__
 
 
 def _sg_member_names(cmds, sg):
-    """Short transform names assigned to *sg* (namespace/path stripped -- what the
-    FBX-imported Blender objects will be named after)."""
+    """Leaf transform names assigned to *sg*, namespace KEPT -- what the
+    FBX-imported Blender objects are named: Maya's exporter writes ``ns:x`` and
+    Blender keeps the colon, so a stripped name matched nothing on a referenced
+    scene."""
     names = []
     for member in cmds.sets(sg, query=True) or []:
         node = member.split(".")[0]
@@ -410,7 +341,7 @@ def _sg_member_names(cmds, sg):
                 node = parents[0] if parents else node
         except Exception:
             pass
-        short = node.split("|")[-1].split(":")[-1]
+        short = node.split("|")[-1]
         if short not in names:
             names.append(short)
     return names
@@ -513,7 +444,11 @@ def fbx_safe_materials(cmds):
 
     Returns manifest entries for the translated materials: the original texture
     files (packed metallic/roughness/ao maps included -- FBX's classic model has
-    no slot for them) so the Blender side can rebuild the material natively.
+    no slot for them) and the values the shader holds beside them, so the
+    Blender side can rebuild the material natively. A material no object wears
+    travels in no FBX: with no texture to report it has no entry (every scene's
+    unused default shader), where a textured one keeps its entry and the
+    Blender side says it found no slot for it.
     """
     entries = []
     translated = {}  # source material -> (phong, entry)
@@ -527,7 +462,7 @@ def fbx_safe_materials(cmds):
                 phong, entry = translated[mat]
                 cmds.connectAttr(f"{phong}.outColor", f"{sg}.surfaceShader", force=True)
                 for member in _sg_member_names(cmds, sg):
-                    if member not in entry["objects"]:
+                    if member not in entry.setdefault("objects", []):
                         entry["objects"].append(member)
                 continue
             node_type = cmds.nodeType(mat)
@@ -555,14 +490,16 @@ def fbx_safe_materials(cmds):
             phong = cmds.shadingNode("phong", asShader=True, name=phong_name)
             translate(cmds, source, phong)
             cmds.connectAttr(f"{phong}.outColor", f"{sg}.surfaceShader", force=True)
-            entry = {
-                "name": mat.split(":")[-1],
-                "shader_type": node_type,
-                "fbx_material": phong,
-                "objects": _sg_member_names(cmds, sg),
-                "files": _material_files(cmds, source, node_type),
-                "slots": _material_slots(cmds, source, node_type),
-            }
+            files = _material_files(cmds, source, node_type)
+            entry = _material_entry(
+                cmds,
+                source,
+                node_type,
+                mat.split(":")[-1],
+                _sg_member_names(cmds, sg),
+                files,
+                carrier_material=phong,
+            )
             entries.append(entry)
             # Keyed by the node's CURRENT name: the other shading groups this
             # material feeds still point at it, and that is the name
@@ -572,13 +509,17 @@ def fbx_safe_materials(cmds):
             translated[source] = (phong, entry)
             print(
                 "fbx-safe: {} -> {} ({} texture file(s) resolved)".format(
-                    mat, phong, len(entry["files"])
+                    mat, phong, len(files)
                 )
             )
         except Exception:
             print(f"fbx-safe translation skipped for {sg}:")
             traceback.print_exc()
-    return entries
+    return [
+        entry
+        for entry in entries
+        if entry.get("objects") or entry.get("files") or entry.get("maps")
+    ]
 
 
 def _export_ready_skins(cmds, frames, root_parent):
@@ -776,7 +717,7 @@ def write_manifest(
     side, not as silently pink geometry (live production report).
     """
     data = {
-        "version": 2,
+        "version": __MANIFEST_VERSION__,
         "materials": entries,
         "visibility": visibility,
         "transforms": node_types,
@@ -1016,7 +957,7 @@ def _inherited_visibility_targets(cmds):
     an object is excluded from the BAKE and collected verbatim instead;
     excluding it from BOTH is how its animation silently stopped arriving. An
     UNKEYED child under a keyed ancestor is the other case: its visibility exists
-    only at evaluation time, so only a bake can materialise it.
+    only at evaluation time, so only a bake can materialize it.
 
     Returns long names, the form ``SmartBake`` reports its results under."""
     transforms = cmds.ls(type="transform", long=True) or []
@@ -1056,8 +997,10 @@ def _collect_baked_visibility(cmds, result, authored):
     ``.visibility`` on the base layer and reports the curves in
     ``result.visibility_curves``; that is exactly what needs to reach Blender.
 
-    Short names are the map's keys (the Blender-side match convention), so two
-    baked objects sharing a short name are ambiguous: the replay would land ONE
+    Leaf names are the map's keys, namespace KEPT: the name the FBX-imported
+    object carries (Maya's exporter writes ``ns:x`` and Blender keeps the
+    colon), so a stripped key matched nothing on a referenced scene. Two baked
+    objects sharing a leaf name are ambiguous: the replay would land ONE
     object's curve on BOTH. Identical curves merge fine; differing ones are
     dropped for that name with a warning -- no keys beats wrong keys, and never
     silently (the manifest's named-warning rule).
@@ -1084,7 +1027,7 @@ def _collect_baked_visibility(cmds, result, authored):
     for obj_long, keys in sources:
         if not keys:
             continue
-        short = obj_long.split("|")[-1].split(":")[-1]
+        short = obj_long.split("|")[-1]
         if short in vis:
             if vis[short] is not None and vis[short] != keys:
                 print(

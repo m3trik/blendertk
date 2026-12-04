@@ -67,6 +67,18 @@ _REBUILDABLE_VAR_TYPES = {"SINGLE_PROP"}
 # so the only way back is recording every existing key and rebuilding them on restore.
 # ---------------------------------------------------------------------------
 
+#: A keyframe's settings recorded beside its point and handles, in the order a
+#: restore sets them: the handle types before the handles they shape.
+_KEY_PROPERTIES = (
+    "interpolation",
+    "easing",
+    "back",
+    "amplitude",
+    "period",
+    "type",
+    "handle_left_type",
+    "handle_right_type",
+)
 
 # ---------------------------------------------------------------------------
 # Manifest store (JSON on data_internal)
@@ -315,11 +327,9 @@ class _BakeSessionStoreInternal(object):
         for key_entry in entry.get("keys", []):
             x, y = key_entry.get("co", (0.0, 0.0))
             k = fcurve.keyframe_points.insert(x, y)
-            k.interpolation = key_entry.get("interpolation", k.interpolation)
-            k.handle_left_type = key_entry.get("handle_left_type", k.handle_left_type)
-            k.handle_right_type = key_entry.get(
-                "handle_right_type", k.handle_right_type
-            )
+            for name in _KEY_PROPERTIES:  # a session older than one lacks it
+                if name in key_entry:
+                    setattr(k, name, key_entry[name])
             hl = key_entry.get("handle_left")
             if hl:
                 k.handle_left.x, k.handle_left.y = hl
@@ -515,19 +525,17 @@ class BakeSessionStore(_BakeSessionStoreInternal):
         """Serialize a shape-key's own (non-driver) keyframes before ``bake_blend_shapes`` resamples
         them in place. Call once per key_block whose weight is animated by its OWN action (no
         driver) — see :func:`SmartBake._shape_key_block_for_fcurve` / the ``elif ad.action`` branch
-        of ``_smart_bake._analyze_blend_shapes``."""
+        of ``_smart_bake._analyze_blend_shapes``. Each key whole: its point, handles,
+        interpolation and its easing, back, amplitude, period and type."""
         keys = []
         for k in fcurve.keyframe_points:
-            keys.append(
-                {
-                    "co": (k.co.x, k.co.y),
-                    "interpolation": k.interpolation,
-                    "handle_left_type": k.handle_left_type,
-                    "handle_right_type": k.handle_right_type,
-                    "handle_left": (k.handle_left.x, k.handle_left.y),
-                    "handle_right": (k.handle_right.x, k.handle_right.y),
-                }
-            )
+            key = {
+                "co": (k.co.x, k.co.y),
+                "handle_left": (k.handle_left.x, k.handle_left.y),
+                "handle_right": (k.handle_right.x, k.handle_right.y),
+            }
+            key.update({name: getattr(k, name) for name in _KEY_PROPERTIES})
+            keys.append(key)
         return {
             "object": BakeSessionStore.node_ref(obj),
             "key_block": key_block.name,

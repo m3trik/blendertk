@@ -19,7 +19,7 @@ import pythontk as ptk
 
 
 # ----------------------------------------------------------------- workspace / scene files
-# The Blender analogue of Maya's project workspace, built on ``pythontk.Workspace``. A workspace
+# The Blender analog of Maya's project workspace, built on ``pythontk.Workspace``. A workspace
 # is a project folder, either *marked* (a ``workspace.mel`` at its root — a shared Maya/Blender
 # project whose file rules say where scenes/textures live) or *unmarked* (a directory directly
 # holding .blend files — zero-ceremony Blender-alone projects, promotable via
@@ -347,7 +347,7 @@ class EnvUtils(_EnvUtilsInternal):
         path, link=True, instance=True, target_collection=None, relative=False
     ):
         """Link (or append, ``link=False``) every collection from ``path`` and instance them into the
-        active scene — the closest Blender analogue of adding a Maya file reference. Falls back to
+        active scene — the closest Blender analog of adding a Maya file reference. Falls back to
         objects when the file has no collections. Returns the number of datablocks brought in.
 
         ``target_collection`` links into that collection instead of the active scene's master
@@ -438,7 +438,7 @@ class EnvUtils(_EnvUtilsInternal):
     @staticmethod
     def make_library_local(library, scene_data="merge"):
         """Make every datablock linked from ``library`` **local** (a native, editable copy) and drop the
-        now-unused library — the Blender analogue of Maya's *import references* (``importContents``).
+        now-unused library — the Blender analog of Maya's *import references* (``importContents``).
 
         ``library`` is a ``bpy.types.Library`` datablock or its name. Returns the number of datablocks
         made local (``0`` when *scene_data*'s ``decide`` leaves the library linked).
@@ -578,7 +578,7 @@ class EnvUtils(_EnvUtilsInternal):
 
     @staticmethod
     def set_current_workspace(root=None):
-        """Pin (or clear, with None) the session's current workspace — the Blender analogue of
+        """Pin (or clear, with None) the session's current workspace — the Blender analog of
         Maya's ``workspace -o``. Returns the pinned root (or None when cleared)."""
         from blendertk.node_utils.data_nodes import DataNodes
 
@@ -657,7 +657,7 @@ class EnvUtils(_EnvUtilsInternal):
         Exists because several consumers resolve a map by BASENAME against a
         recorded authoring directory -- most visibly the GLB lightmap applier,
         whose manifest stores the folder the bake was committed from. That
-        record is history, not a contract: reorganise the project and every
+        record is history, not a contract: reorganize the project and every
         lookup misses, so the deliverable ships unlit while the EXRs sit one
         folder away. The host knows where its textures are today; this is that
         answer, in one place.
@@ -821,7 +821,7 @@ class EnvUtils(_EnvUtilsInternal):
             return bpy.context.scene
 
         def _workspace():
-            # Blender's analogue of Maya's project workspace -- the current-workspace
+            # Blender's analog of Maya's project workspace -- the current-workspace
             # resolver: session pin -> marked (workspace.mel) root -> the .blend's dir.
             ws = EnvUtils.current_workspace()
             return ws.root if ws else ""
@@ -1129,7 +1129,7 @@ class EnvUtils(_EnvUtilsInternal):
 
     @staticmethod
     def scene_status(scene: Optional[str] = None):
-        """The scene's modelling and session state as plain values: what a
+        """The scene's modeling and session state as plain values: what a
         status readout (tentacle's HUD) shows and warns on. Twin of mayatk's
         ``EnvUtils.scene_status``; a fact Blender has no answer for is ``None``
         (``xform_constraint``, ``time_unit``).
@@ -1222,7 +1222,9 @@ class EnvUtils(_EnvUtilsInternal):
         30 / 1.001, the FBX importer's own formula). A playback range narrower than the
         animation range becomes an enabled preview range — Blender's one inner range, so
         a Maya scene with ast/aet ⊋ min/max shows the same two-range time slider here and
-        round-trips back losslessly; identical ranges leave the preview range off.
+        round-trips back losslessly; identical ranges leave the preview range off. A record
+        naming one range sets the other to it, so an animation range alone (a USD stage's)
+        turns a preview range left from before off.
         """
         scene = EnvUtils._scene(scene)
         settings = settings or {}
@@ -1243,6 +1245,7 @@ class EnvUtils(_EnvUtilsInternal):
 
         playback = _frames("frame_start", "frame_end")
         anim = _frames("anim_start", "anim_end") or playback
+        playback = playback or anim
         if anim:
             scene.frame_start, scene.frame_end = anim
             applied += ["anim_start", "anim_end"]

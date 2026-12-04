@@ -687,16 +687,16 @@ try:
     )
     check(
         "skinning_methods reads back what export stamped",
-        set(UsdUtils.skinning_methods(fixed_path).values()) == {"dualQuaternion"},
-        str(UsdUtils.skinning_methods(fixed_path)),
+        set(ptk.UsdLayers.skinning_methods(fixed_path).values()) == {"dualQuaternion"},
+        str(ptk.UsdLayers.skinning_methods(fixed_path)),
     )
     skin_mod.use_deform_preserve_volume = False
     linear_path = os.path.join(tmp, "skin_linear.usd")
     UsdUtils.export(filepath=linear_path, selection_only=False, **skin_opts)
     check(
         "a linear skin is stamped classicLinear, not left to a default",
-        set(UsdUtils.skinning_methods(linear_path).values()) == {"classicLinear"},
-        str(UsdUtils.skinning_methods(linear_path)),
+        set(ptk.UsdLayers.skinning_methods(linear_path).values()) == {"classicLinear"},
+        str(ptk.UsdLayers.skinning_methods(linear_path)),
     )
     check(
         "pinning is idempotent -- a repaired layer reports nothing left to do",
@@ -931,7 +931,7 @@ try:
     )
 
     # The translation test is PHYSICAL: a local delta times the parent's world
-    # scale times metersPerUnit, against ``distance`` metres. A single unitless
+    # scale times metersPerUnit, against ``distance`` meters. A single unitless
     # threshold failed on production: a static child of a moving parent carried
     # float noise with a 1.22e-4 spread in its cm-scaled local space -- 1.2 um --
     # which a 1e-4 bound read as motion and mayaUsd keyed (hop6: +6 curves).
@@ -952,8 +952,8 @@ try:
         # (mpu, parent scale, spread in the child's local numbers, expect held)
         (0.01, 1.0, 1.22e-4, True),  # production: cm layer, 1.2 um of noise
         (0.01, 1.0, 0.5, False),  # a real 5 mm slide in the same layer
-        (1.0, 1.0, 2e-6, True),  # metre layer: 2 um of noise
-        (1.0, 1.0, 1e-3, False),  # metre layer: a real 1 mm slide
+        (1.0, 1.0, 2e-6, True),  # meter layer: 2 um of noise
+        (1.0, 1.0, 1e-3, False),  # meter layer: a real 1 mm slide
         (0.01, 100.0, 1.22e-4, False),  # x100 parent: the same numbers are 0.12 mm
     )
     for index, (mpu, scale, spread, held) in enumerate(cases):
@@ -1217,6 +1217,66 @@ try:
         [p.GetName() for p in boxed.GetPseudoRoot().GetChildren()] == ["boxed"],
         str([p.GetName() for p in boxed.GetPseudoRoot().GetChildren()]),
     )
+
+    # ---- bake_transform_caches: a bake that raises puts the frame back --------
+    # The Bake Action engine walks the frames and sets the user's back only when it
+    # ends; the frame was restored after the visibility ``finally``, so a raise left
+    # the scene on the frame the bake had reached.
+    from bpy_extras import anim_utils as _bake_engine
+
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    _cached = bpy.context.active_object
+    _cached.constraints.new("TRANSFORM_CACHE")
+    _scene = bpy.context.scene
+    _scene.frame_set(4)
+    _real_bake = _bake_engine.bake_action_objects
+
+    def _bake_then_fail(*_a, **_k):
+        _scene.frame_set(9)
+        raise RuntimeError("mid-bake")
+
+    _bake_engine.bake_action_objects = _bake_then_fail
+    try:
+        UsdUtils.bake_transform_caches([_cached], frame_range=(1, 10), clean=False)
+        _raised = False
+    except RuntimeError:
+        _raised = True
+    finally:
+        _bake_engine.bake_action_objects = _real_bake
+    check(
+        "bake_transform_caches: a bake that raises puts the frame back",
+        _raised and _scene.frame_current == 4,
+        f"raised {_raised}, frame {_scene.frame_current}",
+    )
+
+    # ...and so does one whose hidden objects fail to go back: that restore
+    # raised in the ``finally``, before the frame was set, and its error hid
+    # the bake's own. Fixed: 2026-12-03
+    from blendertk.env_utils.usd import _UsdUtilsInternal
+
+    _scene.frame_set(4)
+    _real_restore = _UsdUtilsInternal._restore_hidden
+
+    def _restore_fails(*_a, **_k):
+        raise ValueError("restore")
+
+    _bake_engine.bake_action_objects = _bake_then_fail
+    _UsdUtilsInternal._restore_hidden = staticmethod(_restore_fails)
+    try:
+        UsdUtils.bake_transform_caches([_cached], frame_range=(1, 10), clean=False)
+        _surfaced = None
+    except Exception as e:  # noqa: BLE001 -- which error surfaced is the finding
+        _surfaced = e
+    finally:
+        _bake_engine.bake_action_objects = _real_bake
+        _UsdUtilsInternal._restore_hidden = staticmethod(_real_restore)
+    check(
+        "bake_transform_caches: a restore that fails too still puts the frame back",
+        isinstance(_surfaced, RuntimeError) and _scene.frame_current == 4,
+        f"surfaced {_surfaced!r}, frame {_scene.frame_current}",
+    )
+    _scene.frame_set(1)
 
     import shutil
 

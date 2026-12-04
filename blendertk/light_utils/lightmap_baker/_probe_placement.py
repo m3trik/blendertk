@@ -20,7 +20,7 @@ host adapter (:class:`BlenderProbeHost`, a :class:`pythontk.ProbeHost` and the
   -- a sun as the sky, the rest by their world position -- and an emitting
   world as the sky (mayatk's sky dome).
 * **The units and axes**: Blender's own. Everything inside is in scene units
-  (Blender units), :attr:`BlenderProbeHost.internal_m` the metres in one
+  (Blender units), :attr:`BlenderProbeHost.internal_m` the meters in one
   (``Units.metres_per``); Z is up. A probe's deliverables read it in glTF's Y-up
   axes -- ``LightmapBaker.bake_probe`` turns the site into them -- so Blender
   has no Z-up refusal: its axes are always Z-up, and always converted.
@@ -55,8 +55,8 @@ class BlenderProbeHost(MeshRays):
         from blendertk.core_utils.units import Units
 
         super().__init__()  # the evaluated world geometry, read once (MeshRays)
-        #: Metres per Blender unit, as the exporters and the probe's record
-        #: read it (a unit system of None is metres, whatever the scale).
+        #: Meters per Blender unit, as the exporters and the probe's record
+        #: read it (a unit system of None is meters, whatever the scale).
         self.internal_m: float = Units.metres_per("internal")
 
     @staticmethod

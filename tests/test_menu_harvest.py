@@ -8,7 +8,7 @@ Covers the harvest recorder that turns a native menu's ``draw`` into a row list:
 ``_OpProps`` assignment recording (incl. the nested macro-props tree that fixed the
 dead Vertices/Edges menus), ``_plain_props`` serialization (empty groups dropped),
 ``_LayoutRecorder`` row capture (sub-layouts share the parent's items; ``enabled``
-greys rows recorded through that sub-layout; unknown layout members swallow), and
+grays rows recorded through that sub-layout; unknown layout members swallow), and
 ``_MenuShim`` attribute forwarding (helpers bound, staticmethods NOT bound). The
 bpy/Qt half (``refill_qmenu`` against live menus) is exercised by tentacle's
 ``blender_menus_check.py`` GUI harness.

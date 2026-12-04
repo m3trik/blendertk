@@ -376,37 +376,69 @@ try:
         f"x-span={abs(pts[-1][0] - pts[0][0]):.2f}",
     )
 
-    # explicit-edge override: one ring of edges -> their verts ordered
+    # explicit-edge override: an edge path along the tube -> points on its axis, in order,
+    # however the selection lists it; a ring of edges -> its one center. The points sat on
+    # the wall (the edges' own vertices), and a path begun mid-tube folded. Added: 2026-12-03
+    import math
+
+    import bmesh as _bm
+
     reset()
-    tube = cylinder("TubeE", radius=1.0, depth=4.0, verts=8, axis="z")
-    ring_edges = [
-        e
-        for e in tube.data.edges
-        if abs(
-            tube.data.vertices[e.vertices[0]].co.z
-            - tube.data.vertices[e.vertices[1]].co.z
-        )
-        < 1e-4
-    ][:8]
-    pts = TubePath.get_centerline_using_edges(tube, ring_edges)
+    me = bpy.data.meshes.new("TubeE_mesh")
+    bm = _bm.new()
+    _bm.ops.create_cone(
+        bm, cap_ends=False, segments=8, radius1=1.0, radius2=1.0, depth=4.0
+    )
+    upright = [e for e in bm.edges if abs(e.verts[0].co.z - e.verts[1].co.z) > 1e-4]
+    _bm.ops.subdivide_edges(bm, edges=upright, cuts=5, use_grid_fill=True)
+    bm.to_mesh(me)
+    bm.free()
+    tube = bpy.data.objects.new("TubeE", me)
+    bpy.context.collection.objects.link(tube)
+    bpy.context.view_layer.update()
+
+    def _mid(e, co):
+        return (co[e.vertices[0]] + co[e.vertices[1]]) * 0.5
+
+    cos = [v.co for v in tube.data.vertices]
+    levels = {}
+    for e in tube.data.edges:
+        if abs(cos[e.vertices[0]].z - cos[e.vertices[1]].z) < 1e-4:
+            levels.setdefault(round(cos[e.vertices[0]].z, 4), []).append(e)
+    path = [
+        max(levels[z], key=lambda e: (_mid(e, cos).x, _mid(e, cos).y))
+        for z in sorted(levels)
+    ]
+    path = path[len(path) // 2 :] + path[: len(path) // 2]  # begun mid-tube
+    pts = TubePath.get_centerline_using_edges(tube, path)
+    zs = [p[2] for p in pts]
+    off_axis = max((math.hypot(p[0], p[1]) for p in pts), default=None)
     check(
-        "get_centerline_using_edges returns the ring's ordered verts",
-        len(pts) >= 2,
-        f"{len(pts)} pts from {len(ring_edges)} edges",
+        "get_centerline_using_edges puts an edge path on the tube's axis, in order",
+        len(pts) == len(levels) == 7
+        and off_axis < 0.2
+        and zs in (sorted(zs), sorted(zs, reverse=True)),
+        (len(pts), off_axis, zs),
+    )
+    ring = TubePath.get_centerline_using_edges(tube, levels[sorted(levels)[3]])
+    check(
+        "...and a ring of edges collapses to its one center",
+        len(ring) == 1 and math.hypot(ring[0][0], ring[0][1]) < 0.2,
+        ring,
     )
 
     # bmesh edges (.verts, not .vertices) — an edit-mode selection hands these over
-    import bmesh as _bm
-
     bm = _bm.new()
     bm.from_mesh(tube.data)
     bm.edges.ensure_lookup_table()
-    bm_ring = [e for e in bm.edges if abs(e.verts[0].co.z - e.verts[1].co.z) < 1e-4][:8]
-    pts_bm = TubePath.get_centerline_using_edges(tube, bm_ring)
+    pts_bm = TubePath.get_centerline_using_edges(
+        tube, [bm.edges[e.index] for e in path]
+    )
     bm.free()
     check(
         "get_centerline_using_edges accepts bmesh edges (.verts)",
-        len(pts_bm) >= 2,
+        len(pts_bm) == len(pts)
+        and all(math.dist(a, b) < 1e-6 for a, b in zip(pts_bm, pts)),
         f"{len(pts_bm)} pts",
     )
 
@@ -659,7 +691,7 @@ try:
     # The rig is mayatk's, measured in a fresh mayapy: the group holds the object's pose
     # at unit scale, the locator sits on it ZEROED, and the object is frozen under it --
     # so clearing the locator's channels puts the rig back at rest (it used to carry the
-    # world in its channels, cancelled by its parent-inverse, and flew to the group's
+    # world in its channels, canceled by its parent-inverse, and flew to the group's
     # origin). Both Empties carry the node type the bridge restores in Maya; the new
     # locator is selected, as mayatk selects it.
     _ident = Matrix.Identity(4)
@@ -1030,7 +1062,7 @@ try:
         f"{_tree()}",
     )
 
-    # G: a rig built before the stamp is still a rig -- recognised by its convention names,
+    # G: a rig built before the stamp is still a rig -- recognized by its convention names,
     # Blender's ".001" clash suffix included; and a fresh rig carries the stamp.
     reset()
     _vase = cube("Vase")
@@ -1159,7 +1191,7 @@ try:
 
     # ---- a group's rig sits on its contents, oriented like the group ----------------------
     # mayatk's 2026-02-23 fix: a group at the origin with its children out at x=10 got its
-    # locator at the scene root. The rig goes on the world bounding-box centre of the
+    # locator at the scene root. The rig goes on the world bounding-box center of the
     # group's contents, turned like the group; the group itself freezes under it, as
     # mayatk leaves it.
     reset()
@@ -1246,9 +1278,9 @@ try:
         f"{_lamp_loc.parent.empty_display_size}",
     )
 
-    # ---- group_display="ring": a handle that never takes the locator's centre click ------
-    # The tiny group still sits under the locator's centre, so a second click there
-    # cycles to it; a circle clear of the locator's axes draws nothing at the centre.
+    # ---- group_display="ring": a handle that never takes the locator's center click ------
+    # The tiny group still sits under the locator's center, so a second click there
+    # cycles to it; a circle clear of the locator's axes draws nothing at the center.
     reset()
     _bell_loc = RigUtils.create_locator_at_object(
         cube("Bell"), loc_scale=2.0, group_display="ring"

@@ -21,10 +21,10 @@ Divergences (documented for parity — see ``tentacle/docs/PARITY_PORTING_PLAN.m
     projection: traced curves are already born planar on Z=0 (Maya's curves are too — both trace
     paths only ever emit flat points), so "projecting" here builds a sized ``NurbsUtils.
     create_plane`` under the curves and a ``NurbsUtils.duplicate_curve`` shifted down onto it —
-    a small, real analogue of Maya's ``nurbsPlane`` + ``projectCurve``, useful as a physical
+    a small, real analog of Maya's ``nurbsPlane`` + ``projectCurve``, useful as a physical
     canvas/backdrop or to flatten a curve supplied with Z variance.
   * **No ``BluePencilMixin`` / Blue Pencil tracing** — Maya's Blue Pencil is an annotation plugin
-    with no Blender analogue; a Grease-Pencil-stroke → curve path would need real new architecture
+    with no Blender analog; a Grease-Pencil-stroke → curve path would need real new architecture
     (deferred — see the porting plan). ``use_blue_pencil`` is accepted (mayatk's signature, which
     the shared panel passes) and refused when True; with no ``open_blue_pencil`` here, the panel
     shows its Use / Open Blue Pencil entries disabled.
@@ -162,7 +162,7 @@ class ImageTracer(ptk.LoggingMixin):
 
     @CoreUtils.undoable
     def project_on_plane(self, curve=None, name="projected_curves"):
-        """Project the traced curves onto a construction plane — Blender analogue of Maya's
+        """Project the traced curves onto a construction plane — Blender analog of Maya's
         ``projectCurve`` onto a ``nurbsPlane``. Traced curves are already planar on Z=0 (Maya's are
         too), so "projecting" here sizes a backing ``NurbsUtils.create_plane`` to the curve's bbox
         and drops a ``NurbsUtils.duplicate_curve`` onto it — a physical canvas/backdrop under the

@@ -3,7 +3,7 @@
 """Master shape-key value keyframe animation — mirror of mayatk's
 ``anim_utils.blendshape_animator.keyframes.Keyframes``.
 
-Maya keyframes the ``blendShape.weight[0]`` attribute; the direct Blender analogue is the
+Maya keyframes the ``blendShape.weight[0]`` attribute; the direct Blender analog is the
 master shape key's own ``value`` — already a first-class keyable float (no driven-attribute
 workaround needed). Reading the fcurve back uses the public, slot-aware
 ``blendertk.get_fcurves`` (mirrors the private ``_slot_fcurves`` helper ``_anim_utils.py``

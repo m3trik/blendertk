@@ -132,7 +132,7 @@ class BlenderExportMixin:
         """Where Blender's map files live now (:class:`pythontk.PreviewBridge` hook).
 
         Answers the question the FBX's lightmap manifest cannot: it records the
-        folder the bake was COMMITTED from, and a project reorganised since (or
+        folder the bake was COMMITTED from, and a project reorganized since (or
         opened on another machine) leaves every EXR lookup missing -- which
         previews as an unlit push and reads as a broken bake. Mirror of
         mayatk's method of the same name: the workspace's texture folders plus
@@ -439,8 +439,8 @@ class BlenderExportMixin:
         btk.FbxUtils.begin_export(stagers=self._export_stagers())
         try:
             fbx_opts = self._fbx_options(params)
-            # The records labelled with the unit this write gives the file
-            # (``apply_unit_scale`` off ships one BU as one metre).
+            # The records labeled with the unit this write gives the file
+            # (``apply_unit_scale`` off ships one BU as one meter).
             carrier = self._data_export_carrier(objects, "fbx", fbx_opts)
             # Forced HERE rather than declared in _fbx_options, which subclasses
             # override wholesale: the exporter drops custom properties by default and
@@ -677,7 +677,7 @@ class BlenderExportMixin:
         with btk.FbxUtils.export_prepared(stagers=self._export_stagers()):
             usd_opts = self._usd_options(params, objects)
             frame_range = usd_opts.pop("frame_range", None)
-            # Blender's USD writer ships one BU as one metre whatever the
+            # Blender's USD writer ships one BU as one meter whatever the
             # scene's scale_length (``ptk.ExportContext.WRITER_UNITS``).
             carrier = self._data_export_carrier(objects, "usd", usd_opts)
             if carrier:
@@ -735,7 +735,7 @@ class BridgeHost:
         """The objects a ``SCOPE`` word names (``uitk.bridge.Parameters.scope_spec``).
 
         ``"selected"`` is the default AND the fallback for an unknown word: an
-        unrecognised scope must never silently widen a send to the whole scene.
+        unrecognized scope must never silently widen a send to the whole scene.
         The precedence is :class:`pythontk.HandoffScope`'s; this supplies
         Blender's scene reads.
 

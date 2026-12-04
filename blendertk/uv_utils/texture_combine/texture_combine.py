@@ -3,7 +3,7 @@
 """Several materials into ONE: one atlas, one material, in place -- no duplicated meshes.
 
 Blender twin of :mod:`mayatk.uv_utils.texture_combine.texture_combine` (name +
-behaviour): the adapter over :class:`pythontk.UvCombine` (the plan and the
+behavior): the adapter over :class:`pythontk.UvCombine` (the plan and the
 pack) and :class:`~blendertk.TextureTransfer` (the texel remap). The selected
 meshes keep their geometry; what changes is their texture UV map, repacked so
 every source material's islands share one 0-1 layout, and the material they

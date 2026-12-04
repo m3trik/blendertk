@@ -28,9 +28,10 @@ user-pickable send recipe; it belongs to the pull engine).
 """
 
 # Dependency-free Maya Python by default: the core conversion imports only Maya's
-# own modules. The OPTIONAL skin pre-pass imports mayatk, but behind a guard
-# (missing -> the export proceeds as authored), so this template still runs on a
-# bare mayapy.
+# own modules. Two imports add to it, each behind a guard, so this template still
+# runs on a bare mayapy: the OPTIONAL skin pre-pass imports mayatk (missing -> the
+# export proceeds as authored), and the material readers import the parent's
+# pythontk (missing -> no channel is stated; the texture files still cross).
 import math
 import os
 import re
@@ -45,6 +46,9 @@ INCLUDE_ANIMATION = __INCLUDE_ANIMATION__
 # cannot build is baked -- the USD route samples the rest natively. Schema 15.
 RIG_MODE = __RIG_MODE__
 RIG_CAPABILITY = __RIG_CAPABILITY__
+# The parent's pythontk root (``HandoffBridge.import_roots``), for the walk the
+# material readers share: this mayapy does not hold Blender's importable set.
+EXTRA_SYS_PATH = __EXTRA_SYS_PATH__
 
 # ShaderFX game shaders: the mayaUsd registry has no exporter for them (they
 # would arrive as displayColor-only). Translated to standardSurface below.
@@ -59,20 +63,6 @@ STINGRAY_TEX_SLOTS = (
     "TEX_ao_map",
     "TEX_emissive_map",
 )
-# Stingray slot -> the logical channel vocabulary the manifest speaks (the same
-# names mtk's MatManifest emits, resolved Blender-side through
-# ptk.MapRegistry.resolve_type_from_channel). Lets the applier rebuild a texture
-# whose FILENAME carries no map-type token -- a plain color map named after a
-# product would otherwise be unclassifiable. Spelled out rather than imported:
-# this template is dependency-free by contract.
-STINGRAY_SLOT_CHANNELS = {
-    "TEX_color_map": "baseColor",
-    "TEX_normal_map": "normal",
-    "TEX_metallic_map": "metallic",
-    "TEX_roughness_map": "roughness",
-    "TEX_ao_map": "ambientOcclusion",
-    "TEX_emissive_map": "emission",
-}
 # Stingray slots that hold DATA, not color: their file nodes get a raw color
 # space for the export so the UsdUVTexture says so (Blender reads it as
 # Non-Color; a normal map tagged sRGB shades wrong).
@@ -505,69 +495,7 @@ def _sanitize_prim_name(name):
     return name
 
 
-def _resolved_file(cmds, file_node):
-    """Absolute path of a file node's texture, workspace-resolved; None if absent."""
-    try:
-        path = cmds.getAttr(f"{file_node}.fileTextureName")
-    except Exception:
-        return None
-    if not path:
-        return None
-    if not os.path.isfile(path):
-        try:
-            expanded = cmds.workspace(expandName=path)
-            if os.path.isfile(expanded):
-                path = expanded
-        except Exception:
-            pass
-    return os.path.abspath(path) if os.path.isfile(path) else None
-
-
-def _material_slots(cmds, mat, node_type):
-    """``{logical channel: file}`` for *mat*, or ``{}`` when the slots are unknowable.
-
-    Only the Stingray family declares its inputs; the surface family is walked
-    through history, where a file node carries no reliable channel. Returned
-    alongside (never instead of) the flat file list -- see
-    ``STINGRAY_SLOT_CHANNELS``.
-    """
-    slots = {}
-    if node_type not in STINGRAY_SHADER_TYPES:
-        return slots
-    for slot, channel in STINGRAY_SLOT_CHANNELS.items():
-        src = _plug_source(cmds, f"{mat}.{slot}")
-        if not src:
-            continue
-        path = _resolved_file(cmds, src.split(".")[0])
-        if path:
-            slots[channel] = path
-    return slots
-
-
-def _material_files(cmds, mat, node_type):
-    """The texture files feeding *mat* -- the payload FBX cannot carry.
-
-    Stingray reads its declared TEX_* slots (history would drag in the env/BRDF
-    plumbing); the surface family walks history (user-built networks are free-form).
-    """
-    files = []
-    if node_type in STINGRAY_SHADER_TYPES:
-        for slot in STINGRAY_TEX_SLOTS:
-            src = _plug_source(cmds, f"{mat}.{slot}")
-            if src:
-                path = _resolved_file(cmds, src.split(".")[0])
-                if path:
-                    files.append(path)
-    else:
-        for node in cmds.listHistory(mat) or []:
-            try:
-                if cmds.nodeType(node) == "file":
-                    path = _resolved_file(cmds, node)
-                    if path:
-                        files.append(path)
-            except Exception:
-                continue
-    return sorted(set(files), key=files.index)
+__MATERIAL_READERS__
 
 
 def _sg_member_prims(cmds, sg):
@@ -597,12 +525,17 @@ def collect_materials(cmds):
     parity with the FBX route regardless of what mayaUsd's shading exporter can
     express (it writes no normal map off a bump2d chain, no packed metallic /
     roughness / AO maps, no AO at all -- probed). The Blender side rebuilds each
-    textured material from these files exactly as it does off an FBX.
+    material from its entry exactly as it does off an FBX: its texture files,
+    and the values its shader holds beside them (a preview surface holds few
+    of a surface shader's).
 
-    Returns ``(entries, shading_groups)``: one entry per textured material
+    Returns ``(entries, shading_groups)``: one entry per material that states
+    a texture file or a value (a Lambert with no texture states neither, and
+    the native USD material stands)
     (``name`` = the shader's short name the Blender material ends up with,
-    ``fbx_material`` = the same, since the shading-group-named USD material is
-    renamed to it Blender-side before the replay, ``objects`` prim-spelled), and
+    which is its name in the carrier too, since the shading-group-named USD
+    material is renamed to it Blender-side before the replay; ``objects``
+    prim-spelled), and
     ``{prim-spelled shading group: shader short name}`` for that rename -- every
     material, textured or not, so a flat material stops wearing its SG's name.
     """
@@ -622,28 +555,24 @@ def collect_materials(cmds):
                 continue
             node_type = cmds.nodeType(mat)
             files = _material_files(cmds, mat, node_type)
-            if not files:
-                continue  # nothing to rebuild; the native USD material stands
             members = _sg_member_prims(cmds, sg)
+            entry = _material_entry(cmds, mat, node_type, short, members, files)
+            if not files and not entry.get("props"):
+                continue  # nothing to rebuild; the native USD material stands
             if not members:
                 # Assigned to nothing: no prim binds it, so the layer carries
                 # no material to rebuild onto (the FBX route warns per entry).
-                print("texture manifest: {} unassigned, not carried".format(short))
+                # Said for a textured one; a scene's unused default shader
+                # is no news.
+                if files:
+                    print("texture manifest: {} unassigned, not carried".format(short))
                 continue
-            entry = {
-                "name": short,
-                "shader_type": node_type,
-                "fbx_material": short,
-                "objects": members,
-                "files": files,
-                "slots": _material_slots(cmds, mat, node_type),
-            }
             entries.append(entry)
             seen[mat] = entry
         except Exception:
             print(f"material manifest skipped for {sg}:")
             traceback.print_exc()
-    print("texture manifest: {} textured material(s)".format(len(entries)))
+    print("texture manifest: {} material(s)".format(len(entries)))
     return entries, shading_groups
 
 
@@ -1087,7 +1016,7 @@ def write_manifest(
 
     groups = collect_instance_groups(cmds)
     data = {
-        "version": 2,
+        "version": __MANIFEST_VERSION__,
         "format": "paths",
         "instances": groups,
         "materials": materials or [],

@@ -11,7 +11,7 @@ GLB is exported from Blender natively. One layout, two containers: a native GLB 
 what an FBX-built one does --
 
 * **The record** -- :meth:`~LightmapWebExport.wired_for_export` stamps the scene's
-  ``lightmaps`` record (``LightmapRecords._record``, its lengths labelled in the native
+  ``lightmaps`` record (``LightmapRecords._record``, its lengths labeled in the native
   writer's unit) on the scene for the export, which writes it into the first scene's
   ``extras``; ``ptk.MeshConvert.finish_glb`` lifts it into the file's root ``extras`` as it
   stands, and takes every record and marker off the nodes.
@@ -107,7 +107,7 @@ class LightmapWebExport(ptk.LoggingMixin):
         so a Blender map encodes as a cv2 one does; the divisor is returned so the viewer
         can multiply it back and recover the original intensity.
 
-        Blender's save-time colour management is the trap here, and it is not symmetric:
+        Blender's save-time color management is the trap here, and it is not symmetric:
         the destination image's colorspace must be set to ``Non-Color`` **before** its
         pixels are written. Setting it afterwards discards the buffer (the map saves pure
         black); leaving it unset makes Blender apply its own linear->sRGB on top of this
@@ -124,7 +124,7 @@ class LightmapWebExport(ptk.LoggingMixin):
             suffix: Appended to the PNG stem.
 
         Returns:
-            ``{object_name: (png_path, scalar)}`` -- multiply the sampled colour by
+            ``{object_name: (png_path, scalar)}`` -- multiply the sampled color by
             ``scalar`` to recover linear intensity.
         """
         if not output_dir:
@@ -219,7 +219,7 @@ class LightmapWebExport(ptk.LoggingMixin):
             percentile: See :meth:`encode_for_web` (default: the peak).
 
         Returns:
-            ``(png_bytes, scalar)`` -- multiply the decoded colour by ``scalar``
+            ``(png_bytes, scalar)`` -- multiply the decoded color by ``scalar``
             to recover linear intensity.
 
         Raises:
@@ -276,10 +276,10 @@ class LightmapWebExport(ptk.LoggingMixin):
         """The scene's ``lightmaps`` record as a native GLB carries it, or ``None``.
 
         ``LightmapRecords._record`` -- the FBX route's record, entry for entry --
-        its lengths labelled in the native glTF writer's unit
+        its lengths labeled in the native glTF writer's unit
         (``ptk.ExportContext.writer_unit``: Blender's glTF exporter writes one
-        Blender unit as one metre whatever the scene's ``scale_length``; the
-        FBX route's record carries the scene's, which that writer honours).
+        Blender unit as one meter whatever the scene's ``scale_length``; the
+        FBX route's record carries the scene's, which that writer honors).
         ``None`` for a scene with no committed bake, and -- warned with its fix
         -- for one whose record is refused (a lightmap layer off the second UV
         map, ``ptk.LightmapRecord.UvSetRefused``).
@@ -471,8 +471,7 @@ class LightmapWebExport(ptk.LoggingMixin):
                 continue
             if not image.filepath:  # no file to reload from — never scale destructively
                 continue
-            scale = max_size / float(max(width, height))
-            image.scale(max(1, int(width * scale)), max(1, int(height * scale)))
+            image.scale(*ptk.ImgUtils.fit_within((width, height), max_size))
             touched.append(image)
             self.logger.info(
                 "Downsized %s %dx%d -> %dx%d for the web deliverable.",

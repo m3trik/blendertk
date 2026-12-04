@@ -390,7 +390,7 @@ class KeyStash(ptk.KeyStash, _KeyStashInternal):
           (``"location"`` or ``"location[0]"`` forms) or only the given
           *fcurves* (Blender-idiomatic: the sequencer already knows its curves).
 
-        The gap the keys leave is left as-is (neighbours interpolate across it).
+        The gap the keys leave is left as-is (neighbors interpolate across it).
 
         Returns:
             The new clip, or ``None`` when the source held no keys.

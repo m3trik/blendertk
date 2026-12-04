@@ -37,7 +37,7 @@ try:
         return e
 
     def cube(name, loc, height):
-        """A 2x2 cube stretched to *height* along Y, centred on *loc*."""
+        """A 2x2 cube stretched to *height* along Y, centered on *loc*."""
         bpy.ops.mesh.primitive_cube_add(size=2, location=loc)
         o = bpy.context.view_layer.objects.active
         o.name = name
@@ -133,6 +133,87 @@ try:
     check("teardown: objects survive", all(o.name in bpy.data.objects for o in (base, end, *segs)))
     check("teardown: stamp removed", "telescope_rig_data" not in base)
     check("teardown: nothing left to do on a second call", rig.teardown(bundle) is not None)
+
+    # ---- a scaled parent: the interior scales once, as the ends do ----
+    # The driver read the WORLD distance, which grows with a scaled parent the segments
+    # inherit already: an assembly scaled 2x after the build scaled the interior 4x.
+    reset()
+    assembly = empty("assembly", (0, 0, 0))
+    base = empty("base", (0, 0, 0))
+    end = empty("end", (0, 10, 0))
+    segs = [empty(f"seg{i}", (0, i * 5, 0)) for i in range(3)]
+    for o in (base, end, *segs):
+        o.parent = assembly
+    sbundle = TelescopeRig().setup_telescope_rig(base, end, segs)
+    assembly.scale = (2.0, 2.0, 2.0)
+    bpy.context.view_layer.update()
+    world = [eval_obj(s).matrix_world.to_scale().y for s in segs]
+    check("a parent scaled 2x scales every segment 2x, the interior once",
+          all(approx(w, 2.0, 2e-3) for w in world), f"{[round(w, 3) for w in world]}")
+    end.location = (0, 20, 0)  # extended 2x, in the assembly's space
+    bpy.context.view_layer.update()
+    check("under the scaled parent the interior tracks the strut in its space",
+          approx(eval_obj(segs[1]).scale.y, 2.0, 2e-3), f"scale.y={eval_obj(segs[1]).scale.y:.4f}")
+    check("teardown of the scaled-parent build", TelescopeRig().teardown(sbundle) is True)
+
+    # ---- a mirrored or non-uniform parent: the interior reads its frame exactly ----
+    # Divided by the parent's average scale, a mirrored parent (scale -1 on X) read a
+    # negative distance, which turned the clamp's max into a min: the interior sat at
+    # its collapsed length at rest. A non-uniform one read its volume scale against the
+    # build's arithmetic mean, so the rest pose was off. Two probes in the interiors'
+    # parent frame read the distance there, as mayatk's multMatrix does.
+    parents = (("mirrored", (-1.0, 1.0, 1.0)), ("non-uniform", (2.0, 1.0, 0.5)))
+    for label, scale in parents:
+        reset()
+        assembly = empty("assembly", (0, 0, 0))
+        assembly.scale = scale
+        base = empty("base", (0, 0, 0))
+        end = empty("end", (0, 10, 0))
+        segs = [empty(f"seg{i}", (0, i * 5, 0)) for i in range(3)]
+        for o in (base, end, *segs):
+            o.parent = assembly
+        bpy.context.view_layer.update()
+        mbundle = TelescopeRig().setup_telescope_rig(base, end, segs)
+        bpy.context.view_layer.update()
+        rest = eval_obj(segs[1]).scale.y
+        check(f"a {label} parent leaves the interior at its build scale",
+              approx(rest, 1.0, 2e-3), f"scale.y={rest:.4f}")
+        end.location = (0, 20, 0)  # extended 2x, in the assembly's space
+        bpy.context.view_layer.update()
+        out = eval_obj(segs[1]).scale.y
+        check(f"under a {label} parent the interior tracks the strut in its space",
+              approx(out, 2.0, 2e-3), f"scale.y={out:.4f}")
+        # The record a saved scene keeps names the probes, so its teardown takes them.
+        (stamped,) = TelescopeRig.scene_bundles()
+        check(f"the {label} build's stamp names its two probes",
+              len(stamped.space_nodes) == 2, str(stamped.space_nodes))
+        torn = TelescopeRig().teardown(stamped)
+        check(f"teardown of the {label} build", torn is True)
+        mine = {"assembly", "base", "end", "seg0", "seg1", "seg2"}
+        left = sorted(o.name for o in bpy.data.objects if o.name not in mine)
+        check(f"teardown of the {label} build leaves no rig node", not left, str(left))
+
+    # A parent with a zero scale leaves an interior no frame to be placed in: refused
+    # before anything is made, naming the parent. It raised Blender's own "matrix does
+    # not have an inverse" from the half-built rig.
+    reset()
+    assembly = empty("assembly", (0, 0, 0))
+    assembly.scale = (1.0, 0.0, 1.0)
+    base = empty("base", (0, 0, 0))
+    end = empty("end", (0, 10, 0))
+    segs = [empty(f"seg{i}", (0, i * 5, 0)) for i in range(3)]
+    for o in segs:
+        o.parent = assembly
+    bpy.context.view_layer.update()
+    try:
+        TelescopeRig().setup_telescope_rig(base, end, segs)
+        refusal = ""
+    except ValueError as e:
+        refusal = str(e)
+    left = sorted(o.name for o in bpy.data.objects if o.name not in mine)
+    check("a zero-scaled parent is refused by name, before anything is made",
+          "'assembly' has a zero scale" in refusal and not left,
+          f"refusal={refusal!r} left={left}")
 
     # ---- build pose is PRESERVED (Maya's maintainOffset mirror) ----
     reset()

@@ -16,7 +16,7 @@ Knobs (:attr:`HdrManager.KNOBS`), each a property re-read from the scene:
 * ``rotation``   -- Z rotation (azimuth) on the Mapping node, in degrees.
 * ``visibility`` -- the environment as the render's backdrop (``film_transparent``
   off); the world lights the scene either way.
-* ``resolution`` -- Cycles' importance-sampling map size, the analogue of Arnold's
+* ``resolution`` -- Cycles' importance-sampling map size, the analog of Arnold's
   skydome Resolution. Reads None while Cycles sizes the map from the image
   (automatic); setting it switches to a manual size.
 * ``diffuse`` / ``specular`` -- whether the world lights diffuse / glossy rays

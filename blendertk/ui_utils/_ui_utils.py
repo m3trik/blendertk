@@ -1,6 +1,6 @@
 # !/usr/bin/python
 # coding=utf-8
-"""UI utilities — opening Blender editors (the analogue of Maya's editor-window mel commands).
+"""UI utilities — opening Blender editors (the analog of Maya's editor-window mel commands).
 
 Blender has no floating editor windows per se: an editor is an *area* ``ui_type`` inside a
 window. ``open_editor`` opens a new OS window (``wm.window_new``) and switches its area to the
@@ -508,7 +508,7 @@ class UiUtils(_UiUtilsInternal):
 
     @staticmethod
     def dock_editor(editor, edge_size=70, window=None):
-        """Dock ``editor`` as a strip along the bottom of the main 3D viewport — the Blender analogue
+        """Dock ``editor`` as a strip along the bottom of the main 3D viewport — the Blender analog
         of Maya docking its Time Slider at the bottom of the main window.
 
         Splits the tallest ``VIEW_3D`` in the (main) ``window`` horizontally and switches the new
@@ -710,7 +710,7 @@ class UiUtils(_UiUtilsInternal):
         """True if ``menu_idname`` (e.g. ``"VIEW3D_MT_add"``) is a registered Blender menu.
 
         Cheap, runtime-only validity check backing the no-dead-links guard on the both-button menu —
-        the analogue of validating an editor name against :func:`get_editor_types`.
+        the analog of validating an editor name against :func:`get_editor_types`.
         """
         import bpy
 
@@ -720,7 +720,7 @@ class UiUtils(_UiUtilsInternal):
     def get_operator(idname):
         """The ``bpy.ops`` callable for a dotted operator id (``"wm.link"``), or None
         when no such operator is registered in this Blender (an add-on's that is off,
-        one a newer Blender removed: Collada left in 5.0). The operator analogue of
+        one a newer Blender removed: Collada left in 5.0). The operator analog of
         :func:`menu_exists`.
 
         ``bpy.ops.<group>.<name>`` resolves for ANY name -- the callable fails only
@@ -880,7 +880,7 @@ class UiUtils(_UiUtilsInternal):
             ``reveal`` — select *node* and frame it in the 3D viewport (Blender has no scripted
                          Outliner "reveal" like Maya's ``showSelected``; framing the viewport is the
                          closest visible feedback).
-            ``graph``  — open *node* (a MATERIAL name) in the Shader Editor. The Blender analogue
+            ``graph``  — open *node* (a MATERIAL name) in the Shader Editor. The Blender analog
                          of mayatk's "select the shader node in the Hypershade" link, which is what
                          a material-building tool (Game Shader) wants its result link to do.
 

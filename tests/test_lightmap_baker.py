@@ -6,6 +6,7 @@ Exercises the engine end-to-end (create_lightmap_uvs → Cycles bake → commit 
 Unity bridge (DataNodes manifest). Tiny resolution / samples so the real bake stays fast.
 """
 
+import contextlib
 import json
 import math
 import os
@@ -222,20 +223,18 @@ try:
     check("create_lightmap_uvs is idempotent", len(cube.data.uv_layers) == n)
     # A regenerated layout that still overlaps is named (mirror of mayatk;
     # a 9544-face production door kept 375 overlapping faces, 2026-10-08).
-    import contextlib as _ctx
-    import io as _io
     from blendertk.uv_utils._uv_utils import UvUtils as _UvUtils
 
-    _overlap_out = _io.StringIO()
     with (
         _mock.patch.object(_UvUtils, "_is_bakeable_lightmap", return_value=False),
-        _ctx.redirect_stdout(_overlap_out),
+        _mock.patch.object(_UvUtils.logger, "warning") as _overlap_warn,
     ):
         btk.create_lightmap_uvs([cube], force=True)
+    _overlap_said = " ".join(str(c.args[0]) for c in _overlap_warn.call_args_list)
     check(
-        "a regenerated lightmap layout that still overlaps is named",
-        "overlap" in _overlap_out.getvalue() and cube.name in _overlap_out.getvalue(),
-        _overlap_out.getvalue()[-200:],
+        "a regenerated lightmap layout that still overlaps is named (a warning)",
+        "overlap" in _overlap_said and cube.name in _overlap_said,
+        _overlap_said[-200:],
     )
 
     # --- lighting-only bake + commit (the default path) -------------------
@@ -1713,7 +1712,15 @@ try:
     blown = _exr("guard_blown.exr", 40000.0)
     check(
         "the verdict fires for an unlit map",
-        "BLACK" in (guard.bake_verdict([black]) or ""),
+        "UNLIT" in (guard.bake_verdict([black]) or ""),
+    )
+    # Measured on 5.1: no lights under Blender's default gray world bakes a
+    # 0.047 peak (one 300 W area light, 1.42). Under the old 0.02 line it
+    # shipped without a word.
+    dim = _exr("guard_dim.exr", 0.047)
+    check(
+        "the verdict fires for a map the default world alone lit",
+        "UNLIT" in (guard.bake_verdict([dim]) or ""),
     )
     check("the verdict stays quiet for a lit map", guard.bake_verdict([lit]) is None)
     check(
@@ -1785,7 +1792,7 @@ try:
     # clamping HIDES magnitude, which is why the guard's line sits where it does.
     check(
         "the blown threshold sits between a hot bake and a saturated one",
-        LightmapBaker.BLACK_BAKE_MEAN
+        LightmapBaker.UNLIT_BAKE_MEAN
         < LightmapBaker.BLOWN_BAKE_MEAN
         < LightmapBaker.HALF_FLOAT_MAX,
     )
@@ -2888,6 +2895,26 @@ try:
         f"{mv_targets}",
     )
     check("what moves is no room", LightmapBaker._staying({"ex_a", "mv_door"}) == {"ex_a"})
+    # A bake handed only what moves bakes nothing and says so. Bug: dropping
+    # its old map read self.record, which the Blender baker never had
+    # (AttributeError on any bake with a moving mesh). Added: 2026-12-02
+    try:
+        mv_said = LightmapBaker(resolution=32).bake([mv_door]).refused or ""
+    except AttributeError as e:
+        mv_said = f"raised {e}"
+    check(
+        "a bake of only what moves refuses, naming why",
+        mv_said.startswith("Nothing to bake"),
+        mv_said,
+    )
+    # Bug: with something excluded too, only the Exclude set was said, counted
+    # as every object. Fixed: 2026-12-03
+    both_said = LightmapBaker(resolution=32).bake([ex_b, mv_door]).refused or ""
+    check(
+        "a bake of only what is excluded and what moves names both",
+        both_said == "Nothing to bake: 1 in the Exclude set, 1 moved by the animation.",
+        both_said,
+    )
     ex_col = LightmapExcludeSet.collection()
     check(
         "the set is a stamped collection, disabled in viewports and renders",
@@ -5328,7 +5355,7 @@ try:
             bpy.data.objects[c].location.x = 20.0
             bpy.context.view_layer.update()
             raw = {n: bpy.data.objects[n].material_slots[0].material.name for n in (a, b, c)}
-            with _ctx.ExitStack() as stack:
+            with contextlib.ExitStack() as stack:
                 if legacy:
                     stack.enter_context(
                         _mock.patch.object(
@@ -5669,6 +5696,71 @@ try:
             "an undone Combine is not saved: the folder is as it was",
             rc_undone_reads == rc_pair and rc_disk() == rc_before,
             (rc_undone_reads, sorted(rc_disk()), sorted(rc_before)),
+        )
+        # One action, one undo step (CODE_STANDARD §15), as mayatk's: each
+        # operator a bake ran pushed a step of its own, so one Undo took back
+        # a piece of it, and Redo had no bake to bring back. Added: 2026-12-03
+        rc_reset()
+        a, b, c = rc_crates()
+        bpy.ops.ed.undo_push(message="baseline")
+        bpy.data.objects[a]["rc_prev"] = 1
+        bpy.ops.ed.undo_push(message="previous op")
+        rc_baker().bake([a, b, c], packing="atlas", output_dir=rc_out)
+        rc_baked = sorted(LightmapRecords.baked_objects())
+        bpy.ops.ed.undo()
+        rc_undone = (
+            sorted(LightmapRecords.baked_objects()),
+            bpy.data.objects[a].get("rc_prev"),
+        )
+        bpy.ops.ed.redo()
+        rc_redone = sorted(LightmapRecords.baked_objects())
+        check(
+            "a bake is one undo step: one Undo takes it back and keeps the "
+            "step before it, and Redo brings it back",
+            rc_baked == [a, b, c] and rc_undone == ([], 1) and rc_redone == [a, b, c],
+            (rc_baked, rc_undone, rc_redone),
+        )
+        rc_reset()
+        a, b, c = rc_crates()
+        rc_bake([a, b, c])
+        bpy.data.objects[a].location.z += 0.5
+        bpy.ops.ed.undo_push(message="moved")
+        rc_state = LightmapRecords.bake_state()
+        rc_baker().rebake_changed(output_dir=rc_out)
+        rc_rebaked = LightmapRecords.bake_state()
+        bpy.ops.ed.undo()
+        rc_undone = LightmapRecords.bake_state()
+        rc_moved = round(bpy.data.objects[a].location.z, 6)
+        bpy.ops.ed.redo()
+        check(
+            "a Re-bake Changed is one undo step, as a bake is",
+            rc_rebaked != rc_state
+            and rc_undone == rc_state
+            and rc_moved == 0.5
+            and LightmapRecords.bake_state() == rc_rebaked,
+            (rc_rebaked != rc_state, rc_undone == rc_state, rc_moved),
+        )
+        # Each map's finish after the renders is reported, as a render is,
+        # and a cancel there finishes every map rendered: its render may stand
+        # where the map its object reads stood. Added: 2026-12-03
+        rc_reset()
+        a, b, c = rc_crates()
+        rc_named = []
+        rc_result = rc_baker().bake(
+            [a, b, c],
+            packing="per_object",
+            output_dir=rc_out,
+            on_progress=lambda _d, _t, n: rc_named.append(n)
+            or not n.endswith("(finishing)"),
+        )
+        check(
+            "each map's finish is reported, and a cancel there finishes every "
+            "rendered map",
+            sorted(n for n in rc_named if n.endswith("(finishing)"))
+            == [f"{n} (finishing)" for n in (a, b, c)]
+            and rc_result.cancelled
+            and sorted(rc_result.maps) == [a, b, c],
+            (rc_named, rc_result.cancelled, sorted(rc_result.maps)),
         )
         # Production: Start Tracking two rows turned every row "up to date" --
         # the commit took every other untracked object in as tracked, and the
@@ -6098,6 +6190,74 @@ try:
             and "None of these objects is baked yet" in (refused.refused or ""),
             (result.in_place, list(result.maps), refused.refused),
         )
+
+        # A re-bake is one bake per way its objects were baked. A refused one
+        # ended the re-bake (the ways after it never ran), and one beside a
+        # bake that baked was dropped unsaid; now each runs, and what a refused
+        # one was asked for is reported not baked.
+        rc_reset()
+        a, b, c = rc_crates()
+        rc_bake([a, b])
+        own = rc_as_saved(rc_baker().bake([c], packing="per_object", output_dir=rc_out))
+        rc_real_bake = LightmapBaker.bake
+
+        def rc_refusing(refused_packing):
+            def bake(baker, objects=None, packing="atlas", **kw):
+                if packing == refused_packing:
+                    return LightmapBakeResult(refused="No light can light this bake.")
+                return rc_real_bake(baker, objects, packing=packing, **kw)
+
+            return bake
+
+        with _mock.patch.object(LightmapBaker, "bake", rc_refusing("atlas")):
+            after_one = rc_baker().rebake([a, b, c], output_dir=rc_out)
+        with _mock.patch.object(LightmapBaker, "bake", rc_refusing("per_object")):
+            beside_one = rc_baker().rebake([a, b, c], output_dir=rc_out)
+        check(
+            "a refused bake: the re-bake's other bakes still run, "
+            "its objects not baked",
+            bool(own.maps)
+            and list(after_one.maps) == [c]
+            and after_one.refused is None
+            and sorted(after_one.unbaked) == sorted([a, b])
+            and sorted(beside_one.maps) == sorted([a, b])
+            and beside_one.refused is None
+            and beside_one.unbaked == [c],
+            (
+                list(after_one.maps), after_one.unbaked, after_one.refused,
+                list(beside_one.maps), beside_one.unbaked, beside_one.refused,
+            ),
+        )
+        # The last way's bake takes the reflection probe, so a refused last way
+        # took none (mirror of mayatk's). Taken once after the ways now.
+        rc_probed = rc_baker()
+        rc_probed.reflection_probe = True
+        rc_probes = []
+        rc_probed.bake_probe = lambda maps=None: rc_probes.append(1) or "probe.hdr"
+        with _mock.patch.object(LightmapBaker, "bake", rc_refusing("per_object")):
+            probed = rc_probed.rebake([a, b, c], output_dir=rc_out)
+        check(
+            "a refused last way: the re-bake still takes the reflection probe, once",
+            probed.probe == "probe.hdr"
+            and rc_probes == [1]
+            and sorted(probed.maps) == sorted([a, b]),
+            (probed.probe, rc_probes, list(probed.maps)),
+        )
+
+        # A map waiting in the file's session for the save is in its home
+        # folder: map_folders named the session folder, so the panel asked
+        # whether to keep or move maps already in its Output Directory.
+        rc_reset()
+        a, b, c = rc_crates()
+        rc_baker().bake([a, b, c], packing="atlas", output_dir=rc_out)  # not saved
+        rc_folders = list(rc_baker().map_folders())
+        check(
+            "map_folders names a map waiting for the save by its home",
+            [os.path.normcase(f) for f in rc_folders]
+            == [os.path.normcase(os.path.normpath(rc_out))],
+            rc_folders,
+        )
+        rc_saved()
 
         # A renamed atlas keeps its baseline: the next partial re-bake goes
         # in place instead of refusing ("recorded against another map").

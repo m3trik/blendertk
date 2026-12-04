@@ -65,7 +65,7 @@ class DataNodes(ptk.SceneStoreBase):
     _HELD_RETIRING: List[str] = []
     #: ``{normcased file: the scene it stands in for}`` (:meth:`set_scene_source`).
     _scene_sources: ClassVar[Dict[str, str]] = {}
-    #: The session's workspace pin -- Blender's analogue of Maya's
+    #: The session's workspace pin -- Blender's analog of Maya's
     #: ``workspace -o``, set through ``EnvUtils.set_current_workspace``; held
     #: here so the project rule (:meth:`scene_project_root`) resolves at the
     #: lowest part that owns the scene path.
@@ -257,7 +257,7 @@ class DataNodes(ptk.SceneStoreBase):
     def get_internal_node(cls, create: bool = True):
         """The ``data_internal`` scene property group (created when *create*).
 
-        Mirror of ``mtk.DataNodes.get_internal_node`` at the behaviour level:
+        Mirror of ``mtk.DataNodes.get_internal_node`` at the behavior level:
         the private carrier, resolved without creating it when *create* is
         False.  A property group, not an object, since 2026-09-18 (see the
         module docstring); it supports ``[]``, ``.get`` and ``.keys()``.
@@ -286,7 +286,7 @@ class DataNodes(ptk.SceneStoreBase):
         The plural of :meth:`get_export_node`, and a different question: the
         carrier to WRITE to collapses to this file's own, but what the file
         CARRIES does not -- a library-linked module keeps its records on its
-        own ``data_export`` (Blender's analogue of Maya's referenced
+        own ``data_export`` (Blender's analog of Maya's referenced
         ``NS:data_export``).  Linked carriers follow the file's own, ordered
         by library path.  Creates nothing.
         """

@@ -597,34 +597,26 @@ class ShadowRig(ptk.LoggingMixin):
 
     @classmethod
     def delete_orphaned_textures(cls, paths):
-        """Delete each of *paths* -- a shadow plane's own silhouette or horizon PNG -- that
-        no shadow plane in the file uses any more: what a discarded preview pass, or one a
-        later pass renamed, leaves on disk. A path a plane still uses, a missing one and a
-        locked one are left (mirror of mayatk's). ``normcase``: ``bpy.path.abspath`` and a
-        plain join can differ in slash style / case on Windows, and a miss would delete a
-        live texture.
+        """Delete each of *paths* -- a shadow plane's own silhouette or horizon
+        PNG -- that no shadow plane in the file uses any more: what a discarded
+        preview pass, or one a later pass renamed, leaves on disk. A path a
+        plane still uses and a missing one are left, and so is a locked one,
+        named in a warning (mirror of mayatk's). Paths compare as the
+        filesystem names them (``ptk.FileUtils.remove_files``' *keep*):
+        ``bpy.path.abspath`` and a plain join can differ in slash style or case
+        on Windows, and a miss would delete a live texture.
 
         Returns:
             list: The paths removed.
         """
-        live = {
-            os.path.normcase(os.path.normpath(t))
+        live = [
+            t
             for plane in cls.find_shadow_planes()
             for t in (cls._plane_texture_path(plane), cls._plane_horizon_path(plane))
-            if t
-        }
-        removed = []
-        for path in dict.fromkeys(p for p in paths or [] if p):
-            if os.path.normcase(os.path.normpath(path)) in live:
-                continue
-            if not os.path.exists(path):
-                continue
-            try:
-                os.remove(path)
-            except OSError:
-                continue  # locked / read-only: the file is right either way
-            removed.append(path)
-        return removed
+        ]
+        return ptk.FileUtils.remove_files(
+            paths or [], warn=cls.logger.warning, keep=live
+        )
 
     # ------------------------------------------------------------------ measure
     def _world_bounds(self):
@@ -958,10 +950,15 @@ class ShadowRig(ptk.LoggingMixin):
             blur_amount=blur_amount,
         )
 
+        # Never over another file's map of the name (_free_path).
         self.texture_path = (
             str(path)
             if path
-            else os.path.join(self.default_texture_dir(), f"{self._base}_shadow.png")
+            else self._free_path(
+                self.default_texture_dir(),
+                f"{self._base}_shadow.png",
+                owners=[self.shadow_plane],
+            )
         )
         # Row 0 of the array is the light-side edge; Blender's pixel rows run
         # bottom-up, so it lands on V = 0 — the plane's local -Y (near) edge.
@@ -1805,24 +1802,23 @@ class ShadowRig(ptk.LoggingMixin):
         scene = bpy.context.scene
         start = int(scene.frame_start if start is None else start)
         end = int(scene.frame_end if end is None else end)
-        cur = scene.frame_current
 
         samples = []
         prev_rz = None
-        for f in range(start, end + 1):
-            scene.frame_set(f)
-            ev = plane.evaluated_get(CoreUtils._evaluated_depsgraph())
-            rot = list(ev.rotation_euler)
-            # Unroll Z: atan2 wraps at ±pi when the light crosses behind the target, and a
-            # keyed -179 -> +179 pair would interpolate as a spin.
-            if prev_rz is not None:
-                while rot[2] - prev_rz > math.pi:
-                    rot[2] -= 2.0 * math.pi
-                while rot[2] - prev_rz < -math.pi:
-                    rot[2] += 2.0 * math.pi
-            prev_rz = rot[2]
-            samples.append((f, tuple(ev.location), tuple(rot), tuple(ev.scale)))
-        scene.frame_set(cur)
+        with CoreUtils.preserved_frame(scene):
+            for f in range(start, end + 1):
+                scene.frame_set(f)
+                ev = plane.evaluated_get(CoreUtils._evaluated_depsgraph())
+                rot = list(ev.rotation_euler)
+                # Unroll Z: atan2 wraps at ±pi when the light crosses behind the target,
+                # and a keyed -179 -> +179 pair would interpolate as a spin.
+                if prev_rz is not None:
+                    while rot[2] - prev_rz > math.pi:
+                        rot[2] -= 2.0 * math.pi
+                    while rot[2] - prev_rz < -math.pi:
+                        rot[2] += 2.0 * math.pi
+                prev_rz = rot[2]
+                samples.append((f, tuple(ev.location), tuple(rot), tuple(ev.scale)))
 
         cls._strip_drivers(plane)
 
@@ -1988,12 +1984,12 @@ class ShadowRig(ptk.LoggingMixin):
         mayatk's ``delete_rigs``).
 
         Removes, per plane: the plane and its enclosing ``*_shadow_grp``
-        empty (when it holds nothing else), the contact empty (via the
-        ``shadowContact`` ID-pointer prop stamped at create, with a
-        name-based fallback for rigs built before it), and the material +
-        silhouette image datablocks once nothing else uses them — drivers
-        die with their datablocks. The targets and the shared shadow-source
-        empty are left untouched; the ``shadows`` channel is
+        empty (when it holds nothing but the plane and its contact), the
+        contact empty (via the ``shadowContact`` ID-pointer prop stamped at
+        create, with a name-based fallback for rigs built before it), and the
+        material + silhouette image datablocks once nothing else uses them --
+        drivers die with their datablocks. The targets and the shared
+        shadow-source empty are left untouched; the ``shadows`` channel is
         republished afterwards.
 
         Args:
@@ -2011,6 +2007,8 @@ class ShadowRig(ptk.LoggingMixin):
         planes = cls.find_shadow_planes(planes)
         deleted = []
         repack = False
+        previous = cls._sampled_atlases()
+        maps = []  # the deleted rigs' own PNGs (delete_textures)
         for p in planes:
             if p.library or p.override_library:
                 # Linked/overridden datablocks can't be torn down from here —
@@ -2028,9 +2026,8 @@ class ShadowRig(ptk.LoggingMixin):
             # loop below would dereference a freed datablock (ReferenceError).
             mats = list(dict.fromkeys(m for m in p.data.materials if m))
             horizon_path = cls._plane_horizon_path(p)
-            tex_paths = (
-                [cls._plane_texture_path(p), horizon_path] if delete_textures else []
-            )
+            if delete_textures:
+                maps += [cls._plane_texture_path(p), horizon_path]
             # The plane's own tile datablock, which packing displaced out of
             # the material's image node (so the loop below can free it too).
             own_image = cls._plane_own_image(p) if cls.plane_is_atlased(p) else None
@@ -2038,10 +2035,11 @@ class ShadowRig(ptk.LoggingMixin):
             atlased = any(cls._packed_in(p, kind) for kind in cls.RIG_TYPES)
             contact = cls._plane_contact(p)
             group = p.parent
+            # The contact of targets sharing no parent hangs in the group too.
             if group is not None and not (
                 group.type == "EMPTY"
                 and group.name.endswith("_shadow_grp")
-                and len(group.children) == 1
+                and all(child in (p, contact) for child in group.children)
             ):
                 group = None  # never a user's own parent
 
@@ -2081,16 +2079,23 @@ class ShadowRig(ptk.LoggingMixin):
             for block in {b.name: b for b in images}.values():
                 if block.users == 0:
                     bpy.data.images.remove(block)
-            for tex_path in tex_paths:
-                if tex_path and os.path.exists(tex_path):
-                    try:
-                        os.remove(tex_path)
-                    except OSError:
-                        pass  # locked/read-only — datablock teardown already done
             deleted.append(name)
             repack = repack or atlased
+        if maps:
+            # A PNG a surviving plane still reads (a duplicated rig shares
+            # its maps) stays, and one held open stays, named; the datablock
+            # teardown has happened.
+            read = [
+                p
+                for plane in cls.find_shadow_planes()
+                for p in (
+                    cls._plane_texture_path(plane),
+                    cls._plane_horizon_path(plane),
+                )
+            ]
+            ptk.FileUtils.remove_files(maps, warn=cls.logger.warning, keep=read)
         if repack:
-            cls._repack_atlased()
+            cls._repack_atlased(previous)
         if deleted:
             cls.refresh_export_metadata()
         return deleted
@@ -2579,6 +2584,15 @@ class ShadowRig(ptk.LoggingMixin):
         return targets, source
 
     @classmethod
+    def _unlinked_reason(cls, plane):
+        """Why :meth:`from_plane` finds no rig for *plane*: it was built before
+        the links were stamped, or what they link is gone."""
+        if plane.get(cls._TARGETS_PROP) is None:
+            return "it was built before the target/source stamps"
+        targets, _source = cls._rig_links(plane)
+        return "its targets are gone" if not targets else "its source is gone"
+
+    @classmethod
     def from_plane(cls, plane):
         """A rig instance re-attached to an existing *plane* via its stamps, or None when the
         plane predates them. Resolves what the Utility actions need: targets, source, contact,
@@ -2644,7 +2658,7 @@ class ShadowRig(ptk.LoggingMixin):
         rig = cls.from_plane(plane)
         if rig is None:
             cls.logger.warning(
-                f"{plane.name}: built before the stamps; cannot rebuild."
+                f"{plane.name}: {cls._unlinked_reason(plane)}; cannot rebuild."
             )
             return None
         if recursive is None:
@@ -2672,17 +2686,21 @@ class ShadowRig(ptk.LoggingMixin):
         from blendertk.rig_utils.shadow_rig.shadow_preview import ShadowPreview
 
         previewed = ShadowPreview.is_attached(plane)
-        cls.delete_rigs([plane])
-        rebuilt = cls.create(
-            targets,
-            texture_res=texture_res,
-            source_name=source.name,
-            recursive=recursive,
-            ground_height=ground,
-            rig_type=rig_type,
-            horizon_size=horizon.get("size"),
-            horizon_spans=horizon.get("spans"),
-        )
+        # The maps only this plane reads are held aside: the new maps take their
+        # names, where each Rebuild wrote <name>_1, _2... beside them and left
+        # them on disk, and a failed build puts them back.
+        with ptk.FileUtils.held_aside(cls._own_maps(plane)):
+            cls.delete_rigs([plane])
+            rebuilt = cls.create(
+                targets,
+                texture_res=texture_res,
+                source_name=source.name,
+                recursive=recursive,
+                ground_height=ground,
+                rig_type=rig_type,
+                horizon_size=horizon.get("size"),
+                horizon_spans=horizon.get("spans"),
+            )
         if atlased:
             # The rig left its atlas on delete; a rebuilt rig rejoins it.
             cls.pack_atlas([rebuilt.shadow_plane])
@@ -2693,27 +2711,47 @@ class ShadowRig(ptk.LoggingMixin):
         return rebuilt
 
     @classmethod
+    def _own_maps(cls, plane):
+        """The maps *plane* reads that no other plane does: its silhouette and
+        horizon map, unless a duplicated rig shares one. Mirror of mayatk's."""
+
+        def maps(each):
+            paths = (cls._plane_texture_path(each), cls._plane_horizon_path(each))
+            return [p for p in paths if p]
+
+        def key(path):
+            return os.path.normcase(os.path.abspath(path))
+
+        others = {
+            key(p)
+            for each in cls.find_shadow_planes()
+            if each != plane
+            for p in maps(each)
+        }
+        return [p for p in maps(plane) if key(p) not in others]
+
+    @classmethod
     def silhouette_is_stale(cls, plane, *, degrees=None, distance=None):
         """Has the source moved past *degrees* (default :attr:`_STALE_BEARING_DEG`) from
         the direction the plane's silhouette was rasterized from -- a target turned or
         carried under the source counts the same, the direction being measured in the
-        contact's frame -- or, with *distance*, in
-        or out by more than that fraction of the distance it was drawn at (a positional
-        source only)? False when unknowable (a rig built before the stamps)."""
+        contact's frame -- or, with *distance*, in or out by more than that fraction of
+        the distance it was drawn at (a positional source only)? False when unknowable
+        (a rig built before the stamps, or a contact scaled to nothing)."""
         rig = cls.from_plane(plane)
         if rig is None or any(plane.get(k) is None for k in cls._BEARING_PROPS):
             return False
         if rig._layout_moved():
             return True  # a member of a Combined rig carried on its own
         stamped = [float(plane.get(k)) for k in cls._BEARING_PROPS]
-        norm = math.sqrt(sum(v * v for v in stamped))
-        if norm < 1e-6:
+        if math.hypot(*stamped) < 1e-6:
             return True  # never rasterized against a source
         current = rig._current_bearing()
-        dot = sum(a * b for a, b in zip(current, stamped)) / norm
-        dot = max(-1.0, min(1.0, dot))
+        if math.hypot(*current) < 1e-6:
+            return False  # the contact scaled to nothing: unknowable, as its layout
+        turned = ptk.MathUtils.get_angle_from_two_vectors(current, stamped)
         limit = cls._STALE_BEARING_DEG if degrees is None else float(degrees)
-        if math.degrees(math.acos(dot)) > limit:
+        if math.degrees(turned) > limit:
             return True
         if distance is None:
             return False
@@ -2890,15 +2928,22 @@ class ShadowRig(ptk.LoggingMixin):
             rig = cls.from_plane(plane)
             if rig is None:
                 cls.logger.warning(
-                    f"{plane.name}: built before the target/source stamps; re-create "
-                    "the rig to recalculate its silhouette."
+                    f"{plane.name}: {cls._unlinked_reason(plane)}, so its silhouette "
+                    "is not recalculated."
                 )
                 continue
             # The plane's OWN tile, never the atlas its image node names while
             # packed: the raster overwrites this file and the tile is then
             # copied into the atlas in place.
             path = cls._plane_texture_path(plane)
-            res = size or cls._texture_size(path)
+            packed = cls._packed_tile_size(plane)
+            if packed and size and size != packed:
+                cls.logger.warning(
+                    f"{plane.name}: packed in the shadow atlas at {packed} px, so it "
+                    f"is drawn at {packed} px, not {size}; to change its size, unpack "
+                    "it, recalculate, and pack it again."
+                )
+            res = packed or size or cls._texture_size(path)
             if not res and rig.image is not None and not cls.plane_is_atlased(plane):
                 res = int(rig.image.size[0]) or None
             recursive = bool(plane.get(cls._RECURSIVE_PROP, True))
@@ -2914,7 +2959,7 @@ class ShadowRig(ptk.LoggingMixin):
                 cls._write_atlas_tile(plane, "projected")
             if cls._horizon_params(plane):
                 # Every rig's map depends on the geometry, not the source: re-bake
-                # only when the target changed since the last bake.
+                # only when what it is baked from changed since.
                 params = cls._horizon_params(plane)
                 rig.bake_horizon(
                     size=params.get("size"),
@@ -2992,19 +3037,7 @@ class ShadowRig(ptk.LoggingMixin):
         for plane in planes:
             record = cls.plane_record(plane)
             if "horizon" not in record:
-                cls._note_once(
-                    ctx,
-                    "left_out",
-                    plane,
-                    f"Left out of the shadows record, with no horizon map: {plane.name} "
-                    + (
-                        "(it is linked, and none can be baked here). Bake its map "
-                        "in its library file."
-                        if plane.library or plane.override_library
-                        else "(its targets are gone, so none could be baked). "
-                        "Rebuild the rig, or Detach it into a plain plane."
-                    ),
-                )
+                cls._note_once(ctx, "left_out", plane, cls._left_out_note(plane))
                 continue
             records.append(record)
             if cls.silhouette_is_stale(plane):
@@ -3019,6 +3052,27 @@ class ShadowRig(ptk.LoggingMixin):
             )
         return ptk.SceneRecords.SHADOWS.make(
             {"unit_scale": ctx.unit(cls.unit_scale), "planes": records}
+        )
+
+    @classmethod
+    def _left_out_note(cls, plane, cause=None):
+        """What an export says of *plane*, left out of the shadows record with
+        no horizon map: why none was baked (*cause*, the bake's own error)
+        and what to do."""
+        failed = f": {cause}" if cause else ""
+        if plane.library or plane.override_library:
+            why = (
+                f"(it is linked, and none can be baked here{failed}). Bake its "
+                "map in its library file."
+            )
+        else:
+            why = (
+                f"(none could be baked{failed}). Rebuild the rig, or Detach it "
+                "into a plain plane."
+            )
+        return (
+            "Left out of the shadows record, with no horizon map: "
+            f"{plane.name} {why}"
         )
 
     @classmethod
@@ -3214,30 +3268,16 @@ class ShadowRig(ptk.LoggingMixin):
         return rigid
 
     def horizon_output_path(self):
-        """``<base>_horizon.png`` beside the silhouette."""
+        """``<base>_horizon.png`` beside the silhouette, or its first free
+        ``_<k>`` spelling (:meth:`_free_path`): never another file's map."""
         folder = (
             os.path.dirname(self.texture_path)
             if self.texture_path
             else self.default_texture_dir()
         )
-        return os.path.join(folder, f"{self._base}_horizon.png").replace("\\", "/")
-
-    @staticmethod
-    def _geometry_hash(meshes, salt):
-        """A digest of the meshes' points and triangles (millimetre-rounded)
-        and *salt* -- the map's size and spans -- so Recalculate re-bakes the
-        map when the target changed or the map was asked for at another
-        resolution."""
-        import hashlib
-
-        import numpy as np
-
-        digest = hashlib.sha1()
-        digest.update(repr(salt).encode())
-        for pts, tris in meshes:
-            digest.update(np.round(np.asarray(pts, dtype=float), 3).tobytes())
-            digest.update(np.asarray(tris, dtype=np.int64).tobytes())
-        return digest.hexdigest()[:16]
+        return self._free_path(
+            folder, f"{self._base}_horizon.png", owners=[self.shadow_plane]
+        )
 
     def bake_horizon(self, size=None, spans=None, path=None, *, only_if_changed=False):
         """Bake the targets' height-field shadow map
@@ -3253,9 +3293,10 @@ class ShadowRig(ptk.LoggingMixin):
             size, spans: Footprint pixels per side and solid spans per
                 column; ``ShadowHorizon``'s measured defaults when None.
             path: Write here instead of beside the silhouette.
-            only_if_changed: Skip the bake when the targets' geometry hash
-                (and the map's size and spans) matches the stamped one
-                (Recalculate).
+            only_if_changed: Skip the bake when its key
+                (``ShadowHorizon.bake_key``: the targets in the contact's
+                frame, the ground, the size and spans) matches the stamped
+                one (Recalculate).
 
         Returns:
             The PNG path.
@@ -3265,18 +3306,6 @@ class ShadowRig(ptk.LoggingMixin):
         meshes = self._gather_world_meshes(self._recursive_flag())
         if not meshes:
             raise ValueError("No mesh geometry found on the target(s).")
-        size = int(size or ptk.ShadowHorizon.DEFAULT_SIZE)
-        spans = int(spans or ptk.ShadowHorizon.DEFAULT_SPANS)
-        digest = self._geometry_hash(meshes, f"{size}x{spans}")
-        plane = self.shadow_plane
-        current = self._plane_prop(plane, self._HORIZON_HASH_PROP, "")
-        if (
-            only_if_changed
-            and current == digest
-            and self.horizon_path
-            and os.path.exists(self.horizon_path)
-        ):
-            return self.horizon_path
         # Blender's matrix_world is the column-vector convention (M @ v), so
         # the row-stacked points multiply by the inverse's TRANSPOSE (Maya's
         # row-vector matrices multiply by the inverse itself).
@@ -3289,14 +3318,26 @@ class ShadowRig(ptk.LoggingMixin):
         ground_pt = (
             np.array([contact[0], contact[1], self.ground_height, 1.0]) @ inverse.T
         )
-        hmap = ptk.ShadowHorizon.bake(
-            local,
-            ground=float(ground_pt[2]),
-            up=2,  # Blender is Z-up (Maya passes up=1)
-            size=size,
-            spans=spans,
-        )
-        self.horizon_path = (str(path) if path else self.horizon_output_path()).replace(
+        bake = {
+            "ground": float(ground_pt[2]),
+            "up": 2,  # Blender is Z-up (Maya passes up=1)
+            "size": int(size or ptk.ShadowHorizon.DEFAULT_SIZE),
+            "spans": int(spans or ptk.ShadowHorizon.DEFAULT_SPANS),
+        }
+        digest = ptk.ShadowHorizon.bake_key(local, **bake)
+        plane = self.shadow_plane
+        current = self._plane_prop(plane, self._HORIZON_HASH_PROP, "")
+        if (
+            only_if_changed
+            and current == digest
+            and self.horizon_path
+            and os.path.exists(self.horizon_path)
+        ):
+            return self.horizon_path
+        hmap = ptk.ShadowHorizon.bake(local, **bake)
+        # A re-bake writes over the rig's own map, wherever its name landed.
+        own = self._plane_horizon_path(plane) if plane is not None else None
+        self.horizon_path = str(path or own or self.horizon_output_path()).replace(
             "\\", "/"
         )
         os.makedirs(os.path.dirname(self.horizon_path) or ".", exist_ok=True)
@@ -3326,8 +3367,8 @@ class ShadowRig(ptk.LoggingMixin):
     @classmethod
     def bake_horizon_maps(cls, planes=None, *, missing_only=False, ctx=None):
         """Bake the horizon map of each of *planes* that has none -- and,
-        unless *missing_only*, re-bake one whose targets' geometry changed
-        since (the stamped hash: ``bake_horizon(only_if_changed=True)``).
+        unless *missing_only*, re-bake one whose inputs changed since (the
+        stamped ``ShadowHorizon.bake_key``: ``bake_horizon(only_if_changed=True)``).
         Mirror of mayatk's. A packed plane's atlas tile is rewritten in place.
 
         Every plane carries its map (shadows v3), so :meth:`export_record`
@@ -3357,7 +3398,7 @@ class ShadowRig(ptk.LoggingMixin):
             before = cls._plane_prop(plane, cls._HORIZON_HASH_PROP, "")
             try:
                 if rig is None:
-                    raise ValueError("its target/source stamps predate the rig links")
+                    raise ValueError(cls._unlinked_reason(plane))
                 rig.bake_horizon(
                     size=params.get("size"),
                     spans=params.get("spans"),
@@ -3375,6 +3416,11 @@ class ShadowRig(ptk.LoggingMixin):
                     )
                 elif ctx is None:
                     cls.logger.warning(f"{plane.name}: no horizon map baked: {error}")
+                else:
+                    # Said here, with its cause: the record leaves the plane
+                    # out, and its own note (once a session) could only guess.
+                    note = cls._left_out_note(plane, error)
+                    cls._note_once(ctx, "left_out", plane, note)
                 continue
             if not has_map or cls._plane_prop(plane, cls._HORIZON_HASH_PROP, "") != before:
                 if cls._packed_in(plane, "horizon"):
@@ -3451,31 +3497,90 @@ class ShadowRig(ptk.LoggingMixin):
             cls._stamp_rect(plane, cls._HORIZON_RECT_PROPS, (1.0, 1.0, 0.0, 0.0))
 
     @classmethod
-    def _repack_atlased(cls):
+    def _repack_atlased(cls, previous):
         """Rewrite the atlases from the planes that are still packed — after a
-        rig is deleted or unpacked. Removes an atlas nothing samples."""
+        rig is deleted or unpacked — and remove each of *previous* (this
+        file's atlases before the change, :meth:`_sampled_atlases`) that
+        nothing samples any more, with its datablock. Only ever this file's
+        own: a project's files share its texture folder, and the fixed atlas
+        name this once removed was as likely another file's."""
         import bpy
 
         atlased = cls._atlased_planes()
-        if atlased:
-            return cls.pack_atlas(atlased)
-        for kind in cls.RIG_TYPES:
-            path = cls._atlas_path(kind)
-            if os.path.exists(path):
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
+        out = cls.pack_atlas(atlased) if atlased else {}
+        for kind, path in previous.items():
+            if kind in out:
+                continue
+            ptk.FileUtils.remove_files([path], warn=cls.logger.warning)
             img = bpy.data.images.get(os.path.splitext(cls.ATLAS_BASENAMES[kind])[0])
             if img is not None and img.users == 0:
                 bpy.data.images.remove(img)
-        return {}
+        return out
 
     @classmethod
-    def _atlas_path(cls, kind, folder=None):
-        return os.path.join(
-            folder or cls.default_texture_dir(), cls.ATLAS_BASENAMES[kind]
+    def _sampled_atlases(cls):
+        """``{kind: path}`` -- the atlas of each kind this file's planes
+        sample now (one per kind: :meth:`pack_atlas` packs them together)."""
+        out = {}
+        for plane in cls._atlased_planes():
+            for kind in cls.RIG_TYPES:
+                prop = cls._HORIZON_ATLAS_PROP
+                if kind == "projected":
+                    prop = cls._ATLAS_TEX_PROP
+                name = cls._plane_prop(plane, prop, "")
+                if name and kind not in out:
+                    tex = cls._plane_texture_path(plane)
+                    folder = os.path.dirname(tex) if tex else cls.default_texture_dir()
+                    out[kind] = os.path.join(folder, name).replace("\\", "/")
+        return out
+
+    @classmethod
+    def _free_path(cls, folder, file_name, owners=()):
+        """``<folder>/<file_name>``, or the first ``<stem>_<k>`` spelling a
+        new map may take: never a file another of this file's planes reads,
+        nor one on disk that none of them reads. A project's files share its
+        texture folder, so such a file is another file's for all this one can
+        tell: writing over it replaced that file's shadow, and a cleanup then
+        deleted it. ``ptk.FileDependencies.free_path`` with no writer record,
+        so a file this file stopped reading is passed over too; the
+        references are this host's. Mirror of mayatk's.
+
+        Parameters:
+            folder: The folder the map goes in.
+            file_name: The name it takes when free (``Box_shadow.png``).
+            owners: The planes this write replaces the maps of: a name only
+                they read stays theirs to overwrite (Recalculate).
+        """
+        import bpy
+
+        refs = []
+        for plane in cls.find_shadow_planes():
+            img = cls._plane_texture_image(plane)
+            bound = (
+                bpy.path.abspath(img.filepath_raw)
+                if (img is not None and img.filepath_raw)
+                else None
+            )
+            own = (cls._plane_texture_path(plane), cls._plane_horizon_path(plane))
+            for path in (bound, *own):
+                if path:
+                    refs.append((plane.name, path))
+        refs.extend(("", path) for path in cls._sampled_atlases().values())
+        return ptk.FileDependencies.free_path(
+            folder, file_name, refs, [p.name for p in owners if p is not None]
         )
+
+    @classmethod
+    def _atlas_path(cls, kind, folder=None, sampled=None):
+        """The *kind* atlas a pack writes: the one this file's planes sample
+        (*sampled*: :meth:`_sampled_atlases`, read now when None), else the
+        first free spelling of :attr:`ATLAS_BASENAMES` in *folder*
+        (:meth:`_free_path`) -- never another file's atlas."""
+        sampled = cls._sampled_atlases() if sampled is None else sampled
+        if sampled.get(kind):
+            return sampled[kind]
+        folder = folder or cls.default_texture_dir()
+        return cls._free_path(folder, cls.ATLAS_BASENAMES[kind])
 
     @classmethod
     def _set_plane_uvs(cls, plane, rect):
@@ -3540,6 +3645,9 @@ class ShadowRig(ptk.LoggingMixin):
         # its node strings), so the same set packs the same way every time.
         by_name = {p.name: p for p in pool}
         planes = [by_name[n] for n in sorted(by_name)]
+        # Read before an orphan's stamps clear: this file's atlases are the
+        # files a repack rewrites, or removes when nothing is left in one.
+        sampled = cls._sampled_atlases()
         out = {}
         for kind in cls.RIG_TYPES:
             members, orphans = [], []
@@ -3566,16 +3674,16 @@ class ShadowRig(ptk.LoggingMixin):
                     "missing, so it was dropped from the atlas — Recalculate "
                     "Silhouette rewrites it, then Pack Atlas re-joins it."
                 )
-            atlas_path = cls._atlas_path(
-                kind, os.path.dirname(members[0][1]) if members else None
-            )
             if not members:
-                if os.path.exists(atlas_path):
-                    try:
-                        os.remove(atlas_path)
-                    except OSError:
-                        pass
+                # Only this file's own atlas goes: a free name is one nothing
+                # on disk holds.
+                ptk.FileUtils.remove_files(
+                    [sampled.get(kind)], warn=cls.logger.warning
+                )
                 continue
+            atlas_path = cls._atlas_path(
+                kind, os.path.dirname(members[0][1]), sampled=sampled
+            )
             tiles = {}
             for plane, tex in members:
                 pixels = cls._read_png(tex)
@@ -3637,6 +3745,7 @@ class ShadowRig(ptk.LoggingMixin):
         image node back on the plane's own PNG, the rect stamps cleared.
         Returns the planes that were unpacked."""
         done = []
+        previous = cls._sampled_atlases()
         for plane in cls.find_shadow_planes(planes):
             touched = False
             for kind in cls.RIG_TYPES:
@@ -3647,14 +3756,28 @@ class ShadowRig(ptk.LoggingMixin):
                 done.append(plane)
         if done:
             # The survivors' atlas is rewritten without the leavers.
-            cls._repack_atlased()
+            cls._repack_atlased(previous)
             cls.refresh_export_metadata()
         return done
 
     @classmethod
+    def _packed_tile_size(cls, plane):
+        """The silhouette's packed width in pixels while *plane* samples the
+        atlas (a tile is square), else None: a Recalculate draws at it, since
+        the tile is rewritten in place into its rect."""
+        if not cls.plane_is_atlased(plane):
+            return None
+        _row0, _row1, col0, col1 = (
+            int(cls._plane_prop(plane, p, 0) or 0) for p in cls._ATLAS_PIXEL_PROPS
+        )
+        return (col1 - col0) or None
+
+    @classmethod
     def _write_atlas_tile(cls, plane, kind):
         """Rewrite one packed tile in place from the plane's own PNG and return
-        the atlas path (no repack: the rect is the stamped one)."""
+        the atlas path (no repack: the rect is the stamped one). With the PNG
+        or the atlas gone from disk, or unreadable, it cannot, and says so: the
+        plane keeps showing the atlas as it was (mirror of mayatk's)."""
         if kind == "projected":
             tex, props, atlas_name = (
                 cls._plane_texture_path(plane),
@@ -3667,16 +3790,20 @@ class ShadowRig(ptk.LoggingMixin):
                 cls._HORIZON_PIXEL_PROPS,
                 cls._plane_prop(plane, cls._HORIZON_ATLAS_PROP, ""),
             )
-        if not (tex and atlas_name and os.path.exists(tex)):
+        if not (tex and atlas_name):
             return None
         atlas_path = os.path.join(os.path.dirname(tex), atlas_name)
-        if not os.path.exists(atlas_path):
+        atlas = cls._read_png(atlas_path) if os.path.exists(atlas_path) else None
+        tile = cls._read_png(tex) if os.path.exists(tex) else None
+        unread = [p for p, px in ((tex, tile), (atlas_path, atlas)) if px is None]
+        if unread:
+            cls.logger.warning(
+                f"{plane.name}: its packed tile was not rewritten, "
+                f"{ptk.StrUtils.listed(unread)} missing or unreadable; the plane "
+                "shows the atlas as it was. Pack Atlas rebuilds it."
+            )
             return None
         rect = tuple(int(cls._plane_prop(plane, p, 0) or 0) for p in props)
-        atlas = cls._read_png(atlas_path)
-        tile = cls._read_png(tex)
-        if atlas is None or tile is None:
-            return None
         ptk.ShadowAtlas.write_tile(atlas, rect, tile)
         image = cls._save_image(
             os.path.splitext(cls.ATLAS_BASENAMES[kind])[0],
@@ -3793,12 +3920,9 @@ class ShadowRig(ptk.LoggingMixin):
                         data.remove(d)
                     except (ReferenceError, RuntimeError):
                         pass  # already cascaded away
-            for stale in (rig.texture_path, rig.horizon_path):
-                if stale and os.path.exists(stale):
-                    try:
-                        os.remove(stale)
-                    except OSError:
-                        pass
+            ptk.FileUtils.remove_files(
+                (rig.texture_path, rig.horizon_path), warn=cls.logger.warning
+            )
             raise
 
         # Publish the engine hand-off record onto the data_export carrier

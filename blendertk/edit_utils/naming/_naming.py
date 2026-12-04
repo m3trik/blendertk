@@ -57,7 +57,7 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
 
     #: The convention entries this host has no type for, ``{convention key:
     #: why}`` -- mirror of mayatk's (empty there): :meth:`suffix_by_type` never
-    #: applies them, and the Naming panel greys their rows (still editable: the
+    #: applies them, and the Naming panel grays their rows (still editable: the
     #: convention is shared). Materials and images are real targets here
     #: (:meth:`type_key`), but never part of a selection scope.
     UNSUPPORTED_TYPES = {
@@ -578,7 +578,9 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         """Blender's rule for a taken *name*, measured in Blender 5.1: the lowest free
         ``.NNN`` (from ``.001``) on the name less any ``.NNN`` it carries -- past ``box`` and
         ``box.002`` comes ``box.001``; ``box1`` gives ``box1.001``."""
-        base = re.sub(r"\.\d{3,}$", "", name)
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        base = CoreUtils.strip_dup_suffix(name)
         n = 1
         while f"{base}.{n:03d}" in taken:
             n += 1

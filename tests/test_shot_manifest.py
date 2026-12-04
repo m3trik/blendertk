@@ -4,7 +4,7 @@
 
 bpy-only suite: parses a structured CSV via the shared pure engine and drives
 ``BlenderShotManifest.sync`` against a real headless scene, asserting that shots
-are created from the steps AND that fade behaviors are realised Blender-natively
+are created from the steps AND that fade behaviors are realized Blender-natively
 (opacity / ``hide_render`` keys via ``RenderOpacity``), plus that ``assess`` flags
 a missing object.
 
@@ -804,7 +804,7 @@ def _insert_in_sheet_order_checks(check, _BS, _BO):
 
     # --- A build makes the helper a placing row names (`where`) where the scene has none: a camera for a picture,
     # an empty for a viewpoint or a pointer's tip, at ptk.ManifestPlacement's plain first pose, riding what it is for.
-    # Mirror of mayatk's PlacingHelpersTest. A delivery in metres, Z up: a cabinet 2 m tall, a latch on its front (-Y).
+    # Mirror of mayatk's PlacingHelpersTest. A delivery in meters, Z up: a cabinet 2 m tall, a latch on its front (-Y).
     import math
 
     from mathutils import Vector

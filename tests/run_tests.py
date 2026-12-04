@@ -534,8 +534,8 @@ class BlenderTestRunner:
             # their TeeStream, in this harness's shape.
             tail = (stderr or "").strip().splitlines()[-5:]
             if tail:
-                # Labelled: Blender writes its own warnings here too, and an
-                # unlabelled tail reads as more failing checks.
+                # Labeled: Blender writes its own warnings here too, and an
+                # unlabeled tail reads as more failing checks.
                 self._print_detail("-- stderr tail --")
                 for ln in tail:
                     self._print_detail(ln)

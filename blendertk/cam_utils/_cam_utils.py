@@ -50,7 +50,7 @@ class _CamUtilsInternal(object):
     @staticmethod
     def _resolve_cameras(camera):
         """Coerce ``camera`` (object / list / None) to a list of camera *objects*. ``None`` ->
-        the scene's active (render) camera — Blender's closest analogue to the viewport camera."""
+        the scene's active (render) camera — Blender's closest analog to the viewport camera."""
         import bpy
 
         if not camera:
@@ -185,7 +185,7 @@ class _CamUtilsInternal(object):
 
     @staticmethod
     def _roll_rotation(view_rotation, dx, sens=_ROLL_SENS):
-        """Roll around the view (forward) axis — the interactive analogue of Maya's discrete
+        """Roll around the view (forward) axis — the interactive analog of Maya's discrete
         ``cmds.roll`` (Maya has no roll *tool*, so a drag roll is the natural interactive form)."""
         from mathutils import Quaternion, Vector
 
@@ -504,7 +504,7 @@ class CamUtils(_CamUtilsInternal):
     @staticmethod
     def navigate_view(mode="ORBIT"):
         """Arm an interactive Maya-style viewport-navigation tool: **LMB-drag** to Orbit/Dolly/Track/
-        Roll the 3D view — Blender's analogue of Maya's ``setToolTo tumbleContext``/``dollyContext``/
+        Roll the 3D view — Blender's analog of Maya's ``setToolTo tumbleContext``/``dollyContext``/
         ``trackContext`` (and, for Roll, its discrete ``cmds.roll`` given as a drag for consistency).
 
         Deferred one timer tick so the Qt click that launched it unwinds first, then invoked

@@ -6,7 +6,7 @@ Blender port of mayatk's ``rig_utils.wheel_rig`` (``btk.WheelRig`` ↔ ``mtk.Whe
 auto-rotate from a control's travel (rolling). Maya wires this with an ``expression`` node reading
 ``distance / circumference`` (plus keyable ``wheelHeight`` / ``enableRotation`` / ``spinDirection``
 control attrs, a left/right auto-flip, and an optional ``decomposeMatrix`` node for world-space
-travel); the Blender analogue is a ``rotation_euler`` **driver** (``rotation = 2·travel / height``
+travel); the Blender analog is a ``rotation_euler`` **driver** (``rotation = 2·travel / height``
 radians — equal to Maya's ``distance/(π·height)·360°``) with the same three control attrs as keyable
 custom properties, the same dot-product auto-flip, and the same local/world toggle — Blender's
 ``TRANSFORMS`` driver variable already supports both spaces natively (``TRANSFORM_SPACE`` = the raw
@@ -224,7 +224,7 @@ class WheelRig(ptk.LoggingMixin):
     def get_drivers(self):
         """Return every rotation driver fcurve currently attached to this rig's wheels.
 
-        Blender analogue of mayatk's ``get_expressions``: Maya's expression node lives on the
+        Blender analog of mayatk's ``get_expressions``: Maya's expression node lives on the
         control and is discovered via ``listConnections``; Blender attaches the driver directly to
         the wheel object being driven, so this is naturally already scoped to ``self.wheels`` —
         there is no ``filter_by_rig`` equivalent to offer.
@@ -243,7 +243,7 @@ class WheelRig(ptk.LoggingMixin):
     def delete_drivers(self) -> None:
         """Remove this rig's rotation drivers from its wheels.
 
-        Blender analogue of mayatk's ``delete_expressions``; the control's keyable custom-property
+        Blender analog of mayatk's ``delete_expressions``; the control's keyable custom-property
         attrs (``wheelHeight`` / ``enableRotation`` / ``spinDirection``) are left intact.
         """
         drivers = self.get_drivers()
@@ -281,10 +281,14 @@ class WheelRig(ptk.LoggingMixin):
             wheels: Wheel objects to rig.  Falls back to ``self.wheels``.
             use_world_space: When ``True``, the driver reads the control's WORLD-space position
                 (``TRANSFORMS`` variable, ``transform_space="WORLD_SPACE"``) so parent movement is
-                captured — the analogue of Maya's optional ``decomposeMatrix`` node.  When
+                captured — the analog of Maya's optional ``decomposeMatrix`` node.  When
                 ``False`` (default), the driver reads the control's own translate channel directly
                 (``transform_space="TRANSFORM_SPACE"``) — simpler and sufficient when the control
-                itself is being animated.
+                itself is being animated. The world travel is read in each wheel's parent's
+                units (that parent's world scale along *movement_axis* divided out, a uniform
+                scale exactly), the units *wheel_height* is measured in (:meth:`wheel_size`), so
+                a scaled hierarchy rolls each wheel by its own size. The parent is the one the
+                wheel has when rigged; a re-run reads a new one.
 
         Returns:
             The wheel objects that were rigged.
@@ -406,11 +410,18 @@ class WheelRig(ptk.LoggingMixin):
             RigUtils.add_prop_var(
                 fcurve, "direction", self.control, '["spinDirection"]'
             )
+            # World Space: the travel in the wheel's parent's units, those of height.
+            size = "height"
+            if use_world_space and wheel.parent is not None:
+                RigUtils.add_transform_var(
+                    fcurve, "scale", wheel.parent, f"SCALE_{movement_axis[-1]}"
+                )
+                size = "(height * max(abs(scale), 1e-6))"
             # radians = 2*travel/height (== Maya's distance/(pi*height)*360deg). Pure arithmetic
             # (no ternary -> stays on Blender's fast driver parser, no full-Python security gate);
             # height can't hit 0 (custom-prop min=0.001).
             fcurve.driver.expression = (
-                f"enable * direction * {auto_flip} * 2.0 * travel / height"
+                f"enable * direction * {auto_flip} * 2.0 * travel / {size}"
             )
 
             self.logger.debug(

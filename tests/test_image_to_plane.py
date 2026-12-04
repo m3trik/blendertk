@@ -119,7 +119,7 @@ try:
 
     # ---- affix resolution: the slot delegates to pythontk's split_affix primitive -------------
     # (the Qt option-box wiring itself is covered by uitk's test_affix_option; here we assert the
-    # library behaviour the slot relies on, so this stays runnable in the no-Qt Blender harness).
+    # library behavior the slot relies on, so this stays runnable in the no-Qt Blender harness).
     check("affix '_MAT' → suffix", ptk.StrUtils.split_affix("_MAT", mode="auto", default="suffix") == ("", "_MAT"))
     check("affix 'MAT_' → prefix", ptk.StrUtils.split_affix("MAT_", mode="auto", default="suffix") == ("MAT_", ""))
     check("affix empty → no split", ptk.StrUtils.split_affix("", mode="auto", default="suffix") == ("", ""))

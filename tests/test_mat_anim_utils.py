@@ -742,6 +742,8 @@ try:
 
     # Build a real multi-node graph (base color + roughness + normal) to capture.
     src_set = [st_png(m) for m in ("BaseColor", "Roughness", "Normal")]
+    import json as _json
+
     src_mat = btk.create_pbr_material(src_set, name="STSource")
     snap = btk.serialize_material(src_mat)
     check(
@@ -751,12 +753,10 @@ try:
     )
     check(
         "serialize_material records image map types (not paths)",
-        any(nd.get("map_type") == "Base_Color" for nd in snap["nodes"])
-        and not any("STAsset" in str(nd.get("inputs")) for nd in snap["nodes"]),
+        any((nd.get("image") or {}).get("map_type") == "Base_Color" for nd in snap["nodes"])
+        and "STAsset" not in _json.dumps(snap),
     )
     # JSON round-trip (the on-disk preset form)
-    import json as _json
-
     snap = _json.loads(_json.dumps(snap))
 
     # Restore with FRESH textures (different set) -> rebound by map type, structure preserved.
@@ -2568,7 +2568,7 @@ try:
         [_fc(h2, 0)], remove=True, time_range=(10, 30), value_tolerance=1e-4
     )
     # Every in-scope interior goes, the window's own edges included: a key
-    # whose neighbours hold the same value is redundant WHEREVER it sits, and
+    # whose neighbors hold the same value is redundant WHEREVER it sits, and
     # removing it cannot move the curve.  Only the run's true boundaries --
     # here 0 and 50, which are outside the window -- have to stand.
     check(
@@ -2722,7 +2722,7 @@ try:
     # bake). It must stay the SAME walk: from the end, each key judged against its
     # predecessor and the next key still standing. A drift run -- every step inside
     # the tolerance, the run as a whole not -- is where a walk against the ORIGINAL
-    # neighbours would diverge (it would also drop the 0.6 key).
+    # neighbors would diverge (it would also drop the 0.6 key).
     reset()
     bpy.ops.mesh.primitive_cube_add()
     fl = bpy.context.active_object
@@ -2897,6 +2897,53 @@ try:
     var.targets[0].id_type = "SCENE"
     var.targets[0].id = sc
     var.targets[0].data_path = "frame_current"
+    # A raise mid-walk left the scene on the frame it was sampling: the walk set the frame
+    # back only when it ended.
+    sc.frame_set(4)
+    _own = btk.CoreUtils.__dict__.get("_evaluated_depsgraph")
+    _real = btk.CoreUtils._evaluated_depsgraph
+    _seen = []
+
+    def _depsgraph_then_fail(*a, **k):
+        _seen.append(sc.frame_current)
+        if sc.frame_current == 3:  # the walk runs 1..10 from 4: 3 is mid-walk
+            raise RuntimeError("mid-walk")
+        return _real(*a, **k)
+
+    btk.CoreUtils._evaluated_depsgraph = staticmethod(_depsgraph_then_fail)
+    try:
+        btk.bake_blend_shapes([shp], frame_range=(1, 10), step=1)
+        _raised = False
+    except RuntimeError:
+        _raised = True
+    finally:
+        if _own is None:
+            del btk.CoreUtils._evaluated_depsgraph
+        else:
+            btk.CoreUtils._evaluated_depsgraph = _own
+    check(
+        "bake_blend_shapes: a raise mid-walk puts the frame back",
+        _raised and sc.frame_current == 4,
+        f"raised {_raised}, frame {sc.frame_current}, walked {_seen}",
+    )
+    # Esc, in the scope a panel's slot arms, stops the walk at its next frame,
+    # before a driver goes or a key is written.
+    _scope = ptk.CancelScope("bake")
+    _scope.cancel("esc")
+    _stopped = False
+    with _scope.activate():
+        try:
+            btk.bake_blend_shapes([shp], frame_range=(1, 10), step=1)
+        except ptk.OperationCancelled:
+            _stopped = True
+    _sk = shp.data.shape_keys
+    check(
+        "bake_blend_shapes: Esc stops the walk, nothing written, frame put back",
+        _stopped
+        and sc.frame_current == 4
+        and bool(_sk.animation_data and _sk.animation_data.drivers),
+        f"stopped {_stopped}, frame {sc.frame_current}",
+    )
     baked = btk.bake_blend_shapes([shp], frame_range=(1, 10), step=1)
     sk = shp.data.shape_keys
     has_drivers = bool(sk.animation_data and sk.animation_data.drivers)

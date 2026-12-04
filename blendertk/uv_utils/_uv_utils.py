@@ -686,7 +686,7 @@ class _UvUtilsInternal(object):
         return (volume_similarity + vertex_similarity) / 2
 
 
-class UvUtils(_UvUtilsInternal):
+class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
     """Namespace mirror of mayatk's ``UvUtils`` (helpers also exposed module-level)."""
 
     #: The :meth:`pack_uvs` options each packer honors beyond the shared ones
@@ -880,7 +880,7 @@ class UvUtils(_UvUtilsInternal):
 
         The pool is every mesh whose **active UV layer name** matches the input's:
         that name is what makes two meshes share one UV space, so a mesh on a
-        different layer (a lightmap channel, say) is not a neighbour even where
+        different layer (a lightmap channel, say) is not a neighbor even where
         its UVs occupy the same numbers. Visibility is deliberately not consulted
         — a hidden mesh still owns its place in the layout.
 
@@ -893,7 +893,7 @@ class UvUtils(_UvUtilsInternal):
             objects: Mesh object(s) — the UVs that are about to move.
 
         Returns:
-            list: ``(u_min, v_min, u_max, v_max)`` per neighbouring island,
+            list: ``(u_min, v_min, u_max, v_max)`` per neighboring island,
             unordered. Empty when the input is alone in its UV layer.
         """
         import bpy
@@ -955,10 +955,10 @@ class UvUtils(_UvUtilsInternal):
         by bounding-box volume + vertex count).
 
         Linked duplicates of the source are excluded (they share its mesh datablock, so their
-        UVs already match — Blender's analogue of Maya's true instances), and each candidate
+        UVs already match — Blender's analog of Maya's true instances), and each candidate
         linked-duplicate group receives one transfer via a single representative (the shared
         datablock covers the rest). The transfer itself is the native Data-Transfer op with
-        **TOPOLOGY** loop mapping — the Blender analogue of the component-based
+        **TOPOLOGY** loop mapping — the Blender analog of the component-based
         ``sampleSpace=4`` mtk's transfer uses: the targets are duplicates, so matching by
         topology (not spatial proximity) survives them being moved apart. Run under
         ``window_context_override`` so it works headless / from the Qt-pump state.
@@ -1126,11 +1126,13 @@ class UvUtils(_UvUtilsInternal):
     def mirror_uvs(objects, axis="u", per_shell=True, preserve_position=True):
         """Mirror UVs across U or V — mirror of ``mtk.UvUtils.mirror_uvs``.
 
-        ``preserve_position=True`` (default): footprint-preserving reassignment. The exact set of
-        UV points stays put; only which UV lands on which point changes, solved with a one-to-one
-        assignment (``ptk.MathUtils.linear_sum_assignment`` — same Hungarian-algorithm approach
-        mayatk uses) so the shell's silhouette in UV space is unchanged. ``preserve_position=False``
-        performs a real geometric flip via :func:`transform_uvs` instead.
+        ``preserve_position=True`` (default): footprint-preserving reassignment.
+        The exact set of UV points stays put; only which UV lands on which point
+        changes, matched over the island's distinct UV points as mayatk matches
+        its UVs (``ptk.PointCloud.match_one_to_one``: a symmetric island pairs
+        outright), so the loops of one point move together and the shell's
+        silhouette in UV space is unchanged. ``preserve_position=False`` performs a
+        real geometric flip via :func:`transform_uvs` instead.
 
         ``per_shell=True`` (default): each UV island (:func:`_target_islands`) is its own group,
         mirrored about its own bbox center. ``per_shell=False``: every island of a given object is
@@ -1194,31 +1196,20 @@ class UvUtils(_UvUtilsInternal):
 
         updates = {}  # obj -> {(face_index, loop_pos): (u, v)}
         for o, pts in groups:
-            us = [p[2] for p in pts]
-            vs = [p[3] for p in pts]
+            # The loops of one UV point move as one: match the distinct points.
+            points = sorted({(u, v) for _, _, u, v in pts})
+            us = [u for u, _ in points]
+            vs = [v for _, v in points]
             center_u, center_v = (min(us) + max(us)) / 2.0, (min(vs) + max(vs)) / 2.0
             targets = [
                 (2 * center_u - u, v) if flip_u else (u, 2 * center_v - v)
-                for _, _, u, v in pts
+                for u, v in points
             ]
-
-            n = len(pts)
-            cost = [[0.0] * n for _ in range(n)]
-            for i, (tu, tv) in enumerate(targets):
-                row = cost[i]
-                for j, (_, _, su, sv) in enumerate(pts):
-                    du, dv = tu - su, tv - sv
-                    row[j] = du * du + dv * dv
-            row_ind, col_ind = ptk.MathUtils.linear_sum_assignment(cost)
-            assignment = dict(zip(row_ind, col_ind))
-
+            slots = ptk.PointCloud.match_one_to_one(targets, points, 1e-5)
+            moved = {point: points[slot] for point, slot in zip(points, slots)}
             obj_map = updates.setdefault(o, {})
-            for i, (face_index, loop_pos, _, _) in enumerate(pts):
-                slot = assignment.get(i)
-                if slot is None:
-                    continue
-                _, _, su, sv = pts[slot]
-                obj_map[(face_index, loop_pos)] = (su, sv)
+            for face_index, loop_pos, u, v in pts:
+                obj_map[(face_index, loop_pos)] = moved[(u, v)]
 
         # Phase 3 — write back, one fresh bmesh handle per object.
         for o, mapping in updates.items():
@@ -1642,16 +1633,19 @@ class UvUtils(_UvUtilsInternal):
             counts = [len(p.vertices) for p in me.polygons]
             expected = [int(c) for c in layout.get("poly_counts") or []]
             if counts != expected or len(me.vertices) != layout.get("num_verts"):
-                if not quiet:
-                    print(f"[uv-layout] {obj.name}: topology differs; skipped.")
+                # Loud even when quiet, as mayatk's: a silent skip is worse.
+                UvUtils.logger.warning(
+                    f"[uv-layout] {obj.name}: topology differs; skipped."
+                )
                 continue
             buf = array.array("f")
             buf.frombytes(base64.b64decode(layout["uvs"]))
             if sys.byteorder != "little":  # the wire format is pinned little-endian
                 buf.byteswap()
             if len(buf) != len(me.loops) * 2:
-                if not quiet:
-                    print(f"[uv-layout] {obj.name}: wrong UV count; skipped.")
+                UvUtils.logger.warning(
+                    f"[uv-layout] {obj.name}: wrong UV count; skipped."
+                )
                 continue
             name = (
                 uv_set
@@ -1664,8 +1658,9 @@ class UvUtils(_UvUtilsInternal):
                 active = me.uv_layers.active
                 layer = me.uv_layers.new(name=name, do_init=False)
                 if layer is None:  # Blender's per-mesh UV layer limit
-                    if not quiet:
-                        print(f"[uv-layout] {obj.name}: no room for {name!r}.")
+                    UvUtils.logger.warning(
+                        f"[uv-layout] {obj.name}: no room for {name!r}; skipped."
+                    )
                     continue
                 if active is not None:
                     me.uv_layers.active = active
@@ -1677,7 +1672,7 @@ class UvUtils(_UvUtilsInternal):
                 me[LIGHTMAP_UV_TAG] = layer.name
             applied[key] = layer.name
             if not quiet:
-                print(
+                UvUtils.logger.info(
                     f"[uv-layout] {obj.name}: wrote {len(me.loops)} UVs into "
                     f"'{layer.name}'."
                 )
@@ -1707,7 +1702,11 @@ class UvUtils(_UvUtilsInternal):
         Cycles bakes through the ACTIVE layer, not ``active_render``).
 
         Native-op based (smart_project runs headless from edit mode), so this needs no UV editor.
-        Returns the names of the meshes processed.
+        A mesh that cannot take its layout (its unwrap fails, or it already holds
+        eight layers) is skipped with a warning and the batch goes on (mirror of
+        mayatk's: rejections are per object), the mesh back on its active layer and
+        holding no layer made for it. Returns the names of the meshes processed, a
+        skipped one not among them.
         """
         import bpy
         from blendertk.core_utils._core_utils import CoreUtils
@@ -1735,57 +1734,82 @@ class UvUtils(_UvUtilsInternal):
                         me.uv_layers[name].active = True
                         done.append(o.name)
                         continue
-                    if name is None:
-                        if len(me.uv_layers) == 0:
-                            # A lightmap is the *second* channel — keep an empty base (texture) layer
-                            # so the lightmap lands on index 1 (Unity uv2), matching the manifest.
-                            me.uv_layers.new(name="UVMap")
-                        layer = me.uv_layers.new(name=uv_set)
-                        if layer is None:
-                            raise RuntimeError(
-                                f"{o.name!r} already has the maximum 8 UV layers; "
-                                "cannot add a lightmap layer"
-                            )
-                        name = layer.name
-                    # A new layer lands last: the second UV map is its slot.
-                    UvUtils._to_second_uv_map(o, name)
-                    me.uv_layers[name].active = True
+                    made = []  # the layers this call adds to the mesh
+                    active = me.uv_layers.active.name if me.uv_layers.active else None
+                    try:
+                        if name is None:
+                            if len(me.uv_layers) == 0:
+                                # A lightmap is the *second* channel: keep an empty
+                                # base (texture) layer so the lightmap lands on index
+                                # 1 (Unity uv2), matching the manifest.
+                                made.append(me.uv_layers.new(name="UVMap").name)
+                            layer = me.uv_layers.new(name=uv_set)
+                            if layer is None:
+                                raise RuntimeError(
+                                    "it already holds the maximum 8 UV layers"
+                                )
+                            name = layer.name
+                            made.append(name)
+                        # A new layer lands last: the second UV map is its slot.
+                        UvUtils._to_second_uv_map(o, name)
+                        me.uv_layers[name].active = True
 
-                    # Linked duplicates share one mesh datablock and therefore ONE
-                    # lightmap layer -- unwrap it once per call, not once per instance
-                    # (identical result, N-1 redundant smart_projects saved).
-                    if me.name_full in seen_data:
-                        done.append(o.name)
+                        # Linked duplicates share one mesh datablock and therefore
+                        # ONE lightmap layer -- unwrap it once per call, not once per
+                        # instance (identical result, N-1 redundant smart_projects
+                        # saved).
+                        if me.name_full in seen_data:
+                            done.append(o.name)
+                            continue
+                        seen_data.add(me.name_full)
+
+                        for x in CoreUtils.selected_objects():
+                            x.select_set(False)
+                        # Hidden is not a reason to refuse an unwrap: mode_set's poll
+                        # rejects a hidden object outright, so one hidden mesh in the
+                        # batch used to abort the whole call (and, through the bake, the
+                        # whole lightmap job) rather than costing only itself.
+                        with CoreUtils.visible_override(o):
+                            o.select_set(True)
+                            bpy.context.view_layer.objects.active = o
+                            bpy.ops.object.mode_set(mode="EDIT")
+                            bpy.ops.mesh.select_all(action="SELECT")
+                            try:
+                                bpy.ops.uv.smart_project(
+                                    angle_limit=1.15,
+                                    island_margin=margin,
+                                    scale_to_bounds=True,
+                                )
+                            finally:
+                                bpy.ops.object.mode_set(mode="OBJECT")
+                        # Marked as made here (mayatk's ``lightmapUVSet`` tag, its
+                        # key): the baker may re-lay it to fill its atlas cell.
+                        me[LIGHTMAP_UV_TAG] = name
+                    except BaseException as error:
+                        # A mesh whose unwrap fails is skipped, the rest still
+                        # unwrapped (mirror of mayatk's). A layer made for it
+                        # would sit empty under the lightmap's name, where the
+                        # next bake and every export read it.
+                        for made_name in reversed(made):
+                            made_layer = me.uv_layers.get(made_name)
+                            if made_layer is not None:
+                                me.uv_layers.remove(made_layer)
+                        restore = me.uv_layers.get(active) if active else None
+                        if restore is not None:
+                            restore.active = True
+                        # A linked duplicate after it tries its own unwrap.
+                        seen_data.discard(me.name_full)
+                        if not isinstance(error, Exception):
+                            raise  # a cancel or an exit stops the batch
+                        UvUtils.logger.warning(
+                            f"[lightmap-uv] {o.name}: skipped ({error})."
+                        )
                         continue
-                    seen_data.add(me.name_full)
-
-                    for x in CoreUtils.selected_objects():
-                        x.select_set(False)
-                    # Hidden is not a reason to refuse an unwrap: mode_set's poll
-                    # rejects a hidden object outright, so one hidden mesh in the
-                    # batch used to abort the whole call (and, through the bake, the
-                    # whole lightmap job) rather than costing only itself.
-                    with CoreUtils.visible_override(o):
-                        o.select_set(True)
-                        bpy.context.view_layer.objects.active = o
-                        bpy.ops.object.mode_set(mode="EDIT")
-                        bpy.ops.mesh.select_all(action="SELECT")
-                        try:
-                            bpy.ops.uv.smart_project(
-                                angle_limit=1.15,
-                                island_margin=margin,
-                                scale_to_bounds=True,
-                            )
-                        finally:
-                            bpy.ops.object.mode_set(mode="OBJECT")
-                    # Marked as made here (mayatk's ``lightmapUVSet`` tag, its
-                    # key): the baker may re-lay it to fill its atlas cell.
-                    me[LIGHTMAP_UV_TAG] = name
                     # The regenerated layout answers to the check that sent it
                     # here (mirror of mayatk's): an unwrap can still overlap, and
                     # faces sharing texels mix each other's light. Named loudly.
                     if not UvUtils._is_bakeable_lightmap(o, name):
-                        print(
+                        UvUtils.logger.warning(
                             f"[lightmap-uv] {o.name}: the generated lightmap UVs "
                             "still overlap or leave the 0-1 square; faces sharing "
                             "texels mix each other's light. Unwrap it by hand (or "

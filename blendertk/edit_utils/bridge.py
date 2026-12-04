@@ -15,7 +15,7 @@ already used by ``crease_edges`` / ``set_edge_hardness`` in ``_edit_utils``.
 Divergence (documented for parity bookkeeping — see ``tentacle/docs/PARITY_PORTING_PLAN.md``):
 ``bmesh.ops.bridge_loops`` is a *linear* bridge with two knobs — vertex-pairing **offset**
 (``twist_offset``) and **merge**. Maya's "Blend" / "Curve" curve types (the latter building a NURBS
-handle you can shape), **Taper**, and **Twist** have no ``bmesh`` analogue, so ``Bridge`` names them
+handle you can shape), **Taper**, and **Twist** have no ``bmesh`` analog, so ``Bridge`` names them
 in ``UNSUPPORTED_OPTIONS`` (with the reason) and refuses them off their neutral values rather than
 faking them; the shared panel disables their controls. **Cleanup** exists in Maya only to delete
 the temporary NURBS handle + construction history a Curve bridge leaves behind; this bridge never

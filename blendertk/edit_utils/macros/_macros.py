@@ -485,7 +485,7 @@ class SelectionMacros:
     def m_toggle_UV_select_type():
         """Toggle UV select mode between Vertex and Face (Blender's ``uv_select_mode`` enum is
         VERTEX/EDGE/FACE — there is no Maya-style UV-shell mode; Face is the closest 'whole
-        element' analogue)."""
+        element' analog)."""
         ts = bpy.context.scene.tool_settings
         ts.uv_select_mode = "FACE" if ts.uv_select_mode != "FACE" else "VERTEX"
 
@@ -500,7 +500,7 @@ class UiMacros(_ViewportMixin):
         menu bar in sync".
 
         Maya's counterpart both toggles its main **menu bar** and reads it as the shared state;
-        Blender's topbar is that bar's analogue, so it leads here too (via
+        Blender's topbar is that bar's analog, so it leads here too (via
         :func:`~blendertk.ui_utils._ui_utils.toggle_window_bars`, whose return value IS the
         applied state) and the viewport regions follow it. Bars hidden independently of the
         macro are therefore absorbed on the next press rather than fought.
@@ -580,7 +580,7 @@ class MacroManager:
     first-class ``category`` slot the way ``runTimeCommand`` does, so
     :class:`BTK_OT_macro` carries a second ``category`` ``StringProperty`` as a
     pure data carrier (never read by :meth:`BTK_OT_macro.execute`) — the direct
-    analogue of Maya's runtime-command category attribute.
+    analog of Maya's runtime-command category attribute.
     """
 
     _KEYMAPS = []  # (keymap, keymap_item) pairs we added, for clean removal
@@ -1092,8 +1092,8 @@ class MacroManager:
         collision checker treat same-key macros in *different* categories as
         the genuine conflicts they are. ``default`` comes from the shipped
         ``default`` preset (usually unbound), so the editor's modified
-        colouring and per-row reset reproduce the old panel's
-        reset-to-default behaviour.
+        coloring and per-row reset reproduce the old panel's
+        reset-to-default behavior.
         """
         bindings = cls.get_current_bindings()
         defaults = cls._default_bindings()
@@ -1135,7 +1135,7 @@ class MacroManager:
     def export_bindings(cls) -> Dict[str, dict]:
         """The persist-worthy subset of the live bindings — every macro with a
         hotkey, plus any whose category differs from its mixin-derived default
-        (so a re-categorisation survives save/load even while unbound). The
+        (so a re-categorization survives save/load even while unbound). The
         preset ``value_provider``; exactly the shape a preset file stores.
         """
         out: Dict[str, dict] = {}
@@ -1225,7 +1225,7 @@ class MacroManager:
             bl_options = {"REGISTER", "UNDO"}
             macro: bpy.props.StringProperty(name="Macro", default="")
             # Data carrier only — never read by execute(); see the MacroManager
-            # class docstring (the Blender analogue of runTimeCommand's category).
+            # class docstring (the Blender analog of runTimeCommand's category).
             category: bpy.props.StringProperty(name="Category", default="")
 
             def execute(self, context):

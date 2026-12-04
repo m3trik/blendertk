@@ -44,7 +44,7 @@ class RigUtils:
         size=1.0,
         collection=None,
     ):
-        """Create an Empty — Blender's analogue of Maya's spaceLocator (a rig handle)."""
+        """Create an Empty — Blender's analog of Maya's spaceLocator (a rig handle)."""
         import bpy
 
         loc = bpy.data.objects.new(name, None)
@@ -132,8 +132,6 @@ class RigUtils:
         Returns:
             (str/None): ``"locator"``, ``"group"`` or ``None``.
         """
-        import re
-
         import pythontk as ptk
 
         from blendertk.node_utils._node_utils import NodeUtils
@@ -149,7 +147,7 @@ class RigUtils:
         grp_rule = ptk.NamingConvention.get("group")
 
         def stem(o, rule):
-            name = re.sub(r"\.\d{3}$", "", o.name)
+            name = CoreUtils.strip_dup_suffix(o.name)
             if not rule.text or not rule.matches(name):
                 return None
             prefix, suffix = rule.parts()
@@ -232,7 +230,7 @@ class RigUtils:
           group does not), where Maya bakes it into the shape -- so no data changes
           and :meth:`remove_locator` hands every channel back. An object whose
           transform something writes (keys, an NLA strip, drivers, a constraint)
-          keeps its channels, the inverse cancelling the pose the group took, so its
+          keeps its channels, the inverse canceling the pose the group took, so its
           animation plays as before -- as mayatk's, which cancels it in the object's
           ``offsetParentMatrix``.
 
@@ -270,7 +268,7 @@ class RigUtils:
                 local axis that spins through a single channel at any pose.
             freeze_object (bool): Freeze the object under the locator (mayatk's
                 flag): zero its channels, its parent-inverse taking what they held.
-                False keeps them, cancelled by the parent-inverse. Driven channels
+                False keeps them, canceled by the parent-inverse. Driven channels
                 are kept either way.
             group_display (str): How the group draws (Blender only: a Maya group
                 has no display). "none" -- nothing, as a Maya group, though a
@@ -362,7 +360,7 @@ class RigUtils:
                     # An unmapped type has no entry to follow; keep the mesh
                     # affix over a bare rename.
                     child_rule = ptk.NamingConvention.get("mesh")
-                # .apply honours placement and is idempotent.
+                # .apply honors placement and is idempotent.
                 new_name = child_rule.apply(base)
                 if new_name and o.name != new_name:
                     o.name = new_name
@@ -404,7 +402,7 @@ class RigUtils:
             # The object re-links to the locator as a plain OBJECT child (a bone or
             # vertex link means nothing under an Empty; the inverse goes last --
             # every link write resets it). Driven channels ARE the animation, so
-            # they stay, the inverse cancelling the pose the group took.
+            # they stay, the inverse canceling the pose the group took.
             o.parent = loc
             o.parent_type = "OBJECT"
             o.parent_bone = ""
@@ -997,7 +995,7 @@ class RigUtils:
     @staticmethod
     def add_bone_chain(armature, points, prefix="bone", connect=True, radius=None):
         """Build a connected bone chain through world-space *points* — Maya's ``generate_joint_chain``
-        analogue (head[i] = points[i], tail[i] = points[i+1], so N points → N-1 bones). Returns the
+        analog (head[i] = points[i], tail[i] = points[i+1], so N points → N-1 bones). Returns the
         ordered bone names. The points are converted into the armature's local space, so the chain
         sits on the centerline regardless of where the armature object is. *radius* (optional) sets
         each bone's ``head_radius``/``tail_radius`` — Maya's per-joint ``.radius`` (viewport display
@@ -1028,7 +1026,7 @@ class RigUtils:
         armature, name, head, tail, parent=None, connect=False, radius=None, deform=True
     ):
         """Add ONE bone to an existing armature at world-space *head*/*tail* — the single-bone
-        analogue of :meth:`add_bone_chain`, for anchor/helper bones grafted onto an already-built
+        analog of :meth:`add_bone_chain`, for anchor/helper bones grafted onto an already-built
         rig. *parent* is an existing bone name to parent under (``connect`` snaps this bone's head to
         it). ``deform`` flags it for Armature-deform (``use_deform``). Points are converted to the
         armature's local space (like :meth:`add_bone_chain`). Returns the created bone name — Blender
@@ -1075,7 +1073,7 @@ class RigUtils:
         float32 reach of that point, are skipped.
 
         The WHOLE bone translates — head and tail together — so its direction, length
-        and roll are unchanged. Connected neighbours are unglued first, this bone's
+        and roll are unchanged. Connected neighbors are unglued first, this bone's
         own ``use_connect`` included (a head glued to a parent's tail cannot move at
         all), so nothing else shifts with it. That still makes this the opposite of
         :meth:`set_bone_lengths`: a head is part of the rest matrix every deform
@@ -1234,7 +1232,7 @@ class RigUtils:
         """Add a **pose-bone** constraint (``ctype`` e.g. ``COPY_LOCATION`` / ``STRETCH_TO`` /
         ``DAMPED_TRACK`` / ``SPLINE_IK`` / ``COPY_TRANSFORMS``) to *bone_name*, optionally targeting
         *target* (object) + *subtarget* (a bone name on it). Extra props pass through via ``setattr``.
-        Pose bones exist in OBJECT mode, so no mode switch is needed. The bone-level analogue of
+        Pose bones exist in OBJECT mode, so no mode switch is needed. The bone-level analog of
         :meth:`_constraint`."""
         c = armature.pose.bones[bone_name].constraints.new(ctype)
         if target is not None:
@@ -1250,7 +1248,7 @@ class RigUtils:
         armature, bone_name, curve, chain_count, name="Spline IK", **props
     ):
         """Add a **Spline IK** bone constraint to pose bone *bone_name* so *chain_count* bones up the
-        chain fit to *curve* — the faithful analogue of Maya's ``ikSplineSolver`` IK handle. Extra
+        chain fit to *curve* — the faithful analog of Maya's ``ikSplineSolver`` IK handle. Extra
         constraint props (``y_scale_mode``, ``xz_scale_mode``, ``use_curve_radius`` …) pass through."""
         return RigUtils.add_bone_constraint(
             armature,
@@ -1264,7 +1262,7 @@ class RigUtils:
 
     @staticmethod
     def bind_armature(mesh, armature, auto_weights=True):
-        """Bind *mesh* to *armature* (Maya ``skinCluster`` analogue). ``auto_weights`` uses Blender's
+        """Bind *mesh* to *armature* (Maya ``skinCluster`` analog). ``auto_weights`` uses Blender's
         automatic-weights parenting (creates the Armature modifier + bone vertex groups); otherwise
         only the Armature modifier is added (caller supplies weights). Returns the Armature modifier."""
         import bpy
@@ -1285,10 +1283,12 @@ class RigUtils:
     def apply_falloff_weights(
         mesh, group_name, center, radius, profile="linear", add_group=True
     ):
-        """Distance-falloff vertex weights — the Blender (vertex-group) analogue of mayatk's
+        """Distance-falloff vertex weights — the Blender (vertex-group) analog of mayatk's
         ``SkinUtils.apply_falloff`` (skinCluster ``skinPercent``). Every *mesh* vertex within
-        *radius* world units of *center* gets ``group_name`` weight ``w = 1 - d/radius``
-        (``profile='linear'``) or a smoothstep (``'smooth'``), and its EXISTING group weights are
+        *radius* world units of *center* gets ``group_name`` weight ``w = profile(1 - d/radius)``,
+        clamped to [0, 1] -- mayatk's profiles (``ptk.MathUtils.resolve_falloff_profile``:
+        ``"linear"`` is ``1 - d/radius``, ``"smoothstep"`` the C1 curve, any
+        ``ProgressionCurves`` name, or a callable) -- and its EXISTING group weights are
         scaled by ``(1 - w)`` so the row stays normalized — the group claims ``w`` and the remainder
         REDISTRIBUTES across the vertex's current influences (Maya's ``skinPercent`` semantics), not
         stolen from one bone. Vertices at/beyond the radius are left untouched (``w -> 0`` is
@@ -1301,6 +1301,7 @@ class RigUtils:
         group would corrupt non-skin data (cloth pin groups, selection sets, shape-key masks)."""
         from mathutils import Vector
 
+        profile_fn = ptk.MathUtils.resolve_falloff_profile(profile)
         vg = mesh.vertex_groups.get(group_name)
         if vg is None:
             if not add_group:
@@ -1319,13 +1320,11 @@ class RigUtils:
         center = Vector(center)
         mw = mesh.matrix_world
         r = max(float(radius), 1e-6)
-        smooth = profile == "smooth"
         for v in mesh.data.vertices:
             d = (mw @ v.co - center).length
             if d >= r:
                 continue
-            t = d / r
-            w = 1.0 - t * t * (3.0 - 2.0 * t) if smooth else 1.0 - t
+            w = min(max(float(profile_fn(1.0 - d / r)), 0.0), 1.0)
             # snapshot the vertex's other INFLUENCES before mutating (add() invalidates v.groups)
             others = [
                 (g.group, g.weight) for g in v.groups if g.group in influence_indices
@@ -1412,11 +1411,22 @@ class RigUtils:
 
     @staticmethod
     def add_distance_driver(
-        obj, data_path, index, a, b, expression="dist", var_name="dist"
+        obj,
+        data_path,
+        index,
+        a,
+        b,
+        expression="dist",
+        var_name="dist",
+        space="WORLD_SPACE",
     ):
         """Drive ``obj.<data_path>[index]`` from the live distance between objects ``a`` and ``b``
-        (a ``LOC_DIFF`` variable named ``var_name``). Replaces a Maya ``distanceBetween`` + driven
-        key. ``expression`` is evaluated with that variable in scope (default just the distance).
+        (a ``LOC_DIFF`` variable named ``var_name``), each read in *space*, a target
+        ``transform_space``: ``"LOCAL_SPACE"`` reads each object's own channels (its
+        ``matrix_basis``, without the parent-inverse), so two siblings' distance ignores any scale
+        above their parent. Replaces a Maya ``distanceBetween`` +
+        driven key. ``expression`` is evaluated with that variable in scope (default just the
+        distance).
 
         Call :meth:`refresh_drivers` once after building all of a rig's drivers — script-built
         drivers don't compile correctly until then (see that method)."""
@@ -1428,6 +1438,8 @@ class RigUtils:
         var.type = "LOC_DIFF"
         var.targets[0].id = a
         var.targets[1].id = b
+        for target in var.targets:
+            target.transform_space = space
         fc.driver.expression = expression
         return fc
 
@@ -1499,7 +1511,7 @@ class RigUtils:
 
     @staticmethod
     def ensure_custom_prop(obj, name, value, min_value=None, max_value=None):
-        """Set a keyable custom property (Maya's ``addAttr`` analogue), creating it if absent and
+        """Set a keyable custom property (Maya's ``addAttr`` analog), creating it if absent and
         configuring soft UI limits. Existing values are preserved; only missing props are seeded."""
         if name not in obj:
             obj[name] = value

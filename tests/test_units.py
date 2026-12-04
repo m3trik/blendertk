@@ -2,7 +2,7 @@
 
 Mirror of mayatk's ``test_units.py``. Blender answers every length in its one
 unit, the Blender unit (BU), and every angle in radians, however it is asked;
-the scene's ``scale_length`` says how many metres a BU is (the factor the FBX
+the scene's ``scale_length`` says how many meters a BU is (the factor the FBX
 writer scales the geometry by), and ``length_unit`` / ``system_rotation`` only
 choose what the UI displays. Pinned here: ``"internal"`` and ``"working"`` are
 both the BU, read when the value is; a unit system of None ignores the scale,
@@ -67,9 +67,9 @@ try:
 
     check("btk.Units resolves from core_utils.units", btk.Units is Units)
 
-    # ---- the Blender unit: internal == working == scale_length metres --------
+    # ---- the Blender unit: internal == working == scale_length meters --------
     units_reset()
-    settings.scale_length = 0.01  # a unit is a centimetre
+    settings.scale_length = 0.01  # a unit is a centimeter
     check(
         "internal is scale_length metres, read when the value is",
         near(Units.metres_per("internal"), 0.01)
@@ -94,7 +94,7 @@ try:
         "unit names convert between themselves",
         near(Units.convert(1.0, "in", "cm"), 2.54) and near(Units.metres_per("ft"), 0.3048),
     )
-    # The FBX writer reads a unit system of None as one metre a unit, whatever
+    # The FBX writer reads a unit system of None as one meter a unit, whatever
     # the scale (io_scene_fbx ``units_blender_to_fbx_factor``); so does the UI,
     # which disables the scale there.
     settings.scale_length = 0.01

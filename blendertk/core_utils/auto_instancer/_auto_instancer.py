@@ -9,7 +9,7 @@ member object keeps its name, parent, collections and custom properties.
 Maya→Blender orchestration mappings:
 
 - DAG paths / UUIDs      → object references resolved by ``session_uid``
-  (rename/reparent-proof identity, the UUID analogue).
+  (rename/reparent-proof identity, the UUID analog).
 - leaf-mode replacement  → ``member.data = proto.data`` +
   ``matrix_world @= rel``. The member's own children stay parented (Maya
   must move them to world because a transform child of an instanced
@@ -56,7 +56,7 @@ class InstanceCandidate:
 
     ``obj`` re-resolves the live object from its ``session_uid`` on each
     access (name first, scan fallback), so candidates survive the renaming
-    and reparenting that instancing performs on the scene — the analogue of
+    and reparenting that instancing performs on the scene — the analog of
     mayatk's UUID-backed DAG-path re-resolution.
     """
 
@@ -121,7 +121,7 @@ class _AutoInstancerInternal(object):
 
     @staticmethod
     def _depth(obj) -> int:
-        """Number of ancestors — the Blender analogue of DAG path depth."""
+        """Number of ancestors — the Blender analog of DAG path depth."""
         depth = 0
         node = obj.parent
         while node is not None:
@@ -517,7 +517,7 @@ class AutoInstancer(ptk.LoggingMixin, _AutoInstancerInternal):
             self._log_report(report, len(groups))
 
         # Filter dead references (hierarchy-mode replacements delete
-        # originals; callers get only live objects — the bpy analogue of the
+        # originals; callers get only live objects — the bpy analog of the
         # Maya slot's objExists filter).
         return [o for o in all_instances if AssemblyReconstructor._alive(o)]
 

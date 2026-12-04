@@ -4,7 +4,7 @@
 sees the outline morph, exactly as Unity and the WebXR viewer will show it.
 
 Mirror of mayatk's ``rig_utils/shadow_rig/shadow_preview.py`` -- same name, same
-behaviour, a different mechanism. Maya gets a hardware *material* (a
+behavior, a different mechanism. Maya gets a hardware *material* (a
 ``GLSLShader`` the viewport shades the plane with); Blender's EEVEE nodes have
 no bitwise test and no integer texel fetch, so the map cannot be read in a
 node graph at all. Here the preview is a ``gpu`` **overlay**: a
@@ -323,7 +323,7 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
     @classmethod
     def prepare_for_export(cls) -> None:
         """Stand every preview down, then republish the shadow record: every
-        plane visible again before an exporter that honours visibility walks
+        plane visible again before an exporter that honors visibility walks
         the file, and the metadata republished after it.
 
         A convenience for a hand-driven write.  What an export actually runs

@@ -112,10 +112,9 @@ try:
         "restore_empty_groups" in import_txt and 'exactType="locator"' in import_txt,
     )
     check(
-        "import template: manifest rebuild through mayatk's paired applier",
-        "_apply_texture_manifest" in import_txt
-        and ".manifest.json" in import_txt
-        and "keeping the FBX-carried materials" in import_txt,
+        "import template: the payload lands through mayatk's one consumer",
+        'BlenderSceneImport(log_level="WARNING").import_payload(' in import_txt
+        and "FBX_PATH, via=CARRIER, shader_type=SHADER_TYPE" in import_txt,
     )
     check(
         "import template: deterministic import (reset + add mode, new-node diff)",
@@ -128,10 +127,6 @@ try:
     # writes the whole timeline first and a take per shot after it (2026-10-11), so
     # the engine imports every take, and the bare fallback the take covering the
     # rest (else -1) -- pin the recipe, never a literal index.
-    check(
-        "import template: the FBX import runs through the paired engine first",
-        'BlenderSceneImport(log_level="WARNING")._import_fbx(FBX_PATH)' in import_txt,
-    )
     check(
         "import template: the fallback re-selects the covering take (else -1)",
         "fallback_take(mel, FBX_PATH, cmds.warning)" in import_txt
@@ -225,19 +220,17 @@ try:
         and save_txt.count("os._exit(") == 1,
     )
     check(
-        "save template: same paired-engine repairs as the interactive import",
-        "_apply_texture_manifest" in save_txt and "restore_empty_groups" in save_txt,
-    )
-    check(
         "save template: bare-mayapy fallback re-selects the covering take (see import twin)",
         "fallback_take(mel, FBX_PATH, cmds.warning)" in save_txt
         and '"FBXImportSetTake -ti {}".format(take)' in save_txt
         and "FBXImportSetTake -ti -1" not in save_txt,
     )
-    # One rule, two copies: the fallback cannot import mayatk (that is what makes it
-    # the fallback), so each template carries the covering-take rule -- held
-    # token-identical here, docstring aside (the precedent: mayatk's
-    # test_scene_import holds the locator / empty-group fallback loops the same way).
+    # One import path, two copies: each template runs in its own Maya, and the
+    # fallback cannot import mayatk (that is what makes it the fallback), so each
+    # carries the whole path -- the consumer call and the bare import it falls
+    # back to -- held token for token below. The interactive template once kept a
+    # hand-made copy of the engine's Empty repair, whose rename-on-clash match had
+    # already diverged from the engine's.
     import ast as _take_ast
 
     def _covering(text, name="covering_take"):
@@ -257,17 +250,6 @@ try:
             fn.name, fn.decorator_list = "covering_take", []
         return _take_ast.dump(fn)
 
-    check(
-        "covering_take is one rule: token-identical in the import and save templates",
-        _covering(import_txt) is not None
-        and _covering(import_txt) == _covering(save_txt),
-    )
-    check(
-        "fallback_take is one rule: token-identical in the import and save templates",
-        _covering(import_txt, "fallback_take") is not None
-        and _covering(import_txt, "fallback_take")
-        == _covering(save_txt, "fallback_take"),
-    )
     # mayatk is the reference: the vendored covering_take is its
     # FbxUtils._covering_take, docstring aside (mayatk's own bake template is held
     # to the same body by its test_scene_import). Read from the sibling checkout;
@@ -280,49 +262,118 @@ try:
             "covering_take is mayatk's FbxUtils._covering_take, token for token",
             _mtk_rule is not None and _covering(import_txt) == _mtk_rule,
         )
-    # The two Maya-side scripts share ONE recipe -- the same repairs, in the same
-    # order -- and each says so in prose; this is what holds them to it. Only the
-    # calls to the scripts' own recipe steps are compared: the setup around them
-    # (a new scene, a save, a view fit) is each mode's own business.
-    import ast as _recipe_ast
-
-    _RECIPE = {
+    # Every name the two Maya-side scripts need to land a payload, compared as
+    # source: a fix made in one and not the other fails here. The setup around the
+    # landing (a new scene, a save, a view fit) is each mode's own business.
+    _SHARED = (
+        "USD_EXTENSIONS",
+        "USD_IMPORT_OPTIONS",
+        "_extend_sys_path",
         "import_payload",
+        "import_usd",
         "restore_usd_locators",
+        "covering_take",
+        "fallback_take",
+        "import_fbx",
         "restore_empty_groups",
-        "rebuild_materials",
-        "rebuild_scene_data",
-    }
+    )
 
-    def _recipe(text):
+    def _top_level(text):
+        out = {}
+        for node in _take_ast.parse(text).body:
+            if isinstance(node, _take_ast.FunctionDef):
+                out[node.name] = _take_ast.get_source_segment(text, node)
+            elif isinstance(node, _take_ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, _take_ast.Name):
+                        out[target.id] = _take_ast.get_source_segment(text, node)
+        return out
+
+    _send, _save = _top_level(import_txt), _top_level(save_txt)
+    _drifted = [n for n in _SHARED if _send.get(n) is None or _send[n] != _save.get(n)]
+    check(
+        "import + save templates land one way: the import path, token for token",
+        not _drifted,
+        f"drifted: {_drifted}",
+    )
+
+    def _lands(text):
         main = next(
             n
-            for n in _recipe_ast.parse(text).body
-            if isinstance(n, _recipe_ast.FunctionDef) and n.name == "main"
+            for n in _take_ast.parse(text).body
+            if isinstance(n, _take_ast.FunctionDef) and n.name == "main"
         )
-        calls = [
-            n
-            for n in _recipe_ast.walk(main)
-            if isinstance(n, _recipe_ast.Call)
-            and isinstance(n.func, _recipe_ast.Name)
-            and n.func.id in _RECIPE
-        ]
         return [
-            c.func.id for c in sorted(calls, key=lambda c: (c.lineno, c.col_offset))
+            _take_ast.unparse(n)
+            for n in _take_ast.walk(main)
+            if isinstance(n, _take_ast.Call)
+            and isinstance(n.func, _take_ast.Name)
+            and n.func.id == "import_payload"
         ]
 
     check(
-        "import + save templates run one recipe: the same repairs, same order",
-        _recipe(import_txt) == _recipe(save_txt)
-        and _recipe(save_txt)
-        == [
-            "import_payload",
-            "restore_usd_locators",
-            "restore_empty_groups",
-            "rebuild_materials",
-            "rebuild_scene_data",
-        ],
-        f"import={_recipe(import_txt)} save={_recipe(save_txt)}",
+        "import + save templates: main lands the payload once, through import_payload",
+        _lands(import_txt) == _lands(save_txt) == ["import_payload(cmds, mel)"],
+        f"import={_lands(import_txt)} save={_lands(save_txt)}",
+    )
+
+    # 2026-12-03: a save whose sidecar materials did not land named the payload's
+    # .fbm in temp (measured: the FBX's own materials read it, and the temp sweep
+    # reclaims it). The save hands the import its scene's media home; the
+    # interactive send leaves its session to save.
+    def _returned(text, name):
+        fn = next(
+            (
+                n
+                for n in _take_ast.parse(text).body
+                if isinstance(n, _take_ast.FunctionDef) and n.name == name
+            ),
+            None,
+        )
+        if fn is None:
+            return []
+        return [
+            _take_ast.unparse(n.value)
+            for n in _take_ast.walk(fn)
+            if isinstance(n, _take_ast.Return) and n.value is not None
+        ]
+
+    check(
+        "save template: a texture read from temp is copied to the scene's media home",
+        "media_home=media_home()" in (_save.get("import_payload") or "")
+        and "BlenderSceneImport._media_home(ARTIFACT_FILE, workspace.root)"
+        in _returned(save_txt, "media_home")
+        and _returned(import_txt, "media_home") == ["None"],
+        f"save={_returned(save_txt, 'media_home')} "
+        f"send={_returned(import_txt, 'media_home')}",
+    )
+    # A repair, so best-effort as the import's are: a home it cannot find leaves
+    # the textures where the import reads them; raised, it undid the whole save.
+    from unittest import mock as _home_mock
+
+    _home_fn = next(
+        n
+        for n in _take_ast.parse(save_txt).body
+        if isinstance(n, _take_ast.FunctionDef) and n.name == "media_home"
+    )
+    _home_ns = {"ARTIFACT_FILE": "C:/no/such/project/scenes/shot.ma"}
+    exec(
+        compile(
+            _take_ast.Module(body=[_home_fn], type_ignores=[]), "media_home", "exec"
+        ),
+        _home_ns,
+    )
+    with _home_mock.patch.object(
+        ptk.Workspace, "for_path", side_effect=OSError("access denied")
+    ):
+        try:
+            _home = _home_ns["media_home"]()
+        except Exception as error:  # noqa: BLE001 -- the failure under test
+            _home = f"raised {error!r}"
+    check(
+        "save template: a media home it cannot find leaves the save going",
+        _home is None,
+        repr(_home),
     )
     check(
         "save template: .mb only when asked for, else mayaAscii",
@@ -886,14 +937,24 @@ try:
     mix.data_type = "RGBA"
     mat.node_tree.links.new(tex_node.outputs["Color"], mix.inputs["A"])
     mat.node_tree.links.new(mix.outputs["Result"], bsdf.inputs["Base Color"])
-    # Packed-only image (no file on disk) -> file-less entry, named warning Maya-side.
+    # Packed-only image (no file on disk) -> an entry with no file, which says
+    # so (``unread``): a named warning Maya-side.
     packed = bpy.data.materials.new("MB_packed")
     btk.MatUtils.get_node_tree(packed, create=True)
     packed_tex = packed.node_tree.nodes.new("ShaderNodeTexImage")
     packed_tex.image = bpy.data.images.new("MB_generated", 4, 4)
-    # Untextured mat: flat colors ride the FBX fine -> no entry, but listed in
-    # scene_materials (the rename-on-clash guard).
+    # A material of values alone: its entry states them (2026-12-03; it was
+    # skipped as "flat colors ride the FBX fine", and FBX's material model
+    # holds no metal or roughness).
     flat = bpy.data.materials.new("MB_flat")
+    btk.MatUtils.get_node_tree(flat, create=True)
+    next(n for n in flat.node_tree.nodes if n.type == "BSDF_PRINCIPLED").inputs["Metallic"].default_value = 0.35
+    # A material that states nothing (no image, no Principled BSDF): no entry,
+    # but listed in scene_materials (the rename-on-clash guard).
+    bare = bpy.data.materials.new("MB_bare")
+    btk.MatUtils.get_node_tree(bare, create=True)
+    for _node in [n for n in bare.node_tree.nodes if n.type == "BSDF_PRINCIPLED"]:
+        bare.node_tree.nodes.remove(_node)
 
     bpy.ops.mesh.primitive_cube_add()
     cube_a = bpy.context.active_object
@@ -903,6 +964,7 @@ try:
     cube_b.data.materials.append(mat)  # shared datablock -> ONE entry, two objects
     cube_b.data.materials.append(packed)
     cube_b.data.materials.append(flat)
+    cube_b.data.materials.append(bare)
 
     manifest_fbx = os.path.join(tempfile.gettempdir(), "btk_mb_manifest.fbx")
     manifest_path = manifest_fbx + ".manifest.json"
@@ -917,23 +979,57 @@ try:
         manifest = json.load(fh)
     entries = {e["name"]: e for e in manifest["materials"]}
     check(
-        "manifest: one entry per textured material (flat skipped)",
-        set(entries) == {"MB_textured", "MB_packed"},
+        "manifest: one entry per material that states a map, an image or a value",
+        set(entries) == {"MB_textured", "MB_packed", "MB_flat"},
         f"{sorted(entries)}",
     )
     check(
+        "manifest: a material of values alone is an entry of them",
+        entries["MB_flat"]["maps"] == []
+        and "files" not in entries["MB_flat"]
+        and abs(entries["MB_flat"]["props"]["metallic"] - 0.35) < 1e-6
+        and entries["MB_flat"]["objects"] == [cube_b.name]
+        and ptk.MaterialReading.check(entries["MB_flat"]) == [],
+        f"{entries.get('MB_flat')}",
+    )
+    check(
+        "manifest: a value stands beside a map, never in its place",
+        "base_color" not in entries["MB_textured"]["props"]
+        and "roughness" in entries["MB_textured"]["props"],
+        f"{entries['MB_textured'].get('props')}",
+    )
+    check(
         "manifest: shared material merges both user objects",
-        sorted(entries["MB_textured"]["objects"]) == sorted([cube_a.name, cube_b.name])
-        and entries["MB_textured"]["files"] == [os.path.abspath(tex_path)],
+        sorted(entries["MB_textured"]["objects"]) == sorted([cube_a.name, cube_b.name]),
         f"{entries['MB_textured']}",
     )
+    # A reading entry (``ptk.MaterialReading.entry``): the image crosses once, as
+    # the map the graph makes of it (behind a Mix it is still the base color's).
     check(
-        "manifest: packed-only image -> file-less entry (named warning, not silence)",
-        entries["MB_packed"]["files"] == [],
+        "manifest: an entry is the material's reading, its image stated once",
+        manifest["version"] == ptk.HandoffManifest.VERSION
+        and ptk.MaterialReading.check(entries["MB_textured"]) == []
+        and entries["MB_textured"]["maps"]
+        == [{"channel": "baseColor", "file": os.path.abspath(tex_path)}]
+        and "files" not in entries["MB_textured"]
+        and "slots" not in entries["MB_textured"]
+        and entries["MB_textured"]["shader_type"] == "principled_bsdf",
+        f"{manifest['version']} {entries['MB_textured']}",
+    )
+    # 2026-12-03: the entry with no file was what the Maya side warned of by
+    # name; its values now build the material, so the entry says the image.
+    check(
+        "manifest: packed-only image -> file-less entry that says so (named warning, not silence)",
+        entries["MB_packed"]["maps"] == []
+        and not entries["MB_packed"].get("files")
+        and len(entries["MB_packed"].get("unread") or ()) == 1
+        and "not there to open" in entries["MB_packed"]["unread"][0]
+        and ptk.MaterialReading.check(entries["MB_packed"]) == [],
+        f"{entries['MB_packed']}",
     )
     check(
-        "manifest: scene_materials lists the untextured sibling (clash guard)",
-        "MB_flat" in manifest["scene_materials"],
+        "manifest: scene_materials lists the sibling with no entry (clash guard)",
+        "MB_bare" in manifest["scene_materials"],
         f"{manifest['scene_materials']}",
     )
     os.remove(manifest_path)
@@ -967,10 +1063,12 @@ try:
             )
             with open(manifest_path, "r", encoding="utf-8") as fh:
                 star_entry = json.load(fh)["materials"][0]
-            star_paths = list(star_entry["files"]) + list(star_entry["slots"].values())
+            star_paths = [stated["file"] for stated in star_entry["maps"]] + list(
+                star_entry.get("files") or ()
+            )
             check(
                 "manifest: texture paths reach Maya in a form it can open",
-                len(star_paths) == 2
+                len(star_paths) == 1
                 and all(
                     p.isascii() and os.path.samefile(p, star_tex) for p in star_paths
                 )
@@ -1034,6 +1132,53 @@ try:
     ShotStore.clear_active()
     ShotStore._prefs_dir_override = None
     bpy.context.scene.pop("shot_store", None)
+
+    # ---- linked duplicates: the consumer's instance replay --------------------
+    # Maya's FBX importer honors most of the sharing a payload carries and breaks
+    # the rest, and duplicates whose slots are linked to the object land as
+    # separate shapes (measured): mayatk rebuilds the instances from the
+    # section, as it does from the pull's. 2026-12-03: the send wrote none.
+    bpy.ops.mesh.primitive_cube_add()
+    dup_a = bpy.context.active_object
+    dup_a.name = "MB_dup"
+    dup_b = bpy.data.objects.new("MB_dup.001", dup_a.data)
+    dup_c = bpy.data.objects.new("MB_dup.002", dup_a.data)
+    dup_mod = bpy.data.objects.new("MB_dup.003", dup_a.data)
+    dup_arm = bpy.data.objects.new("MB_dup.004", dup_a.data)
+    for _dup in (dup_b, dup_c, dup_mod, dup_arm):
+        bpy.context.scene.collection.objects.link(_dup)
+    # An active modifier leaves the object out of the set: an Array makes the
+    # exporter write it a mesh of its own, and an Armature deforms it per object,
+    # which one shared Maya shape cannot carry.
+    dup_mod.modifiers.new("MB_array", "ARRAY")
+    dup_arm.modifiers.new("MB_skin", "ARMATURE")
+    MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest(
+        [dup_c, dup_a, dup_mod, dup_b, dup_arm, cube_a], manifest_fbx
+    )
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    check(
+        "manifest: linked duplicates are one set, named as Blender spells them",
+        manifest.get("instances") == [["MB_dup", "MB_dup.001", "MB_dup.002"]]
+        and manifest.get("format") == ptk.HandoffManifest.FORMAT_NAMES,
+        f"{manifest.get('instances')} {manifest.get('format')}",
+    )
+    os.remove(manifest_path)
+    MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest(
+        [dup_a, dup_mod, cube_a], manifest_fbx
+    )
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+    check(
+        "manifest: a set with no linked duplicate carries no section, no spelling",
+        "instances" not in manifest and "format" not in manifest,
+        str(sorted(manifest)),
+    )
+    os.remove(manifest_path)
+    _dup_mesh = dup_a.data
+    for _dup in (dup_a, dup_b, dup_c, dup_mod, dup_arm):
+        bpy.data.objects.remove(_dup)
+    bpy.data.meshes.remove(_dup_mesh)
     os.remove(tex_path)
 
     # ---- launch env: Blender-private OCIO stripped, foreign inherited --------
@@ -1062,13 +1207,13 @@ try:
         if prior is not None:
             os.environ["OCIO"] = prior
 
-    # ------------------------------------------------- slot derivation (link tracing)
-    # The Maya side rebuilds manifest materials by classifying FILENAMES, which
-    # cannot place a texture named after a product. Maya's own shaders declare
-    # their inputs; a Blender material has to be traced forward from each image
-    # node to a Principled socket. Only an UNAMBIGUOUS destination is recorded --
-    # a packed map reaches several channels and its identity lives in its
-    # filename, which the Maya side already reads correctly.
+    # ------------------------------------------------- the entry's maps (one walk)
+    # The Maya side classifies FILENAMES, which cannot place a texture named
+    # after a product. Maya's own shaders declare their inputs; a Blender
+    # material is read back from each Principled socket to the image that
+    # drives it. An entry states each map by its channel and how it is read (a
+    # packed map's component, an inversion); a channel several images are
+    # mixed into states nothing, and those images cross in ``files``.
     import bpy as _bpy
     import struct as _struct
     import zlib as _zlib
@@ -1114,13 +1259,20 @@ try:
         nt = m.node_tree
         return m, nt, next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
 
+    def _maps(m):
+        """``{channel: how it is read}`` of *m*'s manifest entry."""
+        return {
+            stated["channel"]: {k: v for k, v in stated.items() if k not in ("channel", "file")}
+            for stated in MayaBridge._material_entry(m)["maps"]
+        }
+
     # 1. straight into Base Color -> baseColor
     m, nt, bsdf = _mat("slotDirect")
     nt.links.new(_img(nt, "prod_number").outputs["Color"], bsdf.inputs["Base Color"])
-    slots = MayaBridge._material_slots(m)
+    slots = _maps(m)
     check(
-        "slot trace: direct link resolves baseColor",
-        list(slots) == ["baseColor"],
+        "entry: direct link states baseColor, read whole",
+        slots == {"baseColor": {}},
         str(slots),
     )
 
@@ -1129,10 +1281,10 @@ try:
     nmap = nt.nodes.new("ShaderNodeNormalMap")
     nt.links.new(_img(nt, "nrm").outputs["Color"], nmap.inputs["Color"])
     nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
-    slots = MayaBridge._material_slots(m)
+    slots = _maps(m)
     check(
-        "slot trace: Normal Map chain resolves normal",
-        list(slots) == ["normal"],
+        "entry: Normal Map chain states normal",
+        slots == {"normal": {}},
         str(slots),
     )
 
@@ -1141,16 +1293,16 @@ try:
     bump = nt.nodes.new("ShaderNodeBump")
     nt.links.new(_img(nt, "hgt").outputs["Color"], bump.inputs["Height"])
     nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
-    slots = MayaBridge._material_slots(m)
+    slots = _maps(m)
     check(
-        "slot trace: Bump chain resolves bump, not normal",
-        list(slots) == ["bump"],
+        "entry: Bump chain states bump, not normal",
+        slots == {"bump": {}},
         str(slots),
     )
 
     # 3b. OpenPBR lobe sockets resolve to the shared lobe channels, and the
     #     specular LEVEL is specularWeight -- it was filed under `specular`,
-    #     which the Maya side reads as the specular COLOUR (tint).
+    #     which the Maya side reads as the specular COLOR (tint).
     for socket, expected in (
         ("Coat Roughness", "coatRoughness"),
         ("Sheen Tint", "sheenColor"),
@@ -1160,59 +1312,103 @@ try:
     ):
         m, nt, bsdf = _mat("slotLobe_" + socket.replace(" ", ""))
         nt.links.new(_img(nt, "lobe_" + expected).outputs["Color"], bsdf.inputs[socket])
-        slots = MayaBridge._material_slots(m)
+        slots = _maps(m)
         check(
-            f"slot trace: {socket} resolves {expected}",
+            f"entry: {socket} states {expected}",
             list(slots) == [expected],
             str(slots),
         )
 
-    # 3c. the table is a literal (mayatk's pull templates copy it verbatim), so
-    #     pin it to the Game Shader's Principled lobe table it mirrors.
+    # 3c. the maps are the material's reading (one walk, shared with the
+    #     delivery), whose shader inputs are the manifest's socket table: pin
+    #     that to the Game Shader's Principled lobe table, so a lobe it wires
+    #     is a channel the hand-off states.
     from blendertk.mat_utils._mat_utils import _PRINCIPLED_LOBES
+    from blendertk.mat_utils.mat_manifest import MatManifest
 
+    shader_inputs = MatManifest.NODE_TABLE["ShaderNodeBsdfPrincipled"]["inputs"]
     drift = {
         socket: channel
         for channel, socket in _PRINCIPLED_LOBES.items()
-        if channel != "coatNormal"
-        and MayaBridge._PRINCIPLED_CHANNELS.get(socket) != channel
+        if shader_inputs.get(socket) != channel
     }
     check(
-        "slot trace: the channel table mirrors the Principled lobe table",
+        "entry: the reader's shader inputs mirror the Principled lobe table",
         not drift,
         str(drift),
     )
 
-    # 4. one image reaching SEVERAL channels (packed) records nothing
+    # 4. a packed map: each channel states the component it reads.
     m, nt, bsdf = _mat("slotPacked")
     packed = _img(nt, "orm")
     sep = nt.nodes.new("ShaderNodeSeparateColor")
     nt.links.new(packed.outputs["Color"], sep.inputs["Color"])
     nt.links.new(sep.outputs[0], bsdf.inputs["Metallic"])
     nt.links.new(sep.outputs[1], bsdf.inputs["Roughness"])
-    slots = MayaBridge._material_slots(m)
+    slots = _maps(m)
     check(
-        "slot trace: a packed map records NO channel (filename owns it)",
-        slots == {},
+        "entry: a packed map states each channel by the component it reads",
+        slots == {"metallic": {"output": "r"}, "roughness": {"output": "g"}},
         str(slots),
     )
 
-    # 5. a raw image straight into the Principled Normal input is ambiguous
+    # 5. a raw image straight into the Principled Normal input is the normal's
+    #    map, as the delivery has always read it: one walk, one answer.
     m, nt, bsdf = _mat("slotRawNormal")
     nt.links.new(_img(nt, "raw").outputs["Color"], bsdf.inputs["Normal"])
-    slots = MayaBridge._material_slots(m)
+    slots = _maps(m)
     check(
-        "slot trace: raw image into Normal is ambiguous -> no channel",
-        slots == {},
+        "entry: a raw image into Normal is the normal's map",
+        slots == {"normal": {}},
         str(slots),
     )
 
-    # 6. an unconnected image records nothing
+    # 5b. what the forward trace could not follow: a reroute, a tint, a node group
+    m, nt, bsdf = _mat("slotRerouted")
+    dot = nt.nodes.new("NodeReroute")
+    nt.links.new(_img(nt, "rerouted").outputs["Color"], dot.inputs[0])
+    nt.links.new(dot.outputs[0], bsdf.inputs["Base Color"])
+    slots = _maps(m)
+    check("entry: a map behind a reroute is stated", slots == {"baseColor": {}}, str(slots))
+
+    m, nt, bsdf = _mat("slotGrouped")
+    grp = _bpy.data.node_groups.new("slotGroup", "ShaderNodeTree")
+    inner = _img(grp, "grouped")
+    grp_out = grp.nodes.new("NodeGroupOutput")
+    grp.interface.new_socket(name="Color", in_out="OUTPUT", socket_type="NodeSocketColor")
+    grp.links.new(inner.outputs["Color"], grp_out.inputs[0])
+    holder = nt.nodes.new("ShaderNodeGroup")
+    holder.node_tree = grp
+    nt.links.new(holder.outputs[0], bsdf.inputs["Roughness"])
+    slots = MayaBridge._material_entry(m)["maps"]
+    check(
+        "entry: an image inside a node group is stated, by its file",
+        [stated["channel"] for stated in slots] == ["roughness"]
+        and slots[0]["file"] in MayaBridge._material_files(m)[0],
+        str(slots),
+    )
+
+    # 5c. an inverted map states its inversion
+    m, nt, bsdf = _mat("slotInverted")
+    inv = nt.nodes.new("ShaderNodeInvert")
+    nt.links.new(_img(nt, "gloss").outputs["Color"], inv.inputs["Color"])
+    nt.links.new(inv.outputs["Color"], bsdf.inputs["Roughness"])
+    slots = _maps(m)
+    check(
+        "entry: an inverted map states its inversion",
+        slots == {"roughness": {"scale": -1.0, "bias": 1.0}},
+        str(slots),
+    )
+
+    # 6. an unconnected image states no map; its file still crosses, by name
     m, nt, bsdf = _mat("slotOrphan")
     _img(nt, "orphan")
-    slots = MayaBridge._material_slots(m)
+    slots = MayaBridge._material_entry(m)
     check(
-        "slot trace: an unconnected image records no channel", slots == {}, str(slots)
+        "entry: an unconnected image states no map and is listed in files",
+        slots["maps"] == []
+        and [os.path.basename(f) for f in slots.get("files") or ()] == ["orphan.png"],
+        str(slots),
     )
 
     # 7. SEVERAL images reaching ONE channel is just as unresolvable as one image
@@ -1226,10 +1422,13 @@ try:
     nt.links.new(_img(nt, "colr").outputs["Color"], mix.inputs[6])
     nt.links.new(_img(nt, "occl").outputs["Color"], mix.inputs[7])
     nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
-    slots = MayaBridge._material_slots(m)
+    slots = MayaBridge._material_entry(m)
     check(
-        "slot trace: two images into one channel record NOTHING",
-        slots == {},
+        "entry: two images into one channel state NOTHING, and both cross in files",
+        slots["maps"] == []
+        and sorted(os.path.basename(f) for f in slots.get("files") or ())
+        == ["colr.png", "occl.png"]
+        and any(line.startswith("baseColor") for line in slots.get("unread") or ()),
         str(slots),
     )
 
@@ -1237,31 +1436,32 @@ try:
     #     and whose Alpha feeds Alpha. Read node-wide that is two channels --
     #     indistinguishable from a packed map -- so both were dropped and the
     #     material arrived with neither its color nor its cutout. The two
-    #     outputs are different DATA, so they must trace separately.
+    #     outputs are different DATA, so each is stated by the output it reads.
     m, nt, bsdf = _mat("slotCutout")
     cutout = _img(nt, "cutout_leaf")
     nt.links.new(cutout.outputs["Color"], bsdf.inputs["Base Color"])
     nt.links.new(cutout.outputs["Alpha"], bsdf.inputs["Alpha"])
-    slots = MayaBridge._material_slots(m)
+    slots = MayaBridge._material_entry(m)
     check(
-        "slot trace: Color+Alpha off ONE image resolves BOTH channels",
-        sorted(slots) == ["baseColor", "opacity"]
-        and slots.get("baseColor") == slots.get("opacity"),
+        "entry: Color+Alpha off ONE image states BOTH channels, the file once",
+        [(s["channel"], s.get("output")) for s in slots["maps"]]
+        == [("baseColor", None), ("opacity", "a")]
+        and len({s["file"] for s in slots["maps"]}) == 1
+        and "files" not in slots,
         str(slots),
     )
 
-    # 7c. A packed map is still rejected: one SOCKET reaching several channels
-    #     (an ORM's Color through a Separate Color) is the real ambiguity, and
-    #     socket-awareness must not weaken that.
+    # 7c. A packed map through a Separate Color: each channel states its
+    #     component, whichever outputs are used.
     m, nt, bsdf = _mat("slotPackedSocket")
     sep = nt.nodes.new("ShaderNodeSeparateColor")
     nt.links.new(_img(nt, "orm").outputs["Color"], sep.inputs["Color"])
     nt.links.new(sep.outputs[1], bsdf.inputs["Roughness"])
     nt.links.new(sep.outputs[2], bsdf.inputs["Metallic"])
-    slots = MayaBridge._material_slots(m)
+    slots = _maps(m)
     check(
-        "slot trace: a packed map's Color socket still records NOTHING",
-        slots == {},
+        "entry: a packed map's green and blue are stated as read",
+        slots == {"roughness": {"output": "g"}, "metallic": {"output": "b"}},
         str(slots),
     )
 
@@ -1272,9 +1472,9 @@ try:
     nt.links.new(_img(nt, "c").outputs["Color"], bsdf.inputs["Base Color"])
     nt.links.new(_img(nt, "r").outputs["Color"], bsdf.inputs["Roughness"])
     nt.links.new(_img(nt, "a").outputs["Color"], bsdf.inputs["Alpha"])
-    derived = MayaBridge._material_slots(m)
+    derived = _maps(m)
     check(
-        "slot trace: derived channels are all in the shared vocabulary",
+        "entry: stated channels are all in the shared vocabulary",
         derived
         and all(
             ptk.MapRegistry.resolve_type_from_channel(c) is not None for c in derived

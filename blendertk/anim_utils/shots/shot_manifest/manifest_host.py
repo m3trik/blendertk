@@ -22,7 +22,7 @@ class ManifestHost:
 
     #: The host's name, as the panel's messages say it.
     APP = "Blender"
-    #: Where the panel's colour presets are kept (``ColorMappingDialog``).
+    #: Where the panel's color presets are kept (``ColorMappingDialog``).
     COLOR_PRESET_DIR = "blendertk/shot_manifest_colors"
 
     @staticmethod

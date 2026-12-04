@@ -2,7 +2,7 @@
 # coding=utf-8
 """Transfer a mesh's textures from one UV layout to another -- no rays, no bake.
 
-Blender twin of :mod:`mayatk.uv_utils.texture_transfer` (name + behaviour):
+Blender twin of :mod:`mayatk.uv_utils.texture_transfer` (name + behavior):
 the adapter over :class:`pythontk.UvTransfer`. The engine does the texel
 remap; this module supplies what only the host knows -- the triangle
 correspondence between the two layouts (``Mesh.loop_triangles``, face-corner
@@ -197,7 +197,7 @@ class _TextureTransferInternal:
 
         Triangulates the TARGET once (``Mesh.loop_triangles`` -- Blender's own
         triangulation, indexed by face corner, purely topological) and reads
-        both layouts through it, so seams are honoured and the two arrays
+        both layouts through it, so seams are honored and the two arrays
         correspond row for row.
 
         *source* may be a tuple of meshes the target was joined from, in join
@@ -331,8 +331,8 @@ class _TextureTransferInternal:
     def material_constant(material, channel: str) -> Optional[Tuple[float, ...]]:
         """The channel's Principled BSDF default value on *material*, or None.
 
-        Emission is its colour times its unlinked ``Emission Strength``, which
-        a fresh Principled BSDF holds at 0 behind a WHITE colour: read alone,
+        Emission is its color times its unlinked ``Emission Strength``, which
+        a fresh Principled BSDF holds at 0 behind a WHITE color: read alone,
         every non-emissive source's share of a consolidated emission map came
         out white. Mirror of mayatk's ``ShaderAttributeMap.read_constant``.
         """
@@ -842,7 +842,7 @@ class TextureTransfer(ptk.LoggingMixin, _TextureTransferInternal):
         if suffix is None:
             suffix = "" if stem else "_TRANSFER"
         if stem and len(jobs) > 1:
-            # Mirror of mayatk: a layout is labelled by its target material,
+            # Mirror of mayatk: a layout is labeled by its target material,
             # on a re-run this run's own previous result -- name by what it was
             # derived from, or every run stacks another `<stem>_`.
             relabel = ptk.UvTransfer.output_labels(

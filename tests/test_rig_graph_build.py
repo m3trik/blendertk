@@ -499,6 +499,17 @@ try:
         hdrv.hide_viewport is True or bpy.context.scene.frame_current == 10,
     )
     bpy.context.scene.frame_set(1)
+    try:
+        with hb.scope():
+            hb.sample_world("/hdrv", 10)
+            raise KeyError("measured")
+    except KeyError:
+        pass
+    check(
+        "scope() puts the frame and the hide state back when the block raises",
+        bpy.context.scene.frame_current == 1 and hdrv.hide_viewport is True,
+        f"frame={bpy.context.scene.frame_current} hidden={hdrv.hide_viewport}",
+    )
 
     # ---- the verify sampler must see BONES, or a bone record passes vacuously ---
     _b = RigGraphBuilder()

@@ -215,7 +215,9 @@ try:
         _UsdGeom.Mesh.Define(_stage, _p)
     _stage.GetRootLayer().Save()
     del _stage
-    _stated = btk.UsdUtils.author_lod_variants(_nested, [
+    import pythontk as _ptk
+
+    _stated = _ptk.UsdLayers.author_lod_variants(_nested, [
         {"group": "car", "levels": ["car_LOD0", "car_LOD1"], "variants": ["LOD0", "LOD1"]},
         {"group": "wheel", "levels": ["wheel_LOD0", "wheel_LOD1"], "variants": ["LOD0", "LOD1"]},
     ])

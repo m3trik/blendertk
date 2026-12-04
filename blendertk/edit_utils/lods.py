@@ -26,7 +26,6 @@ a triangle target on the evaluated one.
 """
 
 import logging
-import re
 from typing import Any, Dict, List, Optional, Sequence
 
 import pythontk as ptk
@@ -43,7 +42,7 @@ class LodUtils(ptk.HelpMixin):
     #: the one ``io_scene_fbx`` reads an Empty's node type from.
     FBX_TYPE = "fbx_type"
     HEIGHTS = "lod_heights"
-    #: The :meth:`generate` keywords this host honours (a shared panel greys
+    #: The :meth:`generate` keywords this host honors (a shared panel grays
     #: the rest): Blender's COLLAPSE decimation takes no border flags.
     GENERATE_OPTIONS = ("levels", "ratio")
 
@@ -376,7 +375,9 @@ class LodUtils(ptk.HelpMixin):
                     level = inside[0]
                     cls._adopt(level, holder)
                     # Only Blender's own ".001": a name's dots of its own stay (Wheel.L).
-                    level.name = ptk.LodChain.level_name(re.sub(r"\.\d{3,}$", "", level.name), index)
+                    level.name = ptk.LodChain.level_name(
+                        CoreUtils.strip_dup_suffix(level.name), index
+                    )
                     bpy.data.objects.remove(container, do_unlink=True)
                 else:
                     container.name = ptk.LodChain.level_name(holder.name, index)

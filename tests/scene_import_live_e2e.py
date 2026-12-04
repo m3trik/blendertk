@@ -291,8 +291,23 @@ try:
     t0 = time.time()
     # via="fbx": this leg pins the FBX-route traps (phong translation + manifest
     # rebuild) -- this is the default route. USD has its own leg below.
-    imported = btk.MayaSceneImport().import_scene(src, via="fbx", timeout=600)
+    import logging
+
+    eng = btk.MayaSceneImport()
+    warned = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record):
+            if record.levelno >= logging.WARNING:
+                warned.append(record.getMessage())
+
+    eng.logger.addHandler(_Capture())
+    imported = eng.import_scene(src, via="fbx", timeout=600)
     first_duration = time.time() - t0
+    # Every Maya scene holds a default surface shader nothing wears: it travels
+    # in no FBX, so an entry for it could only warn of a slot it never had
+    # (2026-12-03: "standardSurface1: no matching slot or object found").
+    check("no warning for a material no object wears", not warned, f"{warned}")
 
     objs = {o.name: o for o in imported}
     names = sorted(objs)

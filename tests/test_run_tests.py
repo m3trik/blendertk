@@ -377,7 +377,7 @@ class TestChildPackagesSandbox(unittest.TestCase):
     ``scripts/addons/modules`` -- the user's real profile, so a test run
     installed into it (2026-10-17: xatlas, by test_texture_combine). The
     child is handed ``BLENDERTK_PACKAGES_DIR`` inside the root before its
-    suite's first line, and the install target honours it; what the profile
+    suite's first line, and the install target honors it; what the profile
     already holds stays importable, read-only.
     """
 
