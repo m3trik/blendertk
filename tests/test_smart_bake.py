@@ -2724,14 +2724,17 @@ def _run_failed_bake_rollback_checks():
 
 
 def _run_shape_key_stop_checks():
-    """A bake stopped during its shape keys hands them back whole, and a stop
-    that changed nothing says nothing. The sampling changes nothing and now
-    runs before the snapshots, so a stop there leaves nothing to reverse.
-    Before the fix (measured 2026-12-04) the snapshots came first: the
-    rollback rebuilt drivers the bake never removed (a warning each) and
-    re-keyed a curve it never touched, dropping each key's easing and type,
-    which the snapshot did not record. Returns ``"OK ..."``/``"FAIL ..."``
-    lines. Added: 2026-12-04
+    """A bake stopped during its shape keys hands them back whole, a stop
+    that changed nothing says nothing, and a weight nothing moves is left
+    alone. The sampling changes nothing and now runs before the snapshots, so
+    a stop there leaves nothing to reverse. Before the fix (measured
+    2026-12-04) the snapshots came first: the rollback rebuilt drivers the
+    bake never removed (a warning each) and re-keyed a curve it never touched,
+    dropping each key's easing and type, which the snapshot did not record.
+    And the bake keyed every weight of a mesh it baked, and removed every
+    driver on its Key: a still weight kept a curve after the restore, and a
+    driver on a slider's range came back as a driver on the weight. Returns
+    ``"OK ..."``/``"FAIL ..."`` lines. Added: 2026-12-04
     """
     lines = []
 
@@ -2756,7 +2759,8 @@ def _run_shape_key_stop_checks():
 
         def rig():
             """A mesh whose Key1 a keyed target drives and whose Key2 is keyed
-            by hand, its middle key eased, a breakdown, with a BACK overshoot."""
+            by hand, its middle key eased, a breakdown, with a BACK overshoot.
+            Nothing moves KeyS's weight; a driver sets its slider's range."""
             bpy.ops.object.empty_add()
             target = bpy.context.active_object
             target.name = "SkStopTarget"
@@ -2769,6 +2773,11 @@ def _run_shape_key_stop_checks():
             mesh.shape_key_add(name="Basis")
             driven = mesh.shape_key_add(name="Key1")
             keyed = mesh.shape_key_add(name="Key2")
+            still = mesh.shape_key_add(name="KeyS")
+            still.value = 0.3
+            ranged = still.driver_add("slider_max").driver
+            ranged.type = "SCRIPTED"
+            ranged.expression = "2.0"
             drv = driven.driver_add("value").driver
             drv.type = "SCRIPTED"
             drv.expression = "x / 10.0"
@@ -2902,6 +2911,28 @@ def _run_shape_key_stop_checks():
             "a stop before the bake changed anything leaves it as found, unremarked",
             stopped is not None and state(mesh) == before and not said,
             f"warnings={said} before={before} after={state(mesh)}",
+        )
+
+        # ---- (4) a weight nothing moves is left alone: not keyed, and the
+        # driver on its slider's range kept, through the bake and its restore ----
+        reset()
+        target, mesh = rig()
+        before = state(mesh)
+        result = SmartBake(objects=[mesh, target], bake_blend_shapes=True).bake()
+        after = state(mesh)
+        check(
+            "the bake keys no weight nothing drives or keys, and keeps a slider's driver",
+            result.success
+            and 'key_blocks["KeyS"].value' not in after["keys"]
+            and 'key_blocks["Key1"].value' in after["keys"]
+            and after["drivers"] == [('key_blocks["KeyS"].slider_max', "2.0")],
+            f"after={after}",
+        )
+        SmartBake.restore(result.session_id)
+        check(
+            "...and its restore hands the shape keys back as they were",
+            state(mesh) == before,
+            f"before={before} after={state(mesh)}",
         )
     except Exception as e:  # pragma: no cover - failure path prints its own traceback
         import traceback

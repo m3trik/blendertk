@@ -1057,12 +1057,35 @@ class _AnimUtilsInternal(object):
         return (start, end) if start is not None else None
 
     @staticmethod
+    def _moving_key_blocks(shape_keys) -> dict:
+        """The non-reference key blocks of *shape_keys* whose weight a driver or
+        the Key's own curves move, as ``{name: data_path}``: what a blend-shape
+        bake samples, keys and takes the drivers off. A weight nothing moves,
+        and a driver on another property (a slider's range), are left alone."""
+        ad = getattr(shape_keys, "animation_data", None) if shape_keys else None
+        if ad is None:
+            return {}
+        paths = {fc.data_path for fc in ad.drivers}
+        action, slot = _AnimUtilsInternal._animating(ad)
+        if action is not None:
+            paths.update(
+                fc.data_path for fc in _AnimUtilsInternal._slot_fcurves(action, slot)
+            )
+        ref = shape_keys.reference_key
+        moving = {}
+        for kb in shape_keys.key_blocks:
+            path = kb.path_from_id("value")
+            if kb != ref and path in paths:
+                moving[kb.name] = path
+        return moving
+
+    @staticmethod
     def _sample_blend_shapes(
         objects=None, frame_range=None, step=1, progress_callback=None
     ):
         """:meth:`bake_blend_shapes`' first half, which changes nothing: the meshes
-        whose shape keys are driven or animated, as ``(object, shape_keys)``, and
-        each non-reference key's evaluated value per frame, as
+        with a driven or keyed weight, as ``(object, shape_keys)``, and each such
+        weight's evaluated value per frame (:meth:`_moving_key_blocks`), as
         ``{(object, key_name): [(frame, value), ...]}``.
 
         Each frame is a checkpoint (``ptk.CancelScope.report``): Esc, or a
@@ -1085,18 +1108,16 @@ class _AnimUtilsInternal(object):
             if objects is not None
             else CoreUtils.selected_objects()
         )
-        targets = []  # (obj, shape_keys) for meshes with driven/animated shape keys
+        targets = []  # (obj, shape_keys) for meshes with a driven or keyed weight
+        moving = {}  # obj -> the names of the key blocks sampled on it
         for o in pool:
             if getattr(o, "type", None) != "MESH":
                 continue
             sk = getattr(o.data, "shape_keys", None)
-            ad = getattr(sk, "animation_data", None) if sk else None
-            # slot-aware fcurve check — Blender 5.x drops the flat action.fcurves (slotted actions).
-            if ad and (
-                ad.drivers
-                or (ad.action and _AnimUtilsInternal._slot_fcurves(ad.action))
-            ):
+            names = _AnimUtilsInternal._moving_key_blocks(sk)
+            if names:
                 targets.append((o, sk))
+                moving[o] = names
         samples = {}  # (obj, key_name) -> [(frame, value), ...]
         if not targets:
             return targets, samples
@@ -1116,24 +1137,23 @@ class _AnimUtilsInternal(object):
                     sk_eval = o.evaluated_get(depsgraph).data.shape_keys
                     if sk_eval is None:
                         continue
-                    ref = sk.reference_key
                     for kb_orig, kb_eval in zip(sk.key_blocks, sk_eval.key_blocks):
-                        if kb_orig == ref:
-                            continue
-                        samples.setdefault((o, kb_orig.name), []).append(
-                            (f, kb_eval.value)
-                        )
+                        if kb_orig.name in moving[o]:
+                            samples.setdefault((o, kb_orig.name), []).append(
+                                (f, kb_eval.value)
+                            )
         return targets, samples
 
     @staticmethod
     def _write_blend_shapes(targets, samples):
-        """:meth:`bake_blend_shapes`' second half: remove the drivers of
-        :meth:`_sample_blend_shapes`' *targets*, then key its *samples*. Returns
-        the baked mesh objects."""
+        """:meth:`bake_blend_shapes`' second half: remove the drivers on the
+        weights :meth:`_sample_blend_shapes` sampled on its *targets*, then key
+        its *samples*. Returns the baked mesh objects."""
         # A property can't carry both a driver and an fcurve — the driver wins.
         for o, sk in targets:
             ad = sk.animation_data
-            for drv in list(ad.drivers):
+            paths = set(_AnimUtilsInternal._moving_key_blocks(sk).values())
+            for drv in [fc for fc in ad.drivers if fc.data_path in paths]:
                 ad.drivers.remove(drv)
 
         for (o, key_name), vals in samples.items():
@@ -3664,7 +3684,8 @@ class AnimUtils(_AnimUtilsInternal):
         depsgraph, so driver results are captured — the original datablock value would not reflect a
         driver), removes the drivers, then writes the sampled keyframes so the weights export.
 
-        Only meshes whose shape keys are actually driven/animated are touched. ``frame_range`` defaults
+        Only the weights a driver or the Key's own curves move are sampled and keyed; a still weight,
+        and a driver on another property (a slider's range), are left alone. ``frame_range`` defaults
         to the scene playback range. Returns the baked mesh objects.
 
         Esc, in a panel's armed ``ptk.CancelScope``, stops the sampling walk before

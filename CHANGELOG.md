@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: a shape-key bake keys only the weights a driver or the Key's own curves move (`anim_utils/_anim_utils.py` `bake_blend_shapes`, new private `_moving_key_blocks`; `anim_utils/smart_bake/_smart_bake.py`).** It keyed every weight of a mesh it baked and removed every driver on its Key. A still weight kept a curve after Smart Bake's restore, pinning its slider, and a driver on another property (a slider's range) was removed, then rebuilt on restore as a driver on the weight. Smart Bake records only what the bake changes, so its restore rebuilds nothing else. mayatk bakes only driven weights already.
+  - Test(s): `tests/test_smart_bake.py` `_run_shape_key_stop_checks`: a still weight with a driven slider range in the rig, and new case 4 (red first: the weight keyed, the slider's driver rebuilt as the weight's); `test_smart_bake` passes (209), `test_anim_utils` (16); the affected suites pass (17 modules, 2,716 checks; Unity's 8 end-to-end twins).
+
 - **2026-12-04 -- Changed: `lightmap_baker.py` imports `CoreUtils` once (`light_utils/lightmap_baker/lightmap_baker.py`).** Ten function-local imports repeated the module-level one.
   - Test(s): `test_lightmap_baker` passes (441); the affected suites pass (47 modules, 5,269 checks).
 

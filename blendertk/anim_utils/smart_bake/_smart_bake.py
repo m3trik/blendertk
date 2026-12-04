@@ -1111,6 +1111,11 @@ class SmartBake(_SmartBakeInternal):
             if session is not None:
                 for obj, sk in targets:
                     ad = sk.animation_data
+                    # The weights the write keys and takes the drivers off:
+                    # only those are recorded, so restore rebuilds nothing else.
+                    moving = set(
+                        _anim_utils.AnimUtils._moving_key_blocks(sk).values()
+                    )
                     # What the Key's animation_data holds before the bake keys
                     # its driven weights: the Action (none, for a driver-only
                     # Key -- the bake then creates one), its slot, and its
@@ -1124,6 +1129,8 @@ class SmartBake(_SmartBakeInternal):
                     # snapshots to rebuild the pre-bake state.
                     if ad.drivers:
                         for fc in list(ad.drivers):
+                            if fc.data_path not in moving:
+                                continue
                             key_block = _SmartBakeInternal._shape_key_block_for_fcurve(
                                 sk, fc
                             )
@@ -1140,6 +1147,8 @@ class SmartBake(_SmartBakeInternal):
                         # only way back is recording every existing key so restore can
                         # clear the dense resample and rebuild the originals.
                         for fc in _anim_utils.AnimUtils._slot_fcurves(ad.action):
+                            if fc.data_path not in moving:
+                                continue
                             key_block = _SmartBakeInternal._shape_key_block_for_fcurve(
                                 sk, fc
                             )
