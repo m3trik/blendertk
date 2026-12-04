@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Docs: the front page's parity line says what is measured, and Links drop a second STRUCTURE.md pointer (`docs/README.md`).** The line names what the parity gate resolves and links the measured surface, where it named the script; STRUCTURE.md stays linked from the structure section.
+  - Tests: `check_docs.py --workspace .` passes.
+
 - **2026-12-04 -- Docs: a comment quotes mayatk's slot row as it reads now (`mat_utils/_mat_utils.py`).**
 
 - **2026-12-04 -- Docs: "recolor" and "colorway" in American spelling (`mat_utils/render_opacity/render_effects.py`, `tests/test_render_opacity.py`).** The workspace's spelling check now knows the British forms of both words, so the ones prose still held are swapped.

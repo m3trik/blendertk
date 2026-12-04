@@ -72,7 +72,7 @@ Full public surface: `python -m pythontk ops run api.search "query=<words>"`.
 
 ## Parity — how the mirror stays honest
 
-Parity is measured, not eyeballed: `compare_panel_surface.py` resolves every call tentacle's shared panels make through `self.tk` on both mayatk and blendertk ([tentacle/docs/PARITY_SURFACE.md](https://github.com/m3trik/tentacle/blob/main/docs/PARITY_SURFACE.md)); a call one host lacks must be hidden (`requires`) or guarded there, else it fails the gate.
+Parity is measured, not eyeballed: every call tentacle's shared panels make through `self.tk` is resolved on both mayatk and blendertk ([the measured surface](https://github.com/m3trik/tentacle/blob/main/docs/PARITY_SURFACE.md)), and a call one host lacks must be hidden (`requires`) or guarded there, else it fails the gate.
 
 ## Guides
 
@@ -83,7 +83,6 @@ Parity is measured, not eyeballed: `compare_panel_surface.py` resolves every cal
 
 ## Links
 
-- **Structure / parity map:** [`STRUCTURE.md`](STRUCTURE.md)
 - **Test suite:** [`tests/README.md`](../tests/README.md)
 - **Changelog:** [`CHANGELOG.md`](../CHANGELOG.md)
 - **Contributor / AI-agent guide:** [`AGENTS.md`](../AGENTS.md)
