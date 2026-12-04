@@ -1,6 +1,8 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Docs: the front page is shorter (`docs/README.md`).** Asides and internals are cut: the session-safety section (the `BlenderConnection` entry says it), the parity plan's links, each guide's list of contents. The example stays. 962 words to 724.
+
 - **2026-12-03 -- Changed: the rig builder's measurement scope and the manifest's placement keep the frame through `CoreUtils.preserved_frame` (`rig_utils/rig_graph_build.py` `RigGraphBuilder.scope`, `anim_utils/shots/shot_manifest/_shot_manifest.py` `BlenderShotManifest._placing`).** Both set the frame back by hand in a `finally`, every time and unguarded. The shared helper sets it again only when the block left it elsewhere, keeps the subframe, and logs a failed restore rather than masking the block's own error, as mayatk's twins do.
   - Test(s): `tests/test_rig_graph_build.py` new check "scope() puts the frame and the hide state back when the block raises" (it guards the change, and passes on the old code too); the 19 suites today's changes reach pass (2,723 checks).
 - **2026-12-03 -- Changed: the shadow rig names a new map through `ptk.FileDependencies.free_path` and spares a map a surviving plane reads through `ptk.FileUtils.remove_files(keep=)` (`rig_utils/shadow_rig/_shadow_rig.py` `ShadowRig._free_path`, `delete_rigs`, `delete_orphaned_textures`), as mayatk's does.** The rules it wrote for itself, and mayatk wrote again, are pythontk's now; a map compares as the filesystem names it. Lines over 88 columns in today's rig code are wrapped (`_shadow_rig.py`, `tube_rig/_tube_rig.py`, `telescope_rig.py`).
