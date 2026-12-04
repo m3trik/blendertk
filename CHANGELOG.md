@@ -7,6 +7,9 @@
 - **2026-12-04 -- Fixed: a headless Toolbag bake closes Toolbag however its script ends (`mat_utils/marmoset_bridge/templates/bake.py`).** The copy of mayatk's template: a missing model file, an import that returned nothing, or an error before the bake no longer leaves a hidden Toolbag open until the 30 minute timeout.
   - Tests: mayatk `tests/mock_tests/test_toolbag_helpers.py` runs the template (61 passed); `extapps/tests/test_vendor_sync.py` holds the two copies identical.
 
+- **2026-12-04 -- Fixed: a Substance script saved as UTF-16 no longer breaks the script list (`mat_utils/substance_bridge/_substance_engine.py` `parse_template`).** The copy of mayatk's fix: the null bytes such a file reads as raise `ValueError` out of `ast.parse` before Python 3.12 (Blender's Python), which is now caught.
+  - Tests: mayatk's `tests/test_substance_bridge.py` runs the same code; `extapps/tests/test_vendor_sync.py` holds the copies identical.
+
 - **2026-12-04 -- Docs: the front page's parity line says what is measured, and Links drop a second STRUCTURE.md pointer (`docs/README.md`).** The line names what the parity gate resolves and links the measured surface, where it named the script; STRUCTURE.md stays linked from the structure section.
   - Tests: `check_docs.py --workspace .` passes.
 
