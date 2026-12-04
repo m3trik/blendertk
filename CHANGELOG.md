@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: Smart Bake stopped during its shape keys hands them back whole, Esc held during `nla.bake` stops it, and a stop before any change says nothing (`anim_utils/smart_bake/_smart_bake.py`, `anim_utils/smart_bake/bake_session.py`, `anim_utils/_anim_utils.py`).** The shape keys' snapshots were taken before their sampling, which Esc can stop, so a stop there rolled back changes never made: each driver still in place drew a warning, and each hand-keyed curve was cleared and keyed again from a snapshot that kept no easing, back, amplitude, period or key type. The sampling now runs first (`_AnimUtilsInternal._sample_blend_shapes`, then `_write_blend_shapes`) and reports each frame, and a snapshot keeps each key whole. With Optimize off (the panel's default) no checkpoint followed `nla.bake`, so an Esc held during it was seen only at the end; one does now. The rollback starts at the bake's first change, so a stop before it no longer warns that the bake stopped part-way.
+  - Test(s): `tests/test_smart_bake.py` new `_run_shape_key_stop_checks` and case 5b of `_run_failed_bake_rollback_checks` (all red first); `test_smart_bake` passes (207); the affected suites pass (47 modules, 5,269 checks).
+
 - **2026-12-04 -- Fixed: an upgrade re-bakes a Maya scene the last release baked (`env_utils/maya_bridge/_scene_import.py` `_BAKE_FORMAT` 1 to 2).** The import changed what a bake holds for the same source since the last release (a referenced scene's sidecar data, values set where no node feeds a socket), and the format was not bumped, so a bake made before the upgrade passed for current and kept the old result.
 
 - **2026-12-04 -- Docs: the front page is shorter (`docs/README.md`).** Asides and internals are cut: the session-safety section (the `BlenderConnection` entry says it), the parity plan's links, each guide's list of contents. The example stays. 962 words to 724.

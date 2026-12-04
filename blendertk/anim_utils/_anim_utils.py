@@ -1056,6 +1056,96 @@ class _AnimUtilsInternal(object):
                     end = t1 if end is None else max(end, t1)
         return (start, end) if start is not None else None
 
+    @staticmethod
+    def _sample_blend_shapes(
+        objects=None, frame_range=None, step=1, progress_callback=None
+    ):
+        """:meth:`bake_blend_shapes`' first half, which changes nothing: the meshes
+        whose shape keys are driven or animated, as ``(object, shape_keys)``, and
+        each non-reference key's evaluated value per frame, as
+        ``{(object, key_name): [(frame, value), ...]}``.
+
+        Each frame is a checkpoint (``ptk.CancelScope.report``): Esc, or a
+        ``False`` from *progress_callback* (``(current, total, message)``), stops
+        it there. A caller that records what the write will change (Smart Bake's
+        rollback) samples first, so a stop leaves nothing to reverse.
+        """
+        import bpy
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        scene = bpy.context.scene
+        start, end = (
+            frame_range
+            if frame_range is not None
+            else (scene.frame_start, scene.frame_end)
+        )
+
+        pool = (
+            ptk.make_iterable(objects)
+            if objects is not None
+            else CoreUtils.selected_objects()
+        )
+        targets = []  # (obj, shape_keys) for meshes with driven/animated shape keys
+        for o in pool:
+            if getattr(o, "type", None) != "MESH":
+                continue
+            sk = getattr(o.data, "shape_keys", None)
+            ad = getattr(sk, "animation_data", None) if sk else None
+            # slot-aware fcurve check — Blender 5.x drops the flat action.fcurves (slotted actions).
+            if ad and (
+                ad.drivers
+                or (ad.action and _AnimUtilsInternal._slot_fcurves(ad.action))
+            ):
+                targets.append((o, sk))
+        samples = {}  # (obj, key_name) -> [(frame, value), ...]
+        if not targets:
+            return targets, samples
+
+        frames = list(range(int(start), int(end) + 1, max(1, step)))
+        with CoreUtils.preserved_frame(scene):
+            for i, f in enumerate(frames):
+                ptk.CancelScope.report(
+                    progress_callback,
+                    i,
+                    len(frames),
+                    f"Sampling shape keys: frame {f}",
+                )
+                scene.frame_set(f)
+                depsgraph = CoreUtils._evaluated_depsgraph()  # the window layer's
+                for o, sk in targets:
+                    sk_eval = o.evaluated_get(depsgraph).data.shape_keys
+                    if sk_eval is None:
+                        continue
+                    ref = sk.reference_key
+                    for kb_orig, kb_eval in zip(sk.key_blocks, sk_eval.key_blocks):
+                        if kb_orig == ref:
+                            continue
+                        samples.setdefault((o, kb_orig.name), []).append(
+                            (f, kb_eval.value)
+                        )
+        return targets, samples
+
+    @staticmethod
+    def _write_blend_shapes(targets, samples):
+        """:meth:`bake_blend_shapes`' second half: remove the drivers of
+        :meth:`_sample_blend_shapes`' *targets*, then key its *samples*. Returns
+        the baked mesh objects."""
+        # A property can't carry both a driver and an fcurve — the driver wins.
+        for o, sk in targets:
+            ad = sk.animation_data
+            for drv in list(ad.drivers):
+                ad.drivers.remove(drv)
+
+        for (o, key_name), vals in samples.items():
+            kb = o.data.shape_keys.key_blocks.get(key_name)
+            if kb is None:
+                continue
+            for f, v in vals:
+                kb.value = v
+                kb.keyframe_insert("value", frame=f)
+
+        return [o for o, _ in targets]
+
 
 class AnimUtils(_AnimUtilsInternal):
     """Namespace mirror (helpers also exposed module-level)."""
@@ -3580,72 +3670,9 @@ class AnimUtils(_AnimUtilsInternal):
         Esc, in a panel's armed ``ptk.CancelScope``, stops the sampling walk before
         a driver goes or a key is written.
         """
-        import bpy
-        from blendertk.core_utils._core_utils import CoreUtils
-
-        scene = bpy.context.scene
-        start, end = (
-            frame_range
-            if frame_range is not None
-            else (scene.frame_start, scene.frame_end)
+        return _AnimUtilsInternal._write_blend_shapes(
+            *_AnimUtilsInternal._sample_blend_shapes(objects, frame_range, step)
         )
-
-        pool = (
-            ptk.make_iterable(objects)
-            if objects is not None
-            else CoreUtils.selected_objects()
-        )
-        targets = []  # (obj, shape_keys) for meshes with driven/animated shape keys
-        for o in pool:
-            if getattr(o, "type", None) != "MESH":
-                continue
-            sk = getattr(o.data, "shape_keys", None)
-            ad = getattr(sk, "animation_data", None) if sk else None
-            # slot-aware fcurve check — Blender 5.x drops the flat action.fcurves (slotted actions).
-            if ad and (
-                ad.drivers
-                or (ad.action and _AnimUtilsInternal._slot_fcurves(ad.action))
-            ):
-                targets.append((o, sk))
-        if not targets:
-            return []
-
-        # 1. Sample each non-reference key's evaluated value per frame.
-        frames = list(range(int(start), int(end) + 1, max(1, step)))
-        samples = {}  # (obj, key_name) -> [(frame, value), ...]
-        with CoreUtils.preserved_frame(scene):
-            for f in frames:
-                ptk.CancelScope.check()  # Esc, in a panel's armed scope
-                scene.frame_set(f)
-                depsgraph = CoreUtils._evaluated_depsgraph()  # the window layer's
-                for o, sk in targets:
-                    sk_eval = o.evaluated_get(depsgraph).data.shape_keys
-                    if sk_eval is None:
-                        continue
-                    ref = sk.reference_key
-                    for kb_orig, kb_eval in zip(sk.key_blocks, sk_eval.key_blocks):
-                        if kb_orig == ref:
-                            continue
-                        samples.setdefault((o, kb_orig.name), []).append(
-                            (f, kb_eval.value)
-                        )
-
-        # 2. Remove the drivers (a property can't carry both a driver and an fcurve — the driver wins).
-        for o, sk in targets:
-            ad = sk.animation_data
-            for drv in list(ad.drivers):
-                ad.drivers.remove(drv)
-
-        # 3. Write the sampled values as keyframes.
-        for (o, key_name), vals in samples.items():
-            kb = o.data.shape_keys.key_blocks.get(key_name)
-            if kb is None:
-                continue
-            for f, v in vals:
-                kb.value = v
-                kb.keyframe_insert("value", frame=f)
-
-        return [o for o, _ in targets]
 
     @staticmethod
     def get_animation_info(objects=None, by_time=False, ignore_holds=False):

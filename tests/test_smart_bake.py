@@ -2658,6 +2658,33 @@ def _run_failed_bake_rollback_checks():
             f"after={state(cube, con, follower)}",
         )
 
+        # ---- (5b) ...with Optimize off as well (the panel's default): the
+        # step after nla.bake sees it, not the end of the bake ----
+        reset()
+        target, cube, con, follower = rig()
+        before = state(cube, con, follower)
+        scope = ptk.CancelScope("bake")  # bake_then_esc reads these two names
+        original = _anim_utils.AnimUtils.__dict__["bake_keys"]
+        _anim_utils.AnimUtils.bake_keys = staticmethod(bake_then_esc)
+        stopped = None
+        try:
+            with scope.activate():
+                SmartBake(
+                    objects=[target, cube, follower], bake_blend_shapes=False
+                ).bake()
+        except ptk.OperationCancelled as error:
+            stopped = error
+        finally:
+            _anim_utils.AnimUtils.bake_keys = original
+        check(
+            "...with Optimize off too, the step after nla.bake stops it, rolled back",
+            stopped is not None
+            and scope.consumed
+            and state(cube, con, follower) == before,
+            f"stopped={stopped!r} before={before} "
+            f"after={state(cube, con, follower)}",
+        )
+
         # ---- (6) a bake with nothing recorded to reverse (delete_inputs),
         # stopped part-way, names what it baked and the ways back ----
         from blendertk.anim_utils.smart_bake import _smart_bake as _sb
@@ -2692,6 +2719,195 @@ def _run_failed_bake_rollback_checks():
 
         traceback.print_exc()
         check("failed-bake rollback harness raised", False, repr(e))
+
+    return lines
+
+
+def _run_shape_key_stop_checks():
+    """A bake stopped during its shape keys hands them back whole, and a stop
+    that changed nothing says nothing. The sampling changes nothing and now
+    runs before the snapshots, so a stop there leaves nothing to reverse.
+    Before the fix (measured 2026-12-04) the snapshots came first: the
+    rollback rebuilt drivers the bake never removed (a warning each) and
+    re-keyed a curve it never touched, dropping each key's easing and type,
+    which the snapshot did not record. Returns ``"OK ..."``/``"FAIL ..."``
+    lines. Added: 2026-12-04
+    """
+    lines = []
+
+    def check(name, cond, detail=""):
+        lines.append(
+            f"{'OK  ' if cond else 'FAIL'} {name}{(' | ' + str(detail)) if detail else ''}"
+        )
+
+    try:
+        import bpy
+
+        import pythontk as ptk
+        from blendertk.anim_utils._anim_utils import AnimUtils
+        from blendertk.anim_utils.smart_bake import _smart_bake as _sb
+        from blendertk.anim_utils.smart_bake._smart_bake import SmartBake
+
+        def reset():
+            for session_id in list(SmartBake.list_sessions()):
+                SmartBake.restore(session_id)
+            _reset_smart_bake_regression_scene()
+            bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, 10
+
+        def rig():
+            """A mesh whose Key1 a keyed target drives and whose Key2 is keyed
+            by hand, its middle key eased, a breakdown, with a BACK overshoot."""
+            bpy.ops.object.empty_add()
+            target = bpy.context.active_object
+            target.name = "SkStopTarget"
+            for frame, x in ((1, 0.0), (10, 10.0)):
+                target.location.x = x
+                target.keyframe_insert(data_path="location", index=0, frame=frame)
+            bpy.ops.mesh.primitive_cube_add(location=(3, 0, 0))
+            mesh = bpy.context.active_object
+            mesh.name = "SkStopMesh"
+            mesh.shape_key_add(name="Basis")
+            driven = mesh.shape_key_add(name="Key1")
+            keyed = mesh.shape_key_add(name="Key2")
+            drv = driven.driver_add("value").driver
+            drv.type = "SCRIPTED"
+            drv.expression = "x / 10.0"
+            var = drv.variables.new()
+            var.name = "x"
+            var.type = "SINGLE_PROP"
+            var.targets[0].id_type = "OBJECT"
+            var.targets[0].id = target
+            var.targets[0].data_path = "location.x"
+            for frame, value in ((1, 0.0), (5, 1.0), (10, 0.0)):
+                keyed.value = value
+                keyed.keyframe_insert("value", frame=frame)
+            ad = mesh.data.shape_keys.animation_data
+            curve = next(
+                fc for fc in AnimUtils._slot_fcurves(ad.action) if "Key2" in fc.data_path
+            )
+            middle = curve.keyframe_points[1]
+            middle.interpolation = "BACK"
+            middle.easing = "EASE_IN"
+            middle.back = 2.5
+            middle.type = "BREAKDOWN"
+            return target, mesh
+
+        def state(mesh):
+            """Its shape keys' drivers and every key of their own curves, whole."""
+            ad = mesh.data.shape_keys.animation_data
+            curves = AnimUtils._slot_fcurves(ad.action) if ad.action else []
+            return {
+                "drivers": sorted((fc.data_path, fc.driver.expression) for fc in ad.drivers),
+                "action": ad.action.name if ad.action else None,
+                "keys": {
+                    fc.data_path: [
+                        (
+                            tuple(round(v, 4) for v in k.co),
+                            k.interpolation,
+                            k.easing,
+                            round(k.back, 4),
+                            k.type,
+                        )
+                        for k in fc.keyframe_points
+                    ]
+                    for fc in curves
+                },
+                "sessions": list(SmartBake.list_sessions()),
+            }
+
+        def bake_quietly(baker, **kwargs):
+            """Run *baker*.bake(**kwargs); return ``(stopped, warnings)``."""
+            said, real = [], _sb.logger.warning
+            _sb.logger.warning = lambda msg, *a, **k: said.append(str(msg))
+            stopped = None
+            try:
+                baker.bake(**kwargs)
+            except ptk.OperationCancelled as error:
+                stopped = error
+            finally:
+                _sb.logger.warning = real
+            return stopped, said
+
+        # ---- (1) Esc during the sampling: nothing changed, nothing said ----
+        reset()
+        target, mesh = rig()
+        before = state(mesh)
+        heard, polls = [], []
+
+        def esc_once_the_pass_began():
+            # Pressed as the shape-key pass begins: its own step's poll
+            # passes; the next checkpoint, in the sampling, sees it.
+            if not heard:
+                return False
+            polls.append(True)
+            return len(polls) >= 2
+
+        scope = ptk.CancelScope(
+            "bake", sources=[esc_once_the_pass_began], poll_min_interval=0
+        )
+        with scope.activate():
+            stopped, said = bake_quietly(
+                SmartBake(objects=[mesh, target], bake_blend_shapes=True),
+                progress_callback=lambda done, total, text: heard.append(text),
+            )
+        check(
+            "Esc during the shape-key sampling stops the bake",
+            stopped is not None,
+            f"heard={heard}",
+        )
+        check(
+            "...with every driver and key as it was, and no rollback warnings",
+            state(mesh) == before and not said,
+            f"warnings={said} before={before} after={state(mesh)}",
+        )
+
+        # ---- (2) a stop after the write: the rollback hands each key back whole ----
+        reset()
+        target, mesh = rig()
+        before = state(mesh)
+        heard = []
+
+        def stop_at_the_optimize(done, total, text):
+            heard.append(text)
+            return False if text.startswith("Optimizing") else None
+
+        stopped, said = bake_quietly(
+            SmartBake(
+                objects=[mesh, target], bake_blend_shapes=True, optimize_keys="flat"
+            ),
+            progress_callback=stop_at_the_optimize,
+        )
+        check(
+            "a stop after the shape keys are written hands each key back whole",
+            stopped is not None and state(mesh) == before and not said,
+            f"warnings={said} before={before} after={state(mesh)}",
+        )
+        sampled = [text for text in heard if text.startswith("Sampling shape keys")]
+        check(
+            "the shape-key sampling reports each frame it samples",
+            len(sampled) == 10,
+            f"heard={heard}",
+        )
+
+        # ---- (3) a stop before the first change, with nothing recorded to
+        # reverse (restorable=False), says nothing ----
+        reset()
+        target, mesh = rig()
+        before = state(mesh)
+        stopped, said = bake_quietly(
+            SmartBake(objects=[mesh, target], bake_blend_shapes=True, restorable=False),
+            progress_callback=lambda done, total, text: False,
+        )
+        check(
+            "a stop before the bake changed anything leaves it as found, unremarked",
+            stopped is not None and state(mesh) == before and not said,
+            f"warnings={said} before={before} after={state(mesh)}",
+        )
+    except Exception as e:  # pragma: no cover - failure path prints its own traceback
+        import traceback
+
+        traceback.print_exc()
+        check("shape-key stop harness raised", False, repr(e))
 
     return lines
 
@@ -2790,19 +3006,20 @@ def _run_restore_exactness_checks():
                 )
                 SmartBake.restore(result.session_id)
             else:
-                real = _anim_utils.AnimUtils.__dict__["bake_blend_shapes"]
+                internal = _anim_utils._AnimUtilsInternal
+                real = internal.__dict__["_write_blend_shapes"]
 
-                def _bake_then_raise(*args, **kwargs):
+                def _write_then_raise(*args, **kwargs):
                     real.__func__(*args, **kwargs)
-                    raise RuntimeError("bake_blend_shapes exploded")
+                    raise RuntimeError("the shape-key write exploded")
 
-                _anim_utils.AnimUtils.bake_blend_shapes = staticmethod(_bake_then_raise)
+                internal._write_blend_shapes = staticmethod(_write_then_raise)
                 try:
                     SmartBake(objects=[mesh, target], bake_blend_shapes=True).bake()
                 except RuntimeError:
                     pass
                 finally:
-                    _anim_utils.AnimUtils.bake_blend_shapes = real
+                    internal._write_blend_shapes = real
             after = key_state(mesh)
             target.location.x = 7.0
             target.keyframe_insert(data_path="location", index=0, frame=5)
@@ -3080,6 +3297,7 @@ if __name__ == "__main__":
         result_lines += _run_session_fidelity_checks()
         result_lines += _run_failed_bake_rollback_checks()
         result_lines += _run_restore_exactness_checks()
+        result_lines += _run_shape_key_stop_checks()
         result_lines += _run_skip_reason_checks()
         result_lines += _run_option_parity_checks()
         # Saves a REAL .blend under temp_tests/ — run last so its bpy.data.filepath side

@@ -728,9 +728,9 @@ class SmartBake(_SmartBakeInternal):
             logger.warning(f"SmartBake: failed to save backup: {e}")
             return None
 
-    #: The bake in progress, ``(result, session)``, from the moment its manifest
-    #: exists until :meth:`bake` returns: what :meth:`_roll_back` reverses when a
-    #: phase raises (mirror of mayatk's).
+    #: The bake in progress, ``(result, session)``, from its first change until
+    #: :meth:`bake` returns: what :meth:`_roll_back` reverses when a phase raises
+    #: (mirror of mayatk's). A stop before that changed nothing, and says nothing.
     _in_flight: Optional[Tuple[BakeResult, Optional[Dict[str, Any]]]] = None
 
     #: The ``progress_callback`` :meth:`bake` was given, for :meth:`_step`.
@@ -740,7 +740,7 @@ class SmartBake(_SmartBakeInternal):
         """A checkpoint between the bake's passes (``ptk.CancelScope.report``):
         Esc, or a ``False`` from the caller's ``progress_callback``, stops it
         here, and :meth:`bake` rolls it back. ``nla.bake`` is one call, which
-        no checkpoint can enter."""
+        no checkpoint can enter: the one after it sees an Esc held during it."""
         ptk.CancelScope.report(self._progress_callback, done, total, text)
 
     @CoreUtils.undoable
@@ -790,7 +790,8 @@ class SmartBake(_SmartBakeInternal):
             analysis: Pre-computed analysis. If None, runs :func:`analyze`.
             time_range: Custom time range. If None, auto-detects via :func:`get_time_range`.
             progress_callback: Called ``(current, total, message)`` before each pass
-                (the transforms, the shape keys, the optimize). Its ``False`` cancels
+                (the transforms, the shape keys, the optimize), once the transforms
+                are baked, and at each frame the shape keys are sampled. Its ``False`` cancels
                 the bake there, as Esc does in a panel's armed ``ptk.CancelScope``.
 
         Returns:
@@ -909,11 +910,6 @@ class SmartBake(_SmartBakeInternal):
                 "blend_shape_key_actions": [],
             }
 
-        # Nothing is mutated above this line; from here on a raise is reversed
-        # from `session` (bake's rollback), which every phase below writes
-        # BEFORE it changes the scene.
-        self._in_flight = (result, session)
-
         # ---- Phase 1: transform bake (constraints/IK/drivers) ----
         objects_to_bake = []
         seen = set()
@@ -926,7 +922,11 @@ class SmartBake(_SmartBakeInternal):
         baked_names = set()
         baked_objects_actual: List[Any] = []
         if objects_to_bake:
-            self._step(0, 3, f"Baking {len(objects_to_bake)} object(s)")
+            self._step(0, 4, f"Baking {len(objects_to_bake)} object(s)")
+            # The first change is below: from here on a raise is reversed from
+            # `session` (bake's rollback), which every phase writes BEFORE it
+            # changes the scene.
+            self._in_flight = (result, session)
             pre_bake_actions = {}
             pre_bake_slots = {}
             prior_fake_user = {}
@@ -1084,10 +1084,15 @@ class SmartBake(_SmartBakeInternal):
             result.baked[key] = constraint_names + list(driver_paths)
             result.object_time_ranges[key] = tuple(time_range)
 
-        # ---- Phase 2: blend-shape bake (snapshot drivers, then bake_blend_shapes) ----
+        if objects_to_bake:
+            # nla.bake is one call, which no checkpoint can enter: this one,
+            # after it and its sources' mute, sees an Esc held during it.
+            self._step(1, 4, f"Baked {len(baked_names)} object(s)")
+
+        # ---- Phase 2: blend-shape bake (sample, snapshot, then write) ----
         baked_bs_objects: List[Any] = []
         if blend_shape_keys and self.bake_blend_shapes:
-            self._step(1, 3, "Baking shape keys")
+            self._step(2, 4, "Baking shape keys")
             bs_objects = []
             seen_bs = set()
             for key in blend_shape_keys:
@@ -1096,12 +1101,16 @@ class SmartBake(_SmartBakeInternal):
                     seen_bs.add(obj.name)
                     bs_objects.append(obj)
 
+            # Sampled first: it changes nothing, so a stop there (each frame is a
+            # checkpoint) has nothing to reverse, and the snapshots below are
+            # only ever of a change about to be made.
+            targets, samples = _anim_utils.AnimUtils._sample_blend_shapes(
+                bs_objects, time_range, self.sample_by, self._progress_callback
+            )
+            self._in_flight = (result, session)
             if session is not None:
-                for obj in bs_objects:
-                    sk = getattr(obj.data, "shape_keys", None)
-                    ad = getattr(sk, "animation_data", None) if sk is not None else None
-                    if ad is None:
-                        continue
+                for obj, sk in targets:
+                    ad = sk.animation_data
                     # What the Key's animation_data holds before the bake keys
                     # its driven weights: the Action (none, for a driver-only
                     # Key -- the bake then creates one), its slot, and its
@@ -1130,9 +1139,7 @@ class SmartBake(_SmartBakeInternal):
                         # fresh Action datablock the way the transform bake gets one). The
                         # only way back is recording every existing key so restore can
                         # clear the dense resample and rebuild the originals.
-                        from blendertk.anim_utils._anim_utils import AnimUtils
-
-                        for fc in AnimUtils._slot_fcurves(ad.action):
+                        for fc in _anim_utils.AnimUtils._slot_fcurves(ad.action):
                             key_block = _SmartBakeInternal._shape_key_block_for_fcurve(
                                 sk, fc
                             )
@@ -1143,8 +1150,8 @@ class SmartBake(_SmartBakeInternal):
                                     )
                                 )
 
-            baked_bs_objects = _anim_utils.AnimUtils.bake_blend_shapes(
-                bs_objects, frame_range=time_range, step=self.sample_by
+            baked_bs_objects = _anim_utils.AnimUtils._write_blend_shapes(
+                targets, samples
             )
             for obj in baked_bs_objects:
                 data = blend_shape_keys.get(obj.name)
@@ -1167,7 +1174,7 @@ class SmartBake(_SmartBakeInternal):
                     if obj.name not in optimized_names:
                         optimized_names.append(obj.name)
             if optimize_targets:
-                self._step(2, 3, "Optimizing the baked keys")
+                self._step(3, 4, "Optimizing the baked keys")
                 _anim_utils.AnimUtils.optimize_keys(
                     optimize_targets, **self._optimize_kwargs
                 )
