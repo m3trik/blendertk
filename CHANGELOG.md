@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: the tube rig's auto-bend rest length is read in the space its driver reads (`rig_utils/tube_rig/_tube_rig.py` `_add_auto_bend`).** It came from the controls' `matrix_local`, which carries their parent-inverse, while the driver reads their own channels, so a rig group scaled before the controls step (the granular workflow) bowed the hose at rest. Both now read the controls' `matrix_basis`.
+  - Test(s): `tests/test_tube_rig.py` new check "a root scaled before the controls step leaves the hose straight at rest" (red first: a 2.0 bulge at rest); `test_tube_rig` passes (94); the affected suites pass (47 modules, 5,269 checks).
+
 - **2026-12-04 -- Fixed: Smart Bake stopped during its shape keys hands them back whole, Esc held during `nla.bake` stops it, and a stop before any change says nothing (`anim_utils/smart_bake/_smart_bake.py`, `anim_utils/smart_bake/bake_session.py`, `anim_utils/_anim_utils.py`).** The shape keys' snapshots were taken before their sampling, which Esc can stop, so a stop there rolled back changes never made: each driver still in place drew a warning, and each hand-keyed curve was cleared and keyed again from a snapshot that kept no easing, back, amplitude, period or key type. The sampling now runs first (`_AnimUtilsInternal._sample_blend_shapes`, then `_write_blend_shapes`) and reports each frame, and a snapshot keeps each key whole. With Optimize off (the panel's default) no checkpoint followed `nla.bake`, so an Esc held during it was seen only at the end; one does now. The rollback starts at the bake's first change, so a stop before it no longer warns that the bake stopped part-way.
   - Test(s): `tests/test_smart_bake.py` new `_run_shape_key_stop_checks` and case 5b of `_run_failed_bake_rollback_checks` (all red first); `test_smart_bake` passes (207); the affected suites pass (47 modules, 5,269 checks).
 

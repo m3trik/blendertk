@@ -296,6 +296,30 @@ try:
         f"rest bulge {rest_bulge:.3f}, compressed {mid.delta_location[1]:.3f}",
     )
 
+    # A root scaled BEFORE the controls are made (the granular workflow: the chain,
+    # the rig group scaled, then the controls step) binds them through a scaled
+    # parent-inverse; the rest length is read in the space the driver reads (the
+    # controls' own channels), so the hose is straight at rest there too.
+    reset()
+    t = tube("ScaledRoot", depth=8.0)
+    rig = TubeRig(t, rig_name="scaledroot")
+    armobj, bones = rig.create_joint_chain(rig.resolve_centerline(12), radius=0.3)
+    rig._root.scale = (0.5, 0.5, 0.5)
+    bpy.context.view_layer.update()
+    _curve, controls = rig.attach_spline_rig(
+        armobj, bones, num_controls=3, radius=0.6, enable_auto_bend=True
+    )
+    bpy.context.view_layer.update()
+    mid = controls[len(controls) // 2]
+    rest_bulge = mid.delta_location[1]
+    controls[-1].location.z -= 2.0  # half the scaled hose's length
+    bpy.context.view_layer.update()
+    check(
+        "spline auto_bend: a root scaled before the controls step leaves the hose straight at rest",
+        abs(rest_bulge) < 1e-4 and mid.delta_location[1] > 0.3,
+        f"rest bulge {rest_bulge:.3f}, compressed {mid.delta_location[1]:.3f}",
+    )
+
     # TWIST (chk_twist): Blender Spline IK ignores the curve's point tilt, so enable_twist builds a
     # roll-control bone + per-bone Copy Rotation (constant 1/N influence) that composes AFTER the solve.
     # Rolling the control twists the hose PROGRESSIVELY — the tip cross-section rotates ~fully, the

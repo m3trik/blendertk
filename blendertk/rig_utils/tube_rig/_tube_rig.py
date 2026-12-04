@@ -344,20 +344,19 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         convention, which is perpendicular to the axis for the common
         Z/X-aligned tube. Uses ``delta_location`` so the bulge is ADDITIVE to the
         user's manual handle position (like Maya's separate auto-bend offset
-        group). The distance is read in the rig root's space, the controls'
-        parent (as mayatk's reads its rig group's): a world distance read a
-        parent scaled down after the build as compression and bowed the hose at
-        rest. No-op for fewer than 3 controls (nothing between the two ends to
-        bulge).
+        group). The distance and its rest length are both read from the
+        controls' own channels (``LOCAL_SPACE``, their ``matrix_basis``), which
+        nothing above them moves: a world distance read a parent scaled down
+        after the build as compression and bowed the hose at rest, and a rest
+        length taken through the parent-inverse of a root scaled before the
+        controls were made did the same. No-op for fewer than 3 controls
+        (nothing between the two ends to bulge).
         """
-        import bpy
-
         if len(controls) < 3:
             return
         start, end = controls[0], controls[-1]
         mid = controls[len(controls) // 2]
-        bpy.context.view_layer.update()
-        rest = (start.matrix_local.translation - end.matrix_local.translation).length
+        rest = (start.matrix_basis.translation - end.matrix_basis.translation).length
         RigUtils.add_distance_driver(
             mid,
             "delta_location",
