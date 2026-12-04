@@ -1563,7 +1563,7 @@ _PBR_LOBE_TYPES = frozenset(
 
 # Every map-type key :meth:`MatUtils.create_pbr_material` knows how to consume. A texture that
 # classifies to a type OUTSIDE this set has no Principled input to land on, so it is *reported*
-# rather than silently ignored — the mirror of mayatk's "shader has no matching slot" row. Keep
+# rather than silently ignored — the mirror of mayatk's "no matching slot" row. Keep
 # in sync with the wiring sections of ``create_pbr_material``.
 _PBR_HANDLED = frozenset(
     {

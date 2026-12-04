@@ -1,6 +1,8 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Docs: a comment quotes mayatk's slot row as it reads now (`mat_utils/_mat_utils.py`).**
+
 - **2026-12-04 -- Docs: "recolor" and "colorway" in American spelling (`mat_utils/render_opacity/render_effects.py`, `tests/test_render_opacity.py`).** The workspace's spelling check now knows the British forms of both words, so the ones prose still held are swapped.
   - Tests: `check_english_only.py` passes.
 
