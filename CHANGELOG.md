@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Docs: "recolor" and "colorway" in American spelling (`mat_utils/render_opacity/render_effects.py`, `tests/test_render_opacity.py`).** The workspace's spelling check now knows the British forms of both words, so the ones prose still held are swapped.
+  - Tests: `check_english_only.py` passes.
+
 - **2026-12-04 -- Docs: `add_distance_driver` says what `"LOCAL_SPACE"` reads (`rig_utils/_rig_utils.py`).** Each object's own channels (its `matrix_basis`, without the parent-inverse), where it said each object's parent space.
 
 - **2026-12-04 -- Fixed: a material's Principled BSDF is never a leftover node (`mat_utils/_mat_utils.py`).** `_principled_node`, which MatManifest, the scene audit, the material records and the render effects read a material through, fell back to the first Principled in the tree whenever the output rendered none, so a material rendering an Emission reported an unused node's maps. It now reads the Principled the active output renders; else one feeding another Material Output (an export view beside the render, such as a live shadow plane's, the pairing Blender's FBX exporter reads); else, with nothing wired to the active output yet, the first in the tree. An unwired leftover beside a rendered Emission is not read.

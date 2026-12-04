@@ -662,7 +662,7 @@ try:
         ),
         detail=f"{list(a['highlightColor'])[:3]}",
     )
-    check("a recolour leaves the pulse keys alone", before == after)
+    check("a recolor leaves the pulse keys alone", before == after)
     check(
         "an object without the channel is skipped",
         RenderEffects.set_channel_color([a, plain], color=(1.0, 0.0, 0.0))
