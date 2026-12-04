@@ -63,7 +63,7 @@ _BAKE_TEMPLATE = _TEMPLATE_DIR / "_bake_scene.py"
 #: bake's key is otherwise its SOURCE's identity, so a package upgrade that changes
 #: nothing about bakes keeps every file's bake (the engine files' own mtimes, the key
 #: before, re-baked every linked library on upgrade). Mirror of mayatk's.
-_BAKE_FORMAT = 1
+_BAKE_FORMAT = 2
 #: The project bake store's name: its slots are ``<project>/cache/bridge/
 #: btk_bake_cache_<source stem>_<hash8>.blend`` (``CachedArtifact`` prefixes
 #: ``<name>_cache_``), scratch under the temp root. mayatk's is ``mtk_bake``.

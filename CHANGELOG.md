@@ -1,6 +1,8 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: an upgrade re-bakes a Maya scene the last release baked (`env_utils/maya_bridge/_scene_import.py` `_BAKE_FORMAT` 1 to 2).** The import changed what a bake holds for the same source since the last release (a referenced scene's sidecar data, values set where no node feeds a socket), and the format was not bumped, so a bake made before the upgrade passed for current and kept the old result.
+
 - **2026-12-04 -- Docs: the front page is shorter (`docs/README.md`).** Asides and internals are cut: the session-safety section (the `BlenderConnection` entry says it), the parity plan's links, each guide's list of contents. The example stays. 962 words to 724.
 
 - **2026-12-03 -- Changed: the rig builder's measurement scope and the manifest's placement keep the frame through `CoreUtils.preserved_frame` (`rig_utils/rig_graph_build.py` `RigGraphBuilder.scope`, `anim_utils/shots/shot_manifest/_shot_manifest.py` `BlenderShotManifest._placing`).** Both set the frame back by hand in a `finally`, every time and unguarded. The shared helper sets it again only when the block left it elsewhere, keeps the subframe, and logs a failed restore rather than masking the block's own error, as mayatk's twins do.
