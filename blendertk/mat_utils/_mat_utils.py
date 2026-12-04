@@ -199,45 +199,52 @@ class _MatUtilsInternal:
             return surf.links[0].from_node
         return None
 
-    #: Shader nodes an unlit surface may route through between its Emission
-    #: and the output: the shader inputs of a mix / add, or a reroute.
-    _UNLIT_ROUTES = ("MIX_SHADER", "ADD_SHADER", "REROUTE")
+    #: Nodes a surface routes through between its shaders and the output:
+    #: the shader inputs of a mix / add, or a reroute.
+    _SHADER_ROUTES = ("MIX_SHADER", "ADD_SHADER", "REROUTE")
+
+    @staticmethod
+    def _rendered_shaders(tree, limit: int = 64):
+        """The shader nodes *tree*'s ACTIVE output renders, nearest first.
+
+        Walked from its Surface back through mix / add shaders (their SHADER
+        inputs only -- a mix factor is data, a texture's alpha) and reroutes.
+        An empty list when nothing feeds the Surface; ``None`` once the walk
+        passes *limit* nodes (bounded: a tree is a graph).
+        """
+        queue = [_MatUtilsInternal._tree_surface_node(tree)]
+        seen, shaders = set(), []
+        for node in queue:  # the queue grows while walked: breadth first
+            if node is None or node.name in seen:
+                continue
+            seen.add(node.name)
+            if len(seen) > limit:
+                return None
+            if node.type not in _MatUtilsInternal._SHADER_ROUTES:
+                shaders.append(node)
+                continue
+            for socket in node.inputs:
+                if node.type == "REROUTE" or socket.type == "SHADER":
+                    queue.extend(link.from_node for link in socket.links)
+        return shaders
 
     @staticmethod
     def _is_unlit(material, limit: int = 64) -> bool:
         """Is *material* Blender's unlit model: Emission, with no other BSDF?
 
-        Walked from the ACTIVE output's Surface back through mix / add shaders
-        (their SHADER inputs only -- a mix factor is data, a texture's alpha):
-        an Emission shader must be reached, and nothing but a Transparent BSDF
-        beside it -- what the shadow rigs and a detached shadow plane build.
-        Any other shader (a Principled BSDF, a group) is lit, or unknown, and
-        leaves the material out. Bounded. The one rule the ``materials``
-        record states a surface unlit by (``MaterialRecords``) and an
-        emissive group refuses one by (``EmissiveGroups``).
+        Of the shaders its active output renders (``_rendered_shaders``), an
+        Emission must be one, and nothing but a Transparent BSDF beside it --
+        what the shadow rigs and a detached shadow plane build. Any other
+        shader (a Principled BSDF, a group) is lit, or unknown, and leaves the
+        material out, as does a walk past *limit*. The one rule the
+        ``materials`` record states a surface unlit by (``MaterialRecords``)
+        and an emissive group refuses one by (``EmissiveGroups``).
         """
-        tree = MatUtils.get_node_tree(material)
-        first = _MatUtilsInternal._tree_surface_node(tree)
-        if first is None:
-            return False
-        emits = False
-        seen, queue = set(), [first]
-        while queue:
-            node = queue.pop()
-            if node is None or node.name in seen:
-                continue
-            seen.add(node.name)
-            if len(seen) > limit:
-                return False
-            if node.type == "EMISSION":
-                emits = True
-            elif node.type in _MatUtilsInternal._UNLIT_ROUTES:
-                for socket in node.inputs:
-                    if node.type == "REROUTE" or socket.type == "SHADER":
-                        queue.extend(link.from_node for link in socket.links)
-            elif node.type != "BSDF_TRANSPARENT":
-                return False
-        return emits
+        shaders = _MatUtilsInternal._rendered_shaders(
+            MatUtils.get_node_tree(material), limit
+        )
+        types = {node.type for node in shaders or ()}
+        return "EMISSION" in types and types <= {"EMISSION", "BSDF_TRANSPARENT"}
 
     @staticmethod
     def _mat_surface_type(mat):
@@ -875,11 +882,17 @@ class _MatUtilsInternal:
 
     @staticmethod
     def _principled_node(mat):
-        """The material's Principled BSDF node, or None."""
+        """The material's Principled BSDF, or None: the one its active output
+        renders (``_rendered_shaders``), else the first in its tree (a graph
+        not wired to its output yet)."""
         tree = MatUtils.get_node_tree(mat)
         if tree is None:
             return None
-        return next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+        rendered = _MatUtilsInternal._rendered_shaders(tree) or []
+        return next(
+            (n for n in (*rendered, *tree.nodes) if n.type == "BSDF_PRINCIPLED"),
+            None,
+        )
 
     @staticmethod
     def _set_principled_inputs(node, params):

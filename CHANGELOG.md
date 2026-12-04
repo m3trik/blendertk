@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: a material's Principled BSDF is the one its output renders (`mat_utils/_mat_utils.py` `_principled_node`, `_rendered_shaders`).** It was the first in the node tree, so a leftover Principled ahead of the wired one was read, written and audited in its place (the manifest, the delivery, the bridge, render opacity, the scene audit). The active output's Surface is now walked back through mix and add shaders and reroutes, the walk `_is_unlit` already made, now shared by both; a tree not wired to its output still gets its first Principled.
+  - Test(s): `tests/test_mat_manifest.py` two new checks (red first: the leftover was read); `test_mat_manifest` passes (59); the affected suites pass (47 modules, 5,269 checks).
+
 - **2026-12-04 -- Fixed: the tube rig's auto-bend rest length is read in the space its driver reads (`rig_utils/tube_rig/_tube_rig.py` `_add_auto_bend`).** It came from the controls' `matrix_local`, which carries their parent-inverse, while the driver reads their own channels, so a rig group scaled before the controls step (the granular workflow) bowed the hose at rest. Both now read the controls' `matrix_basis`.
   - Test(s): `tests/test_tube_rig.py` new check "a root scaled before the controls step leaves the hose straight at rest" (red first: a 2.0 bulge at rest); `test_tube_rig` passes (94); the affected suites pass (47 modules, 5,269 checks).
 

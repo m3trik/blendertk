@@ -162,6 +162,33 @@ try:
             ptk.MaterialReading.check(reading),
         )
 
+        # The Principled the material renders through, not the first in its
+        # tree: a leftover one before it, and one reached through a mix.
+        from blendertk.mat_utils._mat_utils import _MatUtilsInternal
+
+        mat, tree, leftover = graphed("read_fed_second")
+        fed = tree.nodes.new("ShaderNodeBsdfPrincipled")
+        output = next(n for n in tree.nodes if n.type == "OUTPUT_MATERIAL")
+        tree.links.new(fed.outputs[0], output.inputs["Surface"])
+        tex = image_node(tree, rgb)
+        tree.links.new(tex.outputs["Color"], fed.inputs["Base Color"])
+        check(
+            "reading: the Principled the output renders through is read, not the first in the tree",
+            _MatUtilsInternal._principled_node(mat) == fed
+            and MatManifest.reading(mat)["maps"] == [{"channel": "baseColor", "file": os.path.normpath(rgb)}],
+            MatManifest.reading(mat),
+        )
+        mix = tree.nodes.new("ShaderNodeMixShader")
+        clear = tree.nodes.new("ShaderNodeBsdfTransparent")
+        tree.links.new(clear.outputs[0], mix.inputs[1])
+        tree.links.new(fed.outputs[0], mix.inputs[2])
+        tree.links.new(mix.outputs[0], output.inputs["Surface"])
+        check(
+            "reading: a Principled reached through a mix is the one read",
+            _MatUtilsInternal._principled_node(mat) == fed,
+            _MatUtilsInternal._principled_node(mat),
+        )
+
         mat, tree, bsdf = graphed("read_packed")
         orm = image_node(tree, rgb)
         split = tree.nodes.new("ShaderNodeSeparateColor")
