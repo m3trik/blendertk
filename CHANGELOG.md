@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Changed: `lightmap_baker.py` imports `CoreUtils` once (`light_utils/lightmap_baker/lightmap_baker.py`).** Ten function-local imports repeated the module-level one.
+  - Test(s): `test_lightmap_baker` passes (441); the affected suites pass (47 modules, 5,269 checks).
+
 - **2026-12-04 -- Fixed: a Maya scene import's scripts write the manifest version pythontk declares, and its cache key carries pythontk's version (`env_utils/maya_bridge/_scene_import.py`, `templates/_import_scene.py`, `templates/_import_scene_usd.py`).** As in mayatk: each template wrote `"version": 4` as its own number, and the conversion cache missed an upgrade of the pythontk calls its scripts make.
   - Test(s): `tests/test_scene_import.py` new checks on the cache key and on both routes' rendered version (red first at HEAD); two older checks read the raw templates for a literal version and now expect the placeholder; `test_scene_import` passes (405), and the affected suites pass (47 modules, 5,269 checks).
 

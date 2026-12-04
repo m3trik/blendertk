@@ -700,8 +700,6 @@ class LightmapBaker(ptk.LoggingMixin):
         # Read once: the Scope's lights are found in what the bake was handed,
         # and the bake itself selects along the way.
         if objects is None:
-            from blendertk.core_utils._core_utils import CoreUtils
-
             objects = CoreUtils.selected_objects()
         # The Exclude set comes off BEFORE anything else touches the scene.
         targets, result.excluded, result.moving = self._targets(objects)
@@ -1864,8 +1862,6 @@ class LightmapBaker(ptk.LoggingMixin):
     def _rendered_collections() -> set:
         """:meth:`_render_collections` of the layer a bake renders: the window's
         (windowless, the scene's default layer)."""
-        from blendertk.core_utils._core_utils import CoreUtils
-
         return LightmapBaker._render_collections(CoreUtils._active_view_layer())
 
     @staticmethod
@@ -2015,8 +2011,6 @@ class LightmapBaker(ptk.LoggingMixin):
         rather than the whole table. *names* keeps the rows to those lights (``None``:
         every one); a light in *hidden* is marked as switched on for the bake.
         """
-        from blendertk.core_utils._core_utils import CoreUtils
-
         vl = CoreUtils._active_view_layer()  # the window's (windowless: the default)
         keep = None if names is None else set(names)
         rows: List[str] = []
@@ -4619,8 +4613,6 @@ class LightmapBaker(ptk.LoggingMixin):
         ``False`` cancels before anything is written. One undo step for the
         file's part.
         """
-        from blendertk.core_utils._core_utils import CoreUtils
-
         result = LightmapBakeResult()
         groups = self._combine_groups(maps)
         if not groups:
@@ -5022,8 +5014,6 @@ class LightmapBaker(ptk.LoggingMixin):
         read once (its lights are the Scope's own -- :meth:`_scope_lights`)."""
         if objects is not None:
             return objects
-        from blendertk.core_utils._core_utils import CoreUtils
-
         return CoreUtils.selected_objects()
 
     def _bake_lights(self, scope=None) -> _BakeLights:
@@ -5087,8 +5077,6 @@ class LightmapBaker(ptk.LoggingMixin):
         """
         import bpy
 
-        from blendertk.core_utils._core_utils import CoreUtils
-
         def scene_meshes():
             return TextureBaker.resolve_meshes(list(bpy.context.scene.objects))
 
@@ -5119,8 +5107,6 @@ class LightmapBaker(ptk.LoggingMixin):
         or every one in the scene."""
         import bpy
 
-        from blendertk.core_utils._core_utils import CoreUtils
-
         def scene_lights():
             return [o for o in bpy.context.scene.objects if o.type == "LIGHT"]
 
@@ -5147,8 +5133,6 @@ class LightmapBaker(ptk.LoggingMixin):
         select and is left out of the objects this returns."""
         import bpy
 
-        from blendertk.core_utils._core_utils import CoreUtils
-
         found = [
             bpy.data.objects.get(obj) if isinstance(obj, str) else obj
             for obj in objects or ()
@@ -5170,8 +5154,6 @@ class LightmapBaker(ptk.LoggingMixin):
         from blendertk.node_utils._node_utils import NodeUtils
 
         if objects is None:
-            from blendertk.core_utils._core_utils import CoreUtils
-
             objects = CoreUtils.selected_objects()
         given = [
             bpy.data.objects.get(o) if isinstance(o, str) else o
@@ -5286,8 +5268,6 @@ class LightmapBaker(ptk.LoggingMixin):
         and left off, never a failed bake. Yields the lights it switched on.
         """
         import bpy
-
-        from blendertk.core_utils._core_utils import CoreUtils
 
         lights = []
         for name in names or []:
