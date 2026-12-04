@@ -2733,7 +2733,9 @@ def _run_shape_key_stop_checks():
     dropping each key's easing and type, which the snapshot did not record.
     And the bake keyed every weight of a mesh it baked, and removed every
     driver on its Key: a still weight kept a curve after the restore, and a
-    driver on a slider's range came back as a driver on the weight. Returns
+    driver on a slider's range came back as a driver on the weight. Its
+    analysis still named that driver, so the result listed it as baked and a
+    Key with only such a driver ran a bake that keyed nothing. Returns
     ``"OK ..."``/``"FAIL ..."`` lines. Added: 2026-12-04
     """
     lines = []
@@ -2928,11 +2930,34 @@ def _run_shape_key_stop_checks():
             and after["drivers"] == [('key_blocks["KeyS"].slider_max', "2.0")],
             f"after={after}",
         )
+        baked = sorted(result.baked.get(mesh.name, []))
+        check(
+            "...and its result names the weights it keyed, not the slider's driver",
+            baked == ['key_blocks["Key1"].value', 'key_blocks["Key2"].value'],
+            f"baked={baked}",
+        )
         SmartBake.restore(result.session_id)
         check(
             "...and its restore hands the shape keys back as they were",
             state(mesh) == before,
             f"before={before} after={state(mesh)}",
+        )
+
+        # ---- (5) a Key whose only driver sets a slider's range has nothing
+        # to bake, so the analysis, which names what the bake keys, finds none ----
+        reset()
+        bpy.ops.mesh.primitive_cube_add()
+        lone = bpy.context.active_object
+        lone.name = "SkSliderOnly"
+        lone.shape_key_add(name="Basis")
+        ranged = lone.shape_key_add(name="KeyS").driver_add("slider_max").driver
+        ranged.type = "SCRIPTED"
+        ranged.expression = "2.0"
+        entry = SmartBake(objects=[lone], bake_blend_shapes=True).analyze().get(lone.name)
+        check(
+            "a Key whose only driver sets a slider's range needs no bake",
+            entry is None or "blend_shape" not in entry.driven_sources,
+            f"driven_sources={entry.driven_sources if entry else None}",
         )
     except Exception as e:  # pragma: no cover - failure path prints its own traceback
         import traceback

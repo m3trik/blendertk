@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: Smart Bake's analysis names the shape keys the bake keys (`anim_utils/smart_bake/_smart_bake.py`).** The analysis read every driver and curve on a mesh's shape-key datablock, so a driver on a slider's range, or a curve on another property, put the mesh in the bake list and widened its time range, while the bake itself (`AnimUtils.bake_blend_shapes`) keys only the weights a driver or curve moves. The analysis now reads the bake's own targets (`AnimUtils._moving_key_blocks`): the list, the time range and the result name what the bake does.
+  - Tests: `tests/test_smart_bake.py` case (4) names its two weights, and case (5), a Key with only a `slider_max` driver, needs no bake (both fail on the old analysis).
+
 - **2026-12-04 -- Fixed: a shape-key bake keys only the weights a driver or the Key's own curves move (`anim_utils/_anim_utils.py` `bake_blend_shapes`, new private `_moving_key_blocks`; `anim_utils/smart_bake/_smart_bake.py`).** It keyed every weight of a mesh it baked and removed every driver on its Key. A still weight kept a curve after Smart Bake's restore, pinning its slider, and a driver on another property (a slider's range) was removed, then rebuilt on restore as a driver on the weight. Smart Bake records only what the bake changes, so its restore rebuilds nothing else. mayatk bakes only driven weights already.
   - Test(s): `tests/test_smart_bake.py` `_run_shape_key_stop_checks`: a still weight with a driven slider range in the rig, and new case 4 (red first: the weight keyed, the slider's driver rebuilt as the weight's); `test_smart_bake` passes (209), `test_anim_utils` (16); the affected suites pass (17 modules, 2,716 checks; Unity's 8 end-to-end twins).
 

@@ -582,11 +582,13 @@ class SmartBake(_SmartBakeInternal):
     def _analyze_blend_shapes(
         self, objects: List[Any], results: Dict[str, BakeAnalysis]
     ) -> None:
-        """Detect driven/animated shape-key weights — same condition as
-        ``AnimUtils.bake_blend_shapes()`` uses to pick its targets (reused rather than
-        re-derived): a live driver on the shape-keys datablock, or its own action fcurves.
+        """Detect the shape-key weights the bake keys: each key's value a live
+        driver or the animating slot's curves move (``AnimUtils._moving_key_blocks``,
+        the targets ``AnimUtils.bake_blend_shapes()`` picks, reused rather than
+        re-derived), so the analysis, the time range and the result name what the
+        bake does. A driver on anything else, such as a slider's range, is no target.
         Unlike the constraint/driver buckets above, mute state is not checked here —
-        ``bake_blend_shapes()`` destructively removes a shape-key driver outright regardless of
+        ``bake_blend_shapes()`` destructively removes a weight's driver outright regardless of
         mute (there is no mute-and-restore path for this bucket; see ``bake_session.py``)."""
         from blendertk.anim_utils._anim_utils import AnimUtils
 
@@ -594,19 +596,7 @@ class SmartBake(_SmartBakeInternal):
             if obj.type != "MESH":
                 continue
             sk = getattr(obj.data, "shape_keys", None)
-            ad = getattr(sk, "animation_data", None) if sk is not None else None
-            if ad is None:
-                continue
-            # Drivers AND action fcurves both count — a datablock can carry both
-            # (drivers on some keys, an action keying others, or both on one key),
-            # and bake_blend_shapes touches both, so neither may shadow the other.
-            names = [fc.data_path for fc in ad.drivers]
-            if ad.action is not None:
-                names.extend(
-                    fc.data_path
-                    for fc in AnimUtils._slot_fcurves(ad.action)
-                    if fc.data_path not in names
-                )
+            names = list(AnimUtils._moving_key_blocks(sk).values())
             if not names:
                 continue
 
