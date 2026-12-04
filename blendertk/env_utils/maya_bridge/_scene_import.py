@@ -119,8 +119,9 @@ _DIRECT_BAKE_EXTENSIONS = (".fbx", *USD_EXTENSIONS)
 BAKE_SOURCE_EXTENSIONS = SUPPORTED_EXTENSIONS + _DIRECT_BAKE_EXTENSIONS
 
 # The sidecar a bake made before 2026-10-13 carried beside it, naming the scene it came
-# from (its own record does now: BAKE_INFO_TEXT). Read for one release, so a file that
-# links an old temp bake still maps it back to its row (and re-homes it).
+# from (its own record does now: BAKE_INFO_TEXT). Read until the notice in
+# ptk.BakeCache.source_of ends it, so a file that links an old temp bake still maps it
+# back to its row (and re-homes it).
 BAKE_SOURCE_SUFFIX = ".source.json"
 
 # Child-process argv for the bake Blender: headless, factory settings (deterministic,
@@ -386,6 +387,8 @@ class MayaSceneImport(ptk.LoggingMixin):
             "EXTRA_SYS_PATH": repr(ptk.HandoffBridge.import_roots("pythontk")),
             "RIG_MODE": repr(rig_mode),
             "RIG_CAPABILITY": repr(capability),
+            # The manifest's version is pythontk's: no template states its own.
+            "MANIFEST_VERSION": repr(ptk.HandoffManifest.VERSION),
         }
         if via == "usd":
             context["OUT_USD"] = ptk.ScriptTemplate.child_path(out_path)
@@ -491,12 +494,13 @@ class MayaSceneImport(ptk.LoggingMixin):
         mtime + size), the Maya-side options that shape the artifact, the
         conversion template's own identity (per *via*, with the texts it
         shares) -- a template fix must invalidate stale cached payloads, or a
-        retry after an upgrade replays the old bug -- and the manifest's
-        version: the walk the script's readers call is pythontk's, outside the
-        script's file, and the version is raised whenever what it writes
-        changes shape."""
+        retry after an upgrade replays the old bug -- and pythontk's version:
+        the walk, the readers and every other pythontk call the script makes
+        are outside its file, and an upgrade can change what they write while
+        the manifest keeps its shape."""
         return ptk.CachedArtifact.key(
             sorted(script_opts.items()),
+            ptk.__version__,
             ptk.HandoffManifest.VERSION,
             files=[src, cls._template(via), *_SHARED_TEXTS.values()],
         )

@@ -717,7 +717,7 @@ def write_manifest(
     side, not as silently pink geometry (live production report).
     """
     data = {
-        "version": 4,
+        "version": __MANIFEST_VERSION__,
         "materials": entries,
         "visibility": visibility,
         "transforms": node_types,

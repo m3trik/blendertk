@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: a Maya scene import's scripts write the manifest version pythontk declares, and its cache key carries pythontk's version (`env_utils/maya_bridge/_scene_import.py`, `templates/_import_scene.py`, `templates/_import_scene_usd.py`).** As in mayatk: each template wrote `"version": 4` as its own number, and the conversion cache missed an upgrade of the pythontk calls its scripts make.
+  - Test(s): `tests/test_scene_import.py` new checks on the cache key and on both routes' rendered version (red first at HEAD); two older checks read the raw templates for a literal version and now expect the placeholder; `test_scene_import` passes (405), and the affected suites pass (47 modules, 5,269 checks).
+
 - **2026-12-04 -- Fixed: a material's Principled BSDF is the one its output renders (`mat_utils/_mat_utils.py` `_principled_node`, `_rendered_shaders`).** It was the first in the node tree, so a leftover Principled ahead of the wired one was read, written and audited in its place (the manifest, the delivery, the bridge, render opacity, the scene audit). The active output's Surface is now walked back through mix and add shaders and reroutes, the walk `_is_unlit` already made, now shared by both; a tree not wired to its output still gets its first Principled.
   - Test(s): `tests/test_mat_manifest.py` two new checks (red first: the leftover was read); `test_mat_manifest` passes (59); the affected suites pass (47 modules, 5,269 checks).
 

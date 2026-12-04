@@ -1016,7 +1016,7 @@ def write_manifest(
 
     groups = collect_instance_groups(cmds)
     data = {
-        "version": 4,
+        "version": __MANIFEST_VERSION__,
         "format": "paths",
         "instances": groups,
         "materials": materials or [],

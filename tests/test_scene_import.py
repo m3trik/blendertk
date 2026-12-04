@@ -1518,6 +1518,26 @@ try:
         MayaSceneImport._cache_key(__file__, {}, "usd")
         != MayaSceneImport._cache_key(__file__, {}, "fbx"),
     )
+    # The walk, the readers and every other pythontk call a script makes are
+    # outside its file: an upgrade that changes what they write can keep the
+    # manifest's shape, and must miss a payload cached before it.
+    from unittest import mock as _mock_key
+
+    _key_before = MayaSceneImport._cache_key(__file__, {}, "fbx")
+    with _mock_key.patch.object(ptk, "__version__", "999.0.0"):
+        _key_after = MayaSceneImport._cache_key(__file__, {}, "fbx")
+    check("cache key: pythontk's version is part of it", _key_after != _key_before)
+    # Each template has the version it writes from the renderer, never as a
+    # number of its own (mirror of mayatk's).
+    for _via, _out in (("fbx", r"C:\o.fbx"), ("usd", r"C:\o.usd")):
+        _raw = open(MayaSceneImport._template(_via), encoding="utf-8").read()
+        _script = eng.render_script(r"C:\s.ma", _out, via=_via)
+        check(
+            f"render ({_via}): the manifest version is pythontk's, from the renderer",
+            '"version": 4' not in _raw
+            and '"version": __MANIFEST_VERSION__' in _raw
+            and f'"version": {ptk.HandoffManifest.VERSION},' in _script,
+        )
     # Live regression (user report, 2026-08-02): a production scene pulled via USD
     # arrived with a `prototypes` collection of uneditable collection-instance
     # Empties AND lost materials. Measured cause: with exportInstances=True a
@@ -3541,7 +3561,7 @@ try:
     check(
         "USD template: sidecar records sanitized prim PATHS",
         "def _sanitize_prim_name" in usd_txt
-        and f'"version": {ptk.HandoffManifest.VERSION}' in usd_txt
+        and '"version": __MANIFEST_VERSION__' in usd_txt  # its renderer fills it in
         and '"format": "paths"' in usd_txt,
     )
     # A failed conversion must leave NO artifact: success is judged by it. Only a
@@ -4478,9 +4498,14 @@ try:
                 _text = _fh.read()
             _found = _re_ver.findall(r'"version":\s*(\d+)', _text)
             # A producer building through ``HandoffManifest`` writes the class's
-            # own number (``VERSION_KEY: HandoffManifest.VERSION``) -- it cannot
-            # drift, so the spelling counts as writing the version.
-            _symbolic = _re_ver.search(r"VERSION_KEY\s*:\s*[\w.]*\bVERSION\b", _text)
+            # own number (``VERSION_KEY: HandoffManifest.VERSION``), and a
+            # template the number its renderer fills in (``__MANIFEST_VERSION__``):
+            # neither can drift, so the spelling counts as writing the version.
+            _symbolic = _re_ver.search(
+                r"VERSION_KEY\s*:\s*[\w.]*\bVERSION\b|"
+                r'"version":\s*__MANIFEST_VERSION__',
+                _text,
+            )
             if not _found and not _symbolic:
                 _ver_bad.append(f"{_pname}: writes no version")
             _ver_bad += [
