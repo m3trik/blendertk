@@ -882,17 +882,30 @@ class _MatUtilsInternal:
 
     @staticmethod
     def _principled_node(mat):
-        """The material's Principled BSDF, or None: the one its active output
-        renders (``_rendered_shaders``), else the first in its tree (a graph
-        not wired to its output yet)."""
+        """The material's Principled BSDF, or None. The one its active output
+        renders (``_rendered_shaders``) comes first; else one feeding another
+        Material Output (an export view beside the render, a live shadow
+        plane's: the pairing Blender's FBX exporter reads); else, with nothing
+        wired to the active output yet or a graph past the walk's bound, the
+        first in its tree. An output that renders no Principled (an Emission,
+        a group) and no such view has none: a leftover node is not read."""
         tree = MatUtils.get_node_tree(mat)
         if tree is None:
             return None
-        rendered = _MatUtilsInternal._rendered_shaders(tree) or []
-        return next(
-            (n for n in (*rendered, *tree.nodes) if n.type == "BSDF_PRINCIPLED"),
+        rendered = _MatUtilsInternal._rendered_shaders(tree)
+        viewed = (
+            link.from_node
+            for out in tree.nodes
+            if out.type == "OUTPUT_MATERIAL" and out.inputs.get("Surface")
+            for link in out.inputs["Surface"].links
+        )
+        found = next(
+            (n for n in (*(rendered or ()), *viewed) if n.type == "BSDF_PRINCIPLED"),
             None,
         )
+        if found is not None or rendered:
+            return found
+        return next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
 
     @staticmethod
     def _set_principled_inputs(node, params):

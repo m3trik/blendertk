@@ -188,6 +188,34 @@ try:
             _MatUtilsInternal._principled_node(mat) == fed,
             _MatUtilsInternal._principled_node(mat),
         )
+        # An output that renders no Principled has none, though the tree holds
+        # two (a leftover node is not read); with nothing wired to it yet, the
+        # tree's first stands in.
+        emit = tree.nodes.new("ShaderNodeEmission")
+        tree.links.new(emit.outputs[0], output.inputs["Surface"])
+        check(
+            "reading: an output that renders an Emission has no Principled to read",
+            _MatUtilsInternal._principled_node(mat) is None,
+            _MatUtilsInternal._principled_node(mat),
+        )
+        # ...unless another output reads one: an export view beside the render
+        # (a live shadow plane's), the pairing Blender's FBX exporter reads.
+        view = tree.nodes.new("ShaderNodeOutputMaterial")
+        tree.links.new(leftover.outputs[0], view.inputs["Surface"])
+        output.is_active_output = True
+        check(
+            "reading: a Principled another output reads is the export view, read",
+            not view.is_active_output and _MatUtilsInternal._principled_node(mat) == leftover,
+            (view.is_active_output, _MatUtilsInternal._principled_node(mat)),
+        )
+        tree.nodes.remove(view)
+        for link in list(output.inputs["Surface"].links):
+            tree.links.remove(link)
+        check(
+            "reading: with nothing wired to the output yet, the tree's first Principled",
+            _MatUtilsInternal._principled_node(mat) == leftover,
+            _MatUtilsInternal._principled_node(mat),
+        )
 
         mat, tree, bsdf = graphed("read_packed")
         orm = image_node(tree, rgb)

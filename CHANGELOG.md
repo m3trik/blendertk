@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: a material's Principled BSDF is never a leftover node (`mat_utils/_mat_utils.py`).** `_principled_node`, which MatManifest, the scene audit, the material records and the render effects read a material through, fell back to the first Principled in the tree whenever the output rendered none, so a material rendering an Emission reported an unused node's maps. It now reads the Principled the active output renders; else one feeding another Material Output (an export view beside the render, such as a live shadow plane's, the pairing Blender's FBX exporter reads); else, with nothing wired to the active output yet, the first in the tree. An unwired leftover beside a rendered Emission is not read.
+  - Tests: `tests/test_mat_manifest.py` (an Emission output reads none, an export view is read, nothing wired reads the tree's first) and `tests/test_shadow_rig.py` (the live plane's export view; it failed on a draft that dropped the view).
+
 - **2026-12-04 -- Fixed: Smart Bake's analysis names the shape keys the bake keys (`anim_utils/smart_bake/_smart_bake.py`).** The analysis read every driver and curve on a mesh's shape-key datablock, so a driver on a slider's range, or a curve on another property, put the mesh in the bake list and widened its time range, while the bake itself (`AnimUtils.bake_blend_shapes`) keys only the weights a driver or curve moves. The analysis now reads the bake's own targets (`AnimUtils._moving_key_blocks`): the list, the time range and the result name what the bake does.
   - Tests: `tests/test_smart_bake.py` case (4) names its two weights, and case (5), a Key with only a `slider_max` driver, needs no bake (both fail on the old analysis).
 
