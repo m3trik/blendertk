@@ -1422,8 +1422,9 @@ class RigUtils:
     ):
         """Drive ``obj.<data_path>[index]`` from the live distance between objects ``a`` and ``b``
         (a ``LOC_DIFF`` variable named ``var_name``), each read in *space*, a target
-        ``transform_space``: ``"LOCAL_SPACE"`` reads each in its parent's space, so two siblings'
-        distance ignores any scale above their parent. Replaces a Maya ``distanceBetween`` +
+        ``transform_space``: ``"LOCAL_SPACE"`` reads each object's own channels (its
+        ``matrix_basis``, without the parent-inverse), so two siblings' distance ignores any scale
+        above their parent. Replaces a Maya ``distanceBetween`` +
         driven key. ``expression`` is evaluated with that variable in scope (default just the
         distance).
 

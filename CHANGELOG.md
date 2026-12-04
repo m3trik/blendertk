@@ -1,6 +1,8 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Docs: `add_distance_driver` says what `"LOCAL_SPACE"` reads (`rig_utils/_rig_utils.py`).** Each object's own channels (its `matrix_basis`, without the parent-inverse), where it said each object's parent space.
+
 - **2026-12-04 -- Fixed: a material's Principled BSDF is never a leftover node (`mat_utils/_mat_utils.py`).** `_principled_node`, which MatManifest, the scene audit, the material records and the render effects read a material through, fell back to the first Principled in the tree whenever the output rendered none, so a material rendering an Emission reported an unused node's maps. It now reads the Principled the active output renders; else one feeding another Material Output (an export view beside the render, such as a live shadow plane's, the pairing Blender's FBX exporter reads); else, with nothing wired to the active output yet, the first in the tree. An unwired leftover beside a rendered Emission is not read.
   - Tests: `tests/test_mat_manifest.py` (an Emission output reads none, an export view is read, nothing wired reads the tree's first) and `tests/test_shadow_rig.py` (the live plane's export view; it failed on a draft that dropped the view).
 
