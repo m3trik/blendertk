@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-04 -- Fixed: a Marmoset or Substance script not saved as UTF-8 no longer breaks the script list, and a send names the fix (`mat_utils/substance_bridge/_substance_engine.py`, `mat_utils/marmoset_bridge/_marmoset_engine.py`).** The copies of mayatk's engines, byte for byte: a listing reads past a character that does not decode, and a send logs one error that says to save the script as UTF-8.
+  - Tests: mayatk's `tests/test_substance_bridge.py` and `tests/mock_tests/test_marmoset_bridge.py` run the same code; `extapps/tests/test_vendor_sync.py` holds the copies identical.
+
 - **2026-12-04 -- Fixed: a headless Toolbag bake closes Toolbag however its script ends (`mat_utils/marmoset_bridge/templates/bake.py`).** The copy of mayatk's template: a missing model file, an import that returned nothing, or an error before the bake no longer leaves a hidden Toolbag open until the 30 minute timeout.
   - Tests: mayatk `tests/mock_tests/test_toolbag_helpers.py` runs the template (61 passed); `extapps/tests/test_vendor_sync.py` holds the two copies identical.
 
