@@ -329,16 +329,14 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
         """The frame as it was, once the helpers are placed (they are made through
         ``bpy.data``: the selection is never touched)."""
         try:
-            import bpy
+            import bpy  # noqa: F401 -- outside Blender there is no frame to keep
         except ImportError:
             yield
             return
-        scene = bpy.context.scene
-        was = scene.frame_current
-        try:
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        with CoreUtils.preserved_frame():
             yield
-        finally:
-            scene.frame_set(was)
 
     @staticmethod
     def _shown_bounds(obj) -> Optional[Tuple[Tuple[float, ...], Tuple[float, ...]]]:

@@ -689,15 +689,10 @@ class RigGraphBuilder(_RigGraphBuilderInternal, ptk.HelpMixin):
         """Yield with every touched object evaluable AND the scene's frame
         restored afterwards -- the two things a measurement needs and must not
         leave behind (:meth:`evaluable`; schema 15.5)."""
-        import bpy
+        from blendertk.core_utils._core_utils import CoreUtils
 
-        scene = bpy.context.scene
-        current = scene.frame_current
-        try:
-            with self.evaluable():
-                yield
-        finally:
-            scene.frame_set(current)
+        with CoreUtils.preserved_frame(), self.evaluable():
+            yield
 
     @staticmethod
     def linear_unit() -> str:

@@ -1249,6 +1249,33 @@ try:
         _raised and _scene.frame_current == 4,
         f"raised {_raised}, frame {_scene.frame_current}",
     )
+
+    # ...and so does one whose hidden objects fail to go back: that restore
+    # raised in the ``finally``, before the frame was set, and its error hid
+    # the bake's own. Fixed: 2026-12-03
+    from blendertk.env_utils.usd import _UsdUtilsInternal
+
+    _scene.frame_set(4)
+    _real_restore = _UsdUtilsInternal._restore_hidden
+
+    def _restore_fails(*_a, **_k):
+        raise ValueError("restore")
+
+    _bake_engine.bake_action_objects = _bake_then_fail
+    _UsdUtilsInternal._restore_hidden = staticmethod(_restore_fails)
+    try:
+        UsdUtils.bake_transform_caches([_cached], frame_range=(1, 10), clean=False)
+        _surfaced = None
+    except Exception as e:  # noqa: BLE001 -- which error surfaced is the finding
+        _surfaced = e
+    finally:
+        _bake_engine.bake_action_objects = _real_bake
+        _UsdUtilsInternal._restore_hidden = staticmethod(_real_restore)
+    check(
+        "bake_transform_caches: a restore that fails too still puts the frame back",
+        isinstance(_surfaced, RuntimeError) and _scene.frame_current == 4,
+        f"surfaced {_surfaced!r}, frame {_scene.frame_current}",
+    )
     _scene.frame_set(1)
 
     import shutil

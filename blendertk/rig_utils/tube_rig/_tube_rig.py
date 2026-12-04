@@ -287,12 +287,15 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
 
     @staticmethod
     def _strategy(name):
-        """The strategy class *name* registers (``TUBE_STRATEGIES``): the check every
-        entry point makes before it makes anything, so a name no strategy registers is
-        refused, never built as a chain or as FK -- mirror of mayatk's.
+        """The strategy class *name* registers (``TUBE_STRATEGIES``).
+
+        The check every entry point makes before it makes anything, so a name no
+        strategy registers is refused, never built as a chain or as FK -- mirror
+        of mayatk's.
 
         Raises:
-            ValueError: No strategy registers *name*; the message names the ones that do.
+            ValueError: No strategy registers *name*; the message names the ones
+                that do.
         """
         strategy_cls = TUBE_STRATEGIES.get(name)
         if strategy_cls is None:
@@ -334,14 +337,19 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         return list(bones)
 
     def _add_auto_bend(self, controls, factor=0.5):
-        """Auto-bend: the middle control bulges in +Y as the two end controls compress together — a
-        distance-driven mirror of Maya's ``setup_auto_bend`` (its ``multiplyDivide`` on the mid
-        offset). +Y follows Maya's up-axis convention, which is perpendicular to the axis for the
-        common Z/X-aligned tube. Uses ``delta_location`` so the bulge is ADDITIVE to the user's
-        manual handle position (like Maya's separate auto-bend offset group). The distance is read
-        in the rig root's space, the controls' parent (as mayatk's reads its rig group's): a world
-        distance read a parent scaled down after the build as compression and bowed the hose at
-        rest. No-op for fewer than 3 controls (nothing between the two ends to bulge)."""
+        """Auto-bend: the middle control bulges in +Y as the end controls close in.
+
+        A distance-driven mirror of Maya's ``setup_auto_bend`` (its
+        ``multiplyDivide`` on the mid offset). +Y follows Maya's up-axis
+        convention, which is perpendicular to the axis for the common
+        Z/X-aligned tube. Uses ``delta_location`` so the bulge is ADDITIVE to the
+        user's manual handle position (like Maya's separate auto-bend offset
+        group). The distance is read in the rig root's space, the controls'
+        parent (as mayatk's reads its rig group's): a world distance read a
+        parent scaled down after the build as compression and bowed the hose at
+        rest. No-op for fewer than 3 controls (nothing between the two ends to
+        bulge).
+        """
         import bpy
 
         if len(controls) < 3:
@@ -684,9 +692,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         Re-anchoring the same end REPLACES its previous anchor (:meth:`_clear_end_anchor`),
         matching mayatk.
 
-        *profile* shapes the blend (:meth:`RigUtils.apply_falloff_weights`): smoothstep by
-        default, as mayatk's -- C1 at the radius, so the blend meets the untouched weights
-        without the crease ring a linear falloff leaves.
+        *profile* shapes the blend (:meth:`RigUtils.apply_falloff_weights`):
+        smoothstep by default, as mayatk's -- C1 at the radius, so the blend meets
+        the untouched weights without the crease ring a linear falloff leaves.
 
         Divergence vs Maya: Maya's parentConstraint copies position AND orientation; the Blender port
         copies translation only (``COPY_LOCATION``) to stay bind-time-stable headlessly — anchor
@@ -879,10 +887,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             "Anchor" / "FK"), the chain's bone names and the controls' names.
 
         Raises:
-            ValueError: No strategy registers *strategy* or it has no step-by-step controls
-                (one registered for the one-click build), no armature is selected, its
-                chain does not fit the mode, or the chain already has controls (the
-                message says what to do instead).
+            ValueError: No strategy registers *strategy* or it has no
+                step-by-step controls (one registered for the one-click build), no
+                armature is selected, its chain does not fit the mode, or the chain
+                already has controls (the message says what to do instead).
         """
         cls._strategy(strategy)
         if strategy not in ("spline", "anchor", "fk"):  # the branches below
@@ -1098,9 +1106,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         """Build the rig with the named *strategy* (``"spline"`` / ``"anchor"`` / ``"fk"`` or a
         registered custom one); *opts* override the strategy's declared option defaults.
 
-        A build that cannot finish takes down what it made before its error is raised, so no
-        half rig is left behind, and only that: a rig this handle built before stays, and the
-        tube goes back under its own parent (mayatk's does the same).
+        A build that cannot finish takes down what it made before its error is
+        raised, so no half rig is left behind, and only that: a rig this handle
+        built before stays, and the tube goes back under its own parent (mayatk's
+        does the same).
 
         Parameters:
             progress: Optional ``callable(current, total, message)``. The build
@@ -1128,13 +1137,16 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 raise
 
     def _remove_partial_build(self, prior=(None, None, None), home=None) -> None:
-        """Delete what a failed :meth:`build` made: the rig root it created, everything under
-        it, and the datablocks only they used. The tube is kept where it stands, unbound: back
-        under its own parent (*home*: the parent, its type, bone and inverse :meth:`build`
-        found), without the bind's modifier or the weight groups named for its bones. A rig
-        the handle held before (*prior*: its root, armature and bones) is not this build's: it
-        stays, and the handle holds it again. A failure here is logged, never raised over the
-        build's own error."""
+        """Delete what a failed :meth:`build` made.
+
+        The rig root it created, everything under it, and the datablocks only
+        they used. The tube is kept where it stands, unbound: back under its own
+        parent (*home*: the parent, its type, bone and inverse :meth:`build`
+        found), without the bind's modifier or the weight groups named for its
+        bones. A rig the handle held before (*prior*: its root, armature and
+        bones) is not this build's: it stays, and the handle holds it again. A
+        failure here is logged, never raised over the build's own error.
+        """
         import bpy
 
         root, mesh = self._root, self.mesh
@@ -1153,7 +1165,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 mesh.matrix_world = world
             arms = [o for o in doomed if o.type == "ARMATURE"]
             bones = {b.name for arm in arms for b in arm.data.bones}
-            for mod in [m for m in mesh.modifiers if m.type == "ARMATURE" and m.object in arms]:
+            for mod in [
+                m for m in mesh.modifiers if m.type == "ARMATURE" and m.object in arms
+            ]:
                 mesh.modifiers.remove(mod)
             for group in [g for g in mesh.vertex_groups if g.name in bones]:
                 mesh.vertex_groups.remove(group)
@@ -1168,4 +1182,6 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             if orphans:
                 bpy.data.batch_remove(orphans)
         except Exception as error:  # noqa: BLE001
-            self.logger.warning(f"Could not remove the partial rig {self.rig_name}: {error}")
+            self.logger.warning(
+                f"Could not remove the partial rig {self.rig_name}: {error}"
+            )

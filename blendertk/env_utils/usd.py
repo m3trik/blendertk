@@ -417,10 +417,18 @@ class UsdUtils(_UsdUtilsInternal):
                 if ortho:
                     UsdUtils.mark_orthographic(filepath, ortho, root_prim_path)
             finally:
-                _UsdUtilsInternal._restore_orthographic(ortho)
-                _UsdUtilsInternal._restore_hidden(revealed)
+                # Each restore guarded (logged, never raised): one that raises
+                # skipped the rest and hid the export's own error.
+                import logging
+
+                log = logging.getLogger(__name__)
+                with ptk.CoreUtils.teardown_guard(log, "orthographic cameras"):
+                    _UsdUtilsInternal._restore_orthographic(ortho)
+                with ptk.CoreUtils.teardown_guard(log, "hidden objects"):
+                    _UsdUtilsInternal._restore_hidden(revealed)
                 if frame_range:
-                    scene.frame_start, scene.frame_end = prior_range
+                    with ptk.CoreUtils.teardown_guard(log, "frame range"):
+                        scene.frame_start, scene.frame_end = prior_range
         return filepath
 
     @staticmethod
@@ -1166,13 +1174,21 @@ class UsdUtils(_UsdUtilsInternal):
                 bake_options=options,
             )
         finally:
-            for fc in muted:
-                fc.mute = False
-            _UsdUtilsInternal._restore_hidden(revealed)
-            # The user's frame, after a bake that raised too: the engine puts it back
-            # only when it ends. Set even when unmoved, so the restored visibility
-            # evaluates.
-            scene.frame_set(previous_frame)
+            # Each restore guarded (logged, never raised): one that raises
+            # skipped the rest and hid the bake's own error.
+            import logging
+
+            log = logging.getLogger(__name__)
+            with ptk.CoreUtils.teardown_guard(log, "visibility curves"):
+                for fc in muted:
+                    fc.mute = False
+            with ptk.CoreUtils.teardown_guard(log, "hidden objects"):
+                _UsdUtilsInternal._restore_hidden(revealed)
+            # The user's frame, after a bake that raised too: the engine puts it
+            # back only when it ends. Set even when unmoved, so the restored
+            # visibility evaluates.
+            with ptk.CoreUtils.teardown_guard(log, "frame"):
+                scene.frame_set(previous_frame)
         if clean:
             from blendertk.anim_utils._anim_utils import AnimUtils
 

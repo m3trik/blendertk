@@ -332,10 +332,11 @@ class TelescopeRig(ptk.LoggingMixin):
             ``teardown``, and stamped onto the base handle so a later session can recover it).
 
         Raises:
-            ValueError: If the base/end handles are invalid, coincident, duplicated, fewer than
-                two segments are provided, any of them already carries a telescope rig,
-                ``aim_axis`` is not a signed x/y/z token, an explicit ``collapsed_distance``
-                falls outside the build pose, or an interior's parent has a zero scale.
+            ValueError: If the base/end handles are invalid, coincident,
+                duplicated, fewer than two segments are provided, any of them
+                already carries a telescope rig, ``aim_axis`` is not a signed x/y/z
+                token, an explicit ``collapsed_distance`` falls outside the build
+                pose, or an interior's parent has a zero scale.
         """
         import bpy
 
