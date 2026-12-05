@@ -90,8 +90,6 @@ class ShadowRig(ptk.LoggingMixin):
     DEFAULT_SOURCE_NAME = "shadow_source"
     #: Where a new source stands when there is nothing to measure (:meth:`source_position`).
     DEFAULT_SOURCE_POSITION = (5.0, 5.0, 10.0)
-    # Lift above the ground plane to avoid z-fighting (build + drivers; Maya parity).
-    GROUND_OFFSET = 0.01
     # The plane's fade channel — Maya's RenderOpacity attr of the same name.
     OPACITY_ATTR = "opacity"
     # Rename-proof handles the re-attach paths need once the instance is gone.
@@ -738,7 +736,7 @@ class ShadowRig(ptk.LoggingMixin):
         self.shadow_plane = self._build_plane(
             f"{self._base}_shadow", self.plane_size, "center"
         )
-        self.shadow_plane.location = (cx, cy, self.ground_height + self.GROUND_OFFSET)
+        self.shadow_plane.location = (cx, cy, self.ground_height + self._ground_lift())
 
         p = self.shadow_plane
         RigUtils.ensure_custom_prop(p, "shadowIntensity", 1.0, 0.0, 1.0)
@@ -1373,7 +1371,12 @@ class ShadowRig(ptk.LoggingMixin):
             p, "location", 1, "Sy+uy*cu-ux*cw", [], bearing_vars + canvas_vars
         )
         self._scripted_driver(
-            p, "location", 2, f"gh+{self.GROUND_OFFSET}", [], self._plane_vars("gh")
+            p,
+            "location",
+            2,
+            f"gh+{self._ground_lift():.9g}",
+            [],
+            self._plane_vars("gh"),
         )
         # R_z(t) sends +Y to (-sin t, cos t): the head (+Y) points along u.
         self._scripted_driver(p, "rotation_euler", 2, "atan2(-ux,uy)", [], bearing_vars)
@@ -1398,13 +1401,17 @@ class ShadowRig(ptk.LoggingMixin):
         # times the plane's authored ``opacity`` (mirror of mayatk's fade node). It
         # lives on the material's Value node (a different ID), reading the contact's
         # driven length; the plane's ``opacity``, which the exporter reads, is the
-        # authored value, never written here.
+        # authored value, never written here. The source ramps in over the
+        # record's ``source_ramp`` (``ptk.ShadowRecord.SOURCE_RAMP``, meters), in
+        # the scene's units.
+        ramp = ptk.ShadowRecord.SOURCE_RAMP / self.unit_scale()
         self._scripted_driver(
             self.material.node_tree,
             self._MATERIAL_OPACITY_PATH,
             None,
             "op*min(max(i/max(0.001,pow(max(1,len/max(1e-4,2*r)),pw))"
-            "*min(max(Lz-Cz,0),1)*min(max(1-max(Cz-gh,0)/max(0.001,fh),0),1),0),1)",
+            f"*min(max(Lz-Cz,0)/{ramp:.9g},1)"
+            "*min(max(1-max(Cz-gh,0)/max(0.001,fh),0),1),0),1)",
             [("Cz", C, "LOC_Z")],
             [
                 ("Lz", g, '["sr_Lz"]'),
@@ -1532,7 +1539,7 @@ class ShadowRig(ptk.LoggingMixin):
             if plane.get(cls.OPACITY_ATTR) is None:
                 nt.nodes["opacity"].outputs[0].default_value = held
                 continue
-            fc = nt.driver_add(cls._MATERIAL_OPACITY_PATH)
+            fc = RigUtils._driver_add(nt, cls._MATERIAL_OPACITY_PATH)
             fc.driver.type = "SCRIPTED"
             RigUtils.add_prop_var(fc, "op", plane, path)
             RigUtils.add_prop_var(fc, "i", plane, '["shadowIntensity"]')
@@ -2169,11 +2176,12 @@ class ShadowRig(ptk.LoggingMixin):
     def set_ground_height(cls, planes, value):
         """World height of the floor under *planes*: the ``groundHeight`` stamp
         (the record's ``ground``) the live drivers lay the plane on, plus
-        :attr:`GROUND_OFFSET` -- for a floor that is not at 0. Mirror of
-        mayatk's (its ``translateY`` is Blender's up channel, ``location[2]``).
+        the lift (``ptk.ShadowRecord.GROUND_LIFT`` in the scene's units) --
+        for a floor that is not at 0. Mirror of mayatk's (its ``translateY``
+        is Blender's up channel, ``location[2]``).
 
         A plane the drivers no longer drive is laid on it too: a held
-        ``location[2]`` is set to the floor plus the offset, as the live
+        ``location[2]`` is set to the floor plus the lift, as the live
         driver writes it (the stamp may be stale on a plane moved by hand);
         keyed ones shift by the difference (they were baked from the old
         stamp).
@@ -2193,7 +2201,7 @@ class ShadowRig(ptk.LoggingMixin):
                 for fc in curves:
                     cls._remap_key_values(fc, lambda v: v + value - old)
             elif how is None:
-                plane.location[2] = value + cls.GROUND_OFFSET
+                plane.location[2] = value + cls._ground_lift()
 
         return cls._retune(
             planes,
@@ -2993,20 +3001,22 @@ class ShadowRig(ptk.LoggingMixin):
         (:meth:`retire_preview_fade`, :meth:`retire_v2_fade`).  The payload
         joins Unity-side by GameObject name (unitytk's ``ShadowPlaneImporter``):
 
-        ``{"version": 3, "unit_scale": <m per unit>, "planes": [...]}``
+        ``{"version": 4, "planes": [...]}``
 
-        with one :meth:`plane_record` per plane (the ``version`` is stamped by
-        the declaration).  Warns about planes whose silhouette was rasterized
-        from a bearing the source has since left (Recalculate fixes it; a
-        silhouette is never rewritten here -- an export must not redraw the
-        project's textures behind the user).
+        with one :meth:`plane_record` per plane, every length in meters at
+        the write's unit (the ``version`` is stamped by the declaration).
+        Warns about planes whose silhouette was rasterized from a bearing the
+        source has since left (Recalculate fixes it; a silhouette is never
+        rewritten here -- an export must not redraw the project's textures
+        behind the user).
 
         Parameters:
             ctx (ptk.ExportContext): The export's decisions: its ``scope``
                 (a scoped export names the export set's planes alone -- the
                 record is ``export_scoped``: a plane it leaves out ships its
-                silhouette with nothing to bind it to) and ``mode``; its
-                report takes the notes.
+                silhouette with nothing to bind it to), ``mode`` and the
+                meters one Blender unit is in its file (``ctx.unit``, the
+                scene's without a writer); its report takes the notes.
                 For one plane's payload call :meth:`plane_record` instead.
 
         Returns:
@@ -3032,10 +3042,13 @@ class ShadowRig(ptk.LoggingMixin):
             cls.retire_preview_fade(staged, ctx=ctx)
             cls.retire_v2_fade(staged, ctx=ctx)
         cls.bake_horizon_maps(planes, missing_only=ctx.mode == ctx.AUTHORING, ctx=ctx)
+        # Meters per Blender unit in the written file: the stamps are Blender
+        # units, the record meters (the frame).
+        unit = ctx.unit(cls.unit_scale)
         records = []
         stale = []
         for plane in planes:
-            record = cls.plane_record(plane)
+            record = cls.plane_record(plane, unit)
             if "horizon" not in record:
                 cls._note_once(ctx, "left_out", plane, cls._left_out_note(plane))
                 continue
@@ -3050,9 +3063,7 @@ class ShadowRig(ptk.LoggingMixin):
                 f"left: {', '.join(stale)}. Press Recalculate Silhouette (or "
                 "ShadowRig.refresh_silhouette) before exporting."
             )
-        return ptk.SceneRecords.SHADOWS.make(
-            {"unit_scale": ctx.unit(cls.unit_scale), "planes": records}
-        )
+        return ptk.SceneRecords.SHADOWS.make({"planes": records})
 
     @classmethod
     def _left_out_note(cls, plane, cause=None):
@@ -3100,15 +3111,22 @@ class ShadowRig(ptk.LoggingMixin):
 
     @staticmethod
     def unit_scale():
-        """Metres per Blender unit (the record's ``unit_scale``), read when the
-        record is produced: the stamps are Blender units, the units the FBX
-        write ships the geometry in, so an engine that imported in metres
-        multiplies the record's lengths by what it scaled the geometry by.
-        ``btk.Units.metres_per`` -- the scene's ``scale_length``, 1 under a
-        unit system of None, as the writer reads it."""
+        """Meters per Blender unit now: what turns the stamps, which are
+        Blender units, into the record's meters (:meth:`plane_record`) where
+        no write states its own unit (``ctx.unit``). ``btk.Units.metres_per``
+        -- the scene's ``scale_length``, 1 under a unit system of None, as
+        the FBX writer reads it."""
         from blendertk.core_utils.units import Units
 
         return Units.metres_per("internal")
+
+    @classmethod
+    def _ground_lift(cls):
+        """How far over its ground the quad sits, in Blender units: the
+        record's ``ptk.ShadowRecord.GROUND_LIFT`` (meters), which every
+        reader lifts by, in the scene's unit (read when the rig is built or
+        laid on a ground)."""
+        return ptk.ShadowRecord.GROUND_LIFT / cls.unit_scale()
 
     @classmethod
     def _plane_prop(cls, plane, name, default=None):
@@ -3120,36 +3138,50 @@ class ShadowRig(ptk.LoggingMixin):
         return default if value is None else value
 
     @classmethod
-    def plane_record(cls, plane):
-        """One plane's ``shadows`` v3 record (the engine contract in
+    def plane_record(cls, plane, unit_scale=None):
+        """One plane's ``shadows`` v4 record (the engine contract in
         ``mayatk/docs/shadow_rig_morphing.md``): the join key, the source and
         contact objects the engine reads at runtime, the projection model's
         inputs and the canvas it places, the fade's terms (the source's ramp
-        the preview's: one Blender unit), the horizon map, and the silhouette
-        (its image, atlas tile and whether a reader draws it: the rig's
-        type). Works off the stamps, so it needs no Python instance and
-        survives a rig built in an earlier session.  One entry of the scene
-        record :meth:`export_record` produces; a plane not yet baked has no
-        ``horizon``, which :meth:`export_record` bakes first."""
+        ``ptk.ShadowRecord.SOURCE_RAMP``, which the preview ramps over too),
+        the horizon map, and the silhouette (its image, atlas tile and whether
+        a reader draws it: the rig's type) -- every length in meters, the
+        stamps' Blender units times *unit_scale*. Works off the stamps, so it
+        needs no Python instance and survives a rig built in an earlier
+        session.  One entry of the scene record :meth:`export_record`
+        produces; a plane not yet baked has no ``horizon``, which
+        :meth:`export_record` bakes first.
+
+        Parameters:
+            plane: The shadow plane.
+            unit_scale: Meters per Blender unit in the file the record rides
+                (``ctx.unit``); ``None`` reads the scene's (:meth:`unit_scale`).
+        """
+        unit = cls.unit_scale() if unit_scale is None else float(unit_scale)
         prop = cls._plane_prop
         tex = cls._plane_texture_path(plane)
         _, source = cls._rig_links(plane)
         contact = cls._plane_contact(plane)
         directional = source is not None and cls.source_is_directional(source)
+        # A positional source's size is a length; a sun's is its angle.
         size = float(prop(plane, "sourceSize", 0.0) or 0.0)
         height = float(prop(plane, "objectHeight", 0.0))
+
+        def metres(value):
+            return round(float(value) * unit, 6)
+
         record = {
             "name": plane.name,
             "intensity": round(float(prop(plane, "shadowIntensity", 1.0)), 4),
             "source": source.name if source is not None else "",
             "source_type": "directional" if directional else "point",
-            "source_size": 0.0 if directional else round(size, 6),
+            "source_size": 0.0 if directional else metres(size),
             "source_angle": round(size, 6) if directional else 0.0,
             "follow_source": bool(prop(plane, cls.FOLLOW_ATTR, True)),
             "contact": contact.name if contact is not None else "",
-            "ground": round(float(prop(plane, "groundHeight", 0.0)), 6),
-            "radius": round(float(prop(plane, "footprintRadius", 0.0)), 6),
-            "height": round(height, 6),
+            "ground": metres(prop(plane, "groundHeight", 0.0)),
+            "radius": metres(prop(plane, "footprintRadius", 0.0)),
+            "height": metres(height),
             "max_stretch": round(
                 float(
                     prop(plane, "maxStretch", ptk.ShadowProjection.DEFAULT_MAX_STRETCH)
@@ -3164,15 +3196,16 @@ class ShadowRig(ptk.LoggingMixin):
                 ),
                 6,
             ),
-            "fade_height": round(float(prop(plane, "fadeHeight", 2.0 * height)), 6),
-            # The preview ramps the source in over one Blender unit, the record's.
-            "source_ramp": 1.0,
+            "fade_height": metres(prop(plane, "fadeHeight", 2.0 * height)),
+            # A length, one centimeter whatever the scene's unit: the preview's
+            # driver ramps over it too (:meth:`_drivers_model`).
+            "source_ramp": ptk.ShadowRecord.SOURCE_RAMP,
             "canvas": [
                 round(float(prop(plane, p, d)), 6)
                 for p, d in zip(cls._CANVAS_PROPS, ptk.ShadowConformance.CANVAS)
             ],
         }
-        horizon = cls._horizon_params(plane)
+        horizon = cls._horizon_params(plane, unit)
         if horizon:
             record["horizon"] = horizon
         silhouette = ptk.ShadowRecord.silhouette(
@@ -3439,14 +3472,16 @@ class ShadowRig(ptk.LoggingMixin):
         return os.path.join(folder, name).replace("\\", "/")
 
     @classmethod
-    def _horizon_params(cls, plane):
+    def _horizon_params(cls, plane, unit=1.0):
         """The record's ``horizon`` block from the stamps, whatever the rig's
-        type; ``{}`` for a rig not baked yet."""
+        type; ``{}`` for a rig not baked yet. Its lengths (``bounds``,
+        ``height_scale``) are the stamps' Blender units times *unit*: meters
+        per Blender unit for the record, 1 for the rig's own reads."""
         if not cls._plane_prop(plane, cls._HORIZON_TEX_PROP, ""):
             return {}
         ints = [int(cls._plane_prop(plane, p, 0) or 0) for p in cls._HORIZON_INT_PROPS]
         floats = [
-            float(cls._plane_prop(plane, p, 0.0) or 0.0)
+            float(cls._plane_prop(plane, p, 0.0) or 0.0) * unit
             for p in cls._HORIZON_FLOAT_PROPS
         ]
         atlas = cls._plane_prop(plane, cls._HORIZON_ATLAS_PROP, "")

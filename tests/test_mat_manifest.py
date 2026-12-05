@@ -403,14 +403,63 @@ try:
             )
 
         mat, tree, refused, read = wired(
-            "wire no input", [stated("ambientOcclusion", rgb), stated("baseColor", rgba)]
+            "wire no input", [stated("displacement", rgb), stated("baseColor", rgba)]
         )
         check(
             "wire: a channel the Principled BSDF has no input for is said, and the rest built",
             len(refused) == 1
-            and refused[0].startswith("ambientOcclusion:")
+            and refused[0].startswith("displacement:")
             and "Principled" in refused[0]
             and same(read, [stated("baseColor", rgba)]),
+            (refused, read),
+        )
+        # An occlusion has no input either, and was refused the same way: one
+        # whose file no name places did not cross. It is multiplied into Base
+        # Color, as the engine builds a named one (decided 2026-12-04).
+        for first in ("baseColor", "ambientOcclusion"):
+            maps = sorted(
+                [stated("baseColor", rgba), stated("ambientOcclusion", rgb)],
+                key=lambda m: m["channel"] != first,
+            )
+            mat, tree, refused, read = wired(f"wire occlusion {first} first", maps)
+            check(
+                f"wire: a stated occlusion is multiplied into Base Color ({first} first)",
+                refused == []
+                and same(read, maps)
+                and "unread" not in read
+                and sum(1 for n in tree.nodes if n.bl_idname in ("ShaderNodeMix", "ShaderNodeMixRGB")) == 1,
+                (refused, read),
+            )
+        maps = [
+            stated("baseColor", rgba),
+            stated("roughness", rgb, output="g"),
+            stated("metallic", rgb, output="b"),
+            stated("ambientOcclusion", rgb, output="r"),
+        ]
+        mat, tree, refused, read = wired("wire packed occlusion", maps)
+        check(
+            "wire: a packed occlusion is wired from its component",
+            refused == [] and same(read, maps) and "unread" not in read,
+            (refused, read),
+        )
+        # An image the file already holds as color (Blender's load default):
+        # the occlusion is told from the base color by being data, so its
+        # image is read so (as wire sets every image it wires).
+        loaded = MatManifest._find_or_load_image(os.path.normpath(rgb))
+        loaded.colorspace_settings.name = "sRGB"
+        maps = [stated("baseColor", rgba), stated("ambientOcclusion", rgb)]
+        mat, tree, refused, read = wired("wire occlusion over a color image", maps)
+        check(
+            "wire: an occlusion whose image was loaded as color still reads back",
+            refused == [] and same(read, maps) and loaded.colorspace_settings.name == "Non-Color",
+            (refused, read, loaded.colorspace_settings.name),
+        )
+        mat, tree, refused, read = wired("wire occlusion alone", [stated("ambientOcclusion", rgb)])
+        check(
+            "wire: an occlusion alone is over white",
+            refused == []
+            and same(read, [stated("ambientOcclusion", rgb)])
+            and [round(v, 6) for v in read["props"]["base_color"]] == [1.0, 1.0, 1.0],
             (refused, read),
         )
         mat, tree, refused, read = wired("wire scaled", [stated("roughness", rgb, scale=2.0, bias=0.5)])
@@ -551,6 +600,154 @@ try:
         check(
             "values: a material with no Principled BSDF is set nothing, and states none",
             MatManifest.set_values(bare, PROPS) == [] and "props" not in MatManifest.reading(bare),
+        )
+
+        # ---- an occlusion multiplied into the base color -------------------
+        # The Principled BSDF has no occlusion input: this toolkit's engine
+        # gives it one by multiplying the occlusion into Base Color. Read back,
+        # that left the base color unread ("two images mixed into one
+        # channel"): the image Blender reads as data (Non-Color) is the
+        # occlusion, the other the base color (2026-12-04).
+        def occlusion_set(case):
+            folder = os.path.join(work, "occ_" + case)
+            return ptk.MaterialCorpus.write_images(ptk.MaterialCorpus.case(case), folder)
+
+        def channels(reading):
+            return {m["channel"]: (os.path.basename(m["file"]), m.get("output")) for m in reading["maps"]}
+
+        loose = occlusion_set("occlusion_into_base_color")
+        mat = MatUtils.create_pbr_material(list(loose.values()), name="occ_loose")
+        reading = MatManifest.reading(mat)
+        check(
+            "occlusion: the engine's multiply reads back as base color and occlusion",
+            channels(reading)
+            == {
+                "baseColor": ("T_Occluded_BaseColor.png", None),
+                "ambientOcclusion": ("T_Occluded_AO.png", None),
+            }
+            and "unread" not in reading
+            and ptk.MaterialReading.check(reading) == [],
+            reading,
+        )
+        statement = ptk.MaterialFamilies.statement(reading)
+        check(
+            "occlusion: a delivery states both textures",
+            os.path.basename(statement.get("baseColorTexture") or "") == "T_Occluded_BaseColor.png"
+            and os.path.basename(statement.get("occlusionTexture") or "") == "T_Occluded_AO.png",
+            statement,
+        )
+
+        packed = occlusion_set("packed_occlusion")
+        mat = MatUtils.create_pbr_material(list(packed.values()), name="occ_packed")
+        reading = MatManifest.reading(mat)
+        check(
+            "occlusion: a packed image's red reads back as the occlusion",
+            channels(reading)
+            == {
+                "baseColor": ("T_Lit_BaseColor.png", None),
+                "roughness": ("T_Lit_ORM.png", "g"),
+                "metallic": ("T_Lit_ORM.png", "b"),
+                "ambientOcclusion": ("T_Lit_ORM.png", "r"),
+            }
+            and "unread" not in reading,
+            reading,
+        )
+
+        # A hand-off places by name what a name tells, then wires the rest: an
+        # occlusion over the base color the engine placed, and a base color
+        # under the occlusion it placed, never in its place.
+        for placed, later in (("T_Occluded_BaseColor.png", "ambientOcclusion"), ("T_Occluded_AO.png", "baseColor")):
+            mat = MatUtils.create_pbr_material([loose[placed]], name=f"occ_then_{later}")
+            (other,) = (path for file, path in loose.items() if file != placed)
+            refused = MatManifest.wire(mat, [{"channel": later, "file": os.path.normpath(other)}])
+            reading = MatManifest.reading(mat)
+            check(
+                f"occlusion: {later} wired onto what the engine placed keeps both",
+                refused == []
+                and channels(reading)
+                == {
+                    "baseColor": ("T_Occluded_BaseColor.png", None),
+                    "ambientOcclusion": ("T_Occluded_AO.png", None),
+                }
+                and "unread" not in reading,
+                (refused, reading),
+            )
+
+        # A flat color under an occlusion: the color the surface shows is on
+        # the multiply, the shader's own Base Color being fed. It is read
+        # there and set there; it was not set (a fed socket is left as it
+        # is), so a color crossed white and the occlusion image read back as
+        # the base color map.
+        mat = MatUtils.create_pbr_material([loose["T_Occluded_AO.png"]], name="occ_flat")
+        reading = MatManifest.reading(mat)
+        check(
+            "occlusion: over no color image it is the occlusion alone, and the color is a value",
+            channels(reading) == {"ambientOcclusion": ("T_Occluded_AO.png", None)}
+            and (reading.get("props") or {}).get("base_color") == [1.0, 1.0, 1.0]
+            and "unread" not in reading,
+            reading,
+        )
+        set_ = MatManifest.set_values(mat, {"base_color": [0.2, 0.4, 0.6], "metallic": 0.35})
+        shader = next(n for n in mat.node_tree.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled")
+        multiply = shader.inputs["Base Color"].links[0].from_node
+        held = list(multiply.inputs["Color1"].default_value)
+        check(
+            "occlusion: the base color under it is set on the multiply",
+            multiply.bl_idname == "ShaderNodeMixRGB"
+            and all(abs(a - b) < 1e-6 for a, b in zip(held, (0.2, 0.4, 0.6)))
+            and abs(held[3] - 1.0) < 1e-6
+            and f"{multiply.name}.Color1" in set_
+            and "Metallic" in set_,
+            (set_, held),
+        )
+        after = MatManifest.reading(mat)
+        check(
+            "occlusion: and reads back as the value it was set",
+            channels(after) == {"ambientOcclusion": ("T_Occluded_AO.png", None)}
+            and all(abs(a - b) < 1e-6 for a, b in zip(after["props"]["base_color"], (0.2, 0.4, 0.6)))
+            and abs(after["props"]["metallic"] - 0.35) < 1e-6,
+            after,
+        )
+        mapped = MatUtils.create_pbr_material(list(loose.values()), name="occ_mapped")
+        check(
+            "occlusion: a base color a map drives under it is not set",
+            MatManifest.set_values(mapped, {"base_color": [0.2, 0.4, 0.6]}) == [],
+        )
+
+        # Never by position: two images Blender reads alike are told by nothing.
+        alike, shader = new_material("occ_alike")
+        both = alike.node_tree.nodes.new("ShaderNodeMix")
+        both.data_type, both.blend_type = "RGBA", "MULTIPLY"
+        fed = {}
+        for socket, file in (("A_Color", loose["T_Occluded_BaseColor.png"]), ("B_Color", rgb)):
+            node = fed[socket] = alike.node_tree.nodes.new("ShaderNodeTexImage")
+            node.image = bpy.data.images.load(file)
+            node.image.colorspace_settings.name = "sRGB"
+            alike.node_tree.links.new(node.outputs["Color"], next(i for i in both.inputs if i.identifier == socket))
+        alike.node_tree.links.new(next(o for o in both.outputs if o.enabled), shader.inputs["Base Color"])
+        reading = MatManifest.reading(alike)
+        check(
+            "occlusion: two color images multiplied stay unread",
+            reading["maps"] == [] and any(line.startswith("baseColor") for line in reading.get("unread") or ()),
+            reading,
+        )
+        # ... and a Mix node's color inputs are the same multiply.
+        fed["B_Color"].image.colorspace_settings.name = "Non-Color"
+        reading = MatManifest.reading(alike)
+        check(
+            "occlusion: a Mix node that multiplies reads the same way",
+            sorted(channels(reading)) == ["ambientOcclusion", "baseColor"] and "unread" not in reading,
+            reading,
+        )
+        table = MatManifest.NODE_TABLE
+        check(
+            "occlusion: the table reads a multiply, and an image's color space",
+            table["ShaderNodeMix"]["kind"] == {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "multiply"}}
+            and table["ShaderNodeMixRGB"]["kind"] == table["ShaderNodeMix"]["kind"]
+            and table["ShaderNodeMix"]["values"] == {"A_Color": "a", "B_Color": "b"}
+            and table["ShaderNodeMixRGB"]["values"] == {"Color1": "a", "Color2": "b"}
+            and table["ShaderNodeTexImage"]["data"] == {"by": "colorspace", "when": {"Non-Color": True}},
+            {k: table[k] for k in ("ShaderNodeMix", "ShaderNodeMixRGB", "ShaderNodeTexImage")},
         )
 
         row = MatManifest.NODE_TABLE["ShaderNodeBsdfPrincipled"].get("values") or {}

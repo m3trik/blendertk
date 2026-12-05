@@ -4923,17 +4923,44 @@ try:
         rp_record,
     )
     rp_manifest = json.loads(LightmapRecords._record().text)
+    rp_metres = lambda point: [round(float(c), 9) + 0.0 for c in point]  # noqa: E731
     check(
         "the manifest carries the probe to the GLB, in the record's shape: its box "
-        "{min, max}, its unit the record's one unit_scale",
+        "{min, max}, in meters (a meter scene's units), no unit_scale",
         rp_manifest.get("probe")
         == {
             "map": rp_record.get("map"),
-            "position": rp_record.get("position"),
-            "box": ptk.LightmapRecord.box(rp_record.get("box")),
+            "position": rp_metres(rp_record.get("position") or ()),
+            "box": {
+                k: rp_metres(v)
+                for k, v in (ptk.LightmapRecord.box(rp_record.get("box")) or {}).items()
+            },
         }
-        and rp_manifest.get("unit_scale") == rp_record.get("unit_scale"),
+        and "unit_scale" not in rp_manifest
+        and rp_manifest.get("version") == ptk.SceneRecords.LIGHTMAPS.version,
         rp_manifest,
+    )
+    # Version 4 is in the frame: a centimeter scene's probe is stated in
+    # meters, its Blender units times scale_length. Added: 2026-12-05.
+    _units = bpy.context.scene.unit_settings
+    _was = (_units.system, _units.scale_length)
+    try:
+        _units.system, _units.scale_length = "METRIC", 0.01
+        rp_cm = json.loads(LightmapRecords._record().text)
+    finally:
+        _units.system, _units.scale_length = _was
+    rp_cm_probe = rp_cm.get("probe") or {}
+    check(
+        "...and a centimeter scene's probe in meters",
+        len(rp_cm_probe.get("position") or ()) == 3
+        and pp_near(rp_cm_probe["position"], (-0.03, 0.02, -0.015), 1e-6)
+        and pp_box_is(
+            [(rp_cm_probe.get("box") or {}).get(k) or (0, 0, 0) for k in ("min", "max")],
+            [[-0.05, 0, -0.05], [0.05, 0.04, 0.05]],
+            1e-6,
+        )
+        and "unit_scale" not in rp_cm,
+        rp_cm_probe,
     )
     rp_name = os.path.basename(result.probe or "")
     deps = rp_deps(walk=True)

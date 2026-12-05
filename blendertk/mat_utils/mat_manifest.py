@@ -113,12 +113,20 @@ class MatManifest(ptk.HelpMixin):
     #: data, so a script that runs where blendertk is not installed carries a
     #: copy of it, held equal under test. A Separate Color is a channel split
     #: in RGB alone; an Invert inverts at a factor of 1 alone; a Mix (or the
-    #: legacy MixRGB) that mixes or multiplies, and a Math node that multiplies
-    #: or thresholds (the cutout ``MatUtils`` builds), is its one image's map.
+    #: legacy MixRGB) that mixes, and a Math node that multiplies or thresholds
+    #: (the cutout ``MatUtils`` builds), is its one image's map; so is a Mix
+    #: that multiplies, but into Base Color: there the image Blender reads as
+    #: data (``Non-Color``) is the occlusion the Principled BSDF has no input
+    #: for, and what the multiply's other color input holds is the color under
+    #: it (its ``values``).
     #: The shader's ``values`` are the sockets that hold what a reading states
     #: of it beside its maps, read and set by this one row.
     NODE_TABLE: Dict[str, Dict[str, Any]] = {
-        "ShaderNodeTexImage": {"kind": "image", "outputs": {"Color": "rgb", "Alpha": "a"}},
+        "ShaderNodeTexImage": {
+            "kind": "image",
+            "outputs": {"Color": "rgb", "Alpha": "a"},
+            "data": {"by": "colorspace", "when": {"Non-Color": True}},
+        },
         "ShaderNodeSeparateColor": {
             "kind": {"by": "mode", "when": {"RGB": "separate"}},
             "inputs": {"Color": "in"},
@@ -146,7 +154,7 @@ class MatManifest(ptk.HelpMixin):
             "outputs": {"Normal": "out"},
         },
         "ShaderNodeMix": {
-            "kind": {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "mix"}},
+            "kind": {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "multiply"}},
             "inputs": {
                 "Factor_Float": "factor",
                 "Factor_Vector": "factor",
@@ -158,11 +166,13 @@ class MatManifest(ptk.HelpMixin):
                 "B_Color": "b",
             },
             "outputs": {"Result_Float": "out", "Result_Vector": "out", "Result_Color": "out"},
+            "values": {"A_Color": "a", "B_Color": "b"},
         },
         "ShaderNodeMixRGB": {
-            "kind": {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "mix"}},
+            "kind": {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "multiply"}},
             "inputs": {"Fac": "factor", "Color1": "a", "Color2": "b"},
             "outputs": {"Color": "out"},
+            "values": {"Color1": "a", "Color2": "b"},
         },
         "ShaderNodeMath": {
             "kind": {"by": "operation", "when": {"MULTIPLY": "mix", "GREATER_THAN": "mix"}},
@@ -216,6 +226,10 @@ class MatManifest(ptk.HelpMixin):
         graph as data): through a reroute or a correction, a channel split, an
         invert, a normal map or a bump (its height map is the ``bump``
         channel, never the normal), a mix one image feeds, and node groups.
+        An occlusion multiplied into Base Color (what the Principled BSDF has
+        in place of an occlusion input) is the ``ambientOcclusion`` map, told
+        by its image reading as data (``Non-Color``), and a flat color under
+        it is the ``base_color`` value.
 
         Parameters:
             mat: A Blender material. One with no Principled BSDF reads as no maps.
@@ -255,10 +269,10 @@ class MatManifest(ptk.HelpMixin):
 
     @classmethod
     def _graph(cls, mat, stored: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-        """``(graph, {id: Image Texture node})``: *mat*'s node graph in the
-        walk's form (``ptk.MaterialWalk.graph`` over ``GraphCollector``'s
-        capture, by :attr:`NODE_TABLE`), each image stated by its file as a
-        path of this machine, and the image nodes it lists by their ids there."""
+        """``(graph, {id: node})``: *mat*'s node graph in the walk's form
+        (``ptk.MaterialWalk.graph`` over ``GraphCollector``'s capture, by
+        :attr:`NODE_TABLE`), each image stated by its file as a path of this
+        machine, and the nodes it lists by their ids there."""
         from blendertk.mat_utils._mat_utils import MatUtils, _MatUtilsInternal
         from blendertk.mat_utils.shader_templates.graph_collector import GraphCollector
 
@@ -273,7 +287,7 @@ class MatManifest(ptk.HelpMixin):
     @classmethod
     def _state_files(cls, document, tree, prefix: str, stored: bool, nodes: Dict[str, Any]) -> None:
         """State each image of *document* (a capture of *tree*) by its file as
-        this machine opens it, a group's images too, and list its node in
+        this machine opens it, a group's images too, and list each node in
         *nodes* under the id the walk gives it (``group/inner``)."""
         from blendertk.mat_utils._mat_utils import _MatUtilsInternal
 
@@ -283,10 +297,10 @@ class MatManifest(ptk.HelpMixin):
             if node is None:
                 continue
             node_id = f"{prefix}{entry['id']}"
+            nodes[node_id] = node
             if isinstance(entry.get("tree"), dict):
                 cls._state_files(entry["tree"], node.node_tree, f"{node_id}/", stored, nodes)
             elif isinstance(entry.get("image"), dict):
-                nodes[node_id] = node
                 path = file_of(node.image)
                 if path:
                     entry["image"]["file"] = path
@@ -371,18 +385,27 @@ class MatManifest(ptk.HelpMixin):
         feeds is left as it is: a map wired first keeps its channel. A color
         keeps its socket's alpha; a color into a number is its mean, and a
         number into a color fills it. An opacity under 1 sets the blend mode
-        a map's does (:meth:`wire`).
+        a map's does (:meth:`wire`). A base color under an occlusion
+        multiplied into it is set where the graph holds it, on the multiply's
+        other color input (``ptk.MaterialWalk.holders``).
 
         Returns:
-            The sockets set, by name.
+            The sockets set, by name; one of another node as ``node.socket``
+            (its identifier).
         """
         from blendertk.mat_utils._mat_utils import _MatUtilsInternal
 
         shader = _MatUtilsInternal._principled_node(mat) if mat is not None else None
         if shader is None:
             return []
+        row = cls.NODE_TABLE[shader.bl_idname]
+        held_on: List[str] = []
+        for socket, number in cls._held(mat, row, props) if props else ():
+            color = list(number) if isinstance(number, list) else [number] * 3
+            socket.default_value = color + list(socket.default_value)[len(color) :]
+            held_on.append(f"{socket.node.name}.{socket.identifier}")
         fitted: Dict[str, Any] = {}
-        for name, number in ptk.MaterialWalk.inputs(cls.NODE_TABLE[shader.bl_idname], props).items():
+        for name, number in ptk.MaterialWalk.inputs(row, props).items():
             socket = shader.inputs.get(name)
             if socket is None or socket.is_linked or not hasattr(socket, "default_value"):
                 continue
@@ -396,7 +419,25 @@ class MatManifest(ptk.HelpMixin):
         done = _MatUtilsInternal._set_principled_inputs(shader, fitted)
         if "Alpha" in done and fitted["Alpha"] < 1.0:
             _MatUtilsInternal._enable_alpha_blend(mat)
-        return done
+        return held_on + list(done)
+
+    @classmethod
+    def _held(cls, mat, row, props) -> List[Tuple[Any, Any]]:
+        """``[(socket, number)]``: the free sockets of the nodes before the
+        shader that hold a value of *props*, each with the number fitted to
+        it (``ptk.MaterialWalk.holders``): a base color under an occlusion
+        multiplied into it is on the multiply's other color input."""
+        graph, nodes = cls._graph(mat)
+        found: List[Tuple[Any, Any]] = []
+        for (node_id, slot), number in ptk.MaterialWalk.holders(graph, row, props).items():
+            node = nodes.get(node_id)
+            named = cls.NODE_TABLE.get(getattr(node, "bl_idname", None), {}).get("values") or {}
+            found += [
+                (socket, number)
+                for socket in getattr(node, "inputs", ())
+                if named.get(socket.identifier) == slot and socket.enabled and not socket.is_linked
+            ]
+        return found
 
     @classmethod
     def builds(cls, node_type: str, stated) -> bool:
@@ -406,7 +447,9 @@ class MatManifest(ptk.HelpMixin):
         receiver knows which maps need nothing of its engine.
 
         False for any node but the Principled BSDF, for a channel it has no
-        input for, and for a read no node here makes.
+        input for (an occlusion stays the engine's where its name places it;
+        :meth:`wire` multiplies in one no name places), and for a read no
+        node here makes.
         """
         if node_type != "ShaderNodeBsdfPrincipled":
             return False
@@ -428,7 +471,10 @@ class MatManifest(ptk.HelpMixin):
         A whole image goes from its Image Texture node's color; one component
         through a Separate Color, or from the node's alpha; an inversion
         through an Invert; a normal map through a Normal Map node, and a bump
-        over it. One image is one Image Texture node, read as color where a
+        over it; an occlusion, which the Principled BSDF has no input for,
+        multiplied into Base Color as the engine builds it, over or under the
+        base color's own map, whichever is wired first. One image is one
+        Image Texture node, read as color where a
         map takes its color for a color channel, else as data (never
         Blender's load default: a PNG loads as sRGB, so a roughness map
         arrived gamma-decoded); one read by its alpha alone keeps its own.
@@ -441,8 +487,9 @@ class MatManifest(ptk.HelpMixin):
 
         Returns:
             What could not be built, a sentence each (``channel: why``): a
-            channel the Principled BSDF has no input for, an image that cannot
-            be opened, a scale and bias that is no inversion.
+            channel the Principled BSDF has no input for and nothing here
+            multiplies in, an image that cannot be opened, a scale and bias
+            that is no inversion.
         """
         import os
 
@@ -486,7 +533,13 @@ class MatManifest(ptk.HelpMixin):
             # A height map is the normal input's, through a Bump node.
             names = _SLOT_SOCKETS.get("normal" if channel == "bump" else channel) or ()
             socket = next((shader.inputs[n] for n in names if n in shader.inputs), None)
+            # No input for it: multiplied into the channel that takes it so
+            # (an occlusion into Base Color), as the engine builds one.
+            into = None
             if socket is None:
+                over = next((c for c, what in ptk.MaterialWalk.MULTIPLIED.items() if what == channel), None)
+                into = next((shader.inputs[n] for n in _SLOT_SOCKETS.get(over) or () if n in shader.inputs), None)
+            if socket is None and into is None:
                 refused.append(f"{channel}: the Principled BSDF has no input for it")
                 continue
             if channel in _NORMAL_SLOTS and (output or inverted):
@@ -522,6 +575,9 @@ class MatManifest(ptk.HelpMixin):
                 invert.inputs["Fac"].default_value = 1.0
                 tree.links.new(source, invert.inputs["Color"])
                 source = invert.outputs["Color"]
+            if into is not None:
+                _MatUtilsInternal._multiply_into(tree, into, source)
+                continue
             if channel in _NORMAL_SLOTS:
                 normal_map = tree.nodes.new("ShaderNodeNormalMap")
                 tree.links.new(source, normal_map.inputs["Color"])
@@ -534,6 +590,11 @@ class MatManifest(ptk.HelpMixin):
                 if under is not None:
                     tree.links.new(under, bump.inputs["Normal"])
                 source = bump.outputs["Normal"]
+            if channel in ptk.MaterialWalk.MULTIPLIED:
+                # Under an occlusion multiplied into it, never in its place.
+                value = next(v for v, c in ptk.MaterialFamilies.VALUE_CHANNELS["pbr"].items() if c == channel)
+                holders = cls._held(mat, cls.NODE_TABLE[shader.bl_idname], {value: [1.0, 1.0, 1.0]})
+                socket = holders[0][0] if holders else socket
             tree.links.new(source, socket)
             if channel == "opacity":
                 _MatUtilsInternal._enable_alpha_blend(mat)

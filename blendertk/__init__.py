@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "blendertk"
-__version__ = "0.29.0"
+__version__ = "0.30.0"
 
 """blendertk — the Blender host library: each tool's API half (its operations and record
 rows), as mayatk is Maya's. tentacle holds the panels and their Slots, shared by both
@@ -288,6 +288,9 @@ DEFAULT_INCLUDE = {
     "light_utils.hdr_manager": ["HdrManager"],
     # The light rig engine is pythontk's; this binds Blender to it (mirror of mtk.LightRig).
     "light_utils.light_rig": ["LightRig", "BlenderLightRigHost"],
+    # Blender's read and build adapters for a light in UsdLux's terms (mirror of
+    # mtk.LightStatements); the bridge's lights section goes through them.
+    "light_utils.light_statements": ["LightStatements"],
     "mat_utils.shader_templates._shader_templates": ["ShaderTemplates"],
     # Marmoset Bridge — mirror of mayatk's ``mat_utils.marmoset_bridge._marmoset_bridge``
     # (its panel is tentacle's shared tool).
@@ -469,6 +472,18 @@ DEFAULT_INCLUDE = {
 #: read raises MovedNameError naming the new home. ``{name: (new home, version)}``;
 #: a move adds its names here in the same change set.
 MOVED_NAMES = {
+    # A light crosses as its statement in UsdLux's terms (sidecar version 5),
+    # built on the node of its path (2026-12-05).
+    "LightUtils.lights_from_records": ("blendertk.MayaSceneImport.build_lights (one light: blendertk.LightStatements.build)", "0.30.0"),
+    # The light rig is version 2 (2026-12-05): a light is its statement in
+    # UsdLux's terms, read and built by blendertk.LightStatements.
+    "BlenderLightRigHost.defaults": ("pythontk.LightStatement.fallback (a key left out is UsdLux's fallback)", "0.30.0"),
+    "BlenderLightRigHost.gobo_filter": ("pythontk.LightRigPayload.upgrade (a version 2 light holds no gobo; the upgrade names one)", "0.30.0"),
+    "LightRig.HOST_TYPES": ("pythontk.LightStatement.TYPES (a version 2 light's type)", "0.30.0"),
+    "LightRig.KELVIN_ATTRS": ("pythontk.LightStatement (enableColorTemperature, colorTemperature)", "0.30.0"),
+    # Shadows version 4 states meters (2026-12-05): the quad's lift is the
+    # record's, which every reader lifts by, in the scene's units.
+    "ShadowRig.GROUND_OFFSET": ("pythontk.ShadowRecord.GROUND_LIFT (meters)", "0.30.0"),
     # Pure pxr, identical in mayatk and blendertk: written once in pythontk,
     # over the host's own USD (2026-12-02).
     "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.29.0"),

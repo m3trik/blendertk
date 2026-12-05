@@ -17,6 +17,8 @@ from typing import Optional
 
 import pythontk as ptk
 
+from blendertk.core_utils.units import Units
+
 
 # ----------------------------------------------------------------- workspace / scene files
 # The Blender analog of Maya's project workspace, built on ``pythontk.Workspace``. A workspace
@@ -224,14 +226,21 @@ class _EnvUtilsInternal(object):
         from blendertk.core_utils._core_utils import CoreUtils
         from blendertk.light_utils.lightmap_baker.web_export import LightmapWebExport
 
-        with LightmapWebExport().wired_for_export(glb_path=file_path):
+        # A delivery GLB carries no lights, whatever include_lights says: each one
+        # left out is named once (LightmapWebExport.lights_left_out).
+        web = LightmapWebExport()
+        web.lights_left_out(
+            file_path,
+            list(CoreUtils.selected_objects()) if options["selection_only"] else None,
+        )
+        with web.wired_for_export(glb_path=file_path):
             with CoreUtils.window_context_override():
                 bpy.ops.export_scene.gltf(
                     filepath=file_path,
                     export_format="GLB",
                     use_selection=options["selection_only"],
                     export_cameras=options["include_cameras"],
-                    export_lights=options["include_lights"],
+                    export_lights=False,
                     export_extras=True,  # carries the lightmaps record
                 )
 
@@ -256,15 +265,10 @@ class EnvUtils(_EnvUtilsInternal):
         "mile": "mi",
     }
 
-    #: Linear unit -> Blender's ``(unit system, length unit)``.
+    #: Linear unit -> Blender's ``(unit system, length unit)``: ``Units``' display
+    #: units, keyed by mayatk's names.
     _LENGTH_UNITS = {
-        "millimeter": ("METRIC", "MILLIMETERS"),
-        "centimeter": ("METRIC", "CENTIMETERS"),
-        "meter": ("METRIC", "METERS"),
-        "kilometer": ("METRIC", "KILOMETERS"),
-        "inch": ("IMPERIAL", "INCHES"),
-        "foot": ("IMPERIAL", "FEET"),
-        "mile": ("IMPERIAL", "MILES"),
+        name: Units.LENGTH_UNITS[short] for name, short in SCENE_UNIT_VALUES.items()
     }
 
     @staticmethod
@@ -1645,7 +1649,8 @@ class EnvUtils(_EnvUtilsInternal):
                 (:attr:`SCENE_WRITERS`).
             selection_only (bool): Write the selection, not the whole scene.
             include_cameras (bool): Cameras ride the FBX / GLB / USD.
-            include_lights (bool): Lights ride the FBX / GLB / USD.
+            include_lights (bool): Lights ride the FBX / USD. A GLB carries
+                none (each named in the log): a delivery GLB states no light.
             include_skins (bool): Armatures ride the FBX / USD.
             include_tangents (bool): Per-vertex tangent space (FBX).
             embed_textures (bool): Pack the maps into an FBX; an OBJ writes its

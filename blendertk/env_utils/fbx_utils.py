@@ -2192,9 +2192,10 @@ class FbxUtils(_FbxUtilsInternal):
         what the snapshot narrows each export-scoped record by (mirror of
         mayatk's). The *writer* (``"fbx"``, ``"gltf"``) and its
         *writer_options* (the exporter's keyword arguments:
-        ``apply_unit_scale``, ``global_scale``) state the unit every record
-        is labeled with (``unit_scale``: ``ptk.ExportContext.WRITER_UNITS``);
-        ``writer=None`` states none, and each record keeps the scene's. The
+        ``apply_unit_scale``, ``global_scale``) state the meters one Blender
+        unit is in the file, which a producer turns its lengths into meters
+        by (``unit_scale``: ``ptk.ExportContext.WRITER_UNITS``);
+        ``writer=None`` states none, and a producer reads the scene's. The
         FBX writer's options also say whether it carries animation at all
         (``animated``: ``bake_anim``, which Blender's writer defaults on);
         ``None`` when no options are given. A write that ships a record as

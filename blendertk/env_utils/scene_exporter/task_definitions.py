@@ -102,7 +102,8 @@ class _TaskDefinitionsMixin:
                 "setToolTip": TooltipFormat.fmt(
                     title="Linear Unit",
                     body="Unit system and scale length the scene is switched to "
-                    "for the FBX write, then switched back.",
+                    "for the write, then switched back: the FBX scales by it, the "
+                    "USD states it as its metersPerUnit.",
                     notes=[
                         "Blender has no named-unit enum, so each option sets the "
                         "(system, scale_length) pair that makes one scene unit "

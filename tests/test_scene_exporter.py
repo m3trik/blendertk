@@ -443,6 +443,20 @@ try:
         _fbx_opts["use_tspace"] is False,
         f"{_fbx_opts}",
     )
+    # A delivered FBX keeps its native lights and cameras, a GLB run's one FBX
+    # too: the FBX states the lights Unity reads, and the GLB built from it
+    # carries none -- the build strips each (ptk.MeshConvert.
+    # strip_glb_baked_lights) and names it once. Bug: an fbx_glb run's FBX
+    # dropped its lights for its GLB's sake. Fixed: 2026-12-05.
+    for _glb_run in (True, False):
+        _lit_opts = dict(object_types=["CAMERA", "EMPTY", "LIGHT", "MESH"])
+        exp._force_glb_requirements(_lit_opts, _NS(create_glb=_glb_run))
+        check(
+            f"{'GLB' if _glb_run else 'FBX-only'} run -> the FBX keeps the "
+            "preset's lights and cameras",
+            sorted(_lit_opts["object_types"]) == ["CAMERA", "EMPTY", "LIGHT", "MESH"],
+            f"{_lit_opts}",
+        )
 
     # ---- a user preset shadows a built-in of the same name ("duplicate to edit") -----------
     SceneExporter.save_fbx_preset("default", {"path_mode": "STRIP"})
@@ -2309,30 +2323,27 @@ try:
         str(captured_usd),
     )
 
-    # A carrier ships its custom properties whichever name the record contract
-    # gives it (``DataNodes.is_carrier``), never a name spelled in the writer.
+    # No USD write ships a carrier (UsdUtils.export leaves every one out,
+    # tests/test_usd.py): the writer forces nothing for one (2026-12-04: it
+    # forced export_custom_properties so the carrier rode as userProperties
+    # nothing read).
     from blendertk.node_utils.data_nodes import DataNodes as _UsdDataNodes
 
-    bpy.ops.object.empty_add()
-    usd_carrier_copy = bpy.context.active_object
-    usd_carrier_copy.name = "UsdCarrierCopy"
+    usd_carrier_existed = _UsdDataNodes.get_export_node(create=False) is not None
+    usd_carrier_copy = _UsdDataNodes.ensure_export()
     captured_usd.clear()
     UsdUtils.export = staticmethod(_fake_usd_export)
     try:
-        with _patch.object(
-            _UsdDataNodes,
-            "is_carrier",
-            side_effect=lambda n, *a, **k: str(n) == "UsdCarrierCopy",
-        ):
-            SceneExporter()._write_usd(
-                os.path.join(usd_dir, "usd_carrier_copy.usd"), [usd_carrier_copy]
-            )
+        SceneExporter()._write_usd(
+            os.path.join(usd_dir, "usd_carrier_copy.usd"), [usd_carrier_copy]
+        )
     finally:
         UsdUtils.export = orig_usd
-        bpy.data.objects.remove(usd_carrier_copy, do_unlink=True)
+        if not usd_carrier_existed:
+            bpy.data.objects.remove(usd_carrier_copy, do_unlink=True)
     check(
-        "usd output format ships a carrier's properties by the record contract's test",
-        (captured_usd.get("opts") or {}).get("export_custom_properties") is True,
+        "usd output format forces no custom properties for a carrier",
+        "export_custom_properties" not in (captured_usd.get("opts") or {}),
         str(captured_usd),
     )
 
@@ -2529,6 +2540,123 @@ try:
     )
     for _glb in _staged_glbs:
         shutil.rmtree(os.path.dirname(_glb), ignore_errors=True)
+
+    # An fbx_glb run end to end: its FBX keeps the native lights (what Unity
+    # reads) and the cameras; its GLB carries no light, each named once, and
+    # keeps the cameras (the viewer's start view and highlight eye read them;
+    # scene_data_design phase 3). Bug: the FBX dropped its lights for its
+    # GLB's sake. Fixed: 2026-12-05.
+    if ptk.MeshConvert.resolve_binary(required=False, auto_install=False):
+        lit_dir = os.path.join(tmp, "fbx_glb_lit")
+        os.makedirs(lit_dir, exist_ok=True)
+        _lamp = bpy.data.objects.new("GLB_Lamp", bpy.data.lights.new("GLB_Lamp", "POINT"))
+        _eye = bpy.data.objects.new("GLB_Eye", bpy.data.cameras.new("GLB_Eye"))
+        for _o in (_lamp, _eye):
+            bpy.context.collection.objects.link(_o)
+        _lamp.location = (2.0, -2.0, 3.0)
+        _eye.location = (0.0, -6.0, 1.5)
+        exp13 = SceneExporter()
+        _lit_text = _io.StringIO()
+        _lit_panel = _std_logging.StreamHandler(_lit_text)
+        exp13.logger.addHandler(_lit_panel)
+        try:
+            result = exp13.perform_export(
+                export_dir=lit_dir,
+                objects=[gcube, _lamp, _eye],
+                preset_file="default",  # Blender's own: lights and cameras on
+                output_name="both_lit",
+                export_visible=True,
+                tasks={"export_data_node": True, "output_format": "fbx_glb"},
+            )
+        finally:
+            exp13.logger.removeHandler(_lit_panel)
+        _lit_fbx = os.path.join(lit_dir, "both_lit.fbx")
+        _lit_glb = os.path.join(lit_dir, "both_lit.glb")
+        _kinds = {}
+        if os.path.isfile(_lit_fbx):
+            for _rec in ptk.FbxFile.load(_lit_fbx, raw_payloads=False).iter_objects():
+                _props = _rec["props"]
+                if _rec["name"] == "Model" and len(_props) > 2:
+                    _kinds[ptk.FbxFile.display_name(_props[1])] = _props[2]
+        check(
+            "an fbx_glb run's FBX keeps its native light and camera",
+            result is True
+            and _kinds.get("GLB_Lamp") == b"Light"
+            and _kinds.get("GLB_Eye") == b"Camera",
+            f"result={result} models={_kinds}",
+        )
+        _lit_gltf = {}
+        if os.path.isfile(_lit_glb):
+            with ptk.MeshConvert.open_glb(_lit_glb) as _edit:
+                _lit_gltf = json.loads(json.dumps(_edit.gltf))
+        _carried = [
+            n.get("name")
+            for n in _lit_gltf.get("nodes") or []
+            if "KHR_lights_punctual" in (n.get("extensions") or {})
+        ]
+        check(
+            "...its GLB carries no light",
+            bool(_lit_gltf)
+            and not _carried
+            and "KHR_lights_punctual" not in (_lit_gltf.get("extensionsUsed") or []),
+            f"carried={_carried} used={_lit_gltf.get('extensionsUsed')}",
+        )
+        _named = [
+            line for line in _lit_text.getvalue().splitlines() if "carries no light" in line
+        ]
+        check(
+            "...names the light it left out, once",
+            len(_named) == 1 and "GLB_Lamp" in _named[0],
+            f"{_named}",
+        )
+        _cam_nodes = [
+            n.get("name") for n in _lit_gltf.get("nodes") or [] if "camera" in n
+        ]
+        check(
+            "...and keeps the camera the viewer starts from",
+            bool(_lit_gltf.get("cameras")) and "GLB_Eye" in _cam_nodes,
+            f"cameras={_lit_gltf.get('cameras')} nodes={_cam_nodes}",
+        )
+        # The same run with no preset: lights and cameras follow the preset's
+        # object types, and the built-in defaults (as game_asset) leave both
+        # out, so neither file carries either. Pinned: 2026-12-05.
+        bare_dir = os.path.join(tmp, "fbx_glb_bare")
+        os.makedirs(bare_dir, exist_ok=True)
+        result = SceneExporter().perform_export(
+            export_dir=bare_dir,
+            objects=[gcube, _lamp, _eye],
+            output_name="both_bare",
+            export_visible=True,
+            tasks={"export_data_node": True, "output_format": "fbx_glb"},
+        )
+        _bare_fbx = os.path.join(bare_dir, "both_bare.fbx")
+        _bare_kinds = {}
+        if os.path.isfile(_bare_fbx):
+            for _rec in ptk.FbxFile.load(_bare_fbx, raw_payloads=False).iter_objects():
+                _props = _rec["props"]
+                if _rec["name"] == "Model" and len(_props) > 2:
+                    _bare_kinds[ptk.FbxFile.display_name(_props[1])] = _props[2]
+        _bare_gltf = {}
+        if os.path.isfile(os.path.join(bare_dir, "both_bare.glb")):
+            with ptk.MeshConvert.open_glb(os.path.join(bare_dir, "both_bare.glb")) as _edit:
+                _bare_gltf = json.loads(json.dumps(_edit.gltf))
+        check(
+            "an fbx_glb run with no preset ships no light or camera: the defaults' object types leave both out",
+            result is True
+            and set(_bare_kinds) >= {gcube.name}
+            and not {"GLB_Lamp", "GLB_Eye"} & set(_bare_kinds)
+            and bool(_bare_gltf)
+            and not _bare_gltf.get("cameras")
+            and "KHR_lights_punctual" not in (_bare_gltf.get("extensionsUsed") or []),
+            f"result={result} models={_bare_kinds} cameras={_bare_gltf.get('cameras')}",
+        )
+        for _o in (_lamp, _eye):
+            _data = _o.data
+            bpy.data.objects.remove(_o, do_unlink=True)
+            if isinstance(_data, bpy.types.Light):
+                bpy.data.lights.remove(_data)
+            else:
+                bpy.data.cameras.remove(_data)
 
     # ---- Check scheduling: CHECK_DEPENDENCIES hoists each check above the tasks it does
     # not read (pythontk TaskFactory._schedule), so a failing gate aborts BEFORE the
@@ -3700,6 +3828,32 @@ try:
         and _build.call_args.kwargs.get("rendering") is None,
         f"{_build.call_args.kwargs if _build.called else None}",
     )
+    # The GLB's lights are named once, by the build that strips them from the
+    # FBX's (GlbPipeline.build, into the logger it is handed: this run's);
+    # create_glb names none itself, or each would be said twice. Bug: it named
+    # the export set's lights beside the build. Fixed: 2026-12-05.
+    _key = bpy.data.objects.new("GLB_Key", bpy.data.lights.new("GLB_Key", "POINT"))
+    _said = []
+    _say = lambda msg, *a, **k: _said.append(str(msg))  # noqa: E731
+    with (
+        _mock.patch.object(
+            ptk.GlbPipeline, "build", return_value={"glb": "lit.glb"}
+        ) as _build,
+        _mock.patch.object(_tm, "_live_objects", return_value=[_key]),
+        _mock.patch.object(_tm.logger, "warning", side_effect=_say),
+        _mock.patch.object(_tm.logger, "info", side_effect=_say),
+    ):
+        _tm.create_glb("x.fbx", announce=False)
+    check(
+        "create_glb leaves naming the GLB's lights to the build, in this run's log",
+        _build.called
+        and _build.call_args.kwargs.get("logger") is _tm.logger
+        and not [line for line in _said if "GLB_Key" in line],
+        f"{_said}",
+    )
+    _data = _key.data
+    bpy.data.objects.remove(_key, do_unlink=True)
+    bpy.data.lights.remove(_data)
     from blendertk.env_utils.fbx_utils import FbxUtils as _FbxUtils
 
     with (

@@ -5,7 +5,6 @@ Pure .bat parsing (no bpy / Qt needed); runs under the Blender harness like the 
 
 Run: blender --background --factory-startup --python blendertk/tests/test_blenderpy_package_manager.py
 """
-import sys
 import os
 import re
 import traceback

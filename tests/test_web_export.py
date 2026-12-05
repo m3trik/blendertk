@@ -1079,18 +1079,16 @@ try:
         and pr_bytes.startswith(b"#?RADIANCE"),
         (pr_entry, pr_bytes[:40]),
     )
-    pr_unit = float((pr_web_manifest or {}).get("unit_scale") or 0.0)
-    pr_place = [c * pr_unit for c in (pr_entry or {}).get("position") or ()]
+    pr_place = list((pr_entry or {}).get("position") or ())
     pr_box = (pr_entry or {}).get("box") or {}
     check(
-        "...its capture point and box in the record's units, metres at its "
-        "unit_scale (the native writer's: 1), in the GLB's own Y-up axes",
+        "...its capture point and box in meters (lightmaps version 4: the "
+        "native writer's one Blender unit a meter), in the GLB's own Y-up axes",
         bool(pr_entry)
-        and pr_unit == 1.0
-        and all(
-            abs(a - b) < 1e-6
-            for a, b in zip(pr_entry.get("position") or (), pr_record["position"])
-        )
+        and len(pr_place) == 3
+        and "unit_scale" not in (pr_web_manifest or {})
+        and (pr_web_manifest or {}).get("version") == ptk.SceneRecords.LIGHTMAPS.version
+        and all(abs(a - b) < 1e-6 for a, b in zip(pr_place, pr_record["position"]))
         and abs(pr_place[1] - 1.5) < 0.05  # eye level, half of 3 m
         and bool(pr_box)
         and abs(pr_box["min"][1]) < 0.05  # the floor, Blender's z = 0
@@ -1272,11 +1270,12 @@ try:
     LightmapRecords.revert()
 
     # --- a native GLB's probe stands in the GLB's own units --------------------
-    # The probe record carries ``unit_scale`` = the scene's scale_length, which
-    # the FBX route honors (a 1 BU = 1 cm scene's node at 100 BU converts to
-    # 1.0 m). Blender's glTF exporter does NOT (measured 2026-10-17: the same
-    # node writes 100), so a native GLB of a centimeter scene put its probe
-    # 100x too near the origin. A native embed reads the record at the native
+    # The record states the probe in meters: Blender units times the meters
+    # per BU of the file it rides. The FBX route's writer honors the scene's
+    # scale_length (a 1 BU = 1 cm scene's node at 100 BU converts to 1.0 m);
+    # Blender's glTF exporter does NOT (measured 2026-10-17: the same node
+    # writes 100), so a native GLB of a centimeter scene put its probe 100x
+    # too near the origin. A native embed states the record at the native
     # exporter's unit, 1 BU = 1 m.
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.context.scene.unit_settings.scale_length = 0.01
@@ -1300,25 +1299,28 @@ try:
         us_node = next(n for n in edit.gltf["nodes"] if n.get("name") == "usCube")
         us_block = ptk.SceneRecords.glb_block(edit.gltf, ptk.SceneRecords.LIGHTMAPS)
         us_entry = (us_block or {}).get("probe") or {}
-        us_unit = float((us_block or {}).get("unit_scale") or 0.0)
     check(
         "a native GLB's probe stands where the GLB puts the scene: its record's "
-        "lengths times its unit_scale (the native writer's) are the node's",
-        bool(us_entry)
-        and us_unit == 1.0
+        "meters are the node's",
+        len(us_entry.get("position") or ()) == 3
+        and "unit_scale" not in (us_block or {})
         and all(
-            abs(a * us_unit - b) < 1e-4
-            for a, b in zip(us_entry.get("position") or (), us_node["translation"])
+            abs(a - b) < 1e-4
+            for a, b in zip(us_entry["position"], us_node["translation"])
         ),
-        (us_entry.get("position"), us_unit, us_node.get("translation")),
+        (us_entry.get("position"), us_node.get("translation")),
     )
     us_fbx = LightmapRecords._record().payload
+    # Within 1e-6: scale_length is single precision (0.01 reads 0.0099999998).
     check(
-        "...and the FBX route's manifest labels it with the scene's unit (the "
-        "record's one unit_scale)",
-        abs(us_fbx.get("unit_scale", 0.0) - 0.01) < 1e-6
-        and us_fbx["probe"]["position"] == [100.0, 50.0, 0.0]
-        and "unit_scale" not in us_fbx["probe"],
+        "...and the FBX route's manifest states it in meters at the scene's "
+        "unit, where that writer puts the node",
+        "unit_scale" not in us_fbx
+        and "unit_scale" not in us_fbx["probe"]
+        and all(
+            abs(a - b) < 1e-6
+            for a, b in zip(us_fbx["probe"]["position"], (1.0, 0.5, 0.0))
+        ),
         us_fbx,
     )
     LightmapRecords.revert()

@@ -180,27 +180,21 @@ class LodUtils(ptk.HelpMixin):
         group[cls.HEIGHTS] = [float(h) for h in heights]
 
     @classmethod
-    def _world(cls, obj):
-        """*obj*'s world matrix from the authored matrices alone: its parent's
-        world, its parent inverse and its own transform (``matrix_world`` is
-        only as fresh as the last evaluation, and an object made in the same
-        call has none yet). A parent inverse counts only under a parent."""
-        if obj.parent is None:
-            return obj.matrix_basis.copy()
-        return cls._world(obj.parent) @ obj.matrix_parent_inverse @ obj.matrix_basis
-
-    @classmethod
     def _adopt(cls, obj, group) -> None:
         """Parent *obj* under *group*, its world placement and its own
         transform (``matrix_basis``) kept: the parent inverse takes up the
-        difference between its old parent space and the group's."""
+        difference between its old parent space and the group's (each read
+        from the authored matrices: an object made in the same call has no
+        evaluated one yet)."""
         from mathutils import Matrix
 
+        from blendertk.xform_utils.matrices import Matrices
+
         if obj.parent is not None:
-            before = cls._world(obj.parent) @ obj.matrix_parent_inverse
+            before = Matrices.authored_world(obj.parent) @ obj.matrix_parent_inverse
         else:
             before = Matrix.Identity(4)
-        after = cls._world(group)
+        after = Matrices.authored_world(group)
         obj.parent = group
         obj.matrix_parent_inverse = after.inverted() @ before
 

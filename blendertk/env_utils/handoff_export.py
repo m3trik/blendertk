@@ -84,6 +84,13 @@ class BlenderExportMixin:
     #: all unless it bakes). Mirror of mayatk's flag of the same name.
     include_animation: bool = False
 
+    #: Ship the sent lights when the request does not say: the ``INCLUDE_LIGHTS``
+    #: param wins whenever it is given. Off by default: an asset hand-off ships
+    #: assets, and the far side has its own lights. A DCC hand-off whose sidecar
+    #: states each light opts in (``MayaBridge``): the FBX writes the light
+    #: objects, the USD its light prims, so each node arrives for its statement.
+    include_lights: bool = False
+
     #: Whether an animated write splits the scene's declared shots into one
     #: FBX take each (:meth:`FbxUtils.apply_takes_from_node`). On where the far
     #: side plays the FBX's takes: the WebXR preview's GLB carries one clip per
@@ -127,6 +134,11 @@ class BlenderExportMixin:
         """Whether this send carries animation: ``INCLUDE_ANIMATION`` when
         *params* gives it, else :attr:`include_animation`."""
         return bool(params.get("INCLUDE_ANIMATION", self.include_animation))
+
+    def _includes_lights(self, params: Dict[str, Any]) -> bool:
+        """Whether this send carries its lights: ``INCLUDE_LIGHTS`` when *params*
+        gives it, else :attr:`include_lights`."""
+        return bool(params.get("INCLUDE_LIGHTS", self.include_lights))
 
     def lightmap_search_dirs(self) -> List[str]:
         """Where Blender's map files live now (:class:`pythontk.PreviewBridge` hook).
@@ -392,11 +404,15 @@ class BlenderExportMixin:
         must cover everything whose absence is SILENT loss on the far side — ``EMPTY``
         (the scene graph; Maya groups), ``ARMATURE`` (skin deformation — the mirror of
         mayatk's ``FBXExportSkins``), ``OTHER`` (curve / text / metaball geometry, which
-        the exporter meshes on the way out). Cameras and lights stay out: the hand-off
-        ships assets, and the far side has its own.
+        the exporter meshes on the way out). Cameras stay out, and lights unless the
+        send carries them (:meth:`_includes_lights`): the hand-off ships assets, and
+        the far side has its own.
         """
+        types = {"MESH", "EMPTY", "ARMATURE", "OTHER"}
+        if self._includes_lights(params):
+            types.add("LIGHT")
         return dict(
-            object_types={"MESH", "EMPTY", "ARMATURE", "OTHER"},
+            object_types=types,
             # Mirror of mayatk's pinned ``FBXExportTangents``: an asset that
             # ships no tangents leaves its tangent basis for the receiver to
             # invent, and receivers disagree — three.js swaps in a screen-space
@@ -439,8 +455,8 @@ class BlenderExportMixin:
         btk.FbxUtils.begin_export(stagers=self._export_stagers())
         try:
             fbx_opts = self._fbx_options(params)
-            # The records labeled with the unit this write gives the file
-            # (``apply_unit_scale`` off ships one BU as one meter).
+            # The records' lengths turned into meters at the unit this write
+            # gives the file (``apply_unit_scale`` off ships one BU as one meter).
             carrier = self._data_export_carrier(objects, "fbx", fbx_opts)
             # Forced HERE rather than declared in _fbx_options, which subclasses
             # override wholesale: the exporter drops custom properties by default and
@@ -609,6 +625,7 @@ class BlenderExportMixin:
         copies needed); ``INCLUDE_ANIMATION`` samples only the frames that carry
         motion (:meth:`btk.UsdUtils.sampling_frame_range`, threaded through as
         ``frame_range``); ``TRIANGULATE`` maps to ``triangulate_meshes``;
+        ``INCLUDE_LIGHTS``, where the send says it, to ``export_lights``;
         ``EMBED_TEXTURES`` has no USD equivalent and is logged as inert. Option
         names this Blender doesn't know are dropped by the engine's RNA filter.
         """
@@ -618,14 +635,18 @@ class BlenderExportMixin:
             triangulate_meshes=bool(params.get("TRIANGULATE", False)),
             # The FBX twin of this knob (``apply_unit_scale``): Maya reads a USD
             # layer in its own cm without converting (mayaUsd 0.30 has no unit
-            # conversion on import -- probed), so a Maya-bound layer is written
-            # in centimeters. The exporter encodes it exactly as the FBX route
-            # lands: a scale of 100 on the ROOT transforms, children untouched,
-            # world bounds correct. Off keeps meters (the raw numeric values).
+            # conversion on import -- probed), so a Maya-bound layer is in
+            # centimeters, converted from the scene's own unit by
+            # ``UsdUtils.export`` (``apply_unit_scale``), as the FBX route lands
+            # it. Off writes one BU as one meter (the raw numeric values).
             convert_scene_units=(
                 "CENTIMETERS" if params.get("APPLY_UNIT_SCALE", True) else "METERS"
             ),
         )
+        if "INCLUDE_LIGHTS" in params or self.include_lights:
+            # Said by the send: the light prims as the FBX writes the light
+            # objects. Unsaid, the exporter's own default stands.
+            options["export_lights"] = self._includes_lights(params)
         if self._includes_animation(params):
             frame_range = btk.UsdUtils.sampling_frame_range(objects)
             if frame_range:
@@ -644,10 +665,9 @@ class BlenderExportMixin:
         """Export *objects* to *usd_path* with USD options derived from *params*.
 
         The USD twin of :meth:`_export_fbx`. No strip path: ``INCLUDE_MATERIALS``
-        off is a native exporter flag, so the originals are never copied. The
-        ``data_export`` carrier joins the export set as for FBX, with
-        ``export_custom_properties`` forced on so its properties ride as USD
-        ``userProperties`` (the mirror of the FBX ``use_custom_props`` force).
+        off is a native exporter flag, so the originals are never copied. No
+        ``data_export`` carrier rides it (:meth:`btk.UsdUtils.export` leaves
+        every one out): the records travel with the FBX route.
 
         Refuses linked duplicates unless :attr:`usd_flattens_instances`: the
         export is flat, so every duplicate would arrive as its own independent
@@ -677,26 +697,16 @@ class BlenderExportMixin:
         with btk.FbxUtils.export_prepared(stagers=self._export_stagers()):
             usd_opts = self._usd_options(params, objects)
             frame_range = usd_opts.pop("frame_range", None)
-            # Blender's USD writer ships one BU as one meter whatever the
-            # scene's scale_length (``ptk.ExportContext.WRITER_UNITS``).
-            carrier = self._data_export_carrier(objects, "usd", usd_opts)
-            if carrier:
-                usd_opts["export_custom_properties"] = True
-                self.logger.warning(
-                    "The data_export carrier rides the USD payload as "
-                    "userProperties; whether the target reads them is not yet "
-                    "verified on this route."
-                )
-            # Shown for the write, as the Scene Exporter's USD write shows it: a
-            # carrier in a hidden or excluded collection cannot be selected.
-            with btk.FbxUtils._carriers_shippable(carrier):
-                btk.UsdUtils.export(
-                    filepath=usd_path,
-                    objects=list(objects) + carrier,
-                    selection_only=True,
-                    frame_range=frame_range,
-                    **usd_opts,
-                )
+            btk.UsdUtils.export(
+                filepath=usd_path,
+                objects=list(objects),
+                selection_only=True,
+                frame_range=frame_range,
+                # The stage states the scene's unit, as the FBX write scales
+                # by it, unless the bridge writes raw values.
+                apply_unit_scale=bool(params.get("APPLY_UNIT_SCALE", True)),
+                **usd_opts,
+            )
 
     @staticmethod
     def _linked_duplicates(objects) -> Dict[str, List[str]]:

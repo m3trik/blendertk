@@ -73,6 +73,113 @@ class _UsdUtilsInternal(object):
     """Internal helpers for UsdUtils."""
 
     @staticmethod
+    def _carrier_subtrees():
+        """Every ``data_export`` carrier and the objects under it (a staged
+        proxy rides there): what no USD write ships."""
+        from blendertk.node_utils.data_nodes import DataNodes
+
+        carriers = DataNodes.get_export_nodes()
+        return carriers, {o for c in carriers for o in [c, *c.children_recursive]}
+
+    #: Each ``convert_scene_units`` item of Blender's USD writer and the meters
+    #: per unit it writes the stage in (its own table, exact); ``CUSTOM``
+    #: writes ``meters_per_unit``, a float32.
+    WRITER_UNITS = {
+        "METERS": 1.0,
+        "KILOMETERS": 1000.0,
+        "CENTIMETERS": 0.01,
+        "MILLIMETERS": 0.001,
+        "INCHES": 0.0254,
+        "FEET": 0.3048,
+        "YARDS": 0.9144,
+    }
+
+    @staticmethod
+    def _unit_options(scene_meters, stage_meters):
+        """``wm.usd_export``'s unit options that write a scene whose Blender
+        unit is *scene_meters* meters into a stage of *stage_meters* meters per
+        unit. Blender's writer reads one BU as one meter whatever the scene's
+        ``scale_length`` (measured on 5.1: a 1 BU = 1 cm scene's meter wrote
+        10000 under ``CENTIMETERS``, the stage saying 0.01), so it is asked
+        for the ratio: the item that writes it, else ``CUSTOM``. Both are
+        taken to 7 digits: ``scale_length`` is a float32 (0.01 reads
+        0.0099999998)."""
+        ratio = float(f"{stage_meters:.7g}") / float(f"{scene_meters:.7g}")
+        for item, meters in _UsdUtilsInternal.WRITER_UNITS.items():
+            if abs(ratio - meters) <= 1e-9 * meters:
+                return {"convert_scene_units": item}
+        return {"convert_scene_units": "CUSTOM", "meters_per_unit": ratio}
+
+    @staticmethod
+    def _state_stage_unit(filepath, meters):
+        """State *meters* as the ``metersPerUnit`` of the layer at *filepath*,
+        where the writer stated another: it states the unit it was asked for,
+        which is not the stage's when the scene's BU is not a meter, and a
+        ``CUSTOM`` one as a float32."""
+        from pxr import Usd, UsdGeom
+
+        meters = float(f"{meters:.7g}")
+        stage = Usd.Stage.Open(str(filepath), Usd.Stage.LoadNone)
+        if stage.HasAuthoredMetadata(UsdGeom.Tokens.metersPerUnit) and (
+            UsdGeom.GetStageMetersPerUnit(stage) == meters
+        ):
+            return
+        UsdGeom.SetStageMetersPerUnit(stage, meters)
+        stage.GetRootLayer().Save()
+
+    @staticmethod
+    def _state_lights(filepath, objects, root_prim_path, frame_range):
+        """:meth:`UsdUtils.state_lights` on the layer :meth:`UsdUtils.export`
+        just wrote, what it reports logged once for the file. A pass that
+        fails is logged and leaves the lights as the writer wrote them: the
+        export stands."""
+        import logging
+
+        log = logging.getLogger(__name__)
+        try:
+            notices = UsdUtils.state_lights(filepath, objects, root_prim_path, frame_range)
+        except Exception as error:  # the export stands; its lights as the writer wrote them
+            log.error(f"The lights of {filepath} were left as Blender wrote them: {error}")
+            return
+        if notices:
+            log.warning(f"The lights of {filepath}:\n  " + "\n  ".join(notices))
+
+    @staticmethod
+    def _light_samples(objects, frame_range):
+        """``{object pointer: samples}`` for each light of *objects* whose
+        statement may change over *frame_range*: its data animated (an action,
+        a driver), or an area light that moves (``XformUtils.moving``: keys,
+        drivers or constraints on it or on what it hangs under), whose sizes
+        are its plate under its world scale. Its statement is read at each
+        frame of *frame_range* (``ptk.UsdLightPass.samples_of``), the scene's
+        frame put back after. A light whose statement holds still has none."""
+        import bpy
+
+        from blendertk.light_utils.light_statements import LightStatements
+        from blendertk.xform_utils._xform_utils import XformUtils
+
+        def animated(obj):
+            data = getattr(obj.data, "animation_data", None)
+            return bool(data and (data.action or data.drivers))
+
+        plates = [o for o in objects if o.data.type == "AREA" and not animated(o)]
+        moving = set(XformUtils.moving(plates)) if plates else set()
+        objects = [o for o in objects if animated(o) or o.name in moving]
+        if not objects:
+            return {}
+        scene = bpy.context.scene
+        now = scene.frame_current
+        at = {o.as_pointer(): {} for o in objects}
+        try:
+            for frame in range(int(frame_range[0]), int(frame_range[1]) + 1):
+                scene.frame_set(frame)
+                for obj, statement in LightStatements.read(objects)[0]:
+                    at[obj.as_pointer()][float(frame)] = statement
+        finally:
+            scene.frame_set(now)
+        return {key: ptk.UsdLightPass.samples_of(by) for key, by in at.items() if by}
+
+    @staticmethod
     def _reveal(objects):
         """Clear every hide flag on *objects* for an export; return the state
         to restore. All three: the exporter skips an object by ``hide_render``
@@ -239,9 +346,18 @@ class UsdUtils(_UsdUtilsInternal):
         frame_range=None,
         include_hidden=True,
         single_root=False,
+        apply_unit_scale=True,
         **usd_opts,
     ):
         """Export to a USD file — the counterpart of mayatk's ``UsdUtils.export``.
+
+        No ``data_export`` carrier ships, given, selected or in the scene: it
+        and its subtree are left out of the write (the records ride the FBX
+        hand-off; written as ``userProperties``, no USD reader read them). A
+        whole-scene write of a scene holding one is the write of every other
+        object in the view layer, which the exporter writes the same. Each
+        light is then written as its ``LightStatement`` states it, in UsdLux's
+        terms (:meth:`state_lights`), after the stage's unit.
 
         Args:
             filepath: output path (``.usd`` appended when no USD extension is
@@ -284,6 +400,16 @@ class UsdUtils(_UsdUtilsInternal):
                 deliverable; a bridge payload keeps its flat layout. Mirror of
                 mayatk's, which has no such option that keeps its sampled export
                 and moves the roots afterwards (``UsdUtils.single_root``).
+            apply_unit_scale: ``True`` (default) takes the scene's unit into
+                account, as the FBX writer's ``apply_unit_scale`` does: the
+                stage is in the unit ``convert_scene_units`` names (``CUSTOM``:
+                ``meters_per_unit``), unnamed the scene's own, its values
+                converted from the meters one Blender unit is
+                (``scale_length``; 1 under a unit system of None), which the
+                writer ignores, and its ``metersPerUnit`` stating it
+                (:meth:`_UsdUtilsInternal._unit_options`,
+                :meth:`_UsdUtilsInternal._state_stage_unit`). ``False`` writes
+                one BU as one meter, the writer's own.
             **usd_opts: overrides merged over the defaults, forwarded to
                 ``bpy.ops.wm.usd_export`` (unknown-to-this-Blender names are
                 dropped with a log line).
@@ -321,6 +447,7 @@ class UsdUtils(_UsdUtilsInternal):
                     frame_range=frame_range,
                     include_hidden=include_hidden,
                     single_root=single_root,  # the scratch layer bears the package's stem
+                    apply_unit_scale=apply_unit_scale,
                     **usd_opts,
                 )
                 return ptk.UsdzPackager.from_layer(layer, filepath)
@@ -345,6 +472,26 @@ class UsdUtils(_UsdUtilsInternal):
             "root_prim_path",
             bpy.ops.wm.usd_export.get_rna_type().properties["root_prim_path"].default,
         )
+        stage_unit = None  # the writer's own: one BU as one meter
+        if apply_unit_scale:
+            from blendertk.core_utils.units import Units
+
+            scene_unit = Units.metres_per("internal")
+            named = opts.get("convert_scene_units")
+            if named not in (None, "CUSTOM", *_UsdUtilsInternal.WRITER_UNITS):
+                raise ValueError(
+                    f"Unknown convert_scene_units {named!r}: one of CUSTOM, "
+                    + ", ".join(_UsdUtilsInternal.WRITER_UNITS)
+                )
+            stage_unit = (
+                scene_unit
+                if named is None
+                else float(opts.get("meters_per_unit", 1.0))
+                if named == "CUSTOM"
+                else _UsdUtilsInternal.WRITER_UNITS[named]
+            )
+            opts.pop("meters_per_unit", None)
+            opts.update(_UsdUtilsInternal._unit_options(scene_unit, stage_unit))
         opts = _UsdUtilsInternal._filter_op_options(bpy.ops.wm.usd_export, opts)
 
         wanted = None
@@ -354,6 +501,20 @@ class UsdUtils(_UsdUtilsInternal):
                 for o in ptk.make_iterable(objects)
             ]
             wanted = [o for o in wanted if o is not None]
+        carriers, dropped = _UsdUtilsInternal._carrier_subtrees()
+        whole_scene = not selection_only
+        if dropped:
+            # The exporter has no exclusion but its selection: the write is of
+            # the objects meant, carriers and their subtrees left out.
+            if wanted is None:
+                wanted = list(
+                    CoreUtils.selected_objects()
+                    if selection_only
+                    else CoreUtils.active_view_layer().objects
+                )
+            wanted = [o for o in wanted if o not in dropped]
+            selection_only = True
+            opts["selected_objects_only"] = True
         scene = bpy.context.scene
         prior_range = (scene.frame_start, scene.frame_end)
         # preserved_selection: the caller's selection (and active object) come back
@@ -379,9 +540,14 @@ class UsdUtils(_UsdUtilsInternal):
                 bpy.ops.object.select_all(action="DESELECT")
                 for obj in wanted:
                     obj.select_set(True)
+                for carrier in carriers:  # DESELECT skips a hidden collection's
+                    try:
+                        carrier.select_set(False)
+                    except RuntimeError:  # not in this view layer: not written
+                        pass
             ortho = []
             try:
-                if selection_only and not CoreUtils.selected_objects():
+                if not whole_scene and not CoreUtils.selected_objects():
                     raise RuntimeError("Nothing selected to export.")
                 # Orthographic cameras travel: flipped to perspective for the
                 # writer (the only projection it supports), re-authored after.
@@ -393,7 +559,15 @@ class UsdUtils(_UsdUtilsInternal):
                         int(frame_range[0]),
                         int(frame_range[1]),
                     )
+                # The objects the write carries, read before it (as mayatk's).
+                shipped = list(
+                    CoreUtils.selected_objects()
+                    if selection_only
+                    else CoreUtils.active_view_layer().objects
+                )
                 bpy.ops.wm.usd_export(filepath=filepath, **opts)
+                if stage_unit is not None:  # first: the passes below read it
+                    _UsdUtilsInternal._state_stage_unit(filepath, stage_unit)
                 if fold:
                     UsdUtils.fold_single_mesh_xforms(filepath)
                 # After the fold: it RENAMES prims, and these passes address
@@ -416,6 +590,15 @@ class UsdUtils(_UsdUtilsInternal):
                         )
                 if ortho:
                     UsdUtils.mark_orthographic(filepath, ortho, root_prim_path)
+                if opts.get("export_lights", True):  # after the unit: the pass reads it
+                    _UsdUtilsInternal._state_lights(
+                        filepath,
+                        shipped,
+                        root_prim_path,
+                        (scene.frame_start, scene.frame_end)
+                        if opts.get("export_animation")
+                        else None,
+                    )
             finally:
                 # Each restore guarded (logged, never raised): one that raises
                 # skipped the rest and hid the export's own error.
@@ -590,6 +773,98 @@ class UsdUtils(_UsdUtilsInternal):
             parts.append(UsdUtils.sanitize_prim_name(cur.name))
             cur = cur.parent
         return (root_prim_path or "").rstrip("/") + "/" + "/".join(reversed(parts))
+
+    @staticmethod
+    def light_prim_path(obj, stage, root_prim_path: str = "") -> Optional[str]:
+        """The path of the light prim Blender's exporter wrote for the light
+        object *obj* in *stage*, or None where it wrote none: beneath the
+        object's prim (:meth:`export_prim_path`), named after the light data,
+        when the write did not merge it (no ``merge_parent_xform``, as in
+        every animated export), else the object's prim itself."""
+        from pxr import UsdLux
+
+        path = UsdUtils.export_prim_path(obj, root_prim_path)
+        for candidate in (path + "/" + UsdUtils.sanitize_prim_name(obj.data.name), path):
+            prim = stage.GetPrimAtPath(candidate)
+            if prim and prim.HasAPI(UsdLux.LightAPI):
+                return candidate
+        return None
+
+    @staticmethod
+    def state_lights(
+        filepath: str,
+        objects: Optional[List[Any]] = None,
+        root_prim_path: str = "",
+        frame_range: Optional[Tuple[float, float]] = None,
+    ) -> List[str]:
+        """Make each light of the USD layer at *filepath*, as Blender's writer
+        wrote it, the light its ``LightStatement`` states (``ptk.UsdLightPass``),
+        in place; return what the read and the pass report. :meth:`export` runs
+        it on every layer it writes.
+
+        The writer converts a light its own way (a point's watts over pi, a
+        sun's strength over four, sizes in Blender units: measured on 5.1), so
+        each light object of *objects* whose light the layer holds
+        (:meth:`light_prim_path`) is read by ``LightStatements.read`` and its
+        prim set from the statement. A light whose data is animated, or an
+        area light whose world scale may animate (it, or what it hangs under,
+        is keyed, driven or constrained), carries its statement at each frame
+        of *frame_range* as samples: the pass writes a plate's sizes at each.
+
+        Weighed and not adopted: Blender's USD export hook
+        (``bpy.types.USDHook``), since one pass over the written file, not a
+        hook per host, keeps one writer for both hosts (``mtk.UsdUtils.
+        state_lights`` runs the same pass); and turning the writer's lights
+        off (``export_lights``), since the light's node, its transform
+        included, stays the exporter's: switching maya-usd's light writer off
+        removes the light's transform too (measured there).
+
+        Parameters:
+            filepath: The layer (not a ``.usdz``: pxr cannot save into a package).
+            objects: The objects written; default every object of the scene.
+            root_prim_path: The writer's ``root_prim_path``.
+            frame_range: ``(start, end)`` of an animated write; None for a still one.
+
+        Returns:
+            list: A sentence per light not stated, or stated with something to say.
+        """
+        import bpy
+        from pxr import Sdf, Usd
+
+        from blendertk.light_utils.light_statements import LightStatements
+
+        layer = Sdf.Layer.Find(filepath)
+        if layer is not None:
+            layer.Reload(True)  # forced: an unforced reload trusts the time stamp
+        else:
+            layer = Sdf.Layer.FindOrOpen(filepath)
+        if layer is None:
+            raise FileNotFoundError(f"no USD layer at {filepath}")
+        stage = Usd.Stage.Open(layer)
+        written = {}
+        for obj in bpy.context.scene.objects if objects is None else objects:
+            if getattr(obj, "type", None) == "LIGHT":
+                path = UsdUtils.light_prim_path(obj, stage, root_prim_path)
+                if path:
+                    written[obj.as_pointer()] = (obj, path)
+        pairs, notices = LightStatements.read([obj for obj, _ in written.values()])
+        samples = (
+            _UsdUtilsInternal._light_samples([obj for obj, _ in pairs], frame_range)
+            if frame_range
+            else {}
+        )
+        entries = [
+            ptk.LightTransfer.entry(
+                written[obj.as_pointer()][1].strip("/").split("/"),
+                statement,
+                samples=samples.get(obj.as_pointer()),
+            )
+            for obj, statement in pairs
+        ]
+        notices += ptk.UsdLightPass.author(stage, entries)
+        if layer.dirty:
+            layer.Save()
+        return notices
 
     @staticmethod
     def prim_path(obj) -> str:
@@ -1070,6 +1345,13 @@ class UsdUtils(_UsdUtilsInternal):
     def import_usd(filepath, **usd_opts):
         """Import a USD file (wrapper over ``bpy.ops.wm.usd_import``).
 
+        A stage lands at the size it states in this scene's unit: with
+        ``apply_unit_conversion_scale`` on (the importer's default), Blender's
+        importer scales by the stage's ``metersPerUnit`` as if one Blender unit
+        were one meter whatever the scene's ``scale_length`` (measured on 5.1:
+        a 1 m box landed 1 cm in a 1 BU = 1 cm scene), so the meters one BU
+        is are divided into its ``scale``, as Blender's FBX importer does.
+
         Args:
             filepath: the USD layer/package to import (``$VARS`` expanded).
                 Raises ``FileNotFoundError`` if absent.
@@ -1086,6 +1368,17 @@ class UsdUtils(_UsdUtilsInternal):
         if not os.path.isfile(filepath):
             raise FileNotFoundError(f"USD file not found: {filepath}")
         opts = _UsdUtilsInternal._filter_op_options(bpy.ops.wm.usd_import, usd_opts)
+        props = bpy.ops.wm.usd_import.get_rna_type().properties
+        converts = opts.get(
+            "apply_unit_conversion_scale",
+            "apply_unit_conversion_scale" in props
+            and props["apply_unit_conversion_scale"].default,
+        )
+        if converts and "scale" in props:
+            from blendertk.core_utils.units import Units
+
+            scene = float(f"{Units.metres_per('internal'):.7g}")  # a float32
+            opts["scale"] = float(opts.get("scale", props["scale"].default)) / scene
         before = set(bpy.data.objects)
         with CoreUtils.window_context_override():
             bpy.ops.wm.usd_import(filepath=filepath, **opts)

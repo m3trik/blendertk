@@ -245,7 +245,7 @@ class _BakeSessionStoreInternal(object):
             return None
 
         try:
-            fcurve = key_block.driver_add("value")
+            fcurve = RigUtils._driver_add(key_block, "value")
         except RuntimeError as e:
             warnings.append(
                 f"Could not rebuild driver on '{obj.name}' shape key "

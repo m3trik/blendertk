@@ -747,24 +747,31 @@ def write_manifest(
         )
 
 
-def scene_lights(cmds):
-    """The manifest's ``lights`` section: every light in the scene, as data.
+def scene_lights(cmds, carrier="fbx"):
+    """The manifest's ``lights`` section: every light in the scene, stated once
+    in UsdLux's terms (``pythontk.LightTransfer`` entries), each keyed to its
+    light's path in the *carrier* the route writes.
 
-    Lights never ride inside the FBX (see the export flags): Blender 5.1's importer
-    aborts on the first one. The light transforms still ship as nulls, and the Blender
-    side attaches a real light to each (``MayaSceneImport._rebuild_lights``). The
-    records come from mayatk's ``BlenderBridge._manifest_lights`` -- the send
-    direction's reader, not a copy of it -- so without mayatk importable the scene
-    arrives without lights rather than not at all.
+    Each route passes its own: the FBX ships a light's transform as a null
+    (lights never ride inside it: Blender 5.1's importer aborts on the first
+    one), keyed by the transform's path, namespace kept, and loses its
+    rotation, so its entries carry the aim; on USD each is keyed by the light
+    prim mayaUsd writes (the shape's own beneath its transform's where the
+    transform holds another child) and carries no aim, a prim keeping the
+    rotation. The Blender side makes each node the light its entry states.
+    The entries come from mayatk's ``BlenderBridge._manifest_lights`` -- the
+    send direction's writer, not a copy of it -- so without mayatk importable
+    the scene arrives without them rather than not at all, and a printed line
+    says so.
     """
     try:
         from mayatk.env_utils.blender_bridge._blender_bridge import BlenderBridge
-    except Exception as error:  # noqa: BLE001
+    except Exception as error:  # noqa: BLE001 -- degrade, never fail the conversion
         print("lights: mayatk unavailable ({}); not carried.".format(error))
         return []
     try:
         return BlenderBridge()._manifest_lights(
-            cmds.ls(type="transform", long=True) or []
+            cmds.ls(type="transform", long=True) or [], carrier=carrier
         )
     except Exception:  # noqa: BLE001
         print("lights: collection failed; not carried.")

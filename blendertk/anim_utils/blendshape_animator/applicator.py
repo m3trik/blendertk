@@ -271,7 +271,7 @@ class Applicator(ptk.LoggingMixin):
             corr.driver_remove("value")
         except Exception:
             pass
-        fc = corr.driver_add("value")
+        fc = btk.RigUtils._driver_add(corr, "value")
         drv = fc.driver
         drv.type = "SCRIPTED"
         btk.RigUtils.add_prop_var(

@@ -908,6 +908,23 @@ class _MatUtilsInternal:
         return next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
 
     @staticmethod
+    def _multiply_into(tree, socket, source):
+        """Multiply *source* into what *socket* (a color input) shows: how a
+        shader with no occlusion input takes an occlusion, in its Base Color.
+        A MixRGB (``MULTIPLY``, factor 1) goes between the socket and what
+        fed it, or over white where nothing did. Returns the node."""
+        mix = tree.nodes.new("ShaderNodeMixRGB")
+        mix.blend_type = "MULTIPLY"
+        mix.inputs["Fac"].default_value = 1.0
+        if socket.is_linked:
+            tree.links.new(socket.links[0].from_socket, mix.inputs["Color1"])
+        else:
+            mix.inputs["Color1"].default_value = (1.0, 1.0, 1.0, 1.0)
+        tree.links.new(source, mix.inputs["Color2"])
+        tree.links.new(mix.outputs["Color"], socket)
+        return mix
+
+    @staticmethod
     def _set_principled_inputs(node, params):
         """Set named Principled-BSDF inputs from a ``{label: value}`` dict (skipping inputs absent in
         this Blender version). Returns the labels actually set. Shared by apply_shader_template +
@@ -3759,22 +3776,9 @@ class MatUtils(_MatUtilsInternal):
             if state.get("ao_applied") or not ambient_occlusion:
                 return
             state["ao_applied"] = True
-            mix = nt.nodes.new("ShaderNodeMixRGB")
-            mix.blend_type = "MULTIPLY"
-            mix.inputs["Fac"].default_value = 1.0
-            mix.location = (-500, 580)
             base_in = bsdf.inputs.get("Base Color")
-            existing = (
-                base_in.links[0].from_socket
-                if (base_in and base_in.is_linked)
-                else None
-            )
-            if existing is not None:
-                nt.links.new(existing, mix.inputs["Color1"])
-            else:
-                mix.inputs["Color1"].default_value = (1.0, 1.0, 1.0, 1.0)
-            nt.links.new(ao_socket, mix.inputs["Color2"])
-            _set_input("Base Color", mix.outputs["Color"])
+            if base_in is not None:
+                _MatUtilsInternal._multiply_into(nt, base_in, ao_socket).location = (-500, 580)
 
         # Blender twin of the StingrayPBS opacity graphs: "masked" is alpha
         # CUTOUT -- the alpha is thresholded to 0/1 in the node graph, so it

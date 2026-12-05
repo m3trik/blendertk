@@ -185,6 +185,9 @@ _NODE_TABLE = {
                 "else": {"name": "a", "invert": True},
             },
         },
+        # Read as data, not as color: what tells an occlusion multiplied into
+        # the base color from the color image beside it.
+        "data": {"by": "colorspace", "when": {"Raw": True}},
     },
     "reverse": {
         "kind": "invert",
@@ -211,9 +214,20 @@ _NODE_TABLE = {
         "outputs": {"output": "out"},
     },
     "multiplyDivide": {
-        "kind": {"by": "operation", "when": {"1": "mix"}},
+        "kind": {"by": "operation", "when": {"1": "multiply"}},
         "inputs": {"input1": "a", "input2": "b"},
         "outputs": {"output": "out"},
+        # What its inputs hold: the color under an occlusion multiplied into
+        # the base color is the base color's value.
+        "values": {"input1": "a", "input2": "b"},
+    },
+    # Arnold's own multiply, by which the Arnold bridge gives its shader the
+    # occlusion.
+    "aiMultiply": {
+        "kind": "multiply",
+        "inputs": {"input1": "a", "input2": "b"},
+        "outputs": {"outColor": "out"},
+        "values": {"input1": "a", "input2": "b"},
     },
     **{
         node_type: {
@@ -274,14 +288,30 @@ _NODE_TABLE = {
     "StingrayPBS": {
         "kind": "shader",
         "inputs": {
-            "TEX_color_map": "baseColor",
+            # With ``use_opacity_map`` at 1 its opacity is the color map's
+            # alpha, and its own opacity slots are passed by.
+            "TEX_color_map": [
+                "baseColor",
+                {
+                    "by": "use_opacity_map",
+                    "when": {"1": {"name": "opacity", "output": "a"}},
+                },
+            ],
             "TEX_emissive_map": "emission",
             "TEX_roughness_map": "roughness",
             "TEX_metallic_map": "metallic",
-            "opacity": "opacity",
+            "opacity": {
+                "by": "use_opacity_map",
+                "when": {"1": None},
+                "else": "opacity",
+            },
             "TEX_normal_map": "normal",
             "TEX_ao_map": "ambientOcclusion",
-            "TEX_mask_map": "opacity",
+            "TEX_mask_map": {
+                "by": "use_opacity_map",
+                "when": {"1": None},
+                "else": "opacity",
+            },
             # The graph's own lighting lookups.
             "TEX_global_diffuse_cube": None,
             "TEX_global_specular_cube": None,
@@ -436,8 +466,9 @@ def _material_document(cmds, mat, asked):
     """*mat*'s network listed as the walk's capture form (a
     ``pythontk.MaterialGraph`` document that kept its files): each node behind
     *mat* by its name and type, with the values the table's choices follow
-    (*asked*) where it has them, a file node by its image's file; each link by
-    the plugs it joins, an end that is one component of a plug saying which.
+    (*asked*) where it has them, a file node by its image's file and the color
+    space it is read in; each link by the plugs it joins, an end that is one
+    component of a plug saying which.
 
     A plain listing: what a node IS, and which of its plugs is which, is the
     table's (``_NODE_TABLE``) and the walk's to say.
@@ -458,6 +489,9 @@ def _material_document(cmds, mat, asked):
         if types[name] == "file":
             path = _image_file(cmds, name)
             entry["image"] = {"file": path} if path else {}
+            space = cmds.getAttr(f"{name}.colorSpace")
+            if space:
+                entry["image"]["colorspace"] = space
         nodes.append(entry)
         pairs = (
             cmds.listConnections(

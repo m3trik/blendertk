@@ -48,9 +48,9 @@ class DataNodes(ptk.SceneStoreBase):
     """Blender's scene store: the ``data_internal`` scene property group and
     the ``data_export`` Empty behind ``ptk.SceneStoreBase``."""
 
-    INTERNAL = "data_internal"
-    EXPORT = "data_export"
-    NAMES: Dict[ptk.Scope, str] = {_Scope.PRIVATE: INTERNAL, _Scope.DELIVERABLE: EXPORT}
+    #: The carriers' names, as ``ptk.SceneStoreBase.NAMES`` declares them.
+    INTERNAL = ptk.SceneStoreBase.NAMES[_Scope.PRIVATE]
+    EXPORT = ptk.SceneStoreBase.NAMES[_Scope.DELIVERABLE]
     #: ``{(library path, mtime): its private records}`` -- one linked read per
     #: file (:meth:`_library_scene_values`).
     _LIBRARY_SCENE_VALUES: Dict[tuple, Dict[str, Any]] = {}

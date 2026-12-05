@@ -1468,6 +1468,63 @@ try:
         str(_res),
     )
 
+    # ---- a driver passes its value through, unmapped ----
+    # Bug: Blender 5.1's driver_add maps a new driver through two keys, (0, 0)
+    # and (1, 1), and an F-curve reads a value within 1e-4 of a key as the
+    # key's: a driver worth 0.0001 drove 0, so a meter scene's shadow quad,
+    # lifted ShadowRecord.GROUND_LIFT (0.0001 m) over a ground at 0, lay on
+    # the ground. Added: 2026-12-05.
+    reset()
+    _src = bpy.data.objects.new("DriverSource", None)
+    bpy.context.collection.objects.link(_src)
+    _held = cube("DriverHeld")
+    _fcs = [
+        RigUtils.add_transform_driver(
+            _held, "location", i, _src, "LOC_X", expression=f"{v!r}+0*var"
+        )
+        for i, v in ((0, 0.0001), (1, 0.99995))
+    ]
+    RigUtils.refresh_drivers([_held])
+    bpy.context.view_layer.update()
+    check(
+        "a driver RigUtils builds drives its expression's value, within 1e-4 of 0 or 1 too",
+        abs(_held.location[0] - 0.0001) < 1e-9
+        and abs(_held.location[1] - 0.99995) < 1e-7
+        and not any(len(fc.keyframe_points) for fc in _fcs),
+        f"{tuple(_held.location)[:2]} keys {[len(fc.keyframe_points) for fc in _fcs]}",
+    )
+    _driven = cube("Switched")
+    _driven.constraints.new(type="COPY_LOCATION").target = _src
+    RigUtils.connect_switch_to_constraint(
+        _driven, attr_name="space", anchor="World", overwrite_existing=True
+    )
+    check(
+        "...and so does each constraint's switch driver",
+        bool(_driven.animation_data and _driven.animation_data.drivers)
+        and not any(len(fc.keyframe_points) for fc in _driven.animation_data.drivers),
+        str([len(fc.keyframe_points) for fc in _driven.animation_data.drivers]),
+    )
+    # Every driver the package builds is made through RigUtils._driver_add.
+    import re as _re
+
+    _pkg = os.path.join(REPO, "blendertk")
+    _direct = []
+    for _root, _dirs, _files in os.walk(_pkg):
+        for _name in _files:
+            if not _name.endswith(".py"):
+                continue
+            _path = os.path.join(_root, _name)
+            with open(_path, encoding="utf-8") as _fh:
+                for _no, _line in enumerate(_fh, 1):
+                    if _re.search(r"\.driver_add\(", _line) and "def _driver_add" not in _line:
+                        _direct.append(f"{os.path.relpath(_path, _pkg)}:{_no}")
+    _helper = [d for d in _direct if d.startswith(os.path.join("rig_utils", "_rig_utils.py"))]
+    check(
+        "...every driver the package builds is made through RigUtils._driver_add",
+        len(_helper) == len(_direct),
+        str(sorted(set(_direct) - set(_helper))),
+    )
+
     # remove_locator(None) is the selection
     reset()
     _rig_box = cube("RigBox")

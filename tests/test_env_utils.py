@@ -469,6 +469,47 @@ try:
         except ValueError:
             _bad = True
         check("export_scene: an unknown format is a ValueError", _bad)
+        # A delivery GLB states no light, asked or not, and names each it leaves out.
+        import logging as _logging
+
+        import pythontk as ptk
+
+        _lamp = bpy.data.objects.new("GLB_Lamp", bpy.data.lights.new("GLB_Lamp", "SPOT"))
+        bpy.context.scene.collection.objects.link(_lamp)
+        _said = []
+
+        class _Said(_logging.Handler):
+            def emit(self, record):
+                _said.append(record.getMessage())
+
+        from blendertk.light_utils.lightmap_baker.web_export import LightmapWebExport as _Web
+
+        _web_log = _Web().logger
+        _handler = _Said()
+        _web_log.addHandler(_handler)
+        try:
+            _glb = btk.EnvUtils.export_scene(
+                os.path.join(_export_dir, "scene.glb"), "glb", include_lights=True
+            )
+        finally:
+            _web_log.removeHandler(_handler)
+        with ptk.MeshConvert.open_glb(_glb) as _edit:
+            _gltf = _edit.gltf
+        check(
+            "export_scene: a GLB carries no light, even asked to",
+            "KHR_lights_punctual" not in (_gltf.get("extensionsUsed") or [])
+            and not any(
+                "KHR_lights_punctual" in (n.get("extensions") or {})
+                for n in _gltf.get("nodes") or []
+            ),
+            str(_gltf.get("extensionsUsed")),
+        )
+        check(
+            "export_scene: a GLB names each light it leaves out, once",
+            sum("GLB_Lamp" in line for line in _said) == 1,
+            _said,
+        )
+        bpy.data.objects.remove(_lamp)
         # A stage referencing the file receives its default prim alone, so the
         # scene's objects are written under one root prim named after the file.
         from pxr import Sdf as _Sdf

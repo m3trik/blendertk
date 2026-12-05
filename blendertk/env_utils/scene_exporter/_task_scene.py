@@ -20,7 +20,8 @@ class _SceneTasksMixin(_TaskDataMixin):
 
         **Staged.** Blender's FBX exporter reads
         ``scene.unit_settings.scale_length`` when it *writes*
-        (``apply_unit_scale`` is on by default), so the restore rides
+        (``apply_unit_scale`` is on by default), as ``UsdUtils.export`` does to
+        state the USD's ``metersPerUnit``, so the restore rides
         ``TaskFactory.stage_deferred_restore``: the unit survives the write and
         is undone immediately after it.
         """

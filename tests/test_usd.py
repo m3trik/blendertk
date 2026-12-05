@@ -1278,6 +1278,169 @@ try:
     )
     _scene.frame_set(1)
 
+    # ---- every export: no data_export carrier, the scene's unit, usdchecker --
+    # The carrier holds the records for the FBX hand-off and the Scene
+    # Exporter; written to USD (userProperties) nothing read it (2026-12-04).
+    from pxr import Usd as _Usd, UsdGeom as _UsdGeom, UsdValidation as _UsdValidation
+    from blendertk.node_utils.data_nodes import DataNodes as _DataNodes
+
+    def _prims(path):
+        stage = _Usd.Stage.Open(path)
+        return sorted(str(p.GetPath()) for p in stage.Traverse())
+
+    def _carried(prims):
+        return [p for p in prims if "data_export" in p or "proxy" in p]
+
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    _crate = bpy.context.active_object
+    _crate.name = "crate"
+    _carrier = _DataNodes.ensure_export()
+    _carrier["shots"] = "{}"
+    _proxy = bpy.data.objects.new("proxy", None)  # a staged child rides under it
+    bpy.context.scene.collection.objects.link(_proxy)
+    _proxy.parent = _carrier
+    # What a whole-scene write writes or not by visibility, beside the carrier:
+    # an object in a collection hidden in the view layer, one hidden in renders.
+    _shelf_coll = bpy.data.collections.new("shelf_coll")
+    bpy.context.scene.collection.children.link(_shelf_coll)
+    for _name, _coll in (("shelf", _shelf_coll), ("unrendered", bpy.context.scene.collection)):
+        _obj = bpy.data.objects.new(_name, bpy.data.meshes.new(_name))
+        _coll.objects.link(_obj)
+    bpy.data.objects["unrendered"].hide_render = True
+    bpy.context.view_layer.layer_collection.children["shelf_coll"].hide_viewport = True
+    for _ext in (".usda", ".usdz"):
+        bpy.ops.object.select_all(action="DESELECT")
+        _crate.select_set(True)
+        _out = UsdUtils.export(filepath=os.path.join(tmp, f"carrier_sel{_ext}"), objects=[_crate, _carrier])
+        _p = _prims(_out)
+        check(f"carrier: a selected carrier is left out ({_ext})", not _carried(_p) and any(p.endswith("/crate") for p in _p), _p)
+        check(f"carrier: the selection comes back ({_ext})", [o.name for o in bpy.context.selected_objects] == ["crate"])
+    _whole = _prims(UsdUtils.export(filepath=os.path.join(tmp, "carrier_whole.usda"), selection_only=False))
+    check("carrier: a whole-scene export leaves it and its subtree out", not _carried(_whole), _whole)
+    bpy.ops.object.select_all(action="DESELECT")
+    _crate.select_set(True)
+    _carrier.select_set(True)
+    _p = _prims(UsdUtils.export(filepath=os.path.join(tmp, "carrier_selected.usda"), selection_only=True))
+    check("carrier: a carrier in the live selection is left out", not _carried(_p), _p)
+    check("carrier: the live selection comes back", sorted(o.name for o in bpy.context.selected_objects) == ["crate", "data_export"])
+    for _o in (_proxy, _carrier):
+        bpy.data.objects.remove(_o, do_unlink=True)
+    _bare = _prims(UsdUtils.export(filepath=os.path.join(tmp, "carrier_bare.usda"), selection_only=False))
+    check("carrier: the whole scene is written as without one", _whole == _bare, f"{_whole} != {_bare}")
+
+    # The stage states the scene's unit and up axis: a box 1 x 1 x 2 m (tall on
+    # Blender's Z) is that by extent x metersPerUnit, its tall edge on upAxis.
+    # A named unit is the stage's, its values in it (2026-12-05: a 1 BU = 1 cm
+    # scene's CENTIMETERS stage stated 0.0001, every value 100 times Maya's
+    # centimeters, so the bridge landed each light 100 times too far); unnamed,
+    # the scene's own.
+    _units = bpy.context.scene.unit_settings
+    _prior_units = (_units.system, _units.scale_length)
+    try:
+        for _system, _scale, _convert, _stated in (
+            ("METRIC", 1.0, "METERS", 1.0),
+            ("METRIC", 0.01, "METERS", 1.0),
+            ("METRIC", 0.01, "CENTIMETERS", 0.01),
+            ("NONE", 1.0, "CENTIMETERS", 0.01),
+            ("METRIC", 0.01, None, 0.01),
+            ("METRIC", 0.0254, "CENTIMETERS", 0.01),
+        ):
+            reset()
+            _units.system, _units.scale_length = _system, _scale
+            _bu = 1.0 / (_scale if _system != "NONE" else 1.0)  # BU in a meter
+            bpy.ops.mesh.primitive_cube_add(size=_bu, scale=(1.0, 1.0, 2.0))
+            bpy.context.active_object.name = "box"
+            _named = {} if _convert is None else {"convert_scene_units": _convert}
+            _out = UsdUtils.export(
+                filepath=os.path.join(tmp, f"unit_{_system}_{_scale}_{_convert}.usda"),
+                objects=[bpy.context.active_object],
+                **dict(UsdUtils.DELIVERABLE_EXPORT_OPTIONS, **_named),
+            )
+            _stage = _Usd.Stage.Open(_out)
+            _mpu = _UsdGeom.GetStageMetersPerUnit(_stage)
+            _up = _UsdGeom.GetStageUpAxis(_stage)
+            _size = _UsdGeom.BBoxCache(_Usd.TimeCode.Default(), [_UsdGeom.Tokens.default_]).ComputeWorldBound(
+                _stage.GetPseudoRoot()
+            ).ComputeAlignedRange().GetSize()
+            _meters = [round(e * _mpu, 6) for e in _size]
+            _want = [1.0, 1.0, 1.0]
+            _want["XYZ".index(_up)] = 2.0
+            check(f"units: {_system} scale_length {_scale}, {_convert}: extent x metersPerUnit is meters on upAxis {_up}", _meters == _want, f"{_meters} (mpu {_mpu})")
+            check(f"units: {_system} scale_length {_scale}, {_convert}: the stage is in {_stated} m per unit", _mpu == _stated, _mpu)
+
+        # A stage lands at the size it states in a scene of any unit: a 1 m box
+        # in a centimeter stage is 100 BU where a BU is 1 cm, 1 BU where it is
+        # 1 m (Blender's importer reads a BU as a meter, measured on 5.1).
+        _units.system, _units.scale_length = "METRIC", 1.0
+        reset()
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(2.0, 0.0, 0.0))
+        bpy.context.active_object.name = "box"
+        _cm_stage = UsdUtils.export(
+            filepath=os.path.join(tmp, "unit_cm_stage.usda"),
+            objects=[bpy.context.active_object],
+            **dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, convert_scene_units="CENTIMETERS"),
+        )
+        for _scale in (1.0, 0.01):
+            reset()
+            _units.system, _units.scale_length = "METRIC", _scale
+            _got = UsdUtils.import_scene(_cm_stage)
+            _box = next((o for o in _got if o.type == "MESH"), None)
+            bpy.context.view_layer.update()
+            _dims = [round(d * _scale, 6) for d in _box.dimensions] if _box else None
+            _at = [round(v * _scale, 6) for v in _box.matrix_world.translation] if _box else None
+            check(f"units: a centimeter stage lands at its size at scale_length {_scale}", _dims == [1.0, 1.0, 1.0] and _at == [2.0, 0.0, 0.0], f"{_dims} at {_at}")
+        _units.system, _units.scale_length = "METRIC", 0.01
+        _out = UsdUtils.export(
+            filepath=os.path.join(tmp, "unit_off.usda"), objects=[bpy.context.active_object], apply_unit_scale=False,
+            **dict(UsdUtils.DELIVERABLE_EXPORT_OPTIONS, convert_scene_units="METERS"),
+        )
+        check("units: apply_unit_scale off writes one BU as one meter", _UsdGeom.GetStageMetersPerUnit(_Usd.Stage.Open(_out)) == 1.0)
+    finally:
+        _units.system, _units.scale_length = _prior_units
+
+    # usdchecker (UsdValidation): no error on a deliverable, its package or a
+    # bridge payload, animated or not.
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    _crate = bpy.context.active_object
+    _crate.name = "crate"
+    _mat = bpy.data.materials.new("crate_mat")
+    btk.MatUtils.get_node_tree(_mat, create=True)
+    _crate.data.materials.append(_mat)
+    _crate.location.z = 0.0
+    _crate.keyframe_insert("location", index=2, frame=1)
+    _crate.location.z = 5.0
+    _crate.keyframe_insert("location", index=2, frame=10)
+    _validators = _UsdValidation.ValidationRegistry().GetOrLoadAllValidators()
+    check("usdchecker: every validator loads", len(_validators) > 10, len(_validators))
+
+    def _validate(path):
+        """The layer's validation errors. Blender's pxr (25.08) raises a
+        duplicate-registration error on the FIRST validation of a session that
+        has already used UsdShade (the Scope's connectable behavior, already
+        registered, stays): raised once, then every validation runs. Not an
+        error in the layer, so the run is taken again."""
+        try:
+            found = _UsdValidation.ValidationContext(_validators).Validate(_Usd.Stage.Open(path))
+        except Exception as error:  # noqa: BLE001 -- pxr's Tf.ErrorException
+            if "already registered" not in str(error):
+                raise
+            found = _UsdValidation.ValidationContext(_validators).Validate(_Usd.Stage.Open(path))
+        return [f"{e.GetName()}: {e.GetMessage()}" for e in found if e.GetType() == _UsdValidation.ValidationErrorType.Error]
+    for _name, _kwargs in (
+        ("deliverable.usda", dict(UsdUtils.DELIVERABLE_EXPORT_OPTIONS, export_animation=True, frame_range=(1, 10), single_root=True)),
+        ("deliverable.usdz", dict(UsdUtils.DELIVERABLE_EXPORT_OPTIONS, single_root=True)),
+        ("payload.usdc", dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, convert_scene_units="CENTIMETERS", export_animation=True, frame_range=(1, 10))),
+    ):
+        try:
+            _out = UsdUtils.export(filepath=os.path.join(tmp, _name), objects=[_crate], **_kwargs)
+        except Exception as _e:  # noqa: BLE001 -- the step that raised is the finding
+            check(f"usdchecker: {_name} exports", False, traceback.format_exc()[-600:])
+            continue
+        _errors = _validate(_out)
+        check(f"usdchecker: no error in {_name}", not _errors, _errors)
+
     import shutil
 
     shutil.rmtree(tmp, ignore_errors=True)

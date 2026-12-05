@@ -2420,27 +2420,33 @@ try:
             with open(artifact + ".manifest.json", "w") as mf:  # ...and the sidecar
                 json.dump(
                     {
-                        "version": 1,
+                        "version": ptk.HandoffManifest.VERSION,
                         "materials": [
-                            # slot-swap primary path (fbx_material matches a slot)
+                            # slot-swap primary path (carrier_material matches a slot)
                             {
                                 "name": "M_test",
-                                "fbx_material": "M_test_fbxsafe",
-                                "objects": ["objA"],
+                                "family": "pbr",
+                                "maps": [],
                                 "files": [tex],
+                                "objects": ["objA"],
+                                "carrier_material": "M_test_fbxsafe",
                             },
                             # object-level fallback (no slot carries this name)
                             {
                                 "name": "M_fb",
-                                "fbx_material": "M_renamed_by_importer",
-                                "objects": ["objB"],
+                                "family": "pbr",
+                                "maps": [],
                                 "files": [tex],
+                                "objects": ["objB"],
+                                "carrier_material": "M_renamed_by_importer",
                             },
                             {
                                 "name": "M_gone",
-                                "fbx_material": "M_gone_fbxsafe",
-                                "objects": ["objB"],
+                                "family": "pbr",
+                                "maps": [],
                                 "files": ["X:/missing.png"],
+                                "objects": ["objB"],
+                                "carrier_material": "M_gone_fbxsafe",
                             },  # all files gone -> skipped
                         ],
                     },
@@ -2543,9 +2549,11 @@ try:
                     "materials": [
                         {
                             "name": "M_fb2",
-                            "fbx_material": "M_not_on_any_slot",
-                            "objects": ["objB"],
+                            "family": "pbr",
+                            "maps": [],
                             "files": [tex],
+                            "objects": ["objB"],
+                            "carrier_material": "M_not_on_any_slot",
                         }
                     ]
                 },
@@ -2640,7 +2648,7 @@ try:
     with open(_pl_fbx, "wb") as fh:
         fh.write(b"fbx-bytes")
     with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-        _json_pl.dump({"version": 1, "transforms": {"grp": "group"}}, fh)
+        _json_pl.dump({"version": ptk.HandoffManifest.VERSION, "transforms": {"grp": "group"}}, fh)
     _pl_seen = {}
 
     def _pl_import(filepath, **opts):
@@ -2738,7 +2746,7 @@ try:
         # The skins step runs only when the FBX manifest carries the section (a
         # USD payload always authors the method itself).
         with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-            _json_pl.dump({"version": 1, "skins": {"loom": "dualQuaternion"}}, fh)
+            _json_pl.dump({"version": ptk.HandoffManifest.VERSION, "skins": {"loom": "dualQuaternion"}}, fh)
         _reports_skins = []
         MayaSceneImport().import_payload(
             _pl_fbx,
@@ -2754,7 +2762,7 @@ try:
         )
         # Same gate for the bones section -- the record of what the flatten removed.
         with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-            _json_pl.dump({"version": 1, "bones": {"j1": "j0"}}, fh)
+            _json_pl.dump({"version": ptk.HandoffManifest.VERSION, "bones": {"j1": "j0"}}, fh)
         _reports_bones = []
         MayaSceneImport().import_payload(
             _pl_fbx,
@@ -2798,15 +2806,15 @@ try:
         with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
             _json_pl.dump(
                 {
-                    "version": 1,
-                    "lights": [{"name": "L", "type": "point"}],
+                    "version": ptk.HandoffManifest.VERSION,
+                    "lights": [{"path": ["L"], "light": {"type": "SphereLight"}}],
                     "shots": _shots_section,
                 },
                 fh,
             )
         _reports_shots = []
-        _orig_lights = MayaSceneImport._rebuild_lights
-        MayaSceneImport._rebuild_lights = staticmethod(lambda manifest_path: {})
+        _orig_lights = MayaSceneImport.build_lights
+        MayaSceneImport.build_lights = classmethod(lambda cls, manifest, objects: ([], []))
         try:
             MayaSceneImport().import_payload(
                 _pl_fbx,
@@ -2814,7 +2822,7 @@ try:
                 progress=lambda d, t, m: _reports_shots.append((d, t, m)),
             )
         finally:
-            MayaSceneImport._rebuild_lights = _orig_lights
+            MayaSceneImport.build_lights = _orig_lights
         check(
             "import_payload: a manifest with a shots section adds the shot-rebuild "
             "step, last",
@@ -2935,7 +2943,7 @@ try:
             str(_lm_order),
         )
         with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-            _json_pl.dump({"version": 1, "transforms": {"grp": "group"}}, fh)
+            _json_pl.dump({"version": ptk.HandoffManifest.VERSION, "transforms": {"grp": "group"}}, fh)
         check(
             "import_payload: fbx_options merge over FBX_IMPORT_OPTIONS",
             {k: v for k, v in (_pl_seen.get("opts") or {}).items() if k != "channels"}
@@ -2962,7 +2970,7 @@ try:
                 ({"shots": _shots_section}, False, ("visibility", "properties")),
             ):
                 with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-                    _json_pl.dump({"version": 1, **_sections}, fh)
+                    _json_pl.dump({"version": ptk.HandoffManifest.VERSION, **_sections}, fh)
                 _pl_seen.clear()
                 try:
                     MayaSceneImport().import_payload(
@@ -3003,7 +3011,7 @@ try:
         # Once the payload has landed, a stop is logged and the landing finishes:
         # honored there, it left half an import (mirror of mayatk's).
         with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-            _json_pl.dump({"version": 1, "transforms": {"grp": "group"}}, fh)
+            _json_pl.dump({"version": ptk.HandoffManifest.VERSION, "transforms": {"grp": "group"}}, fh)
         _reports_late = []
 
         def _late_stop(d, t, m):
@@ -3480,48 +3488,27 @@ try:
             str(routed) + str(_warned),
         )
 
-        # The shape hand-offs wrote before (read for one release): a slot names
-        # a file and no more, and is a stated map only for a file whose name
-        # says no map type, on a channel no named file holds.
-        def _older(files, slots):
-            return _apply_entries(
-                {
-                    "version": 2,
-                    "materials": [
-                        {
-                            "name": "M_entry",
-                            "fbx_material": "M_entry",
-                            "objects": ["objE"],
-                            "files": files,
-                            "slots": slots,
-                        }
-                    ],
-                }
-            )[0]
-
-        routed = _older([_silent], {"baseColor": _silent})
-        check(
-            "older entry: a slot rescues a file no name places",
-            routed.get("stated") == [("M_entry", [{"channel": "baseColor", "file": _silent}])],
-            str(routed),
+        # The shape hand-offs wrote before the reading (manifest version 2: a
+        # slot named a file and no more) no longer arrives: both sides of a
+        # transfer run one release, and the reader refuses an older document.
+        routed, said, worn = _apply_entries(
+            {
+                "version": 2,
+                "materials": [
+                    {
+                        "name": "M_entry",
+                        "fbx_material": "M_entry",
+                        "objects": ["objE"],
+                        "files": [_silent],
+                        "slots": {"baseColor": _silent},
+                    }
+                ],
+            }
         )
-        routed = _older([_typed, _silent], {"baseColor": _silent})
         check(
-            "older entry: a slot never displaces a map a file's name placed",
-            routed.get("named") == [((_typed, _silent), "M_entry")] and not routed.get("stated"),
-            str(routed),
-        )
-        routed = _older([_packed], {"metallic": _packed})
-        check(
-            "older entry: a packed map keeps its name's type, not its slot's",
-            routed.get("named") == [((_packed,), "M_entry")] and not routed.get("stated"),
-            str(routed),
-        )
-        routed = _older([_silent], {"notAChannel": _silent})
-        check(
-            "older entry: a slot that is no channel states nothing",
-            not routed.get("stated"),
-            str(routed),
+            "a manifest of the entry shape before the reading is refused, nothing built",
+            not routed and "2" in said and f"{ptk.HandoffManifest.OLDEST} to" in said,
+            said,
         )
 
         routed, said, worn = _apply_entries(
@@ -3856,6 +3843,7 @@ try:
             for _stem in _tex
             for attr, value in (
                 ("fileTextureName", _tex[_stem]),
+                ("colorSpace", "sRGB"),  # every file node has one
                 ("alphaIsLuminance", False),
                 ("uvTilingMode", 0),
             )
@@ -4181,6 +4169,52 @@ try:
             == [_BtkUsd.sanitize_prim_name(n) for n in _probes],
             str([(n, _san(n), _BtkUsd.sanitize_prim_name(n)) for n in _probes]),
         )
+
+    # No USD write ships a data_export carrier, the plain pass included (mayatk
+    # unreachable in the Maya the pull launches): its records cross as the
+    # manifest's sections, read before the export. Added: 2026-12-04
+    _usd_fns = [
+        n
+        for n in _ast.parse(usd_txt).body
+        if isinstance(n, _ast.FunctionDef) and n.name in ("export_usd", "drop_carriers")
+    ]
+    _calls = []
+
+    class _PlainCmds:
+        def ls(self, *names, **flags):
+            _calls.append(("ls", names, flags.get("type")))
+            return ["|kit|data_export", "|MOD:data_export"]
+
+        def delete(self, nodes):
+            _calls.append(("delete", list(nodes)))
+
+        def mayaUSDExport(self, **kwargs):
+            _calls.append(("export", kwargs.get("file")))
+
+    _ns = {"OUT_USD": "out.usd", "sys": sys, "re": __import__("re")}
+    exec(compile(_ast.Module(body=_usd_fns, type_ignores=[]), "<tmpl>", "exec"), _ns)
+    _blocked = {"mayatk": None, "mayatk.env_utils": None, "mayatk.env_utils.usd": None}
+    _saved = {k: sys.modules.get(k) for k in _blocked}
+    sys.modules.update(_blocked)
+    try:
+        _ns["export_usd"](_PlainCmds())
+    except Exception as _err:  # noqa: BLE001 -- a failure is the check's detail
+        _calls.append(("raised", repr(_err)))
+    finally:
+        for _k, _v in _saved.items():
+            if _v is None:
+                sys.modules.pop(_k, None)
+            else:
+                sys.modules[_k] = _v
+    _kinds = [c[0] for c in _calls]
+    check(
+        "USD template: the plain pass deletes every data_export carrier before it writes",
+        "delete" in _kinds
+        and "export" in _kinds
+        and _kinds.index("delete") < _kinds.index("export")
+        and ["|kit|data_export", "|MOD:data_export"] in [c[1] for c in _calls if c[0] == "delete"],
+        str(_calls),
+    )
 
     # import leg: a USD conversion without its sidecar must fail BEFORE importing.
     _usd_stub = os.path.join(tempfile.gettempdir(), "btk_strict_nomanifest.usda")

@@ -1403,7 +1403,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         for channel in channels:
             path, index = cls._channel_path(deform.name, channel)
             arm.driver_remove(path, index)
-            driver = arm.driver_add(path, index).driver
+            driver = RigUtils._driver_add(arm, path, index).driver
             prop, i = cls.CHANNEL_PATHS[channel]
             for name, bone in (("fk", control), ("ik", mechanism)):
                 if bone is None:

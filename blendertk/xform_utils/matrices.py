@@ -60,6 +60,24 @@ class Matrices:
         setattr(obj, _SPACE_ATTR[key], m)
 
     @staticmethod
+    def authored_world(obj):
+        """*obj*'s world matrix from its authored matrices alone: its parent's, its
+        parent inverse and its own transform -- what ``matrix_world`` holds once the
+        depsgraph has run, read now. ``matrix_world`` is only as fresh as the last
+        evaluation: an object set or made in the same call, or one hidden from the
+        depsgraph, reads a stale one. Constraints are not applied; under a bone or
+        vertex parent (evaluated state) it is ``matrix_world``."""
+        if obj.parent is None:
+            return obj.matrix_basis.copy()
+        if obj.parent_type != "OBJECT":
+            return obj.matrix_world.copy()
+        return (
+            Matrices.authored_world(obj.parent)
+            @ obj.matrix_parent_inverse
+            @ obj.matrix_basis
+        )
+
+    @staticmethod
     def local_matrix(obj):
         """*obj*'s local matrix (mirror of mayatk's ``local_matrix``)."""
         return Matrices.get_matrix(obj, "local")

@@ -54,10 +54,11 @@ class RenderEffects(ptk.LoggingMixin):
     #: ``ChannelSpec.attrs``, what the shot system reads as content beside the
     #: transform channels.
     PROP_PATHS = tuple(f'["{n}"]' for n in CHANNELS + HIGHLIGHT_COLOR_STOPS.keys)
-    #: Custom property stamping a transient curve-proxy Empty
-    #: (``ptk.MeshConvert.CURVE_PROXY_MARKER``): the GLB conversion strips
-    #: nodes carrying it and the Unity importer rebinds and deletes them.
-    PROXY_MARKER = ptk.MeshConvert.CURVE_PROXY_MARKER
+    #: Custom property stamping a transient curve-proxy Empty: the GLB
+    #: conversion strips nodes carrying it and the Unity importer rebinds and
+    #: deletes them. Read off its contract (``ptk.SceneRecords.TRANSPORT``), not
+    #: ``ptk.MeshConvert``, which would load the mesh converter with this module.
+    PROXY_MARKER = ptk.SceneRecords.TRANSPORT.marker
     #: ``<object>__<channel>`` (``ptk.SceneRecords.TRANSPORT``).
     PROXY_SEPARATOR = ptk.SceneRecords.TRANSPORT.separator
     # The render-visibility channel mirrored from opacity (Blender's m_Enabled analog).
