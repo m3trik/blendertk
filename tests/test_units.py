@@ -223,6 +223,52 @@ try:
         read = cube.location.x
     check("bpy answers the same value whatever the display", read == 1.5, read)
 
+    # ---- one table per kind of unit: pythontk's (scene_data_design, phase 0) --
+    # Bug: blendertk restated pythontk's length factors (the Scene Exporter's
+    # Units row), mayatk's angle table, and its own display units keyed twice.
+    # Fixed: 2026-12-05.
+    import pythontk as ptk
+    from blendertk.env_utils.scene_exporter._task_data import _LINEAR_UNIT_VALUES
+
+    check(
+        "the angle table is pythontk's one table",
+        Units.RADIANS_PER is ptk.MathUtils.ANGLE_UNIT_RADIANS,
+        Units.RADIANS_PER,
+    )
+    check(
+        "the Units row's scales are pythontk's meters per unit",
+        bool(_LINEAR_UNIT_VALUES)
+        and all(
+            scale == ptk.MathUtils.metres_per_unit(unit)
+            for unit, (_system, scale) in _LINEAR_UNIT_VALUES.items()
+        ),
+        _LINEAR_UNIT_VALUES,
+    )
+    check(
+        "...each in the system Blender displays it in",
+        {u: s for u, (s, _scale) in _LINEAR_UNIT_VALUES.items()}
+        == {
+            "mm": "METRIC",
+            "cm": "METRIC",
+            "m": "METRIC",
+            "km": "METRIC",
+            "in": "IMPERIAL",
+            "ft": "IMPERIAL",
+            "yd": "IMPERIAL",
+            "mi": "IMPERIAL",
+        },
+        _LINEAR_UNIT_VALUES,
+    )
+    check(
+        "EnvUtils' linear units are Units' display units, by mayatk's names",
+        btk.EnvUtils._LENGTH_UNITS
+        == {
+            name: Units.LENGTH_UNITS[short]
+            for name, short in btk.EnvUtils.SCENE_UNIT_VALUES.items()
+        },
+        btk.EnvUtils._LENGTH_UNITS,
+    )
+
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")
     lines.append(traceback.format_exc())

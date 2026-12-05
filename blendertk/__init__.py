@@ -481,6 +481,9 @@ MOVED_NAMES = {
     "BlenderLightRigHost.gobo_filter": ("pythontk.LightRigPayload.upgrade (a version 2 light holds no gobo; the upgrade names one)", "0.30.0"),
     "LightRig.HOST_TYPES": ("pythontk.LightStatement.TYPES (a version 2 light's type)", "0.30.0"),
     "LightRig.KELVIN_ATTRS": ("pythontk.LightStatement (enableColorTemperature, colorTemperature)", "0.30.0"),
+    # Shadows version 4 states meters (2026-12-05): the quad's lift is the
+    # record's, which every reader lifts by, in the scene's units.
+    "ShadowRig.GROUND_OFFSET": ("pythontk.ShadowRecord.GROUND_LIFT (meters)", "0.30.0"),
     # Pure pxr, identical in mayatk and blendertk: written once in pythontk,
     # over the host's own USD (2026-12-02).
     "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.29.0"),

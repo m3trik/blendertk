@@ -13,7 +13,7 @@ rises; groundHeight moves the plane; an area light's size draws a penumbra. Then
 re-attach paths (from_plane / for_node / planes_for_nodes), Recalculate (live refit vs a baked
 plane's kept canvas), set_source, unbake, rebuild, BAKE (keys on the transform AND the fade,
 the chain stripped, the Z rotation unrolled, the material following the keyed fade), delete,
-export metadata (the v2 record's keys, rounding and unit_scale — mayatk's schema), multi-source,
+export metadata (the v4 record's keys, rounding and meters — mayatk's schema), multi-source,
 the lifecycle guards (retired mode alias, create rollback, uniquified re-create, evaluated
 footprint, linked-library skip). Then the HORIZON rig (the height-field map is baked and
 recorded — size, spans, levels, bounds, height scale, the Blender frame ``b = -Z``, the PNG's
@@ -219,6 +219,11 @@ try:
         d = (a - b + math.pi) % (2 * math.pi) - math.pi
         return abs(d) <= tol
 
+    def ground_lift():
+        """The quad's lift over its ground in Blender units: the record's
+        ``GROUND_LIFT`` (meters) in the scene's unit."""
+        return ptk.ShadowRecord.GROUND_LIFT / ShadowRig.unit_scale()
+
     def plane_matches_model(plane, label):
         """The drivers' placement equals the pythontk model's for the rig re-attached from
         the plane (the driver chain transcribes the Python)."""
@@ -232,7 +237,7 @@ try:
         ok_loc = (
             approx(loc.x, cx, 2e-3)
             and approx(loc.y, cy, 2e-3)
-            and approx(loc.z, rig.ground_height + ShadowRig.GROUND_OFFSET, 2e-3)
+            and approx(loc.z, rig.ground_height + ground_lift(), 2e-3)
         )
         ok_scl = approx(e.scale[1], du, 2e-3) and approx(e.scale[0], dw, 2e-3)
         ok_rot = angle_close(e.rotation_euler[2], math.atan2(-ux, uy))
@@ -248,7 +253,15 @@ try:
         expected = float(p["shadowIntensity"]) / max(
             0.001, stretch ** float(p["falloffPower"])
         )
-        expected *= min(max(light_z - contact[2], 0.0), 1.0)
+        expected *= min(
+            max(
+                (light_z - contact[2])
+                * ShadowRig.unit_scale()
+                / ptk.ShadowRecord.SOURCE_RAMP,
+                0.0,
+            ),
+            1.0,
+        )
         expected *= min(
             max(
                 1.0
@@ -590,8 +603,8 @@ try:
     p.update_tag()
     m = plane_matches_model(p, "raised ground")
     check(
-        "raised ground: plane sits on it (z = 2.01)",
-        approx(ev(p).matrix_world.translation.z, 2.01, 1e-3),
+        "raised ground: plane sits on it (z = 2 + its lift)",
+        approx(ev(p).matrix_world.translation.z, 2.0 + ground_lift(), 1e-5),
     )
     check(
         "raised ground: k_base = 8/11",
@@ -1185,20 +1198,30 @@ try:
     check("second bake is a no-op", ShadowRig.bake_planes([p]) == [])
     bpy.context.scene.frame_set(1)
 
-    # ---- the live fade is the shared model's (shadows v3) ----
+    # ---- the live fade is the shared model's (shadows v4) ----
     # The material's driven fade (the viewport preview) equals
-    # ptk.ShadowProjection.fade, evaluated from the record's terms, at every frame
-    # within 1e-6 -- a point source dropping under the contact (the one-unit
-    # ramp) over a rising target, and a sun crossing the horizon. Bug: the sun's
-    # drivers used the parallel-projection forms (k = 1) where the record states
-    # the far point, 3.4e-6 off at a grazing sun. Fixed: 2026-11-07.
+    # ptk.ShadowRecord.fade over the record (meters) at every frame within
+    # 1e-6 -- a point source dropping under the contact through the ramp
+    # (ShadowRecord.SOURCE_RAMP, one centimeter) over a rising target, and a
+    # sun crossing the horizon. Bug: the sun's drivers used the
+    # parallel-projection forms (k = 1) where the record states the far
+    # point, 3.4e-6 off at a grazing sun. Fixed: 2026-11-07. The preview
+    # ramped over one Blender unit where the record states a centimeter.
+    # Fixed: 2026-12-05.
     for kind in ("point", "sun"):
         reset()
         c = cube("Box", loc=(0, 0, 1))
         bpy.context.view_layer.update()
         if kind == "point":
             rig = ShadowRig.create([c], light_pos=(5, 5, 10), texture_res=32)
-            for f, pos in ((1, (5, 5, 10)), (40, (2, 5, 0.0)), (60, (-2, -3, 6))):
+            # Frame 20 holds the source inside the ramp, half a centimeter
+            # over the contact (the box's underside, on the ground).
+            for f, pos in (
+                (1, (5, 5, 10)),
+                (20, (3, 5, 0.005)),
+                (40, (2, 5, 0.0)),
+                (60, (-2, -3, 6)),
+            ):
                 rig.light.location = pos
                 rig.light.keyframe_insert("location", frame=f)
         else:
@@ -1222,24 +1245,15 @@ try:
             dg = bpy.context.evaluated_depsgraph_get()
             C = np.array(rig.contact.evaluated_get(dg).matrix_world.translation)
             Lm = rig.light.evaluated_get(dg).matrix_world
-            terms = dict(
-                up=2,
-                max_stretch=rec["max_stretch"],
-                intensity=rec["intensity"],
-                falloff_power=rec["falloff_power"],
-                fade_height=rec["fade_height"] * unit,
-                source_ramp=rec["source_ramp"] * unit,
-            )
-            shape = (rec["ground"] * unit, rec["radius"] * unit, rec["height"] * unit)
             if kind == "sun":
                 d = -np.array([Lm[0][2], Lm[1][2], Lm[2][2]])
-                model = ptk.ShadowProjection.fade(
-                    C * unit, None, *shape, direction=d / np.linalg.norm(d), **terms
+                model = ptk.ShadowRecord.fade(
+                    rec, unit, C, None, direction=d / np.linalg.norm(d), up=2
                 )
             else:
                 L = np.array(Lm.translation)
-                model = ptk.ShadowProjection.fade(C * unit, L * unit, *shape, **terms)
-                if 0.0 < L[2] - C[2] < 1.0:
+                model = ptk.ShadowRecord.fade(rec, unit, C, L, up=2)
+                if 0.0 < (L[2] - C[2]) * unit < rec["source_ramp"]:
                     branches.add("ramp")
             if C[2] > 0.0:
                 branches.add("rising")
@@ -1305,7 +1319,7 @@ try:
     recs = {r["name"]: r for r in payload.get("planes", [])}
     check(
         "the shadows record published on the data_export carrier",
-        payload.get("version") == 3 and p.name in recs,
+        payload.get("version") == ptk.SceneRecords.SHADOWS.version and p.name in recs,
         f"{raw}",
     )
     check(
@@ -1317,12 +1331,13 @@ try:
         "record carries the authored intensity",
         approx(recs.get(p.name, {}).get("intensity", -1), 1.0),
     )
-    # v3: the engine's runtime inputs ride the record (the contract in
-    # mayatk/docs/shadow_rig_morphing.md) — the same keys and rounding mayatk writes.
+    # v4: the engine's runtime inputs ride the record (the contract in
+    # mayatk/docs/shadow_rig_morphing.md), every length in meters -- the same
+    # keys and rounding mayatk writes.
     check(
-        "payload carries unit_scale (metres per Blender unit, read at export)",
-        approx(payload.get("unit_scale", -1), 1.0, 1e-9),
-        f"{payload.get('unit_scale')}",
+        "payload states its lengths in meters: no unit_scale",
+        "unit_scale" not in payload,
+        f"{sorted(payload)}",
     )
     rec = recs.get(p.name, {})
     check(
@@ -1384,8 +1399,8 @@ try:
         and approx(rec.get("ground", -1), 0.0, 1e-9)
         and len(rec.get("canvas", [])) == 4
         and "canvas" not in rec.get("silhouette", {})
-        and rec.get("source_ramp") == 1.0,
-        f"{ {k: rec.get(k) for k in ('radius', 'height', 'max_stretch', 'ground')} }",
+        and rec.get("source_ramp") == ptk.ShadowRecord.SOURCE_RAMP,
+        f"{ {k: rec.get(k) for k in ('radius', 'height', 'max_stretch', 'ground', 'source_ramp')} }",
     )
     check(
         "record: no atlas on an unpacked rig",
@@ -1432,6 +1447,82 @@ try:
         and rec["source_size"] == 0.0
         and rec["source_angle"] > 0.0,
         f"{rec['source_type']} {rec['source_angle']}",
+    )
+
+    # ---- shadows v4: a centimeter scene's record states meters ----
+    # Bug: v3 wrote every length in Blender units beside a unit_scale, and
+    # the source ramp as one of those units (1 m at scale_length 1, 1 cm at
+    # 0.01) where Maya's rig ramped over 1 cm. The record is in the frame
+    # now: each length a Blender unit times scale_length, the ramp
+    # ShadowRecord.SOURCE_RAMP, the quad lifted GROUND_LIFT over its ground
+    # in the scene's units. Added: 2026-12-05.
+    _units = bpy.context.scene.unit_settings
+    _was = (_units.system, _units.scale_length)
+    _per_scale = {}
+    try:
+        for _scale in (1.0, 0.01):
+            reset()
+            _units.system, _units.scale_length = "METRIC", _scale
+            c = cube("UnitBox", loc=(0, 0, 1.5))  # standing on the ground
+            bpy.context.view_layer.update()
+            rig = ShadowRig.create(
+                [c], light_pos=(5, 5, 10), texture_res=32, ground_height=0.5
+            )
+            bpy.context.view_layer.update()
+            _rec = ShadowRig.export_record(ptk.ExportContext()).payload
+            _per_scale[_scale] = (
+                _rec,
+                ev(rig.shadow_plane).matrix_world.translation.z,
+                ShadowRig.plane_fade(rig.shadow_plane),
+                ShadowRig.viewport_fade(rig.shadow_plane),
+            )
+    finally:
+        _units.system, _units.scale_length = _was
+    _m, _cm = _per_scale.get(1.0), _per_scale.get(0.01)
+    _lengths = ("ground", "radius", "height", "fade_height", "source_size")
+    _m_plane = (_m[0]["planes"] or [{}])[0] if _m else {}
+    _cm_plane = (_cm[0]["planes"] or [{}])[0] if _cm else {}
+    check(
+        "shadows v4: a centimeter scene states each length in meters",
+        bool(_m_plane and _cm_plane)
+        and "unit_scale" not in _cm[0]
+        and all(
+            approx(_cm_plane[k], _m_plane[k] * 0.01, 2e-6) for k in _lengths
+        )
+        and all(
+            approx(a, b * 0.01, 2e-6)
+            for a, b in zip(
+                _cm_plane["horizon"]["bounds"], _m_plane["horizon"]["bounds"]
+            )
+        )
+        and approx(
+            _cm_plane["horizon"]["height_scale"],
+            _m_plane["horizon"]["height_scale"] * 0.01,
+            2e-6,
+        )
+        and approx(_m_plane["ground"], 0.5, 1e-9)
+        and approx(_cm_plane["ground"], 0.005, 1e-9),
+        f"{ {k: (_m_plane.get(k), _cm_plane.get(k)) for k in _lengths} }",
+    )
+    check(
+        "...its source ramp one centimeter whatever the unit",
+        _m_plane.get("source_ramp") == ptk.ShadowRecord.SOURCE_RAMP
+        and _cm_plane.get("source_ramp") == ptk.ShadowRecord.SOURCE_RAMP,
+        f"{_m_plane.get('source_ramp')} / {_cm_plane.get('source_ramp')}",
+    )
+    check(
+        "...and its quad lifted GROUND_LIFT over its ground, in the scene's units",
+        bool(_m and _cm)
+        and approx(_m[1], 0.5 + ptk.ShadowRecord.GROUND_LIFT, 1e-6)
+        and approx(_cm[1], 0.5 + ptk.ShadowRecord.GROUND_LIFT / 0.01, 1e-6),
+        f"{_m and _m[1]} / {_cm and _cm[1]}",
+    )
+    check(
+        "...and the fade the viewport draws is the record's, at either unit",
+        bool(_m and _cm)
+        and approx(_m[2], _m[3], 1e-5)
+        and approx(_cm[2], _cm[3], 1e-5),
+        f"{_m and _m[2:]} / {_cm and _cm[2:]}",
     )
 
     # ============================ MULTI-SOURCE ============================
@@ -3086,7 +3177,7 @@ try:
         changed == [plane]
         and approx(plane["groundHeight"], 2.0, 1e-6)
         and approx(
-            ev(plane).matrix_world.translation.z, 2.0 + ShadowRig.GROUND_OFFSET, 1e-4
+            ev(plane).matrix_world.translation.z, 2.0 + ground_lift(), 1e-4
         ),
         f"z {ev(plane).matrix_world.translation.z:.4f}",
     )
@@ -3103,7 +3194,7 @@ try:
     # sat at 1.85 over a stamp of 0), so a difference would miss.
     check(
         "a static plane is laid on the ground",
-        approx(plane.location[2], 1.5 + ShadowRig.GROUND_OFFSET, 1e-5),
+        approx(plane.location[2], 1.5 + ground_lift(), 1e-5),
         f"{plane.location[2]}",
     )
 
@@ -3175,7 +3266,7 @@ try:
         and approx(plane["groundHeight"], 1.25, 1e-6)
         and approx(
             ev(plane).matrix_world.translation.z,
-            1.25 + ShadowRig.GROUND_OFFSET,
+            1.25 + ground_lift(),
             1e-4,
         ),
         f"{plane.get('shadowIntensity')}",

@@ -20,16 +20,20 @@ _NEEDS_HIERARCHY_MANAGER = (
 )
 
 # Blender has no named-unit enum like Maya's currentUnit(linear=...) -- unit_settings is a
-# (system, scale_length) pair. Values chosen so 1 scene unit == 1 of the named unit.
+# (system, scale_length) pair: the system the host displays the unit in, and pythontk's
+# meters per unit (``ptk.MathUtils.metres_per_unit``), so 1 scene unit == 1 of the named unit.
 _LINEAR_UNIT_VALUES: Dict[str, Any] = {
-    "mm": ("METRIC", 0.001),
-    "cm": ("METRIC", 0.01),
-    "m": ("METRIC", 1.0),
-    "km": ("METRIC", 1000.0),
-    "in": ("IMPERIAL", 0.0254),
-    "ft": ("IMPERIAL", 0.3048),
-    "yd": ("IMPERIAL", 0.9144),
-    "mi": ("IMPERIAL", 1609.344),
+    unit: (system, ptk.MathUtils.metres_per_unit(unit))
+    for unit, system in (
+        ("mm", "METRIC"),
+        ("cm", "METRIC"),
+        ("m", "METRIC"),
+        ("km", "METRIC"),
+        ("in", "IMPERIAL"),
+        ("ft", "IMPERIAL"),
+        ("yd", "IMPERIAL"),
+        ("mi", "IMPERIAL"),
+    )
 }
 
 

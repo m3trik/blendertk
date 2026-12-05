@@ -17,6 +17,8 @@ from typing import Optional
 
 import pythontk as ptk
 
+from blendertk.core_utils.units import Units
+
 
 # ----------------------------------------------------------------- workspace / scene files
 # The Blender analog of Maya's project workspace, built on ``pythontk.Workspace``. A workspace
@@ -263,15 +265,10 @@ class EnvUtils(_EnvUtilsInternal):
         "mile": "mi",
     }
 
-    #: Linear unit -> Blender's ``(unit system, length unit)``.
+    #: Linear unit -> Blender's ``(unit system, length unit)``: ``Units``' display
+    #: units, keyed by mayatk's names.
     _LENGTH_UNITS = {
-        "millimeter": ("METRIC", "MILLIMETERS"),
-        "centimeter": ("METRIC", "CENTIMETERS"),
-        "meter": ("METRIC", "METERS"),
-        "kilometer": ("METRIC", "KILOMETERS"),
-        "inch": ("IMPERIAL", "INCHES"),
-        "foot": ("IMPERIAL", "FEET"),
-        "mile": ("IMPERIAL", "MILES"),
+        name: Units.LENGTH_UNITS[short] for name, short in SCENE_UNIT_VALUES.items()
     }
 
     @staticmethod

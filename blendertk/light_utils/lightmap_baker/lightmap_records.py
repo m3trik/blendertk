@@ -905,8 +905,10 @@ class LightmapRecords(ptk.LoggingMixin):
         and in the probe's Y-up axes -- glTF's, which Blender's Z-up ones are
         read as ``(x, z, -y)`` (``LightmapBaker.bake_probe``) -- what
         :meth:`commit_probe` recorded. ``unit_scale`` is the meters per unit
-        at the BAKE; the manifest publishes the probe labeled with the
-        export's own (:meth:`_record`), which the geometry is written in.
+        at the BAKE, kept for the record of it: a Blender unit's numbers do
+        not change with the scale, so the manifest states the probe in meters
+        at the export's own meters per unit (:meth:`_record`), the unit the
+        geometry is written in.
         """
         data = ptk.SceneRecords.LIGHTMAP_PROBE.load(cls._data_nodes(), None)
         if not isinstance(data, dict) or not data.get("map"):
@@ -1441,9 +1443,9 @@ class LightmapRecords(ptk.LoggingMixin):
             ctx: The export's decisions; its ``scope`` and its writer's unit
                 are read. A scoped export names the export set's objects alone
                 (the record is ``export_scoped``): a marker outside it ships
-                its map with nothing to bind it to. The record's
-                ``unit_scale`` is the writer's (``ctx.unit``), the scene's
-                without one (mirror of mayatk's).
+                its map with nothing to bind it to. The probe's Blender units
+                become meters at the writer's meters per unit (``ctx.unit``),
+                the scene's without one (mirror of mayatk's).
 
         A record refused -- some object's lightmap layer off the second UV
         map (:meth:`_record`) -- is said on *ctx* with its fix and none ships:
@@ -1561,15 +1563,16 @@ class LightmapRecords(ptk.LoggingMixin):
 
         One entry per marked object, or ``None`` when no lightmapped object
         remains; *objects* scopes it like :meth:`_marker_records` (``None`` =
-        the file). *unit_scale* labels its lengths, which stay in Blender
-        units (the writer's meters per BU, ``ExportContext.unit``); ``None``
-        labels them with the scene's. camelCase keys match unitytk's ``LightmapRecord``. Each
+        the file). *unit_scale* is the meters one Blender unit is in the file
+        the record rides (the writer's, ``ExportContext.unit``); ``None``
+        reads the scene's: the probe's Blender units times it are the
+        record's meters. camelCase keys match unitytk's ``LightmapRecord``. Each
         entry carries its object's ``hierarchy`` (:meth:`_hierarchy`), as
         mayatk's carries its DAG path: Blender names are unique in a file, but
         the record has one shape for every host, and a reader whose import
-        renames tells same-named objects apart by it. Its shape -- one
-        ``unit_scale`` for every length, the version stamped -- is the
-        record's model's (``ptk.LightmapRecord.payload``).
+        renames tells same-named objects apart by it. Its shape -- every
+        length in meters, +Y up, the version stamped -- is the record's
+        model's (``ptk.LightmapRecord.payload``).
 
         Raises:
             ptk.LightmapRecord.UvSetRefused: Some object's lightmap layer is
@@ -1601,17 +1604,18 @@ class LightmapRecords(ptk.LoggingMixin):
         # folders) -- a build-time hint that does not belong in a deliverable.
         # Before 0.8.0 this published the ABSOLUTE authoring folders (``dir`` /
         # ``dirs``). The bake's reflection probe rides beside them, by file name
-        # like a map (``ptk.MeshConvert.apply_glb_lightmaps`` embeds it). No
-        # lights: this bake ships no highlights (mayatk's draws its lights into
-        # the probe).
+        # like a map (``ptk.MeshConvert.apply_glb_lightmaps`` embeds it). The
+        # record holds no light (version 4): the highlight pass takes an
+        # export's lights in memory, and Blender's exports hand it none yet,
+        # so its probes carry no highlights.
         from blendertk.core_utils.units import Units
 
         probe = cls.probe()
-        # The probe in its Blender units, labeled with the meters per BU the
-        # WRITER gives the file (``ptk.ExportContext.WRITER_UNITS``: the FBX
-        # writer's scale_length with apply_unit_scale on), else the scene's
-        # NOW -- never the bake's: a centimeter bake exported in meters
-        # labeled its probe 100x too near.
+        # The probe's Blender units in meters at the meters per BU the WRITER
+        # gives the file (``ptk.ExportContext.WRITER_UNITS``: the FBX writer's
+        # scale_length with apply_unit_scale on), else the scene's NOW --
+        # never the bake's: a centimeter bake exported in meters stood its
+        # probe 100x too near.
         payload = ptk.LightmapRecord.payload(
             entries,
             probe=probe,

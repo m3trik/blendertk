@@ -1269,10 +1269,7 @@ try:
     caster.name = "Caster"
     ptk.SceneRecords.SHADOWS.save(
         DataNodes,
-        {
-            "unit_scale": 1.0,
-            "planes": [{"name": "Caster_shadow", "source": "ShadowSun"}],
-        },
+        {"planes": [{"name": "Caster_shadow", "source": "ShadowSun"}]},
     )
     sun_out = os.path.join(tmp, "shadow_source.fbx")
     try:
@@ -2363,22 +2360,21 @@ try:
         root.collect_armature_meshes()
     check("a mesh already under its armature still binds", bool(nested.meshes))
 
-    # ---- every record is in the units the geometry is written in (2026-10-17) --
+    # ---- every record states its lengths in meters, as the geometry lands --
     # Mirror of mayatk's TestRecordUnits. bpy answers every length in Blender
     # units (BU) and converts nothing; the Scene Exporter sets the scene's
     # units before it runs the producers (``set_linear_unit``) and the FBX
     # write scales the geometry by them (``apply_unit_scale``): a BU is written
     # as ``scale_length`` meters, or one meter under a unit system of None
-    # (io_scene_fbx ``units_blender_to_fbx_factor``). So a record ships its
-    # lengths in BU -- the file's own units -- with ``unit_scale`` the meters
-    # per BU in effect when it is PRODUCED, and lengths x unit_scale follow the
-    # geometry. Each measured producer's fixture is authored under each scale
-    # and produced under each setting, whatever scale the tool ran under (the
-    # probe kept the bake's: a centimeter bake exported in meters labeled its
-    # probe 100x too near). The articulation record carries no unit_scale: it
-    # is in glTF's frame, each length the FBX's own value (BU, whatever the
-    # unit) x 0.01 (``ArticulatedRig.unit_scale``), so it ships the same
-    # numbers under every setting.
+    # (io_scene_fbx ``units_blender_to_fbx_factor``). So a record states each
+    # length in meters (lightmaps and shadows version 4: the frame, no
+    # ``unit_scale``): the BU the tool used times the meters per BU in effect
+    # when it is PRODUCED, whatever scale the tool ran under (the probe kept
+    # the bake's: a centimeter bake exported in meters stood 100x too near).
+    # The articulation record is in glTF's frame too, each length the FBX's
+    # own value (BU, whatever the unit) x 0.01 (``ArticulatedRig.unit_scale``),
+    # so it ships the same numbers under every setting. Moved to meters:
+    # 2026-12-05.
     import json as _ru_json
 
     from blendertk.env_utils._env_utils import EnvUtils
@@ -2428,15 +2424,11 @@ try:
             [(-2.0, 0.0, -1.0), (2.0, 2.5, 1.5)],
         )
 
-    def ru_lightmap_metres(payload, factor=None):
-        """*payload* in meters: its lengths times *factor* (its one unit_scale
-        when None -- version 2 states it once, for the probe and the lights),
-        labeled 1."""
+    def ru_lightmap_scaled(payload, factor):
+        """*payload* with each of its lengths times *factor*."""
         probe = payload["probe"]
-        s = payload["unit_scale"] if factor is None else factor
-        probe["position"] = [c * s for c in probe["position"]]
-        probe["box"] = {k: [c * s for c in v] for k, v in probe["box"].items()}
-        payload["unit_scale"] = 1.0
+        probe["position"] = [c * factor for c in probe["position"]]
+        probe["box"] = {k: [c * factor for c in v] for k, v in probe["box"].items()}
         return payload
 
     ru_shadow_maps = []
@@ -2463,16 +2455,16 @@ try:
         )
         ru_shadow_maps.extend(p for p in (rig.texture_path, rig.horizon_path) if p)
 
-    def ru_shadow_metres(payload, factor=None):
-        s = payload["unit_scale"] if factor is None else factor
+    def ru_shadow_scaled(payload, factor):
+        """*payload* with each of its lengths times *factor*: the source ramp
+        is a centimeter whatever the unit (``ptk.ShadowRecord.SOURCE_RAMP``)."""
         for plane in payload["planes"]:
             for key in ("source_size", "ground", "radius", "height", "fade_height"):
-                plane[key] *= s
+                plane[key] *= factor
             horizon = plane.get("horizon")
             if horizon:
-                horizon["bounds"] = [c * s for c in horizon["bounds"]]
-                horizon["height_scale"] *= s
-        payload["unit_scale"] = 1.0
+                horizon["bounds"] = [c * factor for c in horizon["bounds"]]
+                horizon["height_scale"] *= factor
         return payload
 
     def ru_articulation():
@@ -2505,13 +2497,13 @@ try:
         rig.set_limit_from_pose(hinge, "rz", "max")
         rig.set_limit_from_pose(slide, "tx", "max")
 
-    #: key -> (fixture, to-meters of a labeled record, or None for a record
-    #: that ships the same numbers unlabeled under every setting: articulation
-    #: v2, in meters as the file frames each joint -- 0.01 per BU whatever the
-    #: unit, ArticulatedRig.unit_scale).
+    #: key -> (fixture, how its lengths scale with the meters per BU of the
+    #: write, or None for a record that ships the same numbers under every
+    #: setting: articulation v2, in meters as the file frames each joint --
+    #: 0.01 per BU whatever the unit, ArticulatedRig.unit_scale).
     ru_fixtures = {
-        ptk.SceneRecords.LIGHTMAPS.key: (ru_lightmaps, ru_lightmap_metres),
-        ptk.SceneRecords.SHADOWS.key: (ru_shadows, ru_shadow_metres),
+        ptk.SceneRecords.LIGHTMAPS.key: (ru_lightmaps, ru_lightmap_scaled),
+        ptk.SceneRecords.SHADOWS.key: (ru_shadows, ru_shadow_scaled),
         ptk.SceneRecords.ARTICULATION.key: (ru_articulation, None),
     }
 
@@ -2579,7 +2571,7 @@ try:
         sorted({spec.key for spec in FbxUtils.PRODUCERS}),
     )
     ru_payloads = {}
-    for ru_key, (_fixture, ru_metres) in ru_fixtures.items():
+    for ru_key, (_fixture, ru_scaled) in ru_fixtures.items():
         try:
             payloads = ru_payloads[ru_key] = ru_produce(ru_key)
         except Exception:  # noqa: BLE001 -- one fixture's crash is its own FAIL
@@ -2592,23 +2584,14 @@ try:
         wrong, labels = [], []
         for (authored, setting), payload in payloads.items():
             where = f"authored {authored}, produced {setting}"
-            if ru_metres is None:
-                ru_differences(reference, payload, where, wrong)
-                labels += [(where, u) for u in ru_unit_scales(payload)]
-                continue
-            factor = RU_PRODUCED[setting]
-            ru_differences(
-                ru_metres(ru_copy(reference), factor),
-                ru_metres(ru_copy(payload)),
-                where,
-                wrong,
+            labels += [(where, u) for u in ru_unit_scales(payload)]
+            want = (
+                reference
+                if ru_scaled is None
+                else ru_scaled(ru_copy(reference), RU_PRODUCED[setting])
             )
-            labels += [
-                (where, u)
-                for u in ru_unit_scales(payload)
-                if abs(u[1] - factor) > 1e-6 * max(1.0, factor)
-            ]
-        if ru_metres is None:
+            ru_differences(want, payload, where, wrong)
+        if ru_scaled is None:
             check(
                 f"record units: {ru_key} ships the same numbers whatever the units, unlabelled",
                 not wrong and not labels,
@@ -2616,12 +2599,12 @@ try:
             )
             continue
         check(
-            f"record units: {ru_key} lengths x unit_scale follow the geometry",
+            f"record units: {ru_key} states its lengths in meters, as the geometry lands",
             not wrong,
             "; ".join(wrong[:6]),
         )
         check(
-            f"record units: {ru_key} unit_scale is the metres per BU the write uses",
+            f"record units: {ru_key} carries no unit_scale",
             not labels,
             labels[:4],
         )
@@ -2631,17 +2614,16 @@ try:
         (0.01, ("METRIC", 1.0))
     ) or {}
     check(
-        "record units: a centimetre bake's probe exported in metres stands where it was baked",
-        not ru_differences(
+        "record units: a centimeter bake's probe exported in meters stands where it was baked",
+        "unit_scale" not in ru_probe
+        and not ru_differences(
             {
                 "position": [0.0, 1.2, 0.5],
                 "box": {"min": [-2.0, 0.0, -1.0], "max": [2.0, 2.5, 1.5]},
-                "unit_scale": 1.0,
             },
             {
                 "position": (ru_probe.get("probe") or {}).get("position"),
                 "box": (ru_probe.get("probe") or {}).get("box"),
-                "unit_scale": ru_probe.get("unit_scale"),
             },
             "probe",
             [],
@@ -2828,7 +2810,7 @@ try:
         },
     )
     ptk.SceneRecords.SHADOWS.save(
-        _ScDataNodes, {"unit_scale": 1.0, "planes": [{"name": "DROP_cube_shadow"}]}
+        _ScDataNodes, {"planes": [{"name": "DROP_cube_shadow"}]}
     )
     with FbxUtils.export_prepared(
         FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF, scope=("KEEP_grp",))
@@ -2875,8 +2857,8 @@ try:
 
     # ---- the writer states the records' unit (mirror of mayatk's): the FBX
     # writer's scale_length with apply_unit_scale on, one BU a meter with it
-    # off or through the native glTF writer; a producer labels its record with
-    # it and converts nothing. Measured 2026-10-17. Added: 2026-10-31 --------
+    # off or through the native glTF writer; a producer states its record in
+    # meters at it. Measured 2026-10-17. Added: 2026-10-31 --------
     from unittest import mock as _un_mock
     from blendertk.rig_utils.shadow_rig._shadow_rig import ShadowRig as _UnRig
 
@@ -2907,8 +2889,15 @@ try:
             and un_got["usd_off"] == 1.0,
             un_got,
         )
-        # shadows v3: a plane rides with its horizon map, which the producer
-        # bakes first where one is missing (nothing to bake here).
+        # shadows v4: a plane rides with its horizon map, which the producer
+        # bakes first where one is missing (nothing to bake here); each plane's
+        # lengths are its Blender units times the unit the producer reads.
+        un_units_read = []
+
+        def un_plane_record(plane, unit_scale=None):
+            un_units_read.append(unit_scale)
+            return {"name": plane, "horizon": {}}
+
         with _un_mock.patch.object(
             _UnRig, "find_shadow_planes", return_value=["plane"]
         ), _un_mock.patch.object(
@@ -2916,17 +2905,20 @@ try:
         ), _un_mock.patch.object(
             _UnRig, "retire_v2_fade", return_value=[]
         ), _un_mock.patch.object(
-            _UnRig, "plane_record", return_value={"name": "plane", "horizon": {}}
+            _UnRig, "plane_record", side_effect=un_plane_record
         ), _un_mock.patch.object(_UnRig, "silhouette_is_stale", return_value=False):
             un_stated = _UnRig.export_record(
                 FbxUtils.export_context(writer_options={"apply_unit_scale": False})
             )
             un_bare = _UnRig.export_record(ptk.ExportContext())
         check(
-            "a producer labels its record with the writer's unit, else the scene's",
-            un_stated.payload["unit_scale"] == 1.0
-            and abs(un_bare.payload["unit_scale"] - 0.01) < 1e-9,
-            (un_stated.payload, un_bare.payload),
+            "a producer states its record in meters at the writer's unit, else the scene's",
+            len(un_units_read) == 2
+            and un_units_read[0] == 1.0
+            and abs(un_units_read[1] - 0.01) < 1e-9
+            and "unit_scale" not in un_stated.payload
+            and "unit_scale" not in un_bare.payload,
+            (un_units_read, un_stated.payload, un_bare.payload),
         )
     finally:
         un_units.system, un_units.scale_length = un_was

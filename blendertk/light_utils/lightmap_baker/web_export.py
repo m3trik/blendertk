@@ -11,7 +11,7 @@ GLB is exported from Blender natively. One layout, two containers: a native GLB 
 what an FBX-built one does --
 
 * **The record** -- :meth:`~LightmapWebExport.wired_for_export` stamps the scene's
-  ``lightmaps`` record (``LightmapRecords._record``, its lengths labeled in the native
+  ``lightmaps`` record (``LightmapRecords._record``, its lengths in meters at the native
   writer's unit) on the scene for the export, which writes it into the first scene's
   ``extras``; ``ptk.MeshConvert.finish_glb`` lifts it into the file's root ``extras`` as it
   stands, and takes every record and marker off the nodes.
@@ -276,10 +276,10 @@ class LightmapWebExport(ptk.LoggingMixin):
         """The scene's ``lightmaps`` record as a native GLB carries it, or ``None``.
 
         ``LightmapRecords._record`` -- the FBX route's record, entry for entry --
-        its lengths labeled in the native glTF writer's unit
+        its lengths in meters at the native glTF writer's unit
         (``ptk.ExportContext.writer_unit``: Blender's glTF exporter writes one
         Blender unit as one meter whatever the scene's ``scale_length``; the
-        FBX route's record carries the scene's, which that writer honors).
+        FBX route's record reads the scene's, which that writer honors).
         ``None`` for a scene with no committed bake, and -- warned with its fix
         -- for one whose record is refused (a lightmap layer off the second UV
         map, ``ptk.LightmapRecord.UvSetRefused``).
@@ -307,8 +307,9 @@ class LightmapWebExport(ptk.LoggingMixin):
         objects among *objects* (``None``: the scene's).
 
         A delivery GLB states no light (the glTF exporter's ``export_lights``
-        off, in every Blender GLB write, and no light in the FBX the Scene
-        Exporter converts): ``KHR_lights_punctual`` would state each light a
+        off, in every Blender GLB write; the Scene Exporter's GLB, built from
+        an FBX that keeps its lights, is stripped and named by its build,
+        ``ptk.MeshConvert.strip_glb_baked_lights``): ``KHR_lights_punctual`` would state each light a
         second time, in the exporter's units beside the statement, with no area
         light, exposure or color temperature, and nothing reads it (the web
         viewer lights by the lightmaps, Unity reads the FBX).
@@ -454,13 +455,16 @@ class LightmapWebExport(ptk.LoggingMixin):
         the record stays in the root ``extras`` as it stands. A native GLB and an
         FBX-built one so carry the same layout. The files are found where the
         scene's records say (:meth:`LightmapRecords.lightmap_dependencies`'
-        locations first, then :meth:`LightmapRecords.search_dirs`). The lights
-        a native export wrote over the bake (``include_lights``:
-        ``KHR_lights_punctual``) then leave it, as they leave an FBX-built one
+        locations first, then :meth:`LightmapRecords.search_dirs`). No light
+        is drawn into the probe: the record holds none (``lightmaps`` version
+        4), and the export hands the pass none (``apply_glb_lightmaps``'
+        ``lights``). A light a native export wrote all the same
+        (``KHR_lights_punctual``, which :meth:`export_glb` never asks for)
+        then leaves it, as it leaves an FBX-built one
         (``ptk.MeshConvert.strip_glb_baked_lights``): a reader that does not
-        know they are baked would light the scene twice. A file with no
-        record, or a path that is not there, is left as found; a second run
-        adds nothing.
+        know it is baked would light the scene twice. A file with no record,
+        or a path that is not there, is left as found; a second run adds
+        nothing.
 
         Parameters:
             glb_path: The GLB the native export wrote (modified in place).

@@ -170,8 +170,7 @@ class TaskManager(
 
         With a GLB written, its ``lightmaps`` is recorded as the GLB
         ships it (mirror of mayatk's): the record as it stands, in the GLB's
-        root ``extras`` (its report's ``lightmap_manifest``), its probe
-        drawn where the record has lights. The GLB states its lightmaps once,
+        root ``extras`` (its report's ``lightmap_manifest``). The GLB states its lightmaps once,
         in ``extras.lightmaps``, each file the record names riding it as the
         bufferView of its name.
 
@@ -313,9 +312,8 @@ class TaskManager(
         self._glb_lightmap_manifest = built.get("lightmap_manifest")
         if announce:
             self.logger.success(f"GLB created: {glb_path}")
-        # The FBX it is built from writes no light (SceneExporter.
-        # _force_glb_requirements): each one of the export set is named, once.
-        LightmapWebExport.lights_left_out(glb_path, self._live_objects(), logger=self.logger)
+        # The FBX keeps its lights; the build strips each from the GLB and
+        # names it once, in this run's log (its ``logger``).
         return glb_path
 
 

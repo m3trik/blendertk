@@ -20,7 +20,6 @@ when its tool ran, and a deliverable record's lengths follow the geometry
 (``ptk.SceneRecords``).
 """
 import contextlib
-import math
 from typing import Any, Optional, Tuple
 
 import pythontk as ptk
@@ -37,13 +36,9 @@ class Units(ptk.HelpMixin):
     (nested) sequence of numbers; ``None`` passes through.
     """
 
-    #: Radians in one of each angle unit (mayatk's table).
-    RADIANS_PER: dict = {
-        "rad": 1.0,
-        "deg": math.pi / 180.0,
-        "min": math.pi / 10800.0,
-        "sec": math.pi / 648000.0,
-    }
+    #: Radians in one of each angle unit: pythontk's one table, which mayatk's
+    #: ``Units`` reads too (``ptk.MathUtils.ANGLE_UNIT_RADIANS``).
+    RADIANS_PER: dict = ptk.MathUtils.ANGLE_UNIT_RADIANS
     #: A display length unit's short name -> ``(unit system, length_unit)``;
     #: ``"adaptive"`` keeps the system.
     LENGTH_UNITS: dict = {
@@ -145,9 +140,10 @@ class Units(ptk.HelpMixin):
     @classmethod
     def _radians_per(cls, unit: str) -> float:
         name = "rad" if unit in ("internal", "working") else unit
-        if name not in cls.RADIANS_PER:
+        factor = ptk.MathUtils.radians_per_unit(name)
+        if factor is None:
             raise ValueError(f"Unknown angle unit {name!r}.")
-        return cls.RADIANS_PER[name]
+        return factor
 
     @classmethod
     def _scaled(cls, value: Any, factor: float) -> Any:
