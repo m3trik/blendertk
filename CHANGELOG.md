@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-05 -- Changed: Blender's light rig reads and builds version 2 lights through `LightStatements` (`light_utils/light_rig.py` `BlenderLightRigHost`, `LightRig`).** A captured light is its statement in UsdLux's terms (`btk.LightStatements.read`) placed in meters, +Y up, `rotateXYZ` (`ptk.LightRigStatement.from_world` from Z-up, through the scene's `scale_length`); a build makes an empty where the light stands and `LightStatements.build` makes it the light, an object scale folded into the plate's world size. A rig saved in Maya is the same light here. `source()` names Blender and its version. What a statement does not hold is said by name at a save: an object's ray visibility (`visible_camera`...) is not carried. Removed, each with a `MOVED_NAMES` row: `BlenderLightRigHost.defaults`, `gobo_filter`, `LightRig.HOST_TYPES`, `KELVIN_ATTRS`.
+  - Tests: `tests/test_light_rig.py` (rewritten for version 2; the check that each default the version 1 upgrade assumes is a fresh Blender light's failed first, on the radius; another holds the upgrade's Blender tables against `LightStatements`): 72 checks passed in a fresh background Blender 5.1. Each library rig, built as version 1's `LightRig` built it here, against its version 2 rebuild: rig_h4 (15 lights) within 7.2e-8, rig_p6 (27) within 6.0e-8; and as Maya saved it, rebuilt here, against Maya's version 1 build (its statement and placement): within 8.4e-8, Blender's float32.
+
 - **2026-12-05 -- Tests: `tests/test_usd.py` enables a material's nodes through `MatUtils.get_node_tree`.** Its usdchecker case set `use_nodes` itself, which `test_mat_anim_utils`' guard holds to that one gate (deprecated on Blender 5, removed in 6).
   - Tests: `run_tests.py test_usd test_mat_anim_utils` 389 checks passed (the guard failed first).
 

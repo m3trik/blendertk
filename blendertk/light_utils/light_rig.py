@@ -13,49 +13,41 @@ in it (and in its children). Apply keeps the collection's place under its
 parent; Remove deletes the objects only the group holds and the light data
 only they used.
 
-**Units and axes.** A payload is centimeters, degrees and Y-up whatever the
-scene's units (``ptk.LightRigPayload``), so a rig saved in Maya lands in
-Blender where it was: positions and orientations go through the Y-up <-> Z-up
-change of basis, lengths through the scene's ``scale_length`` (``Units``), and
-every length or angle a light's ``attrs`` hold through its property's unit
-(``LENGTH`` in centimeters, ``ROTATION`` in degrees). A light's local axes are
-the same in both hosts: it shines down its own -Z.
-
-**What carries.** A light's type and settings by their neutral names
-(``ptk.LightRigLight``: ``spot``, ``cone``, ``radius`` ...) and its own
-attributes by Blender's. A Blender capture writes the neutral type, so another
-host builds it. What Blender has no equivalent for is reported in Apply's
-``skipped``, never guessed: a Maya node type, a Maya attribute, a texture on a
-light, a light filter (a gobo), a setting with no Blender twin (``penumbra``,
-``dropoff``, ``samples``, ``decay``, ``roundness``, ``spread`` as a 0..1
-fraction). Intensities carry as numbers: Blender's ``energy`` is watts.
+**Lights.** A rig is version 2 (``ptk.LightRigPayload``): each light is its
+statement in UsdLux's terms, read and built by Blender's light statement
+adapter (:class:`~blendertk.light_utils.light_statements.LightStatements`), and
+where it stands -- meters, +Y up, ``rotateXYZ`` degrees, emitting along its
+local -Z -- through the Z-up <-> Y-up change of basis and the scene's
+``scale_length`` (``ptk.LightRigStatement.from_world`` / ``to_world``). A rig
+saved in Maya is the same light here. What the statement does not hold is said
+by name when a rig is saved: a light it cannot state is left out, and an
+object's ray visibility (``visible_camera`` ...) is not carried.
 
 **Overrides.** An override sets a property of an object, its data, a material
 or a collection by name, or by a data path under it
-(``node_tree.nodes["Principled BSDF"].inputs["Emission Strength"].default_value``).
-A property a driver or an F-curve drives is left alone and reported: Blender
-cannot hand a driver back the way Maya reconnects a plug.
+(``node_tree.nodes["Principled BSDF"].inputs["Emission Strength"].default_value``),
+in version 1's units: a length in centimeters, an angle in degrees. A property
+a driver or an F-curve drives is left alone and reported: Blender cannot hand
+a driver back the way Maya reconnects a plug.
 """
 
 import contextlib
 import math
-from typing import Any, ContextManager, Dict, List, Optional, Tuple
+from typing import Any, ContextManager, Dict, List, Optional, Set, Tuple
 
 import pythontk as ptk
 
 from blendertk.core_utils._core_utils import CoreUtils
 from blendertk.core_utils.units import Units
+from blendertk.light_utils.light_statements import LightStatements
 
 
 class _BlenderLightRigHostInternal(object):
     """Blender reads and writes behind :class:`BlenderLightRigHost`."""
 
-    #: The light data types Blender builds.
-    LIGHT_TYPES = ("POINT", "SPOT", "AREA", "SUN")
-    #: Blender's light type -> the neutral one a capture writes.
-    NEUTRAL_TYPES = {"POINT": "point", "SPOT": "spot", "AREA": "area", "SUN": "directional"}
-    #: Object properties a rig carries beside its light data's (their defaults
-    #: read from a fresh light object: a light is unseen by camera rays).
+    #: Object properties a version 1 rig carried beside its light data's, which
+    #: the statement does not hold: a capture says a light whose differ from a
+    #: fresh light object's.
     OBJECT_ATTRS = (
         "visible_camera",
         "visible_diffuse",
@@ -64,29 +56,10 @@ class _BlenderLightRigHostInternal(object):
         "visible_volume_scatter",
         "visible_shadow",
     )
-    #: Light data properties that are bookkeeping, never part of a rig.
-    _SKIP = frozenset(
-        {
-            "rna_type",
-            "name",
-            "type",
-            "tag",
-            "is_runtime_data",
-            "use_extra_user",
-            "use_fake_user",
-            "use_nodes",
-            "is_evaluated",
-            "is_missing",
-            "is_embedded_data",
-            "is_library_indirect",
-        }
-    )
-    #: Blender's rotation modes by the payload's rotate-order index.
-    _ROTATION_MODES = ("XYZ", "YZX", "ZXY", "XZY", "YXZ", "ZYX")
-    #: Y-up (the payload's) from Z-up (Blender's): ``(x, y, z) -> (x, z, -y)``.
-    _TO_Y_UP = ((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, -1.0, 0.0))
-    #: ``{light type: ({attr: fresh value, payload units}, {})}``, once per session.
-    _structure: Dict[str, Tuple[Dict[str, Any], Dict[str, str]]] = {}
+    #: A version 2 light's keys that are not its statement's.
+    _PLACEMENT = ("name", "translate", "rotateXYZ", "visible", "user_attrs")
+    #: A fresh light object's :attr:`OBJECT_ATTRS`, read once per session.
+    _fresh: Optional[Dict[str, Any]] = None
 
     # ------------------------------------------------------------- the scene graph
     @staticmethod
@@ -189,63 +162,88 @@ class _BlenderLightRigHostInternal(object):
             return "animated"
         return None
 
+    # ------------------------------------------------------------- lights
     @classmethod
-    def _captured(cls, container, skip=()) -> Dict[str, Any]:
-        """Every settable scalar or array property of *container*, in payload units."""
-        out = {}
-        for prop in container.bl_rna.properties:
-            name = prop.identifier
-            if prop.is_readonly or name in cls._SKIP or name in skip:
-                continue
-            if prop.type not in ("BOOLEAN", "INT", "FLOAT", "STRING", "ENUM"):
-                continue
-            if prop.type == "ENUM" and getattr(prop, "is_enum_flag", False):
-                continue
-            out[name] = cls._read(container, prop, name)
-        return out
+    def _fresh_object(cls) -> Dict[str, Any]:
+        """A fresh light object's :attr:`OBJECT_ATTRS`."""
+        if _BlenderLightRigHostInternal._fresh is None:
+            import bpy
 
-    # ------------------------------------------------------------- axes
-    @classmethod
-    def _y_up(cls):
-        from mathutils import Matrix
-
-        return Matrix(cls._TO_Y_UP)
+            probe = bpy.data.lights.new("__light_rig_probe", "POINT")
+            holder = bpy.data.objects.new("__light_rig_probe", probe)
+            try:
+                _BlenderLightRigHostInternal._fresh = {
+                    a: getattr(holder, a) for a in cls.OBJECT_ATTRS
+                }
+            finally:
+                bpy.data.objects.remove(holder)
+                bpy.data.lights.remove(probe)
+        return _BlenderLightRigHostInternal._fresh
 
     @classmethod
-    def _placement(cls, obj) -> Dict[str, Any]:
-        """``pos`` / ``rot`` / ``scale`` / ``rotate_order`` of *obj*, Y-up cm and degrees."""
+    def _capture(cls, group: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+        """``(lights, notices)``: each light under *group* as Blender's light
+        statement adapter states it, and where it stands."""
         from blendertk.xform_utils.matrices import Matrices
 
-        loc, rot, _scale = Matrices.authored_world(obj).decompose()
-        to_y = cls._y_up()
-        mode = obj.rotation_mode if obj.rotation_mode in cls._ROTATION_MODES else "XYZ"
-        euler = (to_y @ rot.to_matrix()).to_euler(mode)
-        out = {
-            "pos": Units.convert(list(to_y @ loc), "internal", "cm"),
-            "rot": [math.degrees(a) for a in euler],
-        }
-        scale = list(obj.scale)
-        if any(abs(s - 1.0) > 1e-9 for s in scale):
-            out["scale"] = scale
-        if mode != "XYZ":
-            out["rotate_order"] = cls._ROTATION_MODES.index(mode)
-        return out
+        pairs, notices = LightStatements.read(cls._lights(group))
+        s = Units.metres_per("internal")
+        fresh = cls._fresh_object()
+        lights = []
+        for obj, statement in pairs:
+            loc, rot, _scale = Matrices.authored_world(obj).decompose()
+            light = dict({"name": obj.name}, **statement)
+            light.update(
+                ptk.LightRigStatement.from_world(
+                    [v * s for v in loc], [list(row) for row in rot.to_matrix()], "z"
+                )
+            )
+            if obj.hide_render:
+                light["visible"] = False
+            user = {
+                k: {"type": type(v).__name__, "value": v}
+                for k, v in obj.data.items()
+                if isinstance(v, (bool, int, float, str))
+            }
+            if user:
+                light["user_attrs"] = user
+            unseen = [a for a in cls.OBJECT_ATTRS if getattr(obj, a) != fresh[a]]
+            if unseen:
+                notices.append(
+                    f"The light {obj.name}'s ray visibility ({', '.join(unseen)}) is not "
+                    "held by a version 2 rig; it was left out."
+                )
+            lights.append(light)
+        return lights, notices
 
     @classmethod
-    def _place(cls, obj, light: Dict[str, Any]) -> None:
-        """Put *obj* where canonical *light* says (Y-up cm and degrees)."""
-        from mathutils import Euler, Matrix, Vector
+    def _build(cls, light: Dict[str, Any]) -> Tuple[Optional[str], List[str]]:
+        """Build version 2 *light* in the scene's collection, where it stands:
+        ``(its object's name, or None, what the build said)``."""
+        import bpy
+        from mathutils import Matrix, Vector
 
-        mode = cls._ROTATION_MODES[light.get("rotate_order") or 0]
-        to_z = cls._y_up().transposed()
-        pos = Units.convert(list(light.get("pos") or (0, 0, 0)), "cm", "internal")
-        rot = Euler([math.radians(a) for a in light.get("rot") or (0, 0, 0)], mode)
-        obj.rotation_mode = mode
-        obj.matrix_world = Matrix.LocRotScale(
-            to_z @ Vector(pos), (to_z @ rot.to_matrix()).to_quaternion(), None
+        name = light["name"]
+        statement = {k: v for k, v in light.items() if k not in cls._PLACEMENT}
+        translate, rotation = ptk.LightRigStatement.to_world(light, "z")
+        s = Units.metres_per("internal")
+        empty = bpy.data.objects.new(name, None)
+        bpy.context.scene.collection.objects.link(empty)
+        empty.rotation_mode = "XYZ"
+        empty.matrix_world = Matrix.LocRotScale(
+            Vector([v / s for v in translate]), Matrix(rotation).to_quaternion(), None
         )
-        if light.get("scale"):
-            obj.scale = light["scale"]
+        if light.get("visible") is False:
+            empty.hide_render = empty.hide_viewport = True
+        obj, notices = LightStatements.build(empty, statement)
+        if obj.type != "LIGHT":
+            bpy.data.objects.remove(obj)
+            return None, notices or [f"{name}: Blender built no light for it, left out"]
+        if obj.name != name:
+            notices.insert(0, f"{name}: the name was taken, built as {obj.name}")
+        for attr, spec in (light.get("user_attrs") or {}).items():
+            obj.data[attr] = spec["value"]
+        return obj.name, notices
 
 
 class BlenderLightRigHost(_BlenderLightRigHostInternal):
@@ -273,55 +271,17 @@ class BlenderLightRigHost(_BlenderLightRigHostInternal):
     def exists(self, node: str) -> bool:
         return self._id(node) is not None
 
-    def defaults(self, kind: str) -> Tuple[Dict[str, Any], Dict[str, str]]:
-        """A fresh light of *kind*'s properties (payload units) and its object's."""
-        if kind not in self.LIGHT_TYPES:
-            return {}, {}
-        if kind not in self._structure:
-            import bpy
+    def source(self) -> Dict[str, Any]:
+        """``{"host": "blender", "version": Blender's}``."""
+        import bpy
 
-            probe = bpy.data.lights.new("__light_rig_probe", kind)
-            holder = bpy.data.objects.new("__light_rig_probe", probe)
-            try:
-                values = self._captured(probe)
-                values.update({a: getattr(holder, a) for a in self.OBJECT_ATTRS})
-            finally:
-                bpy.data.objects.remove(holder)
-                bpy.data.lights.remove(probe)
-            self._structure[kind] = (values, {})
-        return self._structure[kind]
+        return {"host": LightStatements.HOST, "version": bpy.app.version_string}
 
-    def prepare(self, kinds: set, group: str) -> None:
-        for kind in kinds | {o.data.type for o in self._lights(group)}:
-            self.defaults(kind)
+    def prepare(self, kinds: Set[str], group: str) -> None:
+        """Nothing to ready: Blender builds every light it has a type for."""
 
-    def capture_lights(self, group: str) -> List[Dict[str, Any]]:
-        lights = []
-        for obj in self._lights(group):
-            kind = obj.data.type
-            entry = {"name": obj.name, "type": self.NEUTRAL_TYPES.get(kind, kind)}
-            entry.update(self._placement(obj))
-            if obj.hide_render:
-                entry["visible"] = False
-            defaults, _ = self.defaults(kind)
-            values = self._captured(obj.data)
-            values.update({a: getattr(obj, a) for a in self.OBJECT_ATTRS})
-            attrs = {
-                k: v
-                for k, v in values.items()
-                if k not in defaults or not ptk.LightRig.same(v, defaults[k], 1e-6)
-            }
-            if attrs:
-                entry["attrs"] = attrs
-            user = {
-                k: {"type": type(v).__name__, "value": v}
-                for k, v in obj.data.items()
-                if isinstance(v, (bool, int, float, str))
-            }
-            if user:
-                entry["user_attrs"] = user
-            lights.append(entry)
-        return lights
+    def capture_lights(self, group: str) -> Tuple[List[Dict[str, Any]], List[str]]:
+        return self._capture(group)
 
     def remove_group(self, group: str) -> List[str]:
         import bpy
@@ -371,42 +331,7 @@ class BlenderLightRigHost(_BlenderLightRigHostInternal):
         return collection.name, list(made)
 
     def build_light(self, light: Dict[str, Any]) -> Tuple[Optional[str], List[str]]:
-        import bpy
-
-        name, kind = light["name"], light["type"]
-        if kind not in self.LIGHT_TYPES:
-            return None, [f"{name}: a {kind} is not a Blender light, left out"]
-        data = bpy.data.lights.new(name, kind)
-        obj = bpy.data.objects.new(name, data)
-        bpy.context.scene.collection.objects.link(obj)
-        skipped = (
-            [] if obj.name == name else [f"{name}: the name was taken, built as {obj.name}"]
-        )
-        self._place(obj, light)
-        if light.get("visible") is False:
-            obj.hide_render = obj.hide_viewport = True
-        for attr, value in (light.get("attrs") or {}).items():
-            found = self._resolve(obj, attr)
-            if found is None:
-                skipped.append(f"{name}.{attr}: a {kind} light has no such attribute")
-                continue
-            try:
-                self._write(*found, value)
-            except (TypeError, ValueError) as e:
-                skipped.append(f"{name}.{attr}: {e}")
-        for attr, spec in (light.get("user_attrs") or {}).items():
-            data[attr] = spec["value"]
-        for attr in light.get("textures") or {}:
-            skipped.append(f"{name}.{attr}: a Blender light takes no texture, left out")
-        for filt in light.get("filters") or []:
-            skipped.append(f"{name}: Blender lights carry no {filt['type']} filter, left out")
-        return obj.name, skipped
-
-    def gobo_filter(self, path: str, rotate: Optional[float]) -> Dict[str, Any]:
-        out = {"type": "gobo", "textures": {"image": {"file": path}}}
-        if rotate is not None:
-            out["attrs"] = {"rotate": rotate}
-        return out
+        return self._build(light)
 
     def plug(self, node: str, attr: str) -> Optional[Tuple[str, str]]:
         owner = self._id(node)
@@ -470,18 +395,9 @@ class LightRig(ptk.LightRig):
     """
 
     HOST = BlenderLightRigHost()
-    HOST_TYPES = {
-        "spot": "SPOT",
-        "point": "POINT",
-        "area": "AREA",
-        "aiArea": "AREA",
-        "directional": "SUN",
-        # Blender's IES light is a point light with a profile node: the profile
-        # does not carry, the lamp does.
-        "photometric": "POINT",
-    }
-    #: A setting Blender has no twin for keeps a name no Blender light has, so
-    #: Apply reports it (module docstring).
+    #: The version 1 settings an override may name, onto Blender's properties;
+    #: one Blender has no twin for keeps a name no Blender light has, so Apply
+    #: reports it.
     HOST_SETTINGS = {
         "intensity": "energy",
         "exposure": "exposure",
@@ -507,4 +423,3 @@ class LightRig(ptk.LightRig):
         "lamp": (False, True),
     }
     DIFFUSE_VISIBILITY = ("visible_diffuse",)
-    KELVIN_ATTRS = ("use_temperature", "temperature")

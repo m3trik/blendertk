@@ -475,6 +475,12 @@ MOVED_NAMES = {
     # A light crosses as its statement in UsdLux's terms (sidecar version 5),
     # built on the node of its path (2026-12-05).
     "LightUtils.lights_from_records": ("blendertk.MayaSceneImport.build_lights (one light: blendertk.LightStatements.build)", "0.30.0"),
+    # The light rig is version 2 (2026-12-05): a light is its statement in
+    # UsdLux's terms, read and built by blendertk.LightStatements.
+    "BlenderLightRigHost.defaults": ("pythontk.LightStatement.fallback (a key left out is UsdLux's fallback)", "0.30.0"),
+    "BlenderLightRigHost.gobo_filter": ("pythontk.LightRigPayload.upgrade (a version 2 light holds no gobo; the upgrade names one)", "0.30.0"),
+    "LightRig.HOST_TYPES": ("pythontk.LightStatement.TYPES (a version 2 light's type)", "0.30.0"),
+    "LightRig.KELVIN_ATTRS": ("pythontk.LightStatement (enableColorTemperature, colorTemperature)", "0.30.0"),
     # Pure pxr, identical in mayatk and blendertk: written once in pythontk,
     # over the host's own USD (2026-12-02).
     "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.29.0"),
