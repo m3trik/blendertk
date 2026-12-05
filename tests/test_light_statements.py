@@ -173,6 +173,17 @@ try:
     check("an ellipse is reported by name", any("Oval" in n and "ellipse" in n.lower() for n in notices), notices)
 
     fresh()
+    kept = light("Kept", "POINT")
+    flat = light("Flat", "AREA")
+    flat.data.shape = "RECTANGLE"
+    flat.scale = (0.0, 1.0, 1.0)
+    pairs, notices = LS.read([kept, flat])
+    check("a plate with no area is not stated, the light beside it is",
+          [o.name for o, _ in pairs] == ["Kept"], pairs)
+    check("a plate with no area is reported by name",
+          any("Flat" in n and "not stated" in n for n in notices), notices)
+
+    fresh()
     sun = light("Sun", "SUN")
     sun.data.energy = 3.0
     sun.data.angle = math.radians(2.0)

@@ -397,8 +397,15 @@ class LightStatements(_LightStatementsInternal, ptk.HelpMixin):
                 continue
             statement, said = cls._state(obj)
             notices += said
-            if statement is not None:
-                pairs.append((obj, statement))
+            if statement is None:
+                continue
+            checked = ptk.LightStatement.validate(statement)
+            if not checked.ok:  # a plate scaled to no area, say
+                notices.append(
+                    f"The light {obj.name} was not stated: {'; '.join(checked.errors)}."
+                )
+                continue
+            pairs.append((obj, statement))
         return pairs, notices
 
     @classmethod
