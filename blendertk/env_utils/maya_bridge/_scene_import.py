@@ -2607,7 +2607,8 @@ class MayaSceneImport(ptk.LoggingMixin):
         name, with what the engine makes of it -- the AO-multiply, the packed
         game-engine maps FBX has no slot for (``Metallic_Smoothness``,
         ``MSAO``, ``ORM``); so does one whose name tells a component its
-        stated read hides. The entry's unstated ``files`` are
+        stated read hides. An occlusion no name places is multiplied in by
+        ``wire``, the same way. The entry's unstated ``files`` are
         classified by name, as a folder of textures is. What cannot be placed
         is logged by material: what the source's reader could not read, a file
         left unwired, a map the Principled BSDF has no input for. An entry

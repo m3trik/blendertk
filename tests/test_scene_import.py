@@ -3856,6 +3856,7 @@ try:
             for _stem in _tex
             for attr, value in (
                 ("fileTextureName", _tex[_stem]),
+                ("colorSpace", "sRGB"),  # every file node has one
                 ("alphaIsLuminance", False),
                 ("uvTilingMode", 0),
             )
