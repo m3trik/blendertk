@@ -221,6 +221,41 @@ try:
     check("[animated send] the sidecar names the light's prim", [e["path"] for e in entries] == [["fill", "fill_lamp"]],
           [e["path"] for e in entries])
 
+    # ------------------------------------------------------------- a plate whose world scale animates
+    # Bug: an area light's sizes were read at the current frame alone, and the
+    # pass divides a still size by the scale at each transform sample, so the
+    # plate's world size held still while its scale grew. Keys on the light,
+    # and a constraint on a parent (Copy Scale of a keyed empty), each scale
+    # a plate 1 to 2 over frames 1-10. Added: 2026-12-05.
+    lights = build(1.0)
+    fill, disk = lights["fill"], lights["disk"]
+    grip, holder = empty("grip"), empty("holder")
+    holder.constraints.new("COPY_SCALE").target = grip
+    disk.parent = holder
+    for frame, s in ((1, 1.0), (10, 2.0)):
+        fill.scale = grip.scale = (s, s, s)
+        fill.keyframe_insert("scale", frame=frame)
+        grip.keyframe_insert("scale", frame=frame)
+    bpy.context.scene.frame_set(1)
+    out = export("anim_scale.usda", selection_only=False, frame_range=(1, 10), opts={"export_animation": True})
+    stage = Usd.Stage.Open(out)
+
+    def world_size(path, key, frame, stage=stage):  # bound now: the stage is released below
+        """The world size *key* of the light prim at *path* states at *frame*, meters."""
+        prim = stage.GetPrimAtPath(path)
+        m = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(Usd.TimeCode(frame))
+        world = [m.GetRow3(i).GetLength() for i in range(3)]
+        along = AXES[prim.GetTypeName()][key]
+        value = prim.GetAttribute(ptk.LightStatement.usd_attribute(key)).Get(Usd.TimeCode(frame))
+        return value * UsdGeom.GetStageMetersPerUnit(stage) * sum(world[a] for a in along) / len(along)
+
+    for name, key, size in (("fill", "width", 0.5), ("fill", "height", 0.2), ("disk", "radius", 0.2)):
+        path = UsdUtils.light_prim_path(lights[name], stage, "") or "/none"
+        got = [world_size(path, key, f) for f in (1, 10)]
+        check(f"[animated scale] the {name}'s world {key} grows with its scale", near(got, [size, 2.0 * size]), got)
+    check("[animated scale] nothing animated is written still", not [s for s in said if "animated" in s], said)
+    del stage
+
     # ------------------------------------------------------------- what the writer itself writes
     lights = build(1.0)
     raw = os.path.join(tmp, "raw.usda")

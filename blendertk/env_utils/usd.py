@@ -146,19 +146,25 @@ class _UsdUtilsInternal(object):
 
     @staticmethod
     def _light_samples(objects, frame_range):
-        """``{object pointer: samples}`` for each light of *objects* whose data
-        is animated (an action, a driver): its statement read at each frame of
-        *frame_range* (``ptk.UsdLightPass.samples_of``), the scene's frame put
-        back after. A light whose statement holds still has none."""
+        """``{object pointer: samples}`` for each light of *objects* whose
+        statement may change over *frame_range*: its data animated (an action,
+        a driver), or an area light that moves (``XformUtils.moving``: keys,
+        drivers or constraints on it or on what it hangs under), whose sizes
+        are its plate under its world scale. Its statement is read at each
+        frame of *frame_range* (``ptk.UsdLightPass.samples_of``), the scene's
+        frame put back after. A light whose statement holds still has none."""
         import bpy
 
         from blendertk.light_utils.light_statements import LightStatements
+        from blendertk.xform_utils._xform_utils import XformUtils
 
         def animated(obj):
             data = getattr(obj.data, "animation_data", None)
             return bool(data and (data.action or data.drivers))
 
-        objects = [o for o in objects if animated(o)]
+        plates = [o for o in objects if o.data.type == "AREA" and not animated(o)]
+        moving = set(XformUtils.moving(plates)) if plates else set()
+        objects = [o for o in objects if animated(o) or o.name in moving]
         if not objects:
             return {}
         scene = bpy.context.scene
@@ -800,8 +806,10 @@ class UsdUtils(_UsdUtilsInternal):
         sun's strength over four, sizes in Blender units: measured on 5.1), so
         each light object of *objects* whose light the layer holds
         (:meth:`light_prim_path`) is read by ``LightStatements.read`` and its
-        prim set from the statement. A light whose data is animated carries its
-        statement at each frame of *frame_range* as samples.
+        prim set from the statement. A light whose data is animated, or an
+        area light whose world scale may animate (it, or what it hangs under,
+        is keyed, driven or constrained), carries its statement at each frame
+        of *frame_range* as samples: the pass writes a plate's sizes at each.
 
         Parameters:
             filepath: The layer (not a ``.usdz``: pxr cannot save into a package).

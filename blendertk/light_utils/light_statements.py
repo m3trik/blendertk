@@ -19,8 +19,9 @@ temperature, ``normalize``) each as its own key, never one folded from them.
   DistantLight with its angular diameter.
 - Sizes are world sizes in meters, the size Cycles draws: a point's or a
   spot's radius (``shadow_soft_size``) whatever the object's scale or its
-  parents', and an area light's plate under its world scale (both measured,
-  Blender 5.1), each through the scene's ``scale_length`` (``Units``).
+  parents', and an area light's plate under its world scale, a constraint's
+  included (both measured, Blender 5.1), each through the scene's
+  ``scale_length`` (``Units``).
 - The color goes from the scene's working space to linear Rec.709, unclamped:
   one outside Rec.709 keeps its negative component and is reported.
 - What only Blender states rides ``attrs["blender"]``: a spot's blend (a soft
@@ -88,12 +89,19 @@ class _LightStatementsInternal(object):
     # ------------------------------------------------------------- the scene
     @staticmethod
     def _plate_scale(obj) -> Tuple[float, float]:
-        """The world scale an area light's plate is drawn under: its X and Y
-        (from the authored matrices: a node just set or hidden reads a stale
-        ``matrix_world``)."""
+        """The world scale an area light's plate is drawn under: its X and Y,
+        from the authored matrices (a node just set or hidden reads a stale
+        ``matrix_world``), or from the evaluated ``matrix_world`` where a
+        constraint stands on it or on what it hangs under, which no authored
+        matrix holds."""
         from blendertk.xform_utils.matrices import Matrices
 
-        scale = Matrices.authored_world(obj).to_scale()
+        node, constrained = obj, False
+        while node is not None and not constrained:
+            constrained = any(c.enabled for c in node.constraints)
+            node = node.parent
+        world = obj.matrix_world if constrained else Matrices.authored_world(obj)
+        scale = world.to_scale()
         return abs(scale.x), abs(scale.y)
 
     @staticmethod
