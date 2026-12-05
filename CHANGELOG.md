@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-05 -- Fixed: an object whose every curve was static is no longer left animated by an empty action (`anim_utils/_anim_utils.py` `AnimUtils.optimize_keys`, `_AnimUtilsInternal._release_emptied`).** The static pass removed each curve and kept the action, so the object still counted as animated: a round trip of a real rigged scene between Maya and Blender showed one such object per trip. The pass now releases every object it was given that the emptied action and slot animated (its animation data whole when no NLA track or driver lives there, else the action alone) and removes an action left with no user, as a node whose last static curve goes is no longer animated in Maya.
+  - Tests: `tests/test_mat_anim_utils.py` (one object with one constant curve; two objects on one slot) failed first. The affected run: blendertk 17 suites, 2731 checks passed.
+
 - **2026-12-05 -- Fixed: a light no statement holds is left out of the read by name (`light_utils/light_statements.py` `LightStatements.read`).** A rectangle or disk scaled flat stated a plate of no area, which `ptk.LightStatement.validate` refuses and `ptk.LightTransfer.entry` raised on, so one such light aborted a bridge send, and failed the USD light pass for every light. The read now validates each statement, as the build does, and says which light was not stated and why.
   - Tests: `tests/test_light_statements.py` (a rectangle scaled to 0 on X beside a point: the point alone stated, the plate named) failed first; with `test_usd_lights`, `test_light_rig` and `test_bridges`, 357 checks passed.
 

@@ -2432,6 +2432,40 @@ try:
         and stats["keys_after"] < stats["keys_before"],
         f"{stats}",
     )
+    # An object whose every curve was static is no longer animated: the action its
+    # last curve left empty goes with it, as a node's last static curve does in Maya
+    # (a round trip of a real scene counted such objects as animated, one more per trip).
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    held = bpy.context.active_object
+    for f in (1, 10, 20):
+        held.location.y = 2.0
+        held.keyframe_insert("location", index=1, frame=f)
+    btk.optimize_keys(held)
+    ad = held.animation_data
+    check(
+        "optimize_keys leaves no empty action on an object whose curves were all static",
+        (ad is None or ad.action is None) and abs(held.location.y - 2.0) < 1e-6,
+        f"action={getattr(getattr(ad, 'action', None), 'name', None)}",
+    )
+    # Two objects on one slot: the slot's curves go once, and neither stays animated.
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    first = bpy.context.active_object
+    for f in (1, 10):
+        first.location.x = 1.0
+        first.keyframe_insert("location", index=0, frame=f)
+    bpy.ops.mesh.primitive_cube_add()
+    second = bpy.context.active_object
+    second.animation_data_create()
+    second.animation_data.action = first.animation_data.action
+    if hasattr(second.animation_data, "action_slot"):
+        second.animation_data.action_slot = first.animation_data.action_slot
+    btk.optimize_keys([first, second])
+    check(
+        "optimize_keys releases every object of a slot it emptied",
+        all(o.animation_data is None or o.animation_data.action is None for o in (first, second)),
+    )
 
     # ---- simplify_curve -----------------------------------------------------
     reset()
