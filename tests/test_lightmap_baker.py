@@ -6260,12 +6260,12 @@ try:
         rc_probed = rc_baker()
         rc_probed.reflection_probe = True
         rc_probes = []
-        rc_probed.bake_probe = lambda maps=None: rc_probes.append(1) or "probe.hdr"
+        rc_probed.bake_probe = lambda maps=None: rc_probes.append(1) or "probe.exr"
         with _mock.patch.object(LightmapBaker, "bake", rc_refusing("per_object")):
             probed = rc_probed.rebake([a, b, c], output_dir=rc_out)
         check(
             "a refused last way: the re-bake still takes the reflection probe, once",
-            probed.probe == "probe.hdr"
+            probed.probe == "probe.exr"
             and rc_probes == [1]
             and sorted(probed.maps) == sorted([a, b]),
             (probed.probe, rc_probes, list(probed.maps)),

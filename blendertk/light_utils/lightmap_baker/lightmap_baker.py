@@ -4049,7 +4049,7 @@ class LightmapBaker(ptk.LoggingMixin):
     }
 
     @classmethod
-    def _write_lightmap_exr(cls, path: str, pixels) -> None:
+    def _write_lightmap_exr(cls, path: str, pixels, color_mode: str = "RGBA") -> None:
         """Write *pixels* (bottom-up ``(h, w, channels)`` float) as a delivered lightmap.
 
         The twin of mayatk's writer: non-finite RGB to 0, clamped to
@@ -4058,7 +4058,8 @@ class LightmapBaker(ptk.LoggingMixin):
         ``save_render`` is the bpy route that honours a bit depth and codec; on
         a ``Non-Color`` float image it writes the linear values untouched (probed
         under AgX: max relative error 5e-4, half precision). The scene's own
-        output settings are restored.
+        output settings are restored. *color_mode* ``"RGB"`` writes no alpha
+        (a delivered probe: ``LightmapWebExport.encode_hdr_exr``).
         """
         import bpy
         import numpy as np
@@ -4074,7 +4075,8 @@ class LightmapBaker(ptk.LoggingMixin):
         )
         scene = bpy.context.scene
         settings = scene.render.image_settings
-        pinned = {k: v for k, v in cls._EXR_SETTINGS.items() if hasattr(settings, k)}
+        wanted = dict(cls._EXR_SETTINGS, color_mode=color_mode)  # in its order
+        pinned = {k: v for k, v in wanted.items() if hasattr(settings, k)}
         prior = {key: getattr(settings, key) for key in pinned}
         img = bpy.data.images.new(
             os.path.basename(path), width, height, alpha=True, float_buffer=True

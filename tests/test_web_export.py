@@ -36,6 +36,9 @@ for p in (REPO, os.path.join(MONO, "pythontk")):
 
 lines = []
 
+#: The four bytes every OpenEXR file starts with (its magic number).
+EXR_MAGIC = bytes((0x76, 0x2F, 0x31, 0x01))
+
 
 def check(name, cond, detail=""):
     lines.append(
@@ -974,9 +977,9 @@ try:
 
     # --- the reflection probe rides the native GLB ---------------------------
     # The bake captures the room it lit as an HDR (LightmapBaker.bake_probe);
-    # the viewer reads it from lightmaps.probe as Radiance bytes in a view of
+    # the viewer reads it from lightmaps.probe as OpenEXR bytes in a view of
     # the file's own buffer -- embedded after the export, through Blender's own
-    # Radiance writer (Blender ships no cv2).
+    # OpenEXR writer (Blender ships no cv2).
     import pythontk as ptk
 
     from blendertk.light_utils.lightmap_baker.lightmap_baker import LightmapBaker
@@ -1023,6 +1026,43 @@ try:
         and abs(float(pr_px[-1, -1, 1]) - 0.5) < 0.005,
         (pr_head[:60], float(pr_px[0, 0, 0]), float(pr_px[-1, -1, 1])),
     )
+    # The delivery's form (2026-12-05): OpenEXR, one flavor whatever wrote the
+    # source -- RGB, half float, ZIP -- with what is no radiance zeroed and a
+    # value past a half float's largest held there.
+    pr_wild = os.path.join(tmp_dir, "pr_wild.exr")
+    _wild = bpy.data.images.new("pr_wild", 16, 8, float_buffer=True)
+    _wild.colorspace_settings.name = "Non-Color"  # BEFORE the pixels
+    _wild_px = np.full((8, 16, 4), 0.5, dtype=np.float32)
+    _wild_px[4:, :, :3] = 35.0  # bpy rows run bottom-up: the top half
+    _wild_px[0, 0, :3] = np.inf
+    _wild_px[0, 1, :3] = np.nan
+    _wild_px[0, 2, :3] = -3.0
+    _wild_px[0, 3, :3] = 1.0e6
+    _wild.pixels.foreach_set(_wild_px.reshape(-1))
+    _wild.filepath_raw = pr_wild
+    _wild.file_format = "OPEN_EXR"
+    _wild.save()  # 32-bit float, as Image.save writes: the encode's input
+    bpy.data.images.remove(_wild)
+    pr_exr = os.path.join(tmp_dir, "pr_roundtrip.exr")
+    pr_exr_bytes = LightmapWebExport.encode_hdr_exr(pr_wild)
+    with open(pr_exr, "wb") as fh:
+        fh.write(pr_exr_bytes)
+    _, pr_px = pr_read(pr_exr)
+    check(
+        "encode_hdr_exr writes OpenEXR (RGB, half float), rows top-down, linear and unclipped",
+        pr_exr_bytes.startswith(EXR_MAGIC)
+        and ptk.ImgUtils.get_image_mode(pr_exr) == "RGB;16F"
+        and float(pr_px[0, 0, 0]) == 35.0
+        and float(pr_px[-2, -1, 1]) == 0.5,
+        (pr_exr_bytes[:4], ptk.ImgUtils.get_image_mode(pr_exr), float(pr_px[0, 0, 0])),
+    )
+    check(
+        "...non-finite and negative texels become zero, and one past the half float's largest is held there",
+        pr_px[-1, :3, :3].tolist() == [[0.0, 0.0, 0.0]] * 3
+        and pr_px[-1, 3, :3].tolist() == [65504.0] * 3
+        and bool(np.isfinite(pr_px).all()),
+        pr_px[-1, :4, :3].tolist(),
+    )
 
     # A real bake of a small lit room with its probe, exported natively.
     bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -1060,7 +1100,7 @@ try:
             if not entry or index is None:
                 return entry, b"", record
             view = edit.gltf["bufferViews"][index]
-            if (view.get("extras") or {}).get("mimeType") != ptk.SceneRecords.GLB_MEDIA.radiance:
+            if (view.get("extras") or {}).get("mimeType") != ptk.SceneRecords.GLB_MEDIA.exr:
                 return entry, b"", record
             start = int(view.get("byteOffset", 0))
             data = bytes(edit.bin_data[start : start + int(view["byteLength"])])
@@ -1072,11 +1112,11 @@ try:
         pr_web.export_glb(pr_glb, manifest=pr_manifest, texture_max_size=None)
     pr_entry, pr_bytes, pr_web_manifest = pr_probe_of(pr_glb)
     check(
-        "a native GLB's record carries the probe, its file riding as Radiance "
+        "a native GLB's record carries the probe, its file riding as OpenEXR "
         "under its name beside the maps",
         bool(pr_entry)
         and bool((pr_web_manifest or {}).get("objects"))
-        and pr_bytes.startswith(b"#?RADIANCE"),
+        and pr_bytes.startswith(EXR_MAGIC),
         (pr_entry, pr_bytes[:40]),
     )
     pr_place = list((pr_entry or {}).get("position") or ())
@@ -1095,20 +1135,21 @@ try:
         and abs(pr_box["max"][1] - 3.0) < 0.05,  # the ceiling
         pr_entry,
     )
-    _pr_glb_hdr = os.path.join(tmp_dir, "probe_from_glb.hdr")
-    with open(_pr_glb_hdr, "wb") as fh:
+    _pr_glb_exr = os.path.join(tmp_dir, "probe_from_glb.exr")
+    with open(_pr_glb_exr, "wb") as fh:
         fh.write(pr_bytes)
-    _, pr_glb_px = pr_read(_pr_glb_hdr)
+    _, pr_glb_px = pr_read(_pr_glb_exr)
     _, pr_exr_px = pr_read(pr_result.probe)
     check(
-        "...and its pixels are the probe the bake wrote (RGBE, within 2%)",
+        "...and its pixels are the probe the bake wrote (half floats, within 0.1%)",
         pr_glb_px.shape == pr_exr_px.shape
+        and ptk.ImgUtils.get_image_mode(_pr_glb_exr) == "RGB;16F"
         and float(
             np.abs(pr_glb_px[..., :3] - pr_exr_px[..., :3]).mean()
             / max(float(pr_exr_px[..., :3].mean()), 1e-6)
         )
-        < 0.02,
-        (pr_glb_px.shape, pr_exr_px.shape),
+        < 0.001,
+        (pr_glb_px.shape, pr_exr_px.shape, ptk.ImgUtils.get_image_mode(_pr_glb_exr)),
     )
     # The probe is 2:1 with the ceiling's light on its top rows: the light
     # (at z 2.6 over the room's middle) reads brightest above the horizon.
@@ -1130,7 +1171,7 @@ try:
     pr_direct_entry, _bytes, _m = pr_probe_of(pr_direct)
     check(
         "a direct export inside wired_for_export(glb_path=) carries the probe too",
-        bool(pr_direct_entry) and _bytes.startswith(b"#?RADIANCE"),
+        bool(pr_direct_entry) and _bytes.startswith(EXR_MAGIC),
         pr_direct_entry,
     )
     _views_before = len(glb_json(pr_direct).get("bufferViews") or [])
@@ -1263,7 +1304,7 @@ try:
         )
         check(
             f"...and the bake's reflection probe ({gr_label})",
-            gr_probe.startswith(b"#?RADIANCE") and bool(gr_web.get("probe")),
+            gr_probe.startswith(EXR_MAGIC) and bool(gr_web.get("probe")),
             (gr_web.get("probe"), gr_probe[:20]),
         )
     check("...the export and the push both ran", gr_ok and bool(gr_pushed))

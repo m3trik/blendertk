@@ -19,9 +19,9 @@ what an FBX-built one does --
   object of the file with rides it as the bufferView named by its file
   (``ptk.SceneRecords.GLB_MEDIA``: 8-bit sRGB PNG whose decoded texels times
   ``extras.scale`` are the map), the reflection probe (``LightmapBaker.bake_probe``) as
-  Radiance -- through ``ptk.MeshConvert.apply_glb_lightmaps``, the FBX route's own pass,
+  OpenEXR -- through ``ptk.MeshConvert.apply_glb_lightmaps``, the FBX route's own pass,
   with Blender's image I/O as its codec (:meth:`encode_hdr_for_web`,
-  :meth:`encode_hdr_radiance`): Blender's Python ships no cv2.
+  :meth:`encode_hdr_exr`): Blender's Python ships no cv2.
 
 No material is wired, cloned or rebound: the second UV map reaches the file on its own
 (Blender's glTF exporter writes every UV layer as a ``TEXCOORD_n``; measured on 5.1.2: a
@@ -207,7 +207,7 @@ class LightmapWebExport(ptk.LoggingMixin):
 
         The twin of ``ptk.ImgUtils.encode_hdr_for_web`` -- the same encode
         (``ptk.ImgUtils.encode_hdr_pixels_for_web``; both suites pin it) --
-        through Blender's own image I/O, so with :meth:`encode_hdr_radiance`
+        through Blender's own image I/O, so with :meth:`encode_hdr_exr`
         this class is the HDR codec a GLB built in Blender hands the pipeline
         (``ptk.MeshConvert.apply_glb_lightmaps(hdr_codec=)``, ``ptk.GlbPipeline.build``):
         Blender's Python has no cv2, pythontk's only float-image codec, and without it a
@@ -236,11 +236,12 @@ class LightmapWebExport(ptk.LoggingMixin):
         """An HDR image file (EXR/HDR) as Radiance ``.hdr`` bytes, by Blender's own writer.
 
         The twin of ``ptk.ImgUtils.encode_hdr_radiance``, which reads through
-        cv2 -- absent from Blender's Python; with :meth:`encode_hdr_for_web`
-        this class is the HDR codec a GLB built in Blender hands the pipeline.
-        The pixels stay as stored (a float image is written linear, no view
-        transform); the rows run top-down (``-Y h +X w``), as every Radiance
-        reader -- three.js' ``RGBELoader`` included -- expects.
+        cv2 -- absent from Blender's Python. A delivery's probe rides as
+        OpenEXR (:meth:`encode_hdr_exr`); this is the Radiance form of the same
+        image, for a reader that wants one. The pixels stay as stored (a float
+        image is written linear, no view transform); the rows run top-down
+        (``-Y h +X w``), as every Radiance reader -- three.js' ``RGBELoader``
+        included -- expects.
 
         Raises:
             ValueError: Blender could not read the file or write the HDR.
@@ -268,6 +269,57 @@ class LightmapWebExport(ptk.LoggingMixin):
                     return fh.read()
         finally:
             bpy.data.images.remove(image)
+
+    @staticmethod
+    def encode_hdr_exr(path: str) -> bytes:
+        """An HDR image file (EXR/HDR) as OpenEXR bytes, by Blender's own writer.
+
+        The twin of ``ptk.ImgUtils.encode_hdr_exr``, which reads through cv2
+        -- absent from Blender's Python; with :meth:`encode_hdr_for_web` this
+        class is the HDR codec a GLB built in Blender hands the pipeline. One
+        flavor whatever wrote the source, as the twin's: RGB, half float,
+        scanlines, ZIP (the delivered lightmaps' writer,
+        ``LightmapBaker._write_lightmap_exr``). The values stay as stored;
+        alpha is dropped; non-finite and negative values, which are no
+        radiance, become zero, and one past the largest half float is held
+        there.
+
+        Raises:
+            ValueError: Blender could not read the file or write the OpenEXR.
+        """
+        import bpy
+        import numpy as np
+
+        try:
+            image = bpy.data.images.load(path, check_existing=False)
+        except RuntimeError as e:
+            raise ValueError(f"Unreadable image: {path} ({e})") from e
+        try:
+            # A loaded image reads its file lazily: asked for its pixels, one
+            # Blender cannot read has none.
+            if not len(image.pixels) or not image.has_data:
+                raise ValueError(f"Unreadable image: {path}")
+            width, height = image.size
+            buf = np.empty(len(image.pixels), dtype=np.float32)
+            image.pixels.foreach_get(buf)
+            pixels = buf.reshape(height, width, image.channels)
+        finally:
+            bpy.data.images.remove(image)
+        if pixels.shape[2] < 3:  # a gray image: its value in every channel
+            pixels = pixels[..., :1].repeat(3, axis=2)
+        # The writer holds +inf at the half-float ceiling, as a lightmap wants
+        # a firefly; in a probe it is no radiance, as the twin encodes it.
+        rgb = np.nan_to_num(pixels[..., :3], nan=0.0, posinf=0.0, neginf=0.0)
+        with ptk.TempArtifacts("probe_exr", policy="scoped") as tmp:
+            out = os.path.join(tmp.dir_path(), "probe.exr")
+            try:
+                LightmapBaker._write_lightmap_exr(out, rgb, color_mode="RGB")
+            except RuntimeError as e:
+                raise ValueError(f"OpenEXR encode failed for {path}") from e
+            if not os.path.isfile(out):
+                raise ValueError(f"OpenEXR encode failed for {path}")
+            with open(out, "rb") as fh:
+                return fh.read()
 
     # ------------------------------------------------------------------ the record
 
@@ -451,7 +503,7 @@ class LightmapWebExport(ptk.LoggingMixin):
         the written file, with Blender's image I/O as its codec (this class: its
         Python ships no cv2): each map the record lights an object of the file
         with rides as the bufferView named by its file (8-bit sRGB PNG, its
-        range as ``extras.scale``), the bake's reflection probe as Radiance, and
+        range as ``extras.scale``), the bake's reflection probe as OpenEXR, and
         the record stays in the root ``extras`` as it stands. A native GLB and an
         FBX-built one so carry the same layout. The files are found where the
         scene's records say (:meth:`LightmapRecords.lightmap_dependencies`'
