@@ -754,9 +754,10 @@ class SceneExporter(ptk.SceneExporterBase):
         Samples animation only across the frames that carry motion
         (:meth:`UsdUtils.sampling_frame_range`); the scene range is set for the
         call and restored. The objects and their materials stand under one root
-        prim named after the file. Custom properties ride as ``userProperties`` so the
-        ``data_export`` carrier ships readable, as the FBX path forces
-        ``use_custom_props`` (consumers reading them are not yet verified).
+        prim named after the file. No ``data_export`` carrier ships
+        (:meth:`UsdUtils.export` leaves every one out: written as
+        ``userProperties``, no USD reader read it), and the stage states the
+        scene's unit, as the FBX write does (``apply_unit_scale``).
         """
         options = dict(self.USD_EXPORT_OPTIONS)
         options.update(getattr(self, "_usd_options", None) or {})
@@ -775,29 +776,16 @@ class SceneExporter(ptk.SceneExporterBase):
                 f"USD: {len(linked)} shared mesh(es) are written flat; every linked "
                 "duplicate ships as its own mesh."
             )
-        from blendertk.node_utils.data_nodes import DataNodes
-
-        if any(DataNodes.is_carrier(getattr(o, "name", "")) for o in export_objects):
-            options["export_custom_properties"] = True
-            self.logger.info(
-                "USD: the data_export carrier ships as a prim with userProperties; "
-                "consumers reading them are not yet verified."
-            )
-        from blendertk.env_utils.fbx_utils import FbxUtils
-
-        # Shown for the write, as the FBX write shows it: a carrier in a hidden
-        # or excluded collection could not be selected otherwise.
-        with FbxUtils._carriers_shippable(export_objects):
-            # One root prim, so a stage referencing the deliverable receives every
-            # object and the materials scope beside them (UsdUtils.single_root).
-            written = UsdUtils.export(
-                filepath=usd_path,
-                objects=export_objects,
-                selection_only=True,
-                frame_range=frame_range,
-                single_root=True,
-                **options,
-            )
+        # One root prim, so a stage referencing the deliverable receives every
+        # object and the materials scope beside them (UsdUtils.single_root).
+        written = UsdUtils.export(
+            filepath=usd_path,
+            objects=export_objects,
+            selection_only=True,
+            frame_range=frame_range,
+            single_root=True,
+            **options,
+        )
         self.logger.info(f"USD written: {written}")
         self._author_lod_variants(written, export_objects)
         # The record's materials over Blender's own conversion (which drops a

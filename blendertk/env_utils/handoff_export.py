@@ -644,10 +644,9 @@ class BlenderExportMixin:
         """Export *objects* to *usd_path* with USD options derived from *params*.
 
         The USD twin of :meth:`_export_fbx`. No strip path: ``INCLUDE_MATERIALS``
-        off is a native exporter flag, so the originals are never copied. The
-        ``data_export`` carrier joins the export set as for FBX, with
-        ``export_custom_properties`` forced on so its properties ride as USD
-        ``userProperties`` (the mirror of the FBX ``use_custom_props`` force).
+        off is a native exporter flag, so the originals are never copied. No
+        ``data_export`` carrier rides it (:meth:`btk.UsdUtils.export` leaves
+        every one out): the records travel with the FBX route.
 
         Refuses linked duplicates unless :attr:`usd_flattens_instances`: the
         export is flat, so every duplicate would arrive as its own independent
@@ -677,26 +676,16 @@ class BlenderExportMixin:
         with btk.FbxUtils.export_prepared(stagers=self._export_stagers()):
             usd_opts = self._usd_options(params, objects)
             frame_range = usd_opts.pop("frame_range", None)
-            # Blender's USD writer ships one BU as one meter whatever the
-            # scene's scale_length (``ptk.ExportContext.WRITER_UNITS``).
-            carrier = self._data_export_carrier(objects, "usd", usd_opts)
-            if carrier:
-                usd_opts["export_custom_properties"] = True
-                self.logger.warning(
-                    "The data_export carrier rides the USD payload as "
-                    "userProperties; whether the target reads them is not yet "
-                    "verified on this route."
-                )
-            # Shown for the write, as the Scene Exporter's USD write shows it: a
-            # carrier in a hidden or excluded collection cannot be selected.
-            with btk.FbxUtils._carriers_shippable(carrier):
-                btk.UsdUtils.export(
-                    filepath=usd_path,
-                    objects=list(objects) + carrier,
-                    selection_only=True,
-                    frame_range=frame_range,
-                    **usd_opts,
-                )
+            btk.UsdUtils.export(
+                filepath=usd_path,
+                objects=list(objects),
+                selection_only=True,
+                frame_range=frame_range,
+                # The stage states the scene's unit, as the FBX write scales
+                # by it, unless the bridge writes raw values.
+                apply_unit_scale=bool(params.get("APPLY_UNIT_SCALE", True)),
+                **usd_opts,
+            )
 
     @staticmethod
     def _linked_duplicates(objects) -> Dict[str, List[str]]:

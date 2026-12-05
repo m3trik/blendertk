@@ -73,6 +73,34 @@ class _UsdUtilsInternal(object):
     """Internal helpers for UsdUtils."""
 
     @staticmethod
+    def _carrier_subtrees():
+        """Every ``data_export`` carrier and the objects under it (a staged
+        proxy rides there): what no USD write ships."""
+        from blendertk.node_utils.data_nodes import DataNodes
+
+        carriers = DataNodes.get_export_nodes()
+        return carriers, {o for c in carriers for o in [c, *c.children_recursive]}
+
+    @staticmethod
+    def _state_scene_unit(filepath, factor):
+        """Scale the ``metersPerUnit`` the writer stated in *filepath* by
+        *factor*, the meters in one Blender unit: Blender's writer takes one BU
+        as one meter whatever the scene's ``scale_length`` (its
+        ``convert_scene_units`` scales the values from that meter), so the
+        values stay and the stage says what they measure. Unstated, a stage
+        is read as centimeters, so the writer's meter is said outright."""
+        factor = float(f"{factor:.7g}")  # scale_length is a float32: 0.01, not 0.0099999998
+        if factor == 1.0:
+            return
+        from pxr import Usd, UsdGeom
+
+        stage = Usd.Stage.Open(filepath)
+        stated = stage.HasAuthoredMetadata(UsdGeom.Tokens.metersPerUnit)
+        written = UsdGeom.GetStageMetersPerUnit(stage) if stated else 1.0
+        UsdGeom.SetStageMetersPerUnit(stage, written * factor)
+        stage.GetRootLayer().Save()
+
+    @staticmethod
     def _reveal(objects):
         """Clear every hide flag on *objects* for an export; return the state
         to restore. All three: the exporter skips an object by ``hide_render``
@@ -239,9 +267,16 @@ class UsdUtils(_UsdUtilsInternal):
         frame_range=None,
         include_hidden=True,
         single_root=False,
+        apply_unit_scale=True,
         **usd_opts,
     ):
         """Export to a USD file — the counterpart of mayatk's ``UsdUtils.export``.
+
+        No ``data_export`` carrier ships, given, selected or in the scene: it
+        and its subtree are left out of the write (the records ride the FBX
+        hand-off; written as ``userProperties``, no USD reader read them). A
+        whole-scene write of a scene holding one is the write of every other
+        object in the view layer, which the exporter writes the same.
 
         Args:
             filepath: output path (``.usd`` appended when no USD extension is
@@ -284,6 +319,13 @@ class UsdUtils(_UsdUtilsInternal):
                 deliverable; a bridge payload keeps its flat layout. Mirror of
                 mayatk's, which has no such option that keeps its sampled export
                 and moves the roots afterwards (``UsdUtils.single_root``).
+            apply_unit_scale: ``True`` (default) states the scene's unit: the
+                stage's ``metersPerUnit`` is scaled by the meters in one Blender
+                unit (``scale_length``; 1 under a unit system of None), which
+                the writer ignores (:meth:`_UsdUtilsInternal._state_scene_unit`).
+                The values are the writer's under every ``convert_scene_units``.
+                ``False`` writes one BU as one meter, the writer's own. The
+                mirror of the FBX writer's ``apply_unit_scale``.
             **usd_opts: overrides merged over the defaults, forwarded to
                 ``bpy.ops.wm.usd_export`` (unknown-to-this-Blender names are
                 dropped with a log line).
@@ -321,6 +363,7 @@ class UsdUtils(_UsdUtilsInternal):
                     frame_range=frame_range,
                     include_hidden=include_hidden,
                     single_root=single_root,  # the scratch layer bears the package's stem
+                    apply_unit_scale=apply_unit_scale,
                     **usd_opts,
                 )
                 return ptk.UsdzPackager.from_layer(layer, filepath)
@@ -354,6 +397,20 @@ class UsdUtils(_UsdUtilsInternal):
                 for o in ptk.make_iterable(objects)
             ]
             wanted = [o for o in wanted if o is not None]
+        carriers, dropped = _UsdUtilsInternal._carrier_subtrees()
+        whole_scene = not selection_only
+        if dropped:
+            # The exporter has no exclusion but its selection: the write is of
+            # the objects meant, carriers and their subtrees left out.
+            if wanted is None:
+                wanted = list(
+                    CoreUtils.selected_objects()
+                    if selection_only
+                    else CoreUtils.active_view_layer().objects
+                )
+            wanted = [o for o in wanted if o not in dropped]
+            selection_only = True
+            opts["selected_objects_only"] = True
         scene = bpy.context.scene
         prior_range = (scene.frame_start, scene.frame_end)
         # preserved_selection: the caller's selection (and active object) come back
@@ -379,9 +436,14 @@ class UsdUtils(_UsdUtilsInternal):
                 bpy.ops.object.select_all(action="DESELECT")
                 for obj in wanted:
                     obj.select_set(True)
+                for carrier in carriers:  # DESELECT skips a hidden collection's
+                    try:
+                        carrier.select_set(False)
+                    except RuntimeError:  # not in this view layer: not written
+                        pass
             ortho = []
             try:
-                if selection_only and not CoreUtils.selected_objects():
+                if not whole_scene and not CoreUtils.selected_objects():
                     raise RuntimeError("Nothing selected to export.")
                 # Orthographic cameras travel: flipped to perspective for the
                 # writer (the only projection it supports), re-authored after.
@@ -416,6 +478,12 @@ class UsdUtils(_UsdUtilsInternal):
                         )
                 if ortho:
                     UsdUtils.mark_orthographic(filepath, ortho, root_prim_path)
+                if apply_unit_scale:
+                    from blendertk.core_utils.units import Units
+
+                    _UsdUtilsInternal._state_scene_unit(
+                        filepath, Units.metres_per("internal")
+                    )
             finally:
                 # Each restore guarded (logged, never raised): one that raises
                 # skipped the rest and hid the export's own error.

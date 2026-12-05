@@ -2309,30 +2309,27 @@ try:
         str(captured_usd),
     )
 
-    # A carrier ships its custom properties whichever name the record contract
-    # gives it (``DataNodes.is_carrier``), never a name spelled in the writer.
+    # No USD write ships a carrier (UsdUtils.export leaves every one out,
+    # tests/test_usd.py): the writer forces nothing for one (2026-12-04: it
+    # forced export_custom_properties so the carrier rode as userProperties
+    # nothing read).
     from blendertk.node_utils.data_nodes import DataNodes as _UsdDataNodes
 
-    bpy.ops.object.empty_add()
-    usd_carrier_copy = bpy.context.active_object
-    usd_carrier_copy.name = "UsdCarrierCopy"
+    usd_carrier_existed = _UsdDataNodes.get_export_node(create=False) is not None
+    usd_carrier_copy = _UsdDataNodes.ensure_export()
     captured_usd.clear()
     UsdUtils.export = staticmethod(_fake_usd_export)
     try:
-        with _patch.object(
-            _UsdDataNodes,
-            "is_carrier",
-            side_effect=lambda n, *a, **k: str(n) == "UsdCarrierCopy",
-        ):
-            SceneExporter()._write_usd(
-                os.path.join(usd_dir, "usd_carrier_copy.usd"), [usd_carrier_copy]
-            )
+        SceneExporter()._write_usd(
+            os.path.join(usd_dir, "usd_carrier_copy.usd"), [usd_carrier_copy]
+        )
     finally:
         UsdUtils.export = orig_usd
-        bpy.data.objects.remove(usd_carrier_copy, do_unlink=True)
+        if not usd_carrier_existed:
+            bpy.data.objects.remove(usd_carrier_copy, do_unlink=True)
     check(
-        "usd output format ships a carrier's properties by the record contract's test",
-        (captured_usd.get("opts") or {}).get("export_custom_properties") is True,
+        "usd output format forces no custom properties for a carrier",
+        "export_custom_properties" not in (captured_usd.get("opts") or {}),
         str(captured_usd),
     )
 

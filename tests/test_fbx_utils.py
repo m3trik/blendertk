@@ -947,8 +947,9 @@ try:
     if _hold is not None:
         bpy.data.collections.remove(_hold)
 
-    # The bridges' USD route shows it for the write too, as the Scene
-    # Exporter's USD write does: the selection funnel dropped it there.
+    # The bridges' USD route ships no carrier, wherever it sits (2026-12-04:
+    # it was shown for the write and rode as userProperties nothing read), and
+    # leaves it where it was.
     from pxr import Usd
 
     reset()
@@ -964,8 +965,9 @@ try:
     usd_prims = {prim.GetName() for prim in usd_stage.Traverse()}
     del usd_stage
     check(
-        "the bridge USD route ships a carrier from an excluded collection, left there",
-        DataNodes.EXPORT in usd_prims
+        "the bridge USD route ships no carrier, one in an excluded collection left there",
+        DataNodes.EXPORT not in usd_prims
+        and "UsdCarrierCube" in usd_prims
         and sorted(c.name for c in usd_carrier.users_collection) == ["CarrierHold"],
         f"{sorted(usd_prims)}",
     )
@@ -2889,6 +2891,9 @@ try:
             ).unit_scale,
             "gltf": FbxUtils.export_context(writer="gltf").unit_scale,
             "usd": FbxUtils.export_context(writer="usd").unit_scale,
+            "usd_off": FbxUtils.export_context(
+                writer="usd", writer_options={"apply_unit_scale": False}
+            ).unit_scale,
             "none": FbxUtils.export_context(writer=None).unit_scale,
         }
         check(
@@ -2897,7 +2902,9 @@ try:
             and abs(un_got["fbx"] - 0.01) < 1e-9
             and un_got["fbx_off"] == 1.0
             and un_got["gltf"] == 1.0
-            and un_got["usd"] == 1.0,
+            # UsdUtils.export states the scene's unit (2026-12-04)
+            and abs(un_got["usd"] - 0.01) < 1e-9
+            and un_got["usd_off"] == 1.0,
             un_got,
         )
         # shadows v3: a plane rides with its horizon map, which the producer
