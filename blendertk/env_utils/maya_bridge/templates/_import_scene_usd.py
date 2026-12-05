@@ -1018,6 +1018,7 @@ def write_manifest(
     scene_data=None,
     rig=None,
     machinery=None,
+    lights=(),
 ):
     """Sidecar beside the USD carrying what USD itself cannot: instance groups,
     the scene's time setup (``scene`` -- the stage carries the fps and only
@@ -1025,7 +1026,8 @@ def write_manifest(
     ``_animation_frame_range``), and the joint hierarchy the skin pre-pass
     flattened away (``bones`` -- see ``_export_ready_skins``), and the rig
     apparatus the bake left inert (``machinery`` -- see
-    ``_classify_rig_machinery``).
+    ``_classify_rig_machinery``), and the scene's lights as statements
+    (``lights`` -- see :func:`scene_lights`).
 
     ALWAYS written for the USD route (empty groups included), so the Blender
     side can tell "no instances" from "sidecar lost" -- it REQUIRES the file.
@@ -1044,6 +1046,7 @@ def write_manifest(
         "shading_groups": shading_groups or {},
         "scene": scene_settings(cmds),
         "bones": bones or {},
+        "lights": list(lights),
         **({"rig": rig} if rig else {}),
         **({"machinery": machinery} if machinery else {}),
     }
@@ -1129,6 +1132,10 @@ def main():
     _progress(3, 5, "Writing the USD")
     # Last edit before the write: every section above read the scene as authored.
     drop_unmergeable_locator_shapes(cmds)
+    # Keyed by the prim paths the write below makes of this scene as it stands.
+    lights = scene_lights(
+        cmds, lambda name: _sanitize_prim_name(name.split("|")[-1]), aim=False
+    )
     export_usd(cmds, frame_range)
     _progress(4, 5, "Writing the manifest")
     # AFTER the export: the sidecar describes the scene the USD was written
@@ -1142,8 +1149,40 @@ def main():
         scene_data=scene_data,
         rig=rig,
         machinery=machinery,
+        lights=lights,
     )
     _progress(5, 5, "Converted")
+
+
+def scene_lights(cmds, spell=None, aim=True):
+    """The manifest's ``lights`` section: every light in the scene, stated once
+    in UsdLux's terms (``pythontk.LightTransfer`` entries), each keyed to its
+    node's path in the carrier, every DAG name as *spell* spells it (default:
+    as the FBX writes it, namespace kept).
+
+    Each route passes its own: the FBX ships a light's transform as a null
+    (lights never ride inside it: Blender 5.1's importer aborts on the first
+    one) and loses its rotation, so its entries carry the aim; the USD route
+    spells each name as mayaUsd writes the prim (:func:`_sanitize_prim_name`)
+    and carries no aim, a prim keeping the rotation. The Blender side makes
+    each node the light its entry states. The entries come from mayatk's
+    ``BlenderBridge._manifest_lights`` -- the send direction's writer, not a
+    copy of it -- so without mayatk importable the scene arrives without them
+    rather than not at all, and a printed line says so.
+    """
+    try:
+        from mayatk.env_utils.blender_bridge._blender_bridge import BlenderBridge
+    except Exception as error:  # noqa: BLE001 -- degrade, never fail the conversion
+        print("lights: mayatk unavailable ({}); not carried.".format(error))
+        return []
+    try:
+        return BlenderBridge()._manifest_lights(
+            cmds.ls(type="transform", long=True) or [], spell, aim=aim
+        )
+    except Exception:  # noqa: BLE001
+        print("lights: collection failed; not carried.")
+        traceback.print_exc()
+        return []
 
 
 def scene_data_sections(cmds, spell):
