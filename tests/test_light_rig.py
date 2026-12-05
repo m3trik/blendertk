@@ -356,12 +356,13 @@ try:
         close(forward(bpy.data.objects["G"]), [0.0, 1.0, 0.0]),
         forward(bpy.data.objects["G"]),
     )
-    try:
-        rig.apply(fixture("v1_rigs.json")["gobo"])
-        refused = ""
-    except ValueError as error:
-        refused = str(error)
-    check("a version 1 gobo is refused with its cure", "gobo" in refused, refused)
+    applied = rig.apply(fixture("v1_rigs.json")["gobo"])
+    said = " ".join(applied["notices"])
+    check(
+        "a version 1 gobo is left out, named with its cure",
+        "PATTERN" in said and "gobo" in said and "PATTERN" not in bpy.data.objects,
+        said,
+    )
 
     # ------------------------------------------------------------- a version 1 library rig
     rig = fresh()
