@@ -290,6 +290,24 @@ _UNKEYED_DRIVERS = (
 )
 
 
+def _reads_time(cmds):
+    """Whether anything in the scene can change with the frame: a time-input
+    curve, or a node wired to a time node (an expression that reads time, a
+    simulation, a cache). A constraint, an IK handle or a driven key is not on
+    the list: its motion is its driver's, and a driver nothing animates holds
+    one pose. mayatk's ``AnimUtils.scene_has_animation``, restated in Maya's own
+    modules so a bare mayapy can ask; the same text in both conversion
+    templates. Measured on a real rig with no animation and an 11,250-frame
+    range: 595 objects baked on every frame, 160 MB of constant keys in a
+    166 MB FBX."""
+    if cmds.ls(type=("animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT")):
+        return True
+    return any(
+        cmds.listConnections(clock, source=False, destination=True)
+        for clock in cmds.ls(type="time") or []
+    )
+
+
 def _animation_frame_range(cmds):
     """The frames actually worth sampling, or ``None`` for a static export.
 
@@ -299,7 +317,9 @@ def _animation_frame_range(cmds):
     range: 234s with the full range vs 1.8s static, byte-identical result).
 
     So sample only what moves:
-      * nothing animated                -> ``None``  (static export)
+      * nothing animated                -> ``None``  (static export; ``main``
+                                           asks first whether anything reads
+                                           time at all, see ``_reads_time``)
       * unkeyed drivers present         -> the full playback range (their motion
                                            can't be derived from key times)
       * plain keyframes only            -> the keys' own span, clamped to the
@@ -1084,6 +1104,12 @@ def main():
     print("workspace: " + (workspace or "none found (Maya fallback resolution only)"))
     _progress(0, 5, "Opening the scene")
     _open_scene(cmds, SRC_PATH)
+    # A scene nothing reads time in holds one pose, whatever drivers it holds and
+    # however long its playback range: it crosses as a still.
+    global INCLUDE_ANIMATION
+    if INCLUDE_ANIMATION and not _reads_time(cmds):
+        INCLUDE_ANIMATION = False
+        print("animation: nothing in the scene reads time; it crosses as a still.")
     # Before anything reads the scene: this pull must see the shape the first
     # pull saw, or Blender nests one more level around each skeleton root.
     _fold_armature_transforms(cmds)

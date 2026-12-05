@@ -1656,6 +1656,12 @@ class AnimUtils(_AnimUtilsInternal):
         so it covers all animated datablocks (objects, shape keys, cameras, materials,
         lights, …), not just one. Checks for *existence* of fcurves, not whether they
         carry non-flat motion. Returns ``False`` when Blender is unavailable.
+
+        Keyed motion only, read without touching the scene: mayatk's also counts a
+        node wired to time (an expression, a simulation, a cache). Blender states
+        that wiring only through its dependency graph, which answers on a frame
+        step; the conversion that must not miss it asks that way, in its own
+        throwaway scene (mayatk's Blender-side templates, ``_reads_time``).
         """
         try:
             import bpy
