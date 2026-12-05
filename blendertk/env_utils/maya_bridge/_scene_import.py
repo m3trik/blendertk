@@ -855,7 +855,8 @@ class MayaSceneImport(ptk.LoggingMixin):
         is_usd = os.path.splitext(src)[1].lower() in USD_EXTENSIONS
         manifest = ptk.HandoffManifest.read(src)
         if manifest.refused:
-            # A hand-off from a toolkit newer than this one: a setup to fix,
+            # A hand-off from a toolkit newer or older than this one (the refusal
+            # names the side that updates): a setup to fix,
             # never a scene landed without what its manifest held.
             raise RuntimeError(manifest.refused)
         if is_usd and manifest.unreadable:
