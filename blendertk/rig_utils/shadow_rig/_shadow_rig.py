@@ -1539,7 +1539,7 @@ class ShadowRig(ptk.LoggingMixin):
             if plane.get(cls.OPACITY_ATTR) is None:
                 nt.nodes["opacity"].outputs[0].default_value = held
                 continue
-            fc = nt.driver_add(cls._MATERIAL_OPACITY_PATH)
+            fc = RigUtils._driver_add(nt, cls._MATERIAL_OPACITY_PATH)
             fc.driver.type = "SCRIPTED"
             RigUtils.add_prop_var(fc, "op", plane, path)
             RigUtils.add_prop_var(fc, "i", plane, '["shadowIntensity"]')

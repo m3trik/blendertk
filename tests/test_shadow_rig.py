@@ -1517,6 +1517,33 @@ try:
         and approx(_cm[1], 0.5 + ptk.ShadowRecord.GROUND_LIFT / 0.01, 1e-6),
         f"{_m and _m[1]} / {_cm and _cm[1]}",
     )
+    # Bug: at one unit a meter, a ground at 0 left the quad on it: the lift's
+    # driver, worth GROUND_LIFT (0.0001), read as the 0 of the identity key
+    # Blender 5.1's driver_add maps a driver through (BlenderShadowPlaneMeters'
+    # delivery). Added: 2026-12-05.
+    reset()
+    _units.system, _units.scale_length = "METRIC", 1.0
+    try:
+        c = cube("FloorBox", loc=(0, 0, 1.0))
+        bpy.context.view_layer.update()
+        rig = ShadowRig.create([c], light_pos=(5, 5, 10), texture_res=32)
+        bpy.context.view_layer.update()
+        _z = ev(rig.shadow_plane).matrix_world.translation.z
+        _baked = ShadowRig.bake_planes([rig.shadow_plane])
+        _keys = {
+            round(k.co[1], 9)
+            for fc in action_fcurves(rig.shadow_plane.animation_data.action)
+            if fc.data_path == "location" and fc.array_index == 2
+            for k in fc.keyframe_points
+        } if _baked else set()
+    finally:
+        _units.system, _units.scale_length = _was
+    check(
+        "...a meter scene's quad, its ground at 0, lifted GROUND_LIFT, and baked so",
+        approx(_z, ptk.ShadowRecord.GROUND_LIFT, 1e-9)
+        and _keys == {round(ptk.ShadowRecord.GROUND_LIFT, 9)},
+        f"z {_z}, baked z {_keys}",
+    )
     check(
         "...and the fade the viewport draws is the record's, at either unit",
         bool(_m and _cm)

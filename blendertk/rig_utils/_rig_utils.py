@@ -923,7 +923,7 @@ class RigUtils:
             pass
         for index, con in enumerate(constraints):
             con.driver_remove("influence")
-            driver = con.driver_add("influence").driver
+            driver = RigUtils._driver_add(con, "influence").driver
             var = driver.variables.new()
             var.name = "s"
             var.type = "SINGLE_PROP"
@@ -1389,12 +1389,26 @@ class RigUtils:
 
     # ----------------------------------------------------------------- drivers
     @staticmethod
-    def _driver_add(obj, data_path, index):
-        return (
+    def _driver_add(obj, data_path, index=None):
+        """The driver F-curve on ``obj.<data_path>[index]``, a new one driving
+        its expression's value as is. ``driver_add`` maps a new driver through
+        two keys, (0, 0) and (1, 1), and an F-curve reads a value within 1e-4
+        of a key as the key's (measured on 5.1: a driver worth 0.0001 drove
+        0); a curve with no key passes the value through, so a new one's are
+        cleared. A driver already there is returned as it stands; with no
+        *index*, an array property's F-curves come back as a list, as
+        ``driver_add`` returns them."""
+        ad = getattr(obj.id_data, "animation_data", None)
+        before = {(d.data_path, d.array_index) for d in ad.drivers} if ad else set()
+        made = (
             obj.driver_add(data_path, index)
             if index is not None
             else obj.driver_add(data_path)
         )
+        for fc in made if isinstance(made, list) else (made,):
+            if (fc.data_path, fc.array_index) not in before:
+                fc.keyframe_points.clear()
+        return made
 
     @staticmethod
     def refresh_drivers(objects):
