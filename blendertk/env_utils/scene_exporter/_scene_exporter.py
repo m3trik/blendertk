@@ -1305,15 +1305,31 @@ class SceneExporter(ptk.SceneExporterBase):
     #: GLB carries no TANGENT and every viewer invents its own normal-map basis -- three.js
     #: a screen-space one -- which is how a production assembly's baked specular went soft.
     _GLB_REQUIRED_FBX_OPTIONS = {"use_tspace": True}
+    #: What a GLB deliverable never carries, whatever the preset says: a light
+    #: (mirror of mayatk's ``FBXExportLights`` off for a GLB). FBX2glTF writes each
+    #: FBX light as ``KHR_lights_punctual``, which three.js switches on over the
+    #: lighting the file publishes and, on a baked material, over its lightmap.
+    #: ``create_glb`` names each one left out.
+    _GLB_EXCLUDED_OBJECT_TYPES = frozenset({"LIGHT"})
 
     def _force_glb_requirements(self, fbx_options: dict, run) -> None:
-        """Force :attr:`_GLB_REQUIRED_FBX_OPTIONS` when *run* writes a GLB.
+        """Force :attr:`_GLB_REQUIRED_FBX_OPTIONS` when *run* writes a GLB, and
+        leave :attr:`_GLB_EXCLUDED_OBJECT_TYPES` out of its ``object_types``.
 
         Same rule as :meth:`_force_carrier_readability`: a preset owns content choices,
         never what the deliverable needs to be correct. An FBX-only run keeps the
-        preset's value. Mutates *fbx_options* in place and logs any repair."""
+        preset's value; an ``fbx_glb`` run's one FBX serves both deliverables, so it
+        drops its lights too, as mayatk's does. Mutates *fbx_options* in place and
+        logs any repair."""
         if not getattr(run, "create_glb", False):
             return
+        from blendertk.env_utils.fbx_utils import FbxUtils
+
+        types = fbx_options.get("object_types")
+        if types is not None:
+            types = FbxUtils._as_object_types(types)
+            if types & self._GLB_EXCLUDED_OBJECT_TYPES:
+                fbx_options["object_types"] = sorted(types - self._GLB_EXCLUDED_OBJECT_TYPES)
         repaired = [
             key
             for key, value in self._GLB_REQUIRED_FBX_OPTIONS.items()

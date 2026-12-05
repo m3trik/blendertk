@@ -301,6 +301,42 @@ class LightmapWebExport(ptk.LoggingMixin):
 
     # ------------------------------------------------------------------ export
 
+    @classmethod
+    def lights_left_out(cls, path: str, objects=None, logger=None) -> List[str]:
+        """Name, once for *path*, each light a delivery GLB leaves out: the light
+        objects among *objects* (``None``: the scene's).
+
+        A delivery GLB states no light (the glTF exporter's ``export_lights``
+        off, in every Blender GLB write, and no light in the FBX the Scene
+        Exporter converts): ``KHR_lights_punctual`` would state each light a
+        second time, in the exporter's units beside the statement, with no area
+        light, exposure or color temperature, and nothing reads it (the web
+        viewer lights by the lightmaps, Unity reads the FBX).
+
+        Parameters:
+            logger: Where the names are said (default: this exporter's), so a
+                caller's own log holds them.
+
+        Returns:
+            The names, in scene order.
+        """
+        import bpy
+
+        if objects is None:
+            pool = list(bpy.context.scene.objects)
+        else:
+            pool = [
+                bpy.data.objects.get(o) if isinstance(o, str) else o
+                for o in ptk.make_iterable(objects)
+            ]
+        names = [o.name for o in pool if getattr(o, "type", None) == "LIGHT"]
+        if names:
+            (logger or cls.logger).warning(
+                f"{os.path.basename(path)} carries no lights: {', '.join(names)} "
+                "left out (a delivery GLB states none)."
+            )
+        return names
+
     def export_glb(
         self,
         path: str,
@@ -373,12 +409,14 @@ class LightmapWebExport(ptk.LoggingMixin):
                     if obj is not None:
                         obj.select_set(True)
 
+            self.lights_left_out(path, objects)
             resized = self._downsize_images(texture_max_size)
             try:
                 bpy.ops.export_scene.gltf(
                     filepath=path,
                     export_format="GLB",
                     use_selection=use_selection,
+                    export_lights=False,  # a delivery GLB states none (lights_left_out)
                     export_extras=True,
                     export_apply=False,
                     export_yup=True,

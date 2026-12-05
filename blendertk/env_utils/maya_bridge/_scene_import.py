@@ -37,7 +37,7 @@ import os
 import shutil
 from pathlib import Path
 from collections.abc import Mapping
-from typing import Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import pythontk as ptk
 
@@ -772,8 +772,9 @@ class MayaSceneImport(ptk.LoggingMixin):
           (:meth:`_apply_instance_manifest`).
         * ``visibility`` (FBX) -- baked show / hide as ``hide_*`` keys, shifted by the
           importer's ``anim_offset`` (:meth:`_apply_visibility_manifest`).
-        * ``lights`` -- real lights on the empties the carrier placed
-          (:meth:`_rebuild_lights`).
+        * ``lights`` -- each light's statement built on the node that arrived on
+          its path, whatever the importer made of it (:meth:`build_lights`; on
+          USD always, so an importer light no statement names is reported).
         * ``skins`` (FBX) -- each skinned mesh's skinning method, so a
           dual-quaternion skin gets its Armature modifier's Preserve Volume
           (:meth:`_apply_skinning_methods`; a USD payload authors the method itself).
@@ -940,17 +941,15 @@ class MayaSceneImport(ptk.LoggingMixin):
                 + "."
             )
 
-        def rebuild_lights():
+        def build_lights():
             nonlocal imported
-            built = self._best_effort(
-                "Light rebuild", lambda: self._rebuild_lights(manifest_path)
-            )
-            if not built:
-                return
-            import bpy
-
-            # A light record's placed empty is replaced by a light object, so the list
-            # is re-read: dead references out, the new lights in.
+            built, notices = self.build_lights(manifest, imported)
+            for notice in notices:
+                self.logger.warning(notice)
+            if built:
+                self.logger.info(f"Built {len(built)} light(s) from their statements.")
+            # An empty a light was built on is replaced by a light object, so the
+            # list is re-read: dead references out, the new lights in.
             live = []
             for obj in imported:
                 try:
@@ -958,13 +957,7 @@ class MayaSceneImport(ptk.LoggingMixin):
                 except ReferenceError:
                     continue
                 live.append(obj)
-            present = {obj.name for obj in live}
-            live += [
-                bpy.data.objects[name]
-                for name in built.values()
-                if name in bpy.data.objects and name not in present
-            ]
-            imported = live
+            imported = live + [obj for obj in built if obj not in live]
 
         def size_skeletons():
             """Bone lengths, then placement -- each survives the other's failure."""
@@ -1101,9 +1094,15 @@ class MayaSceneImport(ptk.LoggingMixin):
         plan.add(
             None, "Reducing baked keys", reduce, when=bool(reduction), best_effort=True
         )
-        # The light rebuild replaces objects the steps above still hold.
+        # The light build replaces objects the steps above still hold. On USD it
+        # runs whatever the sidecar carries: the importer makes lights of its own,
+        # and one no statement names is reported.
         plan.add(
-            manifest.LIGHTS, "Rebuilding lights", rebuild_lights, best_effort=True
+            None,
+            "Rebuilding lights",
+            build_lights,
+            when=is_usd or manifest.carries(manifest.LIGHTS),
+            best_effort=True,
         )
         # Last of all: memberships and claims name the objects and curves every
         # step above may have replaced, reduced or re-keyed. Gated on either
@@ -1917,38 +1916,138 @@ class MayaSceneImport(ptk.LoggingMixin):
                 tagged += len(NodeUtils.set_maya_node_type(obj, str(node_type)))
         return tagged
 
-    @staticmethod
-    def _rebuild_lights(manifest_path: str) -> Dict[str, str]:
-        """Rebuild the manifest's ``lights`` as real Blender lights.
+    @classmethod
+    def build_lights(
+        cls, manifest: Any, objects: Sequence[Any]
+    ) -> Tuple[List[Any], List[str]]:
+        """Build the sidecar's ``lights`` on the nodes that arrived, each light once.
 
-        Maya's lights reach Blender as DATA beside the FBX, never inside it. Two
-        independent reasons, either sufficient: Blender 5.1's bundled importer sets
-        ``lamp.cycles.cast_shadow``, which Cycles 5.x removed, so a single light in
-        the FBX raises inside ``IMPORT_SCENE_OT_fbx.execute`` and aborts the ENTIRE
-        import -- geometry and all; and FBX cannot represent Arnold light types at
-        any version. The light's TRANSFORM does cross, as a null the importer places
-        and unit-converts correctly, so :meth:`blendertk.LightUtils.lights_from_records`
-        attaches a real light to that empty.
+        Each statement (``ptk.LightTransfer``) meets the node that arrived on its
+        path -- the object names root to node, Blender's ``.NNN`` collision suffix
+        stripped -- and ``btk.LightStatements.build`` makes that node the light,
+        whatever the importer made of it: on the FBX route the null the carrier
+        placed (Blender 5.1's FBX importer aborts on any light, so Maya sends a
+        null), on the USD route the importer's own light (its energy 4 to 10,000
+        times off, measured) or an Xform it left empty (an ``aiAreaLight``).
 
-        Lives here beside the other Maya-manifest appliers rather than in either
-        template: both the bake round trip and the plain import need it, and the
-        schema knowledge belongs on the one side that already owns it.
+        Where the carrier lost the node's rotation (the FBX route), the entry's
+        ``aim`` and ``right`` turn the node first, at unit scale (the plate size
+        carries the size), its children kept where they stand. A ``hidden`` entry
+        is built hidden in the viewport and the render: it contributes nothing,
+        and a bake that skips it renders the same.
 
-        Returns ``{record name: object name}`` -- empty when the send carried no
-        lights (the ``Include Lights`` row off, or a scene with none).
+        Lives beside the other sidecar appliers: both the bake round trip and the
+        plain import need it, and the bake template calls it on what it imported.
+
+        Parameters:
+            manifest: The sidecar: a ``ptk.HandoffManifest``, its mapping, or the
+                path of its JSON file.
+            objects: The objects the import created.
+
+        Returns:
+            tuple: ``(lights, notices)``: the light objects built, and a notice
+            naming each statement not built (its node did not arrive, or the build
+            refused it), each light that arrived with no statement, and what each
+            build reported.
         """
-        import json
+        import bpy
 
-        if not os.path.isfile(manifest_path):
-            return {}
-        with open(manifest_path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        records = (data or {}).get(ptk.HandoffManifest.LIGHTS) or []
-        if not records:
-            return {}
-        from blendertk.light_utils._light_utils import LightUtils
+        from blendertk.light_utils.light_statements import LightStatements
 
-        return LightUtils.lights_from_records(records)
+        if isinstance(manifest, (str, os.PathLike)):
+            if not os.path.isfile(manifest):
+                return [], []
+            with open(manifest, "r", encoding="utf-8") as fh:
+                manifest = json.load(fh)
+        transfer = ptk.LightTransfer
+        entries, notices = transfer.read(manifest)
+        live = []
+        for obj in objects:
+            try:
+                obj.name
+            except ReferenceError:
+                continue
+            live.append(obj)
+        # Keyed by name, unique in a file, so a notice names the object.
+        arrived = {obj.name: cls._arrived_path(obj) for obj in live}
+        lights = [obj.name for obj in live if obj.type == "LIGHT"]
+        if not entries and not lights:
+            return [], notices
+        match = transfer.match(entries, arrived, lights)
+        notices += match.notices
+        built = []
+        for name, entry in match.pairs:
+            node = bpy.data.objects[name]
+            if entry.get(transfer.AIM):
+                cls._aim_light(node, entry)
+            light, said = LightStatements.build(node, entry[transfer.LIGHT])
+            notices += said
+            if light.type != "LIGHT":
+                continue  # not built: the build said why
+            if entry.get(transfer.HIDDEN):
+                light.hide_viewport = light.hide_render = True
+            built.append(light)
+        return built, notices
+
+    @staticmethod
+    def _arrived_path(obj) -> List[str]:
+        """*obj*'s path as a sidecar entry spells it: root to node, each name
+        without Blender's ``.NNN`` collision suffix (the importer's rename)."""
+        names = []
+        while obj is not None:
+            names.append(CoreUtils.strip_dup_suffix(obj.name))
+            obj = obj.parent
+        return names[::-1]
+
+    @staticmethod
+    def _aim_light(node, entry: Dict[str, Any]) -> None:
+        """Turn *node* so its -Z runs down the entry's ``aim`` and its X along
+        its ``right`` (the sender's world axes, ``axis_up`` up), at unit scale,
+        its children kept where they stand.
+
+        The FBX route places a light's null but not its turn: Maya's exporter
+        reconciles a light's axis on the way out (measured: a spot aimed straight
+        down arrived aiming sideways). With no ``right`` the node keeps its own
+        roll, turned only as far as the aim needs. The node's scale is dropped:
+        Blender scales an area plate by its object's scale, and the build sets
+        the plate from the statement's world size.
+        """
+        from mathutils import Matrix, Vector
+
+        from blendertk.xform_utils.matrices import Matrices
+
+        transfer = ptk.LightTransfer
+        y_up = str(entry.get(transfer.AXIS_UP, "Z")).upper() == "Y"
+
+        def here(v):
+            # Blender is Z-up: a Y-up sender's (x, y, z) is (x, -z, y) here.
+            return Vector((v[0], -v[2], v[1]) if y_up else v)
+
+        aim = here(entry[transfer.AIM])
+        if aim.length <= 1e-9:
+            return
+        world = Matrices.authored_world(node)
+        location, rotation, _scale = world.decompose()
+        right = entry.get(transfer.RIGHT)
+        if right and here(right).cross(aim).length > 1e-6:
+            z = -aim.normalized()
+            x = here(right)
+            x = (x - z * x.dot(z)).normalized()
+            basis = Matrix((x, z.cross(x), z)).transposed()
+        else:
+            current = rotation @ Vector((0.0, 0.0, -1.0))
+            basis = (current.rotation_difference(aim) @ rotation).to_matrix()
+        target = Matrix.Translation(location) @ basis.to_4x4()
+        children = [(child, Matrices.authored_world(child)) for child in node.children]
+        if node.parent is not None:
+            space = Matrices.authored_world(node.parent) @ node.matrix_parent_inverse
+        else:
+            space = Matrix.Identity(4)
+        node.matrix_basis = space.inverted_safe() @ target
+        for child, child_world in children:
+            child.matrix_basis = (
+                target @ child.matrix_parent_inverse
+            ).inverted_safe() @ child_world
 
     @staticmethod
     def apply_world(
@@ -1956,7 +2055,7 @@ class MayaSceneImport(ptk.LoggingMixin):
     ) -> Dict[str, str]:
         """Light the world: an explicit *hdri*, else the scene's sky dome, else ambient.
 
-        The bake's world, beside :meth:`_rebuild_lights` for the same reason: the
+        The bake's world, beside :meth:`build_lights` for the same reason: the
         manifest's ``world`` record is this module's schema. The explicit HDRI wins
         because it is the artist's override of what the scene says -- the reverse
         would make it a control that silently does nothing whenever a dome is

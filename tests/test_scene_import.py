@@ -2420,7 +2420,7 @@ try:
             with open(artifact + ".manifest.json", "w") as mf:  # ...and the sidecar
                 json.dump(
                     {
-                        "version": 1,
+                        "version": ptk.HandoffManifest.VERSION,
                         "materials": [
                             # slot-swap primary path (fbx_material matches a slot)
                             {
@@ -2640,7 +2640,7 @@ try:
     with open(_pl_fbx, "wb") as fh:
         fh.write(b"fbx-bytes")
     with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-        _json_pl.dump({"version": 1, "transforms": {"grp": "group"}}, fh)
+        _json_pl.dump({"version": ptk.HandoffManifest.VERSION, "transforms": {"grp": "group"}}, fh)
     _pl_seen = {}
 
     def _pl_import(filepath, **opts):
@@ -2738,7 +2738,7 @@ try:
         # The skins step runs only when the FBX manifest carries the section (a
         # USD payload always authors the method itself).
         with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-            _json_pl.dump({"version": 1, "skins": {"loom": "dualQuaternion"}}, fh)
+            _json_pl.dump({"version": ptk.HandoffManifest.VERSION, "skins": {"loom": "dualQuaternion"}}, fh)
         _reports_skins = []
         MayaSceneImport().import_payload(
             _pl_fbx,
@@ -2754,7 +2754,7 @@ try:
         )
         # Same gate for the bones section -- the record of what the flatten removed.
         with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-            _json_pl.dump({"version": 1, "bones": {"j1": "j0"}}, fh)
+            _json_pl.dump({"version": ptk.HandoffManifest.VERSION, "bones": {"j1": "j0"}}, fh)
         _reports_bones = []
         MayaSceneImport().import_payload(
             _pl_fbx,
@@ -2798,15 +2798,15 @@ try:
         with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
             _json_pl.dump(
                 {
-                    "version": 1,
-                    "lights": [{"name": "L", "type": "point"}],
+                    "version": ptk.HandoffManifest.VERSION,
+                    "lights": [{"path": ["L"], "light": {"type": "SphereLight"}}],
                     "shots": _shots_section,
                 },
                 fh,
             )
         _reports_shots = []
-        _orig_lights = MayaSceneImport._rebuild_lights
-        MayaSceneImport._rebuild_lights = staticmethod(lambda manifest_path: {})
+        _orig_lights = MayaSceneImport.build_lights
+        MayaSceneImport.build_lights = classmethod(lambda cls, manifest, objects: ([], []))
         try:
             MayaSceneImport().import_payload(
                 _pl_fbx,
@@ -2814,7 +2814,7 @@ try:
                 progress=lambda d, t, m: _reports_shots.append((d, t, m)),
             )
         finally:
-            MayaSceneImport._rebuild_lights = _orig_lights
+            MayaSceneImport.build_lights = _orig_lights
         check(
             "import_payload: a manifest with a shots section adds the shot-rebuild "
             "step, last",
@@ -2935,7 +2935,7 @@ try:
             str(_lm_order),
         )
         with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-            _json_pl.dump({"version": 1, "transforms": {"grp": "group"}}, fh)
+            _json_pl.dump({"version": ptk.HandoffManifest.VERSION, "transforms": {"grp": "group"}}, fh)
         check(
             "import_payload: fbx_options merge over FBX_IMPORT_OPTIONS",
             {k: v for k, v in (_pl_seen.get("opts") or {}).items() if k != "channels"}
@@ -2962,7 +2962,7 @@ try:
                 ({"shots": _shots_section}, False, ("visibility", "properties")),
             ):
                 with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-                    _json_pl.dump({"version": 1, **_sections}, fh)
+                    _json_pl.dump({"version": ptk.HandoffManifest.VERSION, **_sections}, fh)
                 _pl_seen.clear()
                 try:
                     MayaSceneImport().import_payload(
@@ -3003,7 +3003,7 @@ try:
         # Once the payload has landed, a stop is logged and the landing finishes:
         # honored there, it left half an import (mirror of mayatk's).
         with open(_pl_fbx + ".manifest.json", "w", encoding="utf-8") as fh:
-            _json_pl.dump({"version": 1, "transforms": {"grp": "group"}}, fh)
+            _json_pl.dump({"version": ptk.HandoffManifest.VERSION, "transforms": {"grp": "group"}}, fh)
         _reports_late = []
 
         def _late_stop(d, t, m):
@@ -3480,48 +3480,27 @@ try:
             str(routed) + str(_warned),
         )
 
-        # The shape hand-offs wrote before (read for one release): a slot names
-        # a file and no more, and is a stated map only for a file whose name
-        # says no map type, on a channel no named file holds.
-        def _older(files, slots):
-            return _apply_entries(
-                {
-                    "version": 2,
-                    "materials": [
-                        {
-                            "name": "M_entry",
-                            "fbx_material": "M_entry",
-                            "objects": ["objE"],
-                            "files": files,
-                            "slots": slots,
-                        }
-                    ],
-                }
-            )[0]
-
-        routed = _older([_silent], {"baseColor": _silent})
-        check(
-            "older entry: a slot rescues a file no name places",
-            routed.get("stated") == [("M_entry", [{"channel": "baseColor", "file": _silent}])],
-            str(routed),
+        # The shape hand-offs wrote before the reading (manifest version 2: a
+        # slot named a file and no more) no longer arrives: both sides of a
+        # transfer run one release, and the reader refuses an older document.
+        routed, said, worn = _apply_entries(
+            {
+                "version": 2,
+                "materials": [
+                    {
+                        "name": "M_entry",
+                        "fbx_material": "M_entry",
+                        "objects": ["objE"],
+                        "files": [_silent],
+                        "slots": {"baseColor": _silent},
+                    }
+                ],
+            }
         )
-        routed = _older([_typed, _silent], {"baseColor": _silent})
         check(
-            "older entry: a slot never displaces a map a file's name placed",
-            routed.get("named") == [((_typed, _silent), "M_entry")] and not routed.get("stated"),
-            str(routed),
-        )
-        routed = _older([_packed], {"metallic": _packed})
-        check(
-            "older entry: a packed map keeps its name's type, not its slot's",
-            routed.get("named") == [((_packed,), "M_entry")] and not routed.get("stated"),
-            str(routed),
-        )
-        routed = _older([_silent], {"notAChannel": _silent})
-        check(
-            "older entry: a slot that is no channel states nothing",
-            not routed.get("stated"),
-            str(routed),
+            "a manifest of the entry shape before the reading is refused, nothing built",
+            not routed and "2" in said and f"{ptk.HandoffManifest.OLDEST} to" in said,
+            said,
         )
 
         routed, said, worn = _apply_entries(

@@ -1376,7 +1376,7 @@ try:
     _crate = bpy.context.active_object
     _crate.name = "crate"
     _mat = bpy.data.materials.new("crate_mat")
-    _mat.use_nodes = True
+    btk.MatUtils.get_node_tree(_mat, create=True)
     _crate.data.materials.append(_mat)
     _crate.location.z = 0.0
     _crate.keyframe_insert("location", index=2, frame=1)

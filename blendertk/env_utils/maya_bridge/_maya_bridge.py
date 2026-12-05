@@ -51,6 +51,8 @@ DEFAULTS: Dict[str, Any] = {
     "CARRIER": "fbx",
     "INCLUDE_MATERIALS": True,
     "INCLUDE_SCENE_DATA": True,
+    # The sent lights, each with its statement in the sidecar (mirror of mayatk's).
+    "INCLUDE_LIGHTS": True,
     # GameShader's own vocabulary (standard_surface / open_pbr / stingray) -- the
     # Maya side passes it straight to that engine rather than translating.
     # Stingray by default: it is the game-engine target these hand-offs feed, it
@@ -182,6 +184,8 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
     # and the shots cross as manifest data (the ``shots`` section) that mayatk
     # lands in the Shot Sequencer.
     split_takes = False
+    # The sent lights cross, each stated in the sidecar's ``lights`` section.
+    include_lights = DEFAULTS["INCLUDE_LIGHTS"]
 
     def __init__(self, maya_path: Optional[str] = None):
         super().__init__(app_path=maya_path)
@@ -294,6 +298,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                         "INCLUDE_SCENE_DATA", DEFAULTS["INCLUDE_SCENE_DATA"]
                     )
                 ),
+                include_lights=self._includes_lights(request.params),
             )
         except Exception:  # noqa: BLE001
             self.logger.warning(
@@ -309,8 +314,12 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         fbx_path: str,
         include_materials: bool = True,
         include_scene_data: bool = True,
+        include_lights: bool = False,
     ) -> None:
         """Write ``<fbx>.manifest.json`` for *objects* (no-op when there is nothing to say).
+
+        *include_lights* adds the ``lights`` section (:meth:`_manifest_lights`):
+        each sent light's statement, keyed to its node as the carrier spells it.
 
         Same schema as the pull direction's collector in
         ``mayatk/env_utils/blender_bridge/templates/_import_scene.py`` (kept in
@@ -339,6 +348,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
 
         empties = self._manifest_empties(objects)
         instances = self._manifest_instances(objects)
+        lights = self._manifest_lights(objects, fbx_path) if include_lights else []
         scene_data = (
             DataNodes.transfer_sections(
                 objects=[o if isinstance(o, str) else o.name for o in objects]
@@ -376,7 +386,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                 # image paths never resolved (packed-only / broken links) must
                 # surface as a NAMED warning Maya-side, never as gray geometry.
                 entries.append(entry)
-        if not entries and not empties and not instances and not scene_data:
+        if not entries and not empties and not instances and not scene_data and not lights:
             return
         manifest_cls = ptk.HandoffManifest
         manifest_cls.build(
@@ -385,6 +395,8 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                 manifest_cls.MATERIALS: entries,
                 manifest_cls.SCENE_MATERIALS: scene_materials,
                 manifest_cls.EMPTIES: empties,
+                # Absent = no light sent.
+                manifest_cls.LIGHTS: lights or None,
                 # Absent = no linked duplicate in the set; the consumer gates
                 # its replay, and the spelling check, on the section.
                 **(
@@ -404,10 +416,43 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         self.logger.info(
             f"Manifest: {len(entries)} material(s), "
             f"{len(empties)} Empty(ies), "
+            f"{len(lights)} light(s), "
             f"{len(instances)} linked-duplicate set(s)"
             + (f", scene data ({', '.join(carried)})" if carried else "")
             + " sidecarred."
         )
+
+    def _manifest_lights(self, objects, payload_path: str) -> List[Dict[str, Any]]:
+        """The ``lights`` section for the lights among *objects*
+        (``btk.LightStatements.entries``), each keyed to its node as the
+        carrier's exporter spells it: on FBX the object names (Blender's FBX
+        writer keeps a name as it is; Maya's importer escapes what Maya cannot
+        hold, and the Maya side respells), with the light's aim, since the
+        carrier reconciles a light's axis; on USD the prim names Blender's USD
+        writer makes (``UsdUtils.export_prim_path``, no root prim). What a
+        light's read reported is logged by name."""
+        import bpy
+
+        from blendertk.env_utils.usd import UsdUtils
+        from blendertk.light_utils.light_statements import LightStatements
+
+        found = []
+        for obj in objects:
+            obj = bpy.data.objects.get(obj) if isinstance(obj, str) else obj
+            if obj is not None and obj.type == "LIGHT":
+                found.append(obj)
+        if not found:
+            return []
+        if self.carrier_of(payload_path) == "usd":
+            lights, notices = LightStatements.entries(
+                found,
+                path=lambda o: UsdUtils.export_prim_path(o).strip("/").split("/"),
+            )
+        else:
+            lights, notices = LightStatements.entries(found, aim=True)
+        for notice in notices:
+            self.logger.warning(notice)
+        return lights
 
     @staticmethod
     def _manifest_empties(objects) -> List[Dict[str, str]]:

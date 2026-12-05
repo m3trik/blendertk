@@ -443,6 +443,23 @@ try:
         _fbx_opts["use_tspace"] is False,
         f"{_fbx_opts}",
     )
+    # A GLB carries no light (mirror of mayatk's FBXExportLights off for a GLB):
+    # FBX2glTF writes each FBX light as KHR_lights_punctual, which a viewer
+    # switches on over the lighting the file publishes and over its lightmaps.
+    _lit_opts = dict(object_types=["EMPTY", "LIGHT", "MESH"])
+    exp._force_glb_requirements(_lit_opts, _NS(create_glb=True))
+    check(
+        "GLB run -> the FBX it is built from writes no light, the other types kept",
+        sorted(_lit_opts["object_types"]) == ["EMPTY", "MESH"],
+        f"{_lit_opts}",
+    )
+    _lit_opts = dict(object_types=["EMPTY", "LIGHT", "MESH"])
+    exp._force_glb_requirements(_lit_opts, _NS(create_glb=False))
+    check(
+        "FBX-only run -> the preset's lights stand",
+        "LIGHT" in _lit_opts["object_types"],
+        f"{_lit_opts}",
+    )
 
     # ---- a user preset shadows a built-in of the same name ("duplicate to edit") -----------
     SceneExporter.save_fbx_preset("default", {"path_mode": "STRIP"})
@@ -3697,6 +3714,29 @@ try:
         and _build.call_args.kwargs.get("rendering") is None,
         f"{_build.call_args.kwargs if _build.called else None}",
     )
+    # A delivered GLB names each light of its export set it leaves out, once
+    # per file; a light outside the set is not the file's (mirror of mayatk's).
+    _key = bpy.data.objects.new("GLB_Key", bpy.data.lights.new("GLB_Key", "POINT"))
+    _away = bpy.data.objects.new("Elsewhere", bpy.data.lights.new("Elsewhere", "SPOT"))
+    _said = []
+    with (
+        _mock.patch.object(ptk.GlbPipeline, "build", return_value={"glb": "lit.glb"}),
+        _mock.patch.object(_tm, "_live_objects", return_value=[_key]),
+        _mock.patch.object(
+            _tm.logger, "warning", side_effect=lambda msg, *a, **k: _said.append(str(msg))
+        ),
+    ):
+        _tm.create_glb("x.fbx", announce=False)
+    _named = [line for line in _said if "carries no light" in line]
+    check(
+        "a GLB names each light of its export set it leaves out, once",
+        len(_named) == 1 and "GLB_Key" in _named[0] and "Elsewhere" not in _named[0],
+        f"{_said}",
+    )
+    for _lamp in (_key, _away):
+        _data = _lamp.data
+        bpy.data.objects.remove(_lamp, do_unlink=True)
+        bpy.data.lights.remove(_data)
     from blendertk.env_utils.fbx_utils import FbxUtils as _FbxUtils
 
     with (

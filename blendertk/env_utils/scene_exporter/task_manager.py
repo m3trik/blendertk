@@ -313,6 +313,9 @@ class TaskManager(
         self._glb_lightmap_manifest = built.get("lightmap_manifest")
         if announce:
             self.logger.success(f"GLB created: {glb_path}")
+        # The FBX it is built from writes no light (SceneExporter.
+        # _force_glb_requirements): each one of the export set is named, once.
+        LightmapWebExport.lights_left_out(glb_path, self._live_objects(), logger=self.logger)
         return glb_path
 
 

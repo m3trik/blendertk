@@ -212,16 +212,11 @@ class _BlenderLightRigHostInternal(object):
         return Matrix(cls._TO_Y_UP)
 
     @classmethod
-    def _world(cls, obj):
-        """*obj*'s world matrix from its own and its parents' transforms: what
-        ``matrix_world`` holds once the depsgraph has run, read now."""
-        basis = obj.matrix_parent_inverse @ obj.matrix_basis
-        return cls._world(obj.parent) @ basis if obj.parent else obj.matrix_basis.copy()
-
-    @classmethod
     def _placement(cls, obj) -> Dict[str, Any]:
         """``pos`` / ``rot`` / ``scale`` / ``rotate_order`` of *obj*, Y-up cm and degrees."""
-        loc, rot, _scale = cls._world(obj).decompose()
+        from blendertk.xform_utils.matrices import Matrices
+
+        loc, rot, _scale = Matrices.authored_world(obj).decompose()
         to_y = cls._y_up()
         mode = obj.rotation_mode if obj.rotation_mode in cls._ROTATION_MODES else "XYZ"
         euler = (to_y @ rot.to_matrix()).to_euler(mode)

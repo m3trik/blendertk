@@ -84,6 +84,13 @@ class BlenderExportMixin:
     #: all unless it bakes). Mirror of mayatk's flag of the same name.
     include_animation: bool = False
 
+    #: Ship the sent lights when the request does not say: the ``INCLUDE_LIGHTS``
+    #: param wins whenever it is given. Off by default: an asset hand-off ships
+    #: assets, and the far side has its own lights. A DCC hand-off whose sidecar
+    #: states each light opts in (``MayaBridge``): the FBX writes the light
+    #: objects, the USD its light prims, so each node arrives for its statement.
+    include_lights: bool = False
+
     #: Whether an animated write splits the scene's declared shots into one
     #: FBX take each (:meth:`FbxUtils.apply_takes_from_node`). On where the far
     #: side plays the FBX's takes: the WebXR preview's GLB carries one clip per
@@ -127,6 +134,11 @@ class BlenderExportMixin:
         """Whether this send carries animation: ``INCLUDE_ANIMATION`` when
         *params* gives it, else :attr:`include_animation`."""
         return bool(params.get("INCLUDE_ANIMATION", self.include_animation))
+
+    def _includes_lights(self, params: Dict[str, Any]) -> bool:
+        """Whether this send carries its lights: ``INCLUDE_LIGHTS`` when *params*
+        gives it, else :attr:`include_lights`."""
+        return bool(params.get("INCLUDE_LIGHTS", self.include_lights))
 
     def lightmap_search_dirs(self) -> List[str]:
         """Where Blender's map files live now (:class:`pythontk.PreviewBridge` hook).
@@ -392,11 +404,15 @@ class BlenderExportMixin:
         must cover everything whose absence is SILENT loss on the far side — ``EMPTY``
         (the scene graph; Maya groups), ``ARMATURE`` (skin deformation — the mirror of
         mayatk's ``FBXExportSkins``), ``OTHER`` (curve / text / metaball geometry, which
-        the exporter meshes on the way out). Cameras and lights stay out: the hand-off
-        ships assets, and the far side has its own.
+        the exporter meshes on the way out). Cameras stay out, and lights unless the
+        send carries them (:meth:`_includes_lights`): the hand-off ships assets, and
+        the far side has its own.
         """
+        types = {"MESH", "EMPTY", "ARMATURE", "OTHER"}
+        if self._includes_lights(params):
+            types.add("LIGHT")
         return dict(
-            object_types={"MESH", "EMPTY", "ARMATURE", "OTHER"},
+            object_types=types,
             # Mirror of mayatk's pinned ``FBXExportTangents``: an asset that
             # ships no tangents leaves its tangent basis for the receiver to
             # invent, and receivers disagree — three.js swaps in a screen-space
@@ -609,6 +625,7 @@ class BlenderExportMixin:
         copies needed); ``INCLUDE_ANIMATION`` samples only the frames that carry
         motion (:meth:`btk.UsdUtils.sampling_frame_range`, threaded through as
         ``frame_range``); ``TRIANGULATE`` maps to ``triangulate_meshes``;
+        ``INCLUDE_LIGHTS``, where the send says it, to ``export_lights``;
         ``EMBED_TEXTURES`` has no USD equivalent and is logged as inert. Option
         names this Blender doesn't know are dropped by the engine's RNA filter.
         """
@@ -626,6 +643,10 @@ class BlenderExportMixin:
                 "CENTIMETERS" if params.get("APPLY_UNIT_SCALE", True) else "METERS"
             ),
         )
+        if "INCLUDE_LIGHTS" in params or self.include_lights:
+            # Said by the send: the light prims as the FBX writes the light
+            # objects. Unsaid, the exporter's own default stands.
+            options["export_lights"] = self._includes_lights(params)
         if self._includes_animation(params):
             frame_range = btk.UsdUtils.sampling_frame_range(objects)
             if frame_range:

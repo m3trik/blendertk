@@ -113,6 +113,20 @@ PARAMS: "dict[str, AttributeSpec]" = {
             "receiving scene's business."
         ),
     ),
+    "INCLUDE_LIGHTS": AttributeSpec(
+        key="INCLUDE_LIGHTS",
+        label="Include Lights",
+        kind="bool",
+        default=DEFAULTS["INCLUDE_LIGHTS"],
+        tooltip=(
+            "Send the selected lights.\n\n"
+            "Each also travels as data beside the file (type, power, color, size and\n"
+            "cone, in USD's light terms), and Maya builds the light from it rather than\n"
+            "from the file's own conversion. A light with no such statement (an\n"
+            "ellipse area light) is named in the log.\n\n"
+            "Off: a pure asset hand-off; Maya does its own lighting."
+        ),
+    ),
     "TRIANGULATE": AttributeSpec(
         key="TRIANGULATE",
         label="Triangulate",
