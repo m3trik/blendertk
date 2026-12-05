@@ -811,6 +811,14 @@ class UsdUtils(_UsdUtilsInternal):
         is keyed, driven or constrained), carries its statement at each frame
         of *frame_range* as samples: the pass writes a plate's sizes at each.
 
+        Weighed and not adopted: Blender's USD export hook
+        (``bpy.types.USDHook``), since one pass over the written file, not a
+        hook per host, keeps one writer for both hosts (``mtk.UsdUtils.
+        state_lights`` runs the same pass); and turning the writer's lights
+        off (``export_lights``), since the light's node, its transform
+        included, stays the exporter's: switching maya-usd's light writer off
+        removes the light's transform too (measured there).
+
         Parameters:
             filepath: The layer (not a ``.usdz``: pxr cannot save into a package).
             objects: The objects written; default every object of the scene.

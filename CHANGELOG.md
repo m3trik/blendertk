@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-05 -- Docs: `UsdUtils.state_lights` says what was weighed and not adopted (`env_utils/usd.py`).** Blender's USD export hook (`bpy.types.USDHook`): one pass over the written file, not a hook per host, keeps one writer for both hosts. Turning the writer's lights off (`export_lights`): the light's node, its transform included, stays the exporter's, since switching maya-usd's light writer off removes the light's transform too (measured on maya-usd).
+  - Tests: none change (a docstring); the affected run is the entry below's, made with it in the tree.
+
 - **2026-12-05 -- Fixed: an area light whose world scale animates states its plate at each frame of a USD export (`env_utils/usd.py` `_UsdUtilsInternal._light_samples`, `UsdUtils.state_lights`; `light_utils/light_statements.py` `_LightStatementsInternal._plate_scale`).** The read states a Rect or Disk light's sizes under its world scale at the current frame, and `ptk.UsdLightPass` divides a still size by the prim's scale at each transform sample, so a plate whose scale grew held its world size. An area light that moves (`XformUtils.moving`: keys, drivers or constraints on it or on what it hangs under) is now read at each frame of the range like a light whose data is animated, so its width, height or radius carries a sample per frame and the pass writes each. A plate under a constraint takes its scale from the evaluated `matrix_world`, which no authored matrix holds.
   - Tests: `tests/test_usd_lights.py` (a plate keyed from scale 1 to 2 over frames 1-10, and a disk under a parent a Copy Scale constraint scales so; 3 failed first): 79 passed; `tests/test_light_statements.py`: 109 passed. The affected run: blendertk 13 suites, 1799 checks, 1798 passed; the red one, `test_light_rig`'s "a version 1 gobo is refused with its cure", lies outside this change (pythontk 329c152 leaves such a light out instead of refusing the rig); the material corpus 11 passed.
 
