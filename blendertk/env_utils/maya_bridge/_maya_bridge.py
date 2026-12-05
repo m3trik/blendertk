@@ -437,7 +437,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
             entry = {"name": obj.name, "display_type": obj.empty_display_type}
             node_type = obj.get(NodeUtils.MAYA_NODE_TYPE_PROP)
             if node_type:
-                entry["maya_node_type"] = str(node_type)
+                entry[ptk.HandoffManifest.NODE_TYPE_KEY] = str(node_type)
             empties.append(entry)
         return empties
 

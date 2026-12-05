@@ -1902,7 +1902,7 @@ class MayaSceneImport(ptk.LoggingMixin):
 
         with open(manifest_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        types = data.get("transforms") if isinstance(data, dict) else None
+        types = data.get(ptk.HandoffManifest.TRANSFORMS) if isinstance(data, dict) else None
         if not types:
             return 0
         tagged = 0
@@ -1943,7 +1943,7 @@ class MayaSceneImport(ptk.LoggingMixin):
             return {}
         with open(manifest_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
-        records = (data or {}).get("lights") or []
+        records = (data or {}).get(ptk.HandoffManifest.LIGHTS) or []
         if not records:
             return {}
         from blendertk.light_utils._light_utils import LightUtils
@@ -1992,7 +1992,7 @@ class MayaSceneImport(ptk.LoggingMixin):
         world = None
         if os.path.isfile(manifest_path):
             with open(manifest_path, "r", encoding="utf-8") as fh:
-                world = (json.load(fh) or {}).get("world")
+                world = (json.load(fh) or {}).get(ptk.HandoffManifest.WORLD)
         if not world:
             return {
                 "description": LightUtils.set_world_environment(strength=strength),
@@ -2482,7 +2482,9 @@ class MayaSceneImport(ptk.LoggingMixin):
 
         try:
             with open(manifest_path, "r", encoding="utf-8") as fh:
-                mapping = (json.load(fh) or {}).get("shading_groups") or {}
+                mapping = (json.load(fh) or {}).get(
+                    ptk.HandoffManifest.SHADING_GROUPS
+                ) or {}
         except (OSError, ValueError):
             return 0
         if not mapping:
@@ -2560,7 +2562,9 @@ class MayaSceneImport(ptk.LoggingMixin):
             )
         try:
             with open(manifest_path, "r", encoding="utf-8") as fh:
-                has_materials = bool((json.load(fh) or {}).get("materials"))
+                has_materials = bool(
+                    (json.load(fh) or {}).get(ptk.HandoffManifest.MATERIALS)
+                )
         except (OSError, ValueError):
             has_materials = False
         if not has_materials:
@@ -2829,7 +2833,7 @@ class MayaSceneImport(ptk.LoggingMixin):
         except (OSError, ValueError) as e:
             self.logger.warning(f"Visibility manifest unreadable ({e}); skipped.")
             return
-        vis = data.get("visibility", {}) if isinstance(data, dict) else {}
+        vis = data.get(ptk.HandoffManifest.VISIBILITY, {}) if isinstance(data, dict) else {}
         if not vis:
             return
         try:

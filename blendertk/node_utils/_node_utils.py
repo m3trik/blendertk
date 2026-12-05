@@ -129,8 +129,9 @@ class NodeUtils(_NodeUtilsInternal):
     #: ``"group"``. Maya tells the two apart by a locator SHAPE; Blender has only the
     #: Empty, so the type travels as this stamp -- the Maya pull writes it on every Empty
     #: it brings in, the locator rig on the Empties it builds, and the Maya send restores
-    #: each stamped Empty as that node type.
-    MAYA_NODE_TYPE_PROP = "maya_node_type"
+    #: each stamped Empty as that node type. The hand-off's name for it, an ``empties``
+    #: entry's field as well (``ptk.HandoffManifest.NODE_TYPE_KEY``).
+    MAYA_NODE_TYPE_PROP = ptk.HandoffManifest.NODE_TYPE_KEY
 
     #: Display size of an Empty that stands for a Maya GROUP. A Maya group draws
     #: nothing; Blender has no "no display" Empty, so the group is shrunk to the
