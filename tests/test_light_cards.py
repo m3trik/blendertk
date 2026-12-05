@@ -63,8 +63,7 @@ def run():
         card = bpy.data.objects.new("card", mesh)
         sc.collection.objects.link(card)
         mat = bpy.data.materials.new("cardMat")
-        mat.use_nodes = True
-        nodes = mat.node_tree.nodes
+        nodes = btk.MatUtils.get_node_tree(mat, create=True).nodes
         for node in list(nodes):
             nodes.remove(node)
         diffuse = nodes.new("ShaderNodeBsdfDiffuse")
