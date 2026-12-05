@@ -180,13 +180,22 @@ try:
     check("a sun is a DistantLight at its strength", st and st["type"] == "DistantLight" and near(st["intensity"], 3.0), st)
     check("a sun's angle is degrees", st and near(st["angle"], 2.0), st)
 
-    # A point with normalize off waits for the proof: reported, not stated.
+    # A point with normalize off states its radiance at a radius; at radius 0
+    # Cycles draws what UsdLux does not: reported, not stated.
     fresh()
     off = light("Raw", "POINT")
     off.data.normalize = False
+    off.data.shadow_soft_size = 0.0
     pairs, notices = LS.read([off])
-    check("a point with normalize off is not stated", pairs == [], pairs)
-    check("a point with normalize off is reported by name", any("Raw" in n and "pending" in n for n in notices), notices)
+    check("a point with normalize off at radius 0 is not stated", pairs == [], pairs)
+    check("a point with normalize off at radius 0 is reported by name",
+          any("Raw" in n and "point normalize off" in n for n in notices), notices)
+    off.data.shadow_soft_size = 0.05
+    off.data.energy = math.pi
+    st, notices = one(off)
+    check("a point with normalize off at a radius states energy / pi, unnormalized",
+          st and st["normalize"] is False and near(st["intensity"], 1.0) and near(st["radius"], 0.05), st)
+    check("a point with normalize off at a radius says nothing pending", not any("pending" in n for n in notices), notices)
 
     # Kelvin: the controls carry, the table's pending note is said.
     fresh()
@@ -196,7 +205,7 @@ try:
     st, notices = one(warm)
     check("a color temperature carries as kelvin",
           st and st["enableColorTemperature"] is True and near(st["colorTemperature"], 4500.0), st)
-    check("a color temperature's pending note is said", any("Warm" in n and "kelvin" in n for n in notices), notices)
+    check("a color temperature is measured: nothing pending is said", not any("pending" in n for n in notices), notices)
 
     # read() with no objects reads every light of the scene, and only lights.
     fresh()
@@ -219,7 +228,7 @@ try:
     st, notices = one(pt)
     check("at scale_length 0.01 a point's intensity is energy x s^2 / pi", st and near(st["intensity"], 100.0 * 1e-4 / math.pi), st)
     check("at scale_length 0.01 a radius of 5 units is 0.05 m", st and near(st["radius"], 0.05), st)
-    check("a scene not in meters says its pending note", any("scene scale" in n for n in notices), notices)
+    check("a scene not in meters is measured: nothing pending is said", not any("pending" in n for n in notices), notices)
     st, _ = one(area)
     check("at scale_length 0.01 a 50-unit plate is 0.5 m", st and near(st["width"], 0.5), st)
 
@@ -311,8 +320,12 @@ try:
     check("a CylinderLight is not built", built is node and built.type == "EMPTY")
     check("a CylinderLight is reported by name", any("Tube" in n and "CylinderLight" in n for n in notices), notices)
     node = empty("Raw")
-    built, notices = LS.build(node, statement(normalize=False))
-    check("a SphereLight with normalize off is not built (pending)", built.type == "EMPTY" and any("Raw" in n and "pending" in n for n in notices), notices)
+    built, notices = LS.build(node, statement(normalize=False, treatAsPoint=True))
+    check("a point with normalize off is not built (pending)",
+          built.type == "EMPTY" and any("Raw" in n and "point normalize off" in n for n in notices), notices)
+    built, notices = LS.build(node, statement(normalize=False, radius=0.05))
+    check("a sphere with normalize off is built at energy x pi",
+          built.type == "LIGHT" and built.data.normalize is False and near(built.data.energy, 10.0 * math.pi), notices)
     mesh = bpy.data.objects.new("Wall", bpy.data.meshes.new("Wall"))
     bpy.context.scene.collection.objects.link(mesh)
     built, notices = LS.build(mesh, statement())

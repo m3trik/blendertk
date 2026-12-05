@@ -428,9 +428,11 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         carrier's exporter spells it: on FBX the object names (Blender's FBX
         writer keeps a name as it is; Maya's importer escapes what Maya cannot
         hold, and the Maya side respells), with the light's aim, since the
-        carrier reconciles a light's axis; on USD the prim names Blender's USD
-        writer makes (``UsdUtils.export_prim_path``, no root prim). What a
-        light's read reported is logged by name."""
+        carrier reconciles a light's axis; on USD the light's prim as Blender's
+        USD writer wrote it into the payload (``UsdUtils.light_prim_path``: an
+        animated send writes it beneath its object's), else the object's
+        (``UsdUtils.export_prim_path``, no root prim). What a light's read
+        reported is logged by name."""
         import bpy
 
         from blendertk.env_utils.usd import UsdUtils
@@ -444,10 +446,15 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         if not found:
             return []
         if self.carrier_of(payload_path) == "usd":
-            lights, notices = LightStatements.entries(
-                found,
-                path=lambda o: UsdUtils.export_prim_path(o).strip("/").split("/"),
-            )
+            from pxr import Usd
+
+            stage = Usd.Stage.Open(payload_path) if os.path.isfile(payload_path) else None
+
+            def prim(o):  # the light's own prim where the payload holds one
+                path = stage and UsdUtils.light_prim_path(o, stage)
+                return (path or UsdUtils.export_prim_path(o)).strip("/").split("/")
+
+            lights, notices = LightStatements.entries(found, path=prim)
         else:
             lights, notices = LightStatements.entries(found, aim=True)
         for notice in notices:

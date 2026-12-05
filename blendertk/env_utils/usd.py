@@ -101,6 +101,52 @@ class _UsdUtilsInternal(object):
         stage.GetRootLayer().Save()
 
     @staticmethod
+    def _state_lights(filepath, objects, root_prim_path, frame_range):
+        """:meth:`UsdUtils.state_lights` on the layer :meth:`UsdUtils.export`
+        just wrote, what it reports logged once for the file. A pass that
+        fails is logged and leaves the lights as the writer wrote them: the
+        export stands."""
+        import logging
+
+        log = logging.getLogger(__name__)
+        try:
+            notices = UsdUtils.state_lights(filepath, objects, root_prim_path, frame_range)
+        except Exception as error:  # the export stands; its lights as the writer wrote them
+            log.error(f"The lights of {filepath} were left as Blender wrote them: {error}")
+            return
+        if notices:
+            log.warning(f"The lights of {filepath}:\n  " + "\n  ".join(notices))
+
+    @staticmethod
+    def _light_samples(objects, frame_range):
+        """``{object pointer: samples}`` for each light of *objects* whose data
+        is animated (an action, a driver): its statement read at each frame of
+        *frame_range* (``ptk.UsdLightPass.samples_of``), the scene's frame put
+        back after. A light whose statement holds still has none."""
+        import bpy
+
+        from blendertk.light_utils.light_statements import LightStatements
+
+        def animated(obj):
+            data = getattr(obj.data, "animation_data", None)
+            return bool(data and (data.action or data.drivers))
+
+        objects = [o for o in objects if animated(o)]
+        if not objects:
+            return {}
+        scene = bpy.context.scene
+        now = scene.frame_current
+        at = {o.as_pointer(): {} for o in objects}
+        try:
+            for frame in range(int(frame_range[0]), int(frame_range[1]) + 1):
+                scene.frame_set(frame)
+                for obj, statement in LightStatements.read(objects)[0]:
+                    at[obj.as_pointer()][float(frame)] = statement
+        finally:
+            scene.frame_set(now)
+        return {key: ptk.UsdLightPass.samples_of(by) for key, by in at.items() if by}
+
+    @staticmethod
     def _reveal(objects):
         """Clear every hide flag on *objects* for an export; return the state
         to restore. All three: the exporter skips an object by ``hide_render``
@@ -276,7 +322,9 @@ class UsdUtils(_UsdUtilsInternal):
         and its subtree are left out of the write (the records ride the FBX
         hand-off; written as ``userProperties``, no USD reader read them). A
         whole-scene write of a scene holding one is the write of every other
-        object in the view layer, which the exporter writes the same.
+        object in the view layer, which the exporter writes the same. Each
+        light is then written as its ``LightStatement`` states it, in UsdLux's
+        terms (:meth:`state_lights`), after the stage's unit.
 
         Args:
             filepath: output path (``.usd`` appended when no USD extension is
@@ -455,6 +503,12 @@ class UsdUtils(_UsdUtilsInternal):
                         int(frame_range[0]),
                         int(frame_range[1]),
                     )
+                # The objects the write carries, read before it (as mayatk's).
+                shipped = list(
+                    CoreUtils.selected_objects()
+                    if selection_only
+                    else CoreUtils.active_view_layer().objects
+                )
                 bpy.ops.wm.usd_export(filepath=filepath, **opts)
                 if fold:
                     UsdUtils.fold_single_mesh_xforms(filepath)
@@ -483,6 +537,15 @@ class UsdUtils(_UsdUtilsInternal):
 
                     _UsdUtilsInternal._state_scene_unit(
                         filepath, Units.metres_per("internal")
+                    )
+                if opts.get("export_lights", True):  # after the unit: the pass reads it
+                    _UsdUtilsInternal._state_lights(
+                        filepath,
+                        shipped,
+                        root_prim_path,
+                        (scene.frame_start, scene.frame_end)
+                        if opts.get("export_animation")
+                        else None,
                     )
             finally:
                 # Each restore guarded (logged, never raised): one that raises
@@ -658,6 +721,88 @@ class UsdUtils(_UsdUtilsInternal):
             parts.append(UsdUtils.sanitize_prim_name(cur.name))
             cur = cur.parent
         return (root_prim_path or "").rstrip("/") + "/" + "/".join(reversed(parts))
+
+    @staticmethod
+    def light_prim_path(obj, stage, root_prim_path: str = "") -> Optional[str]:
+        """The path of the light prim Blender's exporter wrote for the light
+        object *obj* in *stage*, or None where it wrote none: beneath the
+        object's prim (:meth:`export_prim_path`), named after the light data,
+        when the write did not merge it (no ``merge_parent_xform``, as in
+        every animated export), else the object's prim itself."""
+        from pxr import UsdLux
+
+        path = UsdUtils.export_prim_path(obj, root_prim_path)
+        for candidate in (path + "/" + UsdUtils.sanitize_prim_name(obj.data.name), path):
+            prim = stage.GetPrimAtPath(candidate)
+            if prim and prim.HasAPI(UsdLux.LightAPI):
+                return candidate
+        return None
+
+    @staticmethod
+    def state_lights(
+        filepath: str,
+        objects: Optional[List[Any]] = None,
+        root_prim_path: str = "",
+        frame_range: Optional[Tuple[float, float]] = None,
+    ) -> List[str]:
+        """Make each light of the USD layer at *filepath*, as Blender's writer
+        wrote it, the light its ``LightStatement`` states (``ptk.UsdLightPass``),
+        in place; return what the read and the pass report. :meth:`export` runs
+        it on every layer it writes.
+
+        The writer converts a light its own way (a point's watts over pi, a
+        sun's strength over four, sizes in Blender units: measured on 5.1), so
+        each light object of *objects* whose light the layer holds
+        (:meth:`light_prim_path`) is read by ``LightStatements.read`` and its
+        prim set from the statement. A light whose data is animated carries its
+        statement at each frame of *frame_range* as samples.
+
+        Parameters:
+            filepath: The layer (not a ``.usdz``: pxr cannot save into a package).
+            objects: The objects written; default every object of the scene.
+            root_prim_path: The writer's ``root_prim_path``.
+            frame_range: ``(start, end)`` of an animated write; None for a still one.
+
+        Returns:
+            list: A sentence per light not stated, or stated with something to say.
+        """
+        import bpy
+        from pxr import Sdf, Usd
+
+        from blendertk.light_utils.light_statements import LightStatements
+
+        layer = Sdf.Layer.Find(filepath)
+        if layer is not None:
+            layer.Reload(True)  # forced: an unforced reload trusts the time stamp
+        else:
+            layer = Sdf.Layer.FindOrOpen(filepath)
+        if layer is None:
+            raise FileNotFoundError(f"no USD layer at {filepath}")
+        stage = Usd.Stage.Open(layer)
+        written = {}
+        for obj in bpy.context.scene.objects if objects is None else objects:
+            if getattr(obj, "type", None) == "LIGHT":
+                path = UsdUtils.light_prim_path(obj, stage, root_prim_path)
+                if path:
+                    written[obj.as_pointer()] = (obj, path)
+        pairs, notices = LightStatements.read([obj for obj, _ in written.values()])
+        samples = (
+            _UsdUtilsInternal._light_samples([obj for obj, _ in pairs], frame_range)
+            if frame_range
+            else {}
+        )
+        entries = [
+            ptk.LightTransfer.entry(
+                written[obj.as_pointer()][1].strip("/").split("/"),
+                statement,
+                samples=samples.get(obj.as_pointer()),
+            )
+            for obj, statement in pairs
+        ]
+        notices += ptk.UsdLightPass.author(stage, entries)
+        if layer.dirty:
+            layer.Save()
+        return notices
 
     @staticmethod
     def prim_path(obj) -> str:

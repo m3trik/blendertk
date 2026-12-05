@@ -28,7 +28,8 @@ temperature, ``normalize``) each as its own key, never one folded from them.
   spread, a light without soft falloff.
 - What UsdLux has no term for is reported by name and not stated: an ellipse
   area light, and a light whose factor the table refuses or has pending with
-  none yet (a point or spot with ``normalize`` off).
+  none yet (a point or spot with ``normalize`` off at radius 0, which Cycles
+  draws and UsdLux does not).
 
 **Build** (:meth:`LightStatements.build`) makes the node the statement's light,
 whatever the importer made of it: an importer's light of another type or value
@@ -142,6 +143,7 @@ class _LightStatementsInternal(object):
                     "UsdLux has no shape for; it was not stated."
                 ]
         kelvin = float(data.temperature) if data.use_temperature else None
+        radius = float(data.shadow_soft_size) * s if kind in ("POINT", "SPOT") else None
         try:
             conversion = ptk.LightFactors.to_statement(
                 cls.HOST,
@@ -151,6 +153,7 @@ class _LightStatementsInternal(object):
                 kelvin=kelvin,
                 meters_per_unit=s,
                 statement_type=statement_type,
+                radius=radius,
             )
         except ValueError as error:
             return None, [f"The light {name} was not stated: {error}"]
@@ -186,7 +189,6 @@ class _LightStatementsInternal(object):
             "shadow:enable": bool(data.use_shadow),
         }
         if kind in ("POINT", "SPOT"):
-            radius = float(data.shadow_soft_size) * s
             out["radius"] = radius
             out["treatAsPoint"] = radius == 0.0
             if kind == "SPOT":
@@ -485,10 +487,13 @@ class LightStatements(_LightStatementsInternal, ptk.HelpMixin):
         st = ptk.LightStatement.resolved(statement)
         s = Units.metres_per("internal")
         kelvin = st["colorTemperature"] if st["enableColorTemperature"] else None
+        radius = None  # the radius Cycles draws (_size): a point's is 0
+        if kind in ("POINT", "SPOT"):
+            radius = 0.0 if st["treatAsPoint"] else float(st["radius"])
         try:
             conversion = ptk.LightFactors.from_statement(
                 cls.HOST, kind, float(st["intensity"]), bool(st["normalize"]),
-                kelvin=kelvin, meters_per_unit=s,
+                kelvin=kelvin, meters_per_unit=s, radius=radius,
             )
         except ValueError as error:
             return obj, [f"The light {name} was not built: {error}"]

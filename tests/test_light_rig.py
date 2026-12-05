@@ -83,8 +83,8 @@ try:
         return obj
 
     def sphere(name, **values):
-        """A version 2 sphere light (normalized: Blender's table has no factor
-        for a point with normalize off yet)."""
+        """A version 2 sphere light (normalized: Blender's table refuses a
+        point with normalize off at radius 0, which Cycles draws and UsdLux does not)."""
         return dict({"name": name, "type": "SphereLight", "normalize": True}, **values)
 
     def forward(obj):
