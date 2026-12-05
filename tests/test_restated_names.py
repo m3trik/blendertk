@@ -169,6 +169,9 @@ try:
             "pythontk.file_utils.mesh_convert._mesh_convert", "numpy",
         ],
         "blendertk.node_utils._node_utils": ["pythontk.core_utils.handoff.manifest"],
+        "blendertk.mat_utils.render_opacity.render_effects": [
+            "pythontk.file_utils.mesh_convert._mesh_convert", "numpy",
+        ],
     }
     env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
     loaded = {}
