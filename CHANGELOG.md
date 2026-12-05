@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-05 -- Docs: an `fbx_glb` run ships a light or a camera only where the preset's object types include it (`env_utils/scene_exporter/_scene_exporter.py` `SceneExporter._force_glb_requirements`).** The docstring, and the entry below that reversed the drop of `LIGHT`, said the run's FBX keeps its lights and cameras; the preset keeps its content choices, as mayatk's does, and with no preset (or `game_asset`) the object types are `EMPTY`, `ARMATURE` and `MESH`, so neither file carries either. Blender's `default` preset includes both. The code is unchanged.
+  - Tests: `tests/test_scene_exporter.py` (an `fbx_glb` run with no preset: the FBX has its mesh and no light or camera, the GLB no camera and no `KHR_lights_punctual`; pins the behavior, so it passed as written): 402 passed. The affected run: blendertk 9 suites, 1403 checks passed; `m3trik/tests/unity_e2e` 41 passed; the Unity samples in sync.
+
 - **2026-12-05 -- Docs: `UsdUtils.state_lights` says what was weighed and not adopted (`env_utils/usd.py`).** Blender's USD export hook (`bpy.types.USDHook`): one pass over the written file, not a hook per host, keeps one writer for both hosts. Turning the writer's lights off (`export_lights`): the light's node, its transform included, stays the exporter's, since switching maya-usd's light writer off removes the light's transform too (measured on maya-usd).
   - Tests: none change (a docstring); the affected run is the entry below's, made with it in the tree.
 

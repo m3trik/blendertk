@@ -2617,6 +2617,39 @@ try:
             bool(_lit_gltf.get("cameras")) and "GLB_Eye" in _cam_nodes,
             f"cameras={_lit_gltf.get('cameras')} nodes={_cam_nodes}",
         )
+        # The same run with no preset: lights and cameras follow the preset's
+        # object types, and the built-in defaults (as game_asset) leave both
+        # out, so neither file carries either. Pinned: 2026-12-05.
+        bare_dir = os.path.join(tmp, "fbx_glb_bare")
+        os.makedirs(bare_dir, exist_ok=True)
+        result = SceneExporter().perform_export(
+            export_dir=bare_dir,
+            objects=[gcube, _lamp, _eye],
+            output_name="both_bare",
+            export_visible=True,
+            tasks={"export_data_node": True, "output_format": "fbx_glb"},
+        )
+        _bare_fbx = os.path.join(bare_dir, "both_bare.fbx")
+        _bare_kinds = {}
+        if os.path.isfile(_bare_fbx):
+            for _rec in ptk.FbxFile.load(_bare_fbx, raw_payloads=False).iter_objects():
+                _props = _rec["props"]
+                if _rec["name"] == "Model" and len(_props) > 2:
+                    _bare_kinds[ptk.FbxFile.display_name(_props[1])] = _props[2]
+        _bare_gltf = {}
+        if os.path.isfile(os.path.join(bare_dir, "both_bare.glb")):
+            with ptk.MeshConvert.open_glb(os.path.join(bare_dir, "both_bare.glb")) as _edit:
+                _bare_gltf = json.loads(json.dumps(_edit.gltf))
+        check(
+            "an fbx_glb run with no preset ships no light or camera: the defaults' object types leave both out",
+            result is True
+            and set(_bare_kinds) >= {gcube.name}
+            and not {"GLB_Lamp", "GLB_Eye"} & set(_bare_kinds)
+            and bool(_bare_gltf)
+            and not _bare_gltf.get("cameras")
+            and "KHR_lights_punctual" not in (_bare_gltf.get("extensionsUsed") or []),
+            f"result={result} models={_bare_kinds} cameras={_bare_gltf.get('cameras')}",
+        )
         for _o in (_lamp, _eye):
             _data = _o.data
             bpy.data.objects.remove(_o, do_unlink=True)

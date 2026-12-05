@@ -1311,12 +1311,15 @@ class SceneExporter(ptk.SceneExporterBase):
 
         Same rule as :meth:`_force_carrier_readability`: a preset owns content choices,
         never what the deliverable needs to be correct. An FBX-only run keeps the
-        preset's value. The preset's object types stand either way: an ``fbx_glb``
-        run's one FBX keeps its native lights, which Unity reads, and the GLB built
-        from it carries none (the build strips each and names it once:
-        ``ptk.MeshConvert.strip_glb_baked_lights``). Its cameras ride both: the
-        viewer starts from one and aims the highlight pass's eye with it. Mutates
-        *fbx_options* in place and logs any repair."""
+        preset's value. The preset's object types stand either way, as mayatk's
+        preset keeps its content choices: an ``fbx_glb`` run's FBX carries a light
+        or a camera only where they include ``LIGHT`` or ``CAMERA`` (Blender's
+        ``default`` preset does; the built-in defaults and ``game_asset`` leave
+        both out). A light the FBX carries, which Unity reads, the GLB built from
+        it does not (the build strips each and names it once:
+        ``ptk.MeshConvert.strip_glb_baked_lights``); a camera it carries rides
+        both, the viewer starting from one and aiming the highlight pass's eye
+        with it. Mutates *fbx_options* in place and logs any repair."""
         if not getattr(run, "create_glb", False):
             return
         repaired = [
