@@ -455,8 +455,8 @@ class BlenderExportMixin:
         btk.FbxUtils.begin_export(stagers=self._export_stagers())
         try:
             fbx_opts = self._fbx_options(params)
-            # The records labeled with the unit this write gives the file
-            # (``apply_unit_scale`` off ships one BU as one meter).
+            # The records' lengths turned into meters at the unit this write
+            # gives the file (``apply_unit_scale`` off ships one BU as one meter).
             carrier = self._data_export_carrier(objects, "fbx", fbx_opts)
             # Forced HERE rather than declared in _fbx_options, which subclasses
             # override wholesale: the exporter drops custom properties by default and
