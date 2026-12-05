@@ -2422,25 +2422,31 @@ try:
                     {
                         "version": ptk.HandoffManifest.VERSION,
                         "materials": [
-                            # slot-swap primary path (fbx_material matches a slot)
+                            # slot-swap primary path (carrier_material matches a slot)
                             {
                                 "name": "M_test",
-                                "fbx_material": "M_test_fbxsafe",
-                                "objects": ["objA"],
+                                "family": "pbr",
+                                "maps": [],
                                 "files": [tex],
+                                "objects": ["objA"],
+                                "carrier_material": "M_test_fbxsafe",
                             },
                             # object-level fallback (no slot carries this name)
                             {
                                 "name": "M_fb",
-                                "fbx_material": "M_renamed_by_importer",
-                                "objects": ["objB"],
+                                "family": "pbr",
+                                "maps": [],
                                 "files": [tex],
+                                "objects": ["objB"],
+                                "carrier_material": "M_renamed_by_importer",
                             },
                             {
                                 "name": "M_gone",
-                                "fbx_material": "M_gone_fbxsafe",
-                                "objects": ["objB"],
+                                "family": "pbr",
+                                "maps": [],
                                 "files": ["X:/missing.png"],
+                                "objects": ["objB"],
+                                "carrier_material": "M_gone_fbxsafe",
                             },  # all files gone -> skipped
                         ],
                     },
@@ -2543,9 +2549,11 @@ try:
                     "materials": [
                         {
                             "name": "M_fb2",
-                            "fbx_material": "M_not_on_any_slot",
-                            "objects": ["objB"],
+                            "family": "pbr",
+                            "maps": [],
                             "files": [tex],
+                            "objects": ["objB"],
+                            "carrier_material": "M_not_on_any_slot",
                         }
                     ]
                 },

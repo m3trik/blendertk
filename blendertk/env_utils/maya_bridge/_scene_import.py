@@ -2692,8 +2692,8 @@ class MayaSceneImport(ptk.LoggingMixin):
 
         The FBX carries only the classic-model approximation (color / normal /
         emissive); the manifest carries each translated material as its source
-        read it (a ``ptk.MaterialReading`` and what binds it; the shape
-        hand-offs wrote before is read too, ``MaterialReading.from_entry``):
+        read it (a ``ptk.MaterialReading`` and what binds it,
+        ``MaterialReading.entry``; an older manifest is refused whole):
         its maps, and the values its shader holds beside them (``props``),
         which are set on the rebuilt Principled BSDF wherever no map placed
         here feeds the socket (``MatManifest.set_values``). A material of
@@ -2750,12 +2750,11 @@ class MayaSceneImport(ptk.LoggingMixin):
         for obj in imported:
             by_short.setdefault(CoreUtils.strip_dup_suffix(obj.name), []).append(obj)
 
-        for raw in manifest.get(ptk.HandoffManifest.MATERIALS) or []:
-            if not isinstance(raw, dict):
+        for entry in manifest.get(ptk.HandoffManifest.MATERIALS) or []:
+            if not isinstance(entry, dict):
                 continue
-            name = raw.get("name") or "?"
+            name = entry.get("name") or "?"
             try:
-                entry = ptk.MaterialReading.from_entry(raw)
                 for line in entry.get("unread") or ():
                     self.logger.info(f"{name}: not read at its source: {line}")
                 placed = ptk.MaterialReading.placement(
@@ -2768,9 +2767,6 @@ class MayaSceneImport(ptk.LoggingMixin):
                 missing = [f for f in listed if not os.path.isfile(f)]
                 files = [f for f in placed["named"] if os.path.isfile(f)]
                 maps = [m for m in placed["stated"] if os.path.isfile(m["file"])]
-                if "maps" not in raw:
-                    # The older shape: a slot names a file and no more.
-                    maps = MatManifest.slot_maps({m["channel"]: m["file"] for m in maps})
                 for file in placed["left"]:
                     self.logger.info(
                         f"{name}: {file} is left unwired: it is named for a "
