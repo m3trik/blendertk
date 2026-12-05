@@ -635,10 +635,10 @@ class BlenderExportMixin:
             triangulate_meshes=bool(params.get("TRIANGULATE", False)),
             # The FBX twin of this knob (``apply_unit_scale``): Maya reads a USD
             # layer in its own cm without converting (mayaUsd 0.30 has no unit
-            # conversion on import -- probed), so a Maya-bound layer is written
-            # in centimeters. The exporter encodes it exactly as the FBX route
-            # lands: a scale of 100 on the ROOT transforms, children untouched,
-            # world bounds correct. Off keeps meters (the raw numeric values).
+            # conversion on import -- probed), so a Maya-bound layer is in
+            # centimeters, converted from the scene's own unit by
+            # ``UsdUtils.export`` (``apply_unit_scale``), as the FBX route lands
+            # it. Off writes one BU as one meter (the raw numeric values).
             convert_scene_units=(
                 "CENTIMETERS" if params.get("APPLY_UNIT_SCALE", True) else "METERS"
             ),

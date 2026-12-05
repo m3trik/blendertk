@@ -81,23 +81,50 @@ class _UsdUtilsInternal(object):
         carriers = DataNodes.get_export_nodes()
         return carriers, {o for c in carriers for o in [c, *c.children_recursive]}
 
+    #: Each ``convert_scene_units`` item of Blender's USD writer and the meters
+    #: per unit it writes the stage in (its own table, exact); ``CUSTOM``
+    #: writes ``meters_per_unit``, a float32.
+    WRITER_UNITS = {
+        "METERS": 1.0,
+        "KILOMETERS": 1000.0,
+        "CENTIMETERS": 0.01,
+        "MILLIMETERS": 0.001,
+        "INCHES": 0.0254,
+        "FEET": 0.3048,
+        "YARDS": 0.9144,
+    }
+
     @staticmethod
-    def _state_scene_unit(filepath, factor):
-        """Scale the ``metersPerUnit`` the writer stated in *filepath* by
-        *factor*, the meters in one Blender unit: Blender's writer takes one BU
-        as one meter whatever the scene's ``scale_length`` (its
-        ``convert_scene_units`` scales the values from that meter), so the
-        values stay and the stage says what they measure. Unstated, a stage
-        is read as centimeters, so the writer's meter is said outright."""
-        factor = float(f"{factor:.7g}")  # scale_length is a float32: 0.01, not 0.0099999998
-        if factor == 1.0:
-            return
+    def _unit_options(scene_meters, stage_meters):
+        """``wm.usd_export``'s unit options that write a scene whose Blender
+        unit is *scene_meters* meters into a stage of *stage_meters* meters per
+        unit. Blender's writer reads one BU as one meter whatever the scene's
+        ``scale_length`` (measured on 5.1: a 1 BU = 1 cm scene's meter wrote
+        10000 under ``CENTIMETERS``, the stage saying 0.01), so it is asked
+        for the ratio: the item that writes it, else ``CUSTOM``. Both are
+        taken to 7 digits: ``scale_length`` is a float32 (0.01 reads
+        0.0099999998)."""
+        ratio = float(f"{stage_meters:.7g}") / float(f"{scene_meters:.7g}")
+        for item, meters in _UsdUtilsInternal.WRITER_UNITS.items():
+            if abs(ratio - meters) <= 1e-9 * meters:
+                return {"convert_scene_units": item}
+        return {"convert_scene_units": "CUSTOM", "meters_per_unit": ratio}
+
+    @staticmethod
+    def _state_stage_unit(filepath, meters):
+        """State *meters* as the ``metersPerUnit`` of the layer at *filepath*,
+        where the writer stated another: it states the unit it was asked for,
+        which is not the stage's when the scene's BU is not a meter, and a
+        ``CUSTOM`` one as a float32."""
         from pxr import Usd, UsdGeom
 
-        stage = Usd.Stage.Open(filepath)
-        stated = stage.HasAuthoredMetadata(UsdGeom.Tokens.metersPerUnit)
-        written = UsdGeom.GetStageMetersPerUnit(stage) if stated else 1.0
-        UsdGeom.SetStageMetersPerUnit(stage, written * factor)
+        meters = float(f"{meters:.7g}")
+        stage = Usd.Stage.Open(str(filepath), Usd.Stage.LoadNone)
+        if stage.HasAuthoredMetadata(UsdGeom.Tokens.metersPerUnit) and (
+            UsdGeom.GetStageMetersPerUnit(stage) == meters
+        ):
+            return
+        UsdGeom.SetStageMetersPerUnit(stage, meters)
         stage.GetRootLayer().Save()
 
     @staticmethod
@@ -367,13 +394,16 @@ class UsdUtils(_UsdUtilsInternal):
                 deliverable; a bridge payload keeps its flat layout. Mirror of
                 mayatk's, which has no such option that keeps its sampled export
                 and moves the roots afterwards (``UsdUtils.single_root``).
-            apply_unit_scale: ``True`` (default) states the scene's unit: the
-                stage's ``metersPerUnit`` is scaled by the meters in one Blender
-                unit (``scale_length``; 1 under a unit system of None), which
-                the writer ignores (:meth:`_UsdUtilsInternal._state_scene_unit`).
-                The values are the writer's under every ``convert_scene_units``.
-                ``False`` writes one BU as one meter, the writer's own. The
-                mirror of the FBX writer's ``apply_unit_scale``.
+            apply_unit_scale: ``True`` (default) takes the scene's unit into
+                account, as the FBX writer's ``apply_unit_scale`` does: the
+                stage is in the unit ``convert_scene_units`` names (``CUSTOM``:
+                ``meters_per_unit``), unnamed the scene's own, its values
+                converted from the meters one Blender unit is
+                (``scale_length``; 1 under a unit system of None), which the
+                writer ignores, and its ``metersPerUnit`` stating it
+                (:meth:`_UsdUtilsInternal._unit_options`,
+                :meth:`_UsdUtilsInternal._state_stage_unit`). ``False`` writes
+                one BU as one meter, the writer's own.
             **usd_opts: overrides merged over the defaults, forwarded to
                 ``bpy.ops.wm.usd_export`` (unknown-to-this-Blender names are
                 dropped with a log line).
@@ -436,6 +466,26 @@ class UsdUtils(_UsdUtilsInternal):
             "root_prim_path",
             bpy.ops.wm.usd_export.get_rna_type().properties["root_prim_path"].default,
         )
+        stage_unit = None  # the writer's own: one BU as one meter
+        if apply_unit_scale:
+            from blendertk.core_utils.units import Units
+
+            scene_unit = Units.metres_per("internal")
+            named = opts.get("convert_scene_units")
+            if named not in (None, "CUSTOM", *_UsdUtilsInternal.WRITER_UNITS):
+                raise ValueError(
+                    f"Unknown convert_scene_units {named!r}: one of CUSTOM, "
+                    + ", ".join(_UsdUtilsInternal.WRITER_UNITS)
+                )
+            stage_unit = (
+                scene_unit
+                if named is None
+                else float(opts.get("meters_per_unit", 1.0))
+                if named == "CUSTOM"
+                else _UsdUtilsInternal.WRITER_UNITS[named]
+            )
+            opts.pop("meters_per_unit", None)
+            opts.update(_UsdUtilsInternal._unit_options(scene_unit, stage_unit))
         opts = _UsdUtilsInternal._filter_op_options(bpy.ops.wm.usd_export, opts)
 
         wanted = None
@@ -510,6 +560,8 @@ class UsdUtils(_UsdUtilsInternal):
                     else CoreUtils.active_view_layer().objects
                 )
                 bpy.ops.wm.usd_export(filepath=filepath, **opts)
+                if stage_unit is not None:  # first: the passes below read it
+                    _UsdUtilsInternal._state_stage_unit(filepath, stage_unit)
                 if fold:
                     UsdUtils.fold_single_mesh_xforms(filepath)
                 # After the fold: it RENAMES prims, and these passes address
@@ -532,12 +584,6 @@ class UsdUtils(_UsdUtilsInternal):
                         )
                 if ortho:
                     UsdUtils.mark_orthographic(filepath, ortho, root_prim_path)
-                if apply_unit_scale:
-                    from blendertk.core_utils.units import Units
-
-                    _UsdUtilsInternal._state_scene_unit(
-                        filepath, Units.metres_per("internal")
-                    )
                 if opts.get("export_lights", True):  # after the unit: the pass reads it
                     _UsdUtilsInternal._state_lights(
                         filepath,
@@ -1283,6 +1329,13 @@ class UsdUtils(_UsdUtilsInternal):
     def import_usd(filepath, **usd_opts):
         """Import a USD file (wrapper over ``bpy.ops.wm.usd_import``).
 
+        A stage lands at the size it states in this scene's unit: with
+        ``apply_unit_conversion_scale`` on (the importer's default), Blender's
+        importer scales by the stage's ``metersPerUnit`` as if one Blender unit
+        were one meter whatever the scene's ``scale_length`` (measured on 5.1:
+        a 1 m box landed 1 cm in a 1 BU = 1 cm scene), so the meters one BU
+        is are divided into its ``scale``, as Blender's FBX importer does.
+
         Args:
             filepath: the USD layer/package to import (``$VARS`` expanded).
                 Raises ``FileNotFoundError`` if absent.
@@ -1299,6 +1352,17 @@ class UsdUtils(_UsdUtilsInternal):
         if not os.path.isfile(filepath):
             raise FileNotFoundError(f"USD file not found: {filepath}")
         opts = _UsdUtilsInternal._filter_op_options(bpy.ops.wm.usd_import, usd_opts)
+        props = bpy.ops.wm.usd_import.get_rna_type().properties
+        converts = opts.get(
+            "apply_unit_conversion_scale",
+            "apply_unit_conversion_scale" in props
+            and props["apply_unit_conversion_scale"].default,
+        )
+        if converts and "scale" in props:
+            from blendertk.core_utils.units import Units
+
+            scene = float(f"{Units.metres_per('internal'):.7g}")  # a float32
+            opts["scale"] = float(opts.get("scale", props["scale"].default)) / scene
         before = set(bpy.data.objects)
         with CoreUtils.window_context_override():
             bpy.ops.wm.usd_import(filepath=filepath, **opts)

@@ -1133,9 +1133,7 @@ def main():
     # Last edit before the write: every section above read the scene as authored.
     drop_unmergeable_locator_shapes(cmds)
     # Keyed by the prim paths the write below makes of this scene as it stands.
-    lights = scene_lights(
-        cmds, lambda name: _sanitize_prim_name(name.split("|")[-1]), aim=False
-    )
+    lights = scene_lights(cmds, carrier="usd")
     export_usd(cmds, frame_range)
     _progress(4, 5, "Writing the manifest")
     # AFTER the export: the sidecar describes the scene the USD was written
@@ -1154,21 +1152,22 @@ def main():
     _progress(5, 5, "Converted")
 
 
-def scene_lights(cmds, spell=None, aim=True):
+def scene_lights(cmds, carrier="fbx"):
     """The manifest's ``lights`` section: every light in the scene, stated once
     in UsdLux's terms (``pythontk.LightTransfer`` entries), each keyed to its
-    node's path in the carrier, every DAG name as *spell* spells it (default:
-    as the FBX writes it, namespace kept).
+    light's path in the *carrier* the route writes.
 
     Each route passes its own: the FBX ships a light's transform as a null
     (lights never ride inside it: Blender 5.1's importer aborts on the first
-    one) and loses its rotation, so its entries carry the aim; the USD route
-    spells each name as mayaUsd writes the prim (:func:`_sanitize_prim_name`)
-    and carries no aim, a prim keeping the rotation. The Blender side makes
-    each node the light its entry states. The entries come from mayatk's
-    ``BlenderBridge._manifest_lights`` -- the send direction's writer, not a
-    copy of it -- so without mayatk importable the scene arrives without them
-    rather than not at all, and a printed line says so.
+    one), keyed by the transform's path, namespace kept, and loses its
+    rotation, so its entries carry the aim; on USD each is keyed by the light
+    prim mayaUsd writes (the shape's own beneath its transform's where the
+    transform holds another child) and carries no aim, a prim keeping the
+    rotation. The Blender side makes each node the light its entry states.
+    The entries come from mayatk's ``BlenderBridge._manifest_lights`` -- the
+    send direction's writer, not a copy of it -- so without mayatk importable
+    the scene arrives without them rather than not at all, and a printed line
+    says so.
     """
     try:
         from mayatk.env_utils.blender_bridge._blender_bridge import BlenderBridge
@@ -1177,7 +1176,7 @@ def scene_lights(cmds, spell=None, aim=True):
         return []
     try:
         return BlenderBridge()._manifest_lights(
-            cmds.ls(type="transform", long=True) or [], spell, aim=aim
+            cmds.ls(type="transform", long=True) or [], carrier=carrier
         )
     except Exception:  # noqa: BLE001
         print("lights: collection failed; not carried.")

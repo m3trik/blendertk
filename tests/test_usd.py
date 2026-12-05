@@ -1331,24 +1331,31 @@ try:
 
     # The stage states the scene's unit and up axis: a box 1 x 1 x 2 m (tall on
     # Blender's Z) is that by extent x metersPerUnit, its tall edge on upAxis.
+    # A named unit is the stage's, its values in it (2026-12-05: a 1 BU = 1 cm
+    # scene's CENTIMETERS stage stated 0.0001, every value 100 times Maya's
+    # centimeters, so the bridge landed each light 100 times too far); unnamed,
+    # the scene's own.
     _units = bpy.context.scene.unit_settings
     _prior_units = (_units.system, _units.scale_length)
     try:
-        for _system, _scale, _convert in (
-            ("METRIC", 1.0, "METERS"),
-            ("METRIC", 0.01, "METERS"),
-            ("METRIC", 0.01, "CENTIMETERS"),
-            ("NONE", 1.0, "CENTIMETERS"),
+        for _system, _scale, _convert, _stated in (
+            ("METRIC", 1.0, "METERS", 1.0),
+            ("METRIC", 0.01, "METERS", 1.0),
+            ("METRIC", 0.01, "CENTIMETERS", 0.01),
+            ("NONE", 1.0, "CENTIMETERS", 0.01),
+            ("METRIC", 0.01, None, 0.01),
+            ("METRIC", 0.0254, "CENTIMETERS", 0.01),
         ):
             reset()
             _units.system, _units.scale_length = _system, _scale
             _bu = 1.0 / (_scale if _system != "NONE" else 1.0)  # BU in a meter
             bpy.ops.mesh.primitive_cube_add(size=_bu, scale=(1.0, 1.0, 2.0))
             bpy.context.active_object.name = "box"
+            _named = {} if _convert is None else {"convert_scene_units": _convert}
             _out = UsdUtils.export(
                 filepath=os.path.join(tmp, f"unit_{_system}_{_scale}_{_convert}.usda"),
                 objects=[bpy.context.active_object],
-                **dict(UsdUtils.DELIVERABLE_EXPORT_OPTIONS, convert_scene_units=_convert),
+                **dict(UsdUtils.DELIVERABLE_EXPORT_OPTIONS, **_named),
             )
             _stage = _Usd.Stage.Open(_out)
             _mpu = _UsdGeom.GetStageMetersPerUnit(_stage)
@@ -1360,6 +1367,29 @@ try:
             _want = [1.0, 1.0, 1.0]
             _want["XYZ".index(_up)] = 2.0
             check(f"units: {_system} scale_length {_scale}, {_convert}: extent x metersPerUnit is meters on upAxis {_up}", _meters == _want, f"{_meters} (mpu {_mpu})")
+            check(f"units: {_system} scale_length {_scale}, {_convert}: the stage is in {_stated} m per unit", _mpu == _stated, _mpu)
+
+        # A stage lands at the size it states in a scene of any unit: a 1 m box
+        # in a centimeter stage is 100 BU where a BU is 1 cm, 1 BU where it is
+        # 1 m (Blender's importer reads a BU as a meter, measured on 5.1).
+        _units.system, _units.scale_length = "METRIC", 1.0
+        reset()
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=(2.0, 0.0, 0.0))
+        bpy.context.active_object.name = "box"
+        _cm_stage = UsdUtils.export(
+            filepath=os.path.join(tmp, "unit_cm_stage.usda"),
+            objects=[bpy.context.active_object],
+            **dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, convert_scene_units="CENTIMETERS"),
+        )
+        for _scale in (1.0, 0.01):
+            reset()
+            _units.system, _units.scale_length = "METRIC", _scale
+            _got = UsdUtils.import_scene(_cm_stage)
+            _box = next((o for o in _got if o.type == "MESH"), None)
+            bpy.context.view_layer.update()
+            _dims = [round(d * _scale, 6) for d in _box.dimensions] if _box else None
+            _at = [round(v * _scale, 6) for v in _box.matrix_world.translation] if _box else None
+            check(f"units: a centimeter stage lands at its size at scale_length {_scale}", _dims == [1.0, 1.0, 1.0] and _at == [2.0, 0.0, 0.0], f"{_dims} at {_at}")
         _units.system, _units.scale_length = "METRIC", 0.01
         _out = UsdUtils.export(
             filepath=os.path.join(tmp, "unit_off.usda"), objects=[bpy.context.active_object], apply_unit_scale=False,
