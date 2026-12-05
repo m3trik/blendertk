@@ -4,8 +4,10 @@ The templates run in mayapy, where blendertk is never importable and pythontk
 only sometimes is: each keeps its literal, and this reads the templates' text
 (``ast``, nothing executed) and holds every literal to the one constant it
 restates, so a renamed constant, or a literal edited on one side, fails here
-instead of reaching Maya as a key nobody reads. Text only, so it runs under the
-Blender harness and the workspace ``.venv`` alike::
+instead of reaching Maya as a key nobody reads. A class constant that restates
+a pythontk name, so importing its module does not import that name's, is held
+the same way. Text only, so it runs under the Blender harness and the workspace
+``.venv`` alike::
 
   blender --background --factory-startup --python blendertk/tests/test_restated_names.py
   python blendertk/tests/test_restated_names.py
@@ -126,6 +128,60 @@ try:
         "the instances are spelled HandoffManifest.FORMAT_PATHS",
         spellings and set(spellings) == {manifest.FORMAT_PATHS},
         spellings,
+    )
+
+    # ---- the class constants restated so an import stays light (Added: 2026-12-05)
+    # Read in a class body, ``ptk.MeshConvert`` imported numpy (~0.3 s) with
+    # every LightmapRecords import, and ``ptk.HandoffManifest`` cost every
+    # NodeUtils import ~0.08 s: each class states the literal, held here.
+    package = Path(REPO, "blendertk")
+    restated = {
+        ("light_utils/lightmap_baker/lightmap_records.py", "LightmapRecords", "LIGHTMAP_INFO_PROP"): ptk.MeshConvert.LIGHTMAP_INFO_KEY,
+        ("node_utils/_node_utils.py", "NodeUtils", "MAYA_NODE_TYPE_PROP"): manifest.NODE_TYPE_KEY,
+    }
+    found = {}
+    for (rel, cls_name, attr), _want in restated.items():
+        tree = ast.parse((package / rel).read_text(encoding="utf-8"))
+        for cls in ast.walk(tree):
+            if not (isinstance(cls, ast.ClassDef) and cls.name == cls_name):
+                continue
+            for node in cls.body:
+                target = node.target if isinstance(node, ast.AnnAssign) else (
+                    node.targets[0] if isinstance(node, ast.Assign) else None
+                )
+                if getattr(target, "id", None) == attr:
+                    found[(rel, cls_name, attr)] = _text(node.value)
+    check(
+        "each restated class constant is a literal equal to its pythontk declaration",
+        found == restated,
+        {k[2]: (found.get(k), want) for k, want in restated.items() if found.get(k) != want},
+    )
+    import json
+    import subprocess
+
+    # Each module imported in a fresh interpreter: what its import loaded.
+    probe = (
+        "import importlib, json, sys; importlib.import_module(sys.argv[1]); "
+        "print(json.dumps(sorted(m for m in sys.argv[2:] if m in sys.modules)))"
+    )
+    heavy = {
+        "blendertk.light_utils.lightmap_baker.lightmap_records": [
+            "pythontk.file_utils.mesh_convert._mesh_convert", "numpy",
+        ],
+        "blendertk.node_utils._node_utils": ["pythontk.core_utils.handoff.manifest"],
+    }
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+    loaded = {}
+    for module, names in heavy.items():
+        out = subprocess.run(
+            [sys.executable, "-c", probe, module, *names],
+            capture_output=True, text=True, env=env, timeout=120,
+        )
+        loaded[module] = json.loads(out.stdout.strip().splitlines()[-1]) if out.returncode == 0 else out.stderr[-400:]
+    check(
+        "...so importing its module loads neither MeshConvert nor HandoffManifest",
+        all(v == [] for v in loaded.values()),
+        loaded,
     )
 
 except Exception as e:

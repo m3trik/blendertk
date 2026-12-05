@@ -68,8 +68,11 @@ class LightmapRecords(ptk.LoggingMixin):
     # Custom-property name stamped on a committed object (JSON). Persisting the
     # record on the object -- not in memory -- is what makes commit
     # non-destructive across save/reload and independent of any baker instance.
-    # Its name is the deliverable's, declared once in pythontk.
-    LIGHTMAP_INFO_PROP: str = ptk.MeshConvert.LIGHTMAP_INFO_KEY
+    # Its name is the deliverable's, declared once in pythontk
+    # (``ptk.MeshConvert.LIGHTMAP_INFO_KEY``): restated, since reading that here
+    # imported MeshConvert and numpy with this module, and held to it by
+    # ``tests/test_restated_names.py``.
+    LIGHTMAP_INFO_PROP: str = "lightmapInfo"
     #: mayatk's name for the same key (``mtk.LightmapRecords.LIGHTMAP_INFO_ATTR``),
     #: so a caller spelling either twin's constant reads the same marker.
     LIGHTMAP_INFO_ATTR: str = LIGHTMAP_INFO_PROP
