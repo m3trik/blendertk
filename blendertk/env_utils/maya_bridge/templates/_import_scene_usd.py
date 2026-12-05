@@ -340,6 +340,21 @@ def _animation_frame_range(cmds):
     return (start, end)
 
 
+def drop_carriers(cmds):
+    """Delete every ``data_export`` carrier, in any namespace, and its subtree from
+    this throwaway scene; return how many.
+
+    No USD write ships a carrier: its records cross as the manifest's sections
+    (:func:`scene_data_sections`, read before the export) and Blender reads none
+    off a prim. mayatk's ``UsdUtils.export`` leaves them out itself; this is the
+    plain pass's rule, for a Maya without mayatk.
+    """
+    carriers = cmds.ls("data_export", "*:data_export", long=True, type="transform") or []
+    if carriers:
+        cmds.delete(carriers)
+    return len(carriers)
+
+
 def export_usd(cmds, frame_range=None):
     """Whole-scene ``mayaUSDExport`` with per-flag tolerance across mayaUsd versions.
 
@@ -417,6 +432,12 @@ def export_usd(cmds, frame_range=None):
         from mayatk.env_utils.usd import UsdUtils
     except Exception as error:  # noqa: BLE001 -- degrade to the plain pass
         print("USD export: mayatk unavailable ({}); one plain pass.".format(error))
+        dropped = drop_carriers(cmds)
+        if dropped:
+            print(
+                "USD export: left out {} data_export carrier(s); their records "
+                "cross as the manifest's sections.".format(dropped)
+            )
     else:
         log = logging.getLogger("mayatk.env_utils.usd")  # its split/fallback lines
         log.setLevel(logging.INFO)

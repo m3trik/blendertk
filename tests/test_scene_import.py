@@ -4183,6 +4183,52 @@ try:
             str([(n, _san(n), _BtkUsd.sanitize_prim_name(n)) for n in _probes]),
         )
 
+    # No USD write ships a data_export carrier, the plain pass included (mayatk
+    # unreachable in the Maya the pull launches): its records cross as the
+    # manifest's sections, read before the export. Added: 2026-12-04
+    _usd_fns = [
+        n
+        for n in _ast.parse(usd_txt).body
+        if isinstance(n, _ast.FunctionDef) and n.name in ("export_usd", "drop_carriers")
+    ]
+    _calls = []
+
+    class _PlainCmds:
+        def ls(self, *names, **flags):
+            _calls.append(("ls", names, flags.get("type")))
+            return ["|kit|data_export", "|MOD:data_export"]
+
+        def delete(self, nodes):
+            _calls.append(("delete", list(nodes)))
+
+        def mayaUSDExport(self, **kwargs):
+            _calls.append(("export", kwargs.get("file")))
+
+    _ns = {"OUT_USD": "out.usd", "sys": sys, "re": __import__("re")}
+    exec(compile(_ast.Module(body=_usd_fns, type_ignores=[]), "<tmpl>", "exec"), _ns)
+    _blocked = {"mayatk": None, "mayatk.env_utils": None, "mayatk.env_utils.usd": None}
+    _saved = {k: sys.modules.get(k) for k in _blocked}
+    sys.modules.update(_blocked)
+    try:
+        _ns["export_usd"](_PlainCmds())
+    except Exception as _err:  # noqa: BLE001 -- a failure is the check's detail
+        _calls.append(("raised", repr(_err)))
+    finally:
+        for _k, _v in _saved.items():
+            if _v is None:
+                sys.modules.pop(_k, None)
+            else:
+                sys.modules[_k] = _v
+    _kinds = [c[0] for c in _calls]
+    check(
+        "USD template: the plain pass deletes every data_export carrier before it writes",
+        "delete" in _kinds
+        and "export" in _kinds
+        and _kinds.index("delete") < _kinds.index("export")
+        and ["|kit|data_export", "|MOD:data_export"] in [c[1] for c in _calls if c[0] == "delete"],
+        str(_calls),
+    )
+
     # import leg: a USD conversion without its sidecar must fail BEFORE importing.
     _usd_stub = os.path.join(tempfile.gettempdir(), "btk_strict_nomanifest.usda")
     with open(_usd_stub, "w") as f:
