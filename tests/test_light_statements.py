@@ -514,7 +514,6 @@ try:
               (stated.get(name), again.get(name)))
 
     # ------------------------------------------------------------- the bridge's writer
-    from mathutils import Vector
 
     fresh()
     grp = empty("grp.001")

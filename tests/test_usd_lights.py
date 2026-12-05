@@ -8,7 +8,6 @@ changes them fails here until the pass's keying is checked again.
 Run: blender --background --factory-startup --python blendertk/tests/test_usd_lights.py
 """
 
-import json
 import logging
 import math
 import os
@@ -232,7 +231,7 @@ try:
     version = tuple(bpy.app.version[:2])
     check("[writer] Blender 5.1 (else: check what it writes for a light, then the pass's keying)", version == (5, 1), version)
 
-    def raw_value(path, name):
+    def raw_value(path, name, stage=stage):  # bound now: the stage is released below
         return stage.GetPrimAtPath(path).GetAttribute(name).Get()
 
     check("[writer] a point's intensity is energy / pi", near(raw_value("/lgt/key", "inputs:intensity"), 10.0 / math.pi))
