@@ -397,6 +397,57 @@ try:
     except ImportError:
         pass
 
+    # A reader reports, it never guesses (ptk.UsdDelivery.report, 2026-12-06),
+    # as the FBX import does: a plain stage at DEBUG alone, and a record the
+    # stage's note names and it lacks, a warning naming it.
+    import json as _json
+    import logging as _logging
+    import shutil as _shutil
+
+    from pxr import Sdf
+
+    class _Said(_logging.Handler):
+        def __init__(self):
+            super().__init__(_logging.DEBUG)
+            self.records = []
+
+        def emit(self, record):
+            self.records.append((record.levelname, record.getMessage()))
+
+    def usd_said(path):
+        usd_log = _logging.getLogger("blendertk.env_utils.usd")
+        handler, level = _Said(), usd_log.level
+        usd_log.addHandler(handler)
+        usd_log.setLevel(_logging.DEBUG)
+        try:
+            UsdUtils.import_scene(path)
+        finally:
+            usd_log.removeHandler(handler)
+            usd_log.setLevel(level)
+        return handler.records
+
+    reset()
+    said = usd_said(ic_out)
+    check(
+        "import_scene: a plain stage is said at DEBUG alone",
+        ("DEBUG", f"USD interchange.usda: {ptk.HandoffRecord.PLAIN}.") in said
+        and not [m for lvl, m in said if lvl == "WARNING"],
+        said,
+    )
+    noted = os.path.join(tmp, "interchange_noted.usda")
+    _shutil.copyfile(ic_out, noted)
+    layer = Sdf.Layer.FindOrOpen(noted)
+    note = ptk.HandoffRecord.block("usd", {"audio": {"version": 1}})
+    layer.customLayerData = dict(layer.customLayerData, handoff=_json.dumps(note))
+    layer.Save()
+    reset()
+    said = usd_said(noted)
+    check(
+        "import_scene: a record the note names and the stage lacks is a warning naming it",
+        ("WARNING", f"USD interchange_noted.usda: audio: {ptk.HandoffRecord.MISSING}.") in said,
+        said,
+    )
+
     reset()
     created = UsdUtils.import_scene(ic_out)
     by_name = {o.name: o for o in created}

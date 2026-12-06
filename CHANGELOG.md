@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-06 -- Changed: an FBX or USD import says what a reader says of the file, as Maya's (`env_utils/fbx_utils.py` `FbxUtils.import_fbx`, `env_utils/usd.py` `UsdUtils.import_scene`).** After the import, pythontk's `FbxMedia.report` (`UsdDelivery.report` for a stage, said by `HandoffRecord.say`) compares the file's note with the records it holds: a record the note names and the file lacks, or records with no note (a stock export of an imported scene), is a warning; a plain file is said at DEBUG alone. The exporters write the lighting as pythontk's `rendering` record and the note at the head of each format (pythontk's entry); nothing here writes either.
+  - Tests: `tests/test_fbx_utils.py` (a plain file at DEBUG, a record the note names and the file lacks a warning); `test_data_nodes.py` reads the note's version 4 (each record by name, the `rendering` record beside it, both cleared with the last record); the export baselines re-recorded.
+
 - **2026-12-05 -- Changed: a GLB export carries the sounds its cues play, and its records ride its `data_export` node, as Maya's (`env_utils/scene_exporter/task_manager.py` `create_glb`; `light_utils/lightmap_baker/web_export.py`).** The FBX route hands `AudioUtils.track_files` to pythontk's GLB build; the native glTF route rides them through `MeshConvert.embed_glb_sounds` after `finish_glb`, on every route a native export takes (`LightmapWebExport._finish_file`), a sound that cannot ride said, never a failed export. The records stay on the node Blender's glTF exporter writes them to.
   - Tests: `tests/test_web_export.py` (the native GLB's records on its one node, the sound its cue plays riding it), `test_audio_utils.py` (the record as it stands, `media` included), `test_lightmap_baker.py`; the export baselines re-recorded (the node added); the affected modules pass.
 

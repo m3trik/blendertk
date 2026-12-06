@@ -1343,10 +1343,13 @@ class UsdUtils(_UsdUtilsInternal):
         """Import a hand-off USD layer the way the bridges do: EVERY prim
         (:attr:`INTERCHANGE_IMPORT_OPTIONS`, *usd_opts* on top), the invisible
         ones landing HIDDEN (:meth:`apply_visibility`) and Maya's primary UV set
-        render-active (:meth:`activate_uv_map`). The mirror of mayatk's
-        ``UsdUtils.import_scene``; returns the objects created."""
+        render-active (:meth:`activate_uv_map`), then what a reader says of
+        the file (``ptk.UsdDelivery.report``), as the FBX import says it. The
+        mirror of mayatk's ``UsdUtils.import_scene``; returns the objects
+        created."""
         opts = dict(UsdUtils.INTERCHANGE_IMPORT_OPTIONS)
         opts.update(usd_opts)
+        given = filepath
         # A layer stating LOD groups as variant sets (Unreal's, the Scene
         # Exporter's) imports one variant alone; expand them so every level
         # arrives (mirror of mayatk's).
@@ -1355,6 +1358,13 @@ class UsdUtils(_UsdUtilsInternal):
         if not opts.get("import_visible_only"):
             UsdUtils.apply_visibility(filepath, imported)
         UsdUtils.activate_uv_map(imported)
+        import logging
+
+        try:
+            said = ptk.UsdDelivery.report(given)
+        except ValueError:  # no stage pxr opens on its own
+            said = []
+        ptk.HandoffRecord.say(said, logging.getLogger(__name__), f"USD {os.path.basename(given)}")
         return imported
 
     @staticmethod

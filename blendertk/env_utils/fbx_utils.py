@@ -3325,6 +3325,15 @@ class FbxUtils(_FbxUtilsInternal):
             FbxUtils._adopt_lod_heights(filepath, created, log)
         except Exception as error:  # noqa: BLE001 - never refuse the import
             log.warning(f"FBX {os.path.basename(filepath)}: its LOD switch heights were not read ({error}).")
+        # What a reader says of the file (ptk.FbxMedia.report): each record its
+        # note names and it lacks, or records with no note, a warning; a plain
+        # file, the usual import, at DEBUG; a file holding all its note names,
+        # nothing.
+        try:
+            said = ptk.FbxMedia.report(filepath)
+        except ValueError:  # an ASCII FBX: no reader of ours parses it
+            said = []
+        ptk.HandoffRecord.say(said, log, f"FBX {os.path.basename(filepath)}")
         return created
 
     @staticmethod

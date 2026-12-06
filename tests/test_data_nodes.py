@@ -430,23 +430,30 @@ try:
         {ptk.SceneRecords.LIGHTMAPS: {"objects": []}, ptk.SceneRecords.SHADOWS: None},
     )
     handoff = ptk.SceneRecords.HANDOFF.load(DataNodes) or {}
-    # Handoff v3: the approved scene part by part, each with the data it is
-    # built from -- the lightmaps record's own row, and the lighting rows that
-    # read it -- and only a source under ``extras`` (none given here).
+    # The note (v4): the approved scene part by part, each with the data it
+    # is built from -- the lightmaps record's own row, and the lighting rows
+    # that read it and the ``rendering`` record -- each record the carrier
+    # holds by name, and only a source under ``extras`` (none given here).
     parts = [(row.get("part"), row.get("data")) for row in handoff.get("assembly") or []]
-    lightmaps = "data_export.lightmaps"
+    lightmaps, rendering = "data_export.lightmaps", "data_export.rendering"
     check(
-        "publish commits and stamps the handoff: each part at its data's address",
+        "publish commits and states the note: each part at its data's address",
         parts
         == [
             ("geometry", []),
             ("lightmaps", [lightmaps]),
-            ("environment", ["rendering.environment", lightmaps]),
-            ("key_light", ["rendering.keyLight"]),
-            ("lightmapped_materials", ["rendering.lightmappedMaterials", lightmaps]),
-            ("renderer", ["rendering.renderer"]),
+            ("environment", [f"{rendering}.environment", lightmaps]),
+            ("key_light", [f"{rendering}.keyLight"]),
+            ("lightmapped_materials", [f"{rendering}.lightmappedMaterials", lightmaps]),
+            ("renderer", [f"{rendering}.renderer"]),
         ],
         parts,
+    )
+    check(
+        "...naming each record the carrier holds, the rendering record among them",
+        sorted(handoff.get("records") or ()) == ["lightmaps", "rendering"]
+        and ptk.SceneRecords.RENDERING.is_present(DataNodes),
+        handoff.get("records"),
     )
     check(
         "...and no extras: no source was given, and a source is all it holds",
@@ -455,8 +462,9 @@ try:
     )
     ptk.ExportSnapshot.publish(DataNodes, {ptk.SceneRecords.LIGHTMAPS: None})
     check(
-        "a handoff describing nothing is cleared",
-        not ptk.SceneRecords.HANDOFF.is_present(DataNodes),
+        "a note describing nothing is cleared, and the rendering record with it",
+        not ptk.SceneRecords.HANDOFF.is_present(DataNodes)
+        and not ptk.SceneRecords.RENDERING.is_present(DataNodes),
     )
 
     # --- the fold reaches EVERY scene: the legacy Empty was file-global ------------

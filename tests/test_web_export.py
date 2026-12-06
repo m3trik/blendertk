@@ -642,10 +642,10 @@ try:
         node_copies(gltf),
     )
     check(
-        "...and no handoff: the carrier did not ship, so the file claims no "
+        "...and no note: the carrier did not ship, so the file claims no "
         "approved scene",
-        "handoff" not in (gltf.get("extras") or {}),
-        sorted(gltf.get("extras") or {}),
+        ptk.HandoffRecord.glb_note(gltf) is None,
+        ptk.HandoffRecord.glb_note(gltf),
     )
     check(
         "the scene is left as found: no lightmap node, no material copy, no "
@@ -684,11 +684,12 @@ try:
         [i.name for i in bpy.data.images],
     )
     # The whole scene ships the data_export carrier, whose handoff record the
-    # bake's publish stamped: the file states the handoff it implies, and the
-    # carrier -- records alone, no content -- stays, holding them.
-    dhandoff = (dgltf.get("extras") or {}).get("handoff")
+    # bake's publish stamped: the file states the note it implies, at its head
+    # (asset.extras), and the carrier -- records alone, no content -- stays,
+    # holding them.
+    dhandoff = ptk.HandoffRecord.glb_note(dgltf)
     check(
-        "...with the handoff its carrier's record implies, in ROOT extras",
+        "...with the note its carrier's record implies, at its head",
         isinstance(dhandoff, dict)
         and dhandoff.get("version") == ptk.SceneRecords.HANDOFF.version
         and any(
@@ -1413,12 +1414,13 @@ try:
         )
     check("an unbaked scene's wired_for_export yields None", ub_token is None)
     ub = glb_json(ub_glb)
-    ub_handoff = (ub.get("extras") or {}).get("handoff")
+    ub_handoff = ptk.HandoffRecord.glb_note(ub)
     check(
-        "...and its GLB states the handoff its carrier's record implies",
+        "...and its GLB states the note its carrier's record implies, at its head",
         isinstance(ub_handoff, dict)
-        and ub_handoff.get("version") == ptk.SceneRecords.HANDOFF.version,
-        sorted(ub.get("extras") or {}),
+        and ub_handoff.get("version") == ptk.SceneRecords.HANDOFF.version
+        and "handoff" not in (ub.get("extras") or {}),
+        [sorted(ub.get("asset") or {}), sorted(ub.get("extras") or {})],
     )
     check(
         "...its records on the one data_export node",
