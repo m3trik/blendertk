@@ -138,8 +138,8 @@ class TaskManager(
         """Decoded copy of every ``data_export`` channel, as shipped in the FBX.
 
         Empty dict when the carrier is absent, empty, or not part of the
-        export set -- the carrier is a hidden Empty, so it only ships when
-        the ``export_data_node`` task folded it into the export set, and the
+        export set -- the carrier is an Empty no selection holds, so it only
+        ships when the ``export_data_node`` task folded it into the export set, and the
         record must only claim what actually shipped. Never raises -- the
         record must not break the export it records.
         """
