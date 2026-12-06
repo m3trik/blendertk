@@ -835,6 +835,118 @@ try:
             f"{sorted(_models.values())} parents={_parents} animated={sorted(_animated)}",
         )
 
+    # ---- mayatk's pull templates: a scene nothing reads time in crosses as a still --
+    # The bake keyed every bone of an armature with no animation (an unkeyed skinned
+    # rig came back to Maya with 90 curves on its 10 joints), and the USD route
+    # sampled the whole playback range for a constraint alone. Blender's own answer
+    # to "what changes with the frame" is what its dependency graph re-evaluates on
+    # a frame step; run here, where bpy exists.
+    _time_fns = {}
+    for _name in ("_import_scene.py", "_import_scene_usd.py"):
+        _path = os.path.join(_mtk_templates, _name)
+        if not os.path.isfile(_path):
+            lines.append(
+                f"SKIP mayatk/{_name}: sibling checkout absent, time probe NOT run "
+                f"| {_path}"
+            )
+            continue
+        with open(_path, encoding="utf-8") as _fh:
+            _text = _fh.read()
+        _module = _ast.parse(_text)
+        _fn = next(
+            (
+                n
+                for n in _module.body
+                if isinstance(n, _ast.FunctionDef) and n.name == "_reads_time"
+            ),
+            None,
+        )
+        _main = next(
+            (
+                n
+                for n in _module.body
+                if isinstance(n, _ast.FunctionDef) and n.name == "main"
+            ),
+            None,
+        )
+        check(
+            f"mayatk/{_name}: main() turns the animation off where nothing reads time",
+            _fn is not None
+            and _main is not None
+            and "if INCLUDE_ANIMATION and not _reads_time(bpy):"
+            in (_ast.get_source_segment(_text, _main) or ""),
+            "no _reads_time()" if _fn is None else "main() never asks it",
+        )
+        if _fn is None:
+            continue
+        _ns = {}
+        exec(compile(_ast.Module(body=[_fn], type_ignores=[]), _path, "exec"), _ns)
+        _time_fns[_name] = (_ns["_reads_time"], _ast.get_source_segment(_text, _fn))
+
+    def _time_scene(build):
+        """A fresh empty scene holding two cubes, after *build(a, b)*."""
+        _bpy.ops.wm.read_factory_settings(use_empty=True)
+        _bpy.ops.mesh.primitive_cube_add()
+        _a = _bpy.context.active_object
+        _bpy.ops.mesh.primitive_cube_add(location=(3, 0, 0))
+        _b = _bpy.context.active_object
+        build(_a, _b)
+        _bpy.context.scene.frame_set(7)
+
+    def _constrain(a, b):
+        b.constraints.new("COPY_LOCATION").target = a
+
+    def _unkeyed_rig(a, b):
+        _bpy.ops.object.armature_add()
+        _rig = _bpy.context.active_object
+        a.parent = _rig
+        a.modifiers.new("Armature", "ARMATURE").object = _rig
+
+    def _drive_from_a(a, b):
+        _driver = b.driver_add("location", 2).driver
+        _driver.type = "AVERAGE"
+        _var = _driver.variables.new()
+        _var.targets[0].id = a
+        _var.targets[0].data_path = "location.x"
+
+    def _key(a, b):
+        for _frame, _x in ((1, 0.0), (20, 5.0)):
+            a.location.x = _x
+            a.keyframe_insert("location", frame=_frame)
+
+    def _drive_from_frame(a, b):
+        b.driver_add("location", 2).driver.expression = "frame * 0.1"
+
+    _time_cases = (
+        ("two still objects", lambda a, b: None, False),
+        ("a constraint alone", _constrain, False),
+        ("a skinned armature with no key", _unkeyed_rig, False),
+        ("a driver between two properties", _drive_from_a, False),
+        ("a keyed channel", _key, True),
+        ("a driver that reads the frame", _drive_from_frame, True),
+    )
+    for _name, (_probe, _source) in sorted(_time_fns.items()):
+        _wrong = []
+        for _label, _build, _want in _time_cases:
+            _time_scene(_build)
+            _got = _probe(_bpy)
+            if _got is not _want or _bpy.context.scene.frame_current != 7:
+                _wrong.append(
+                    f"{_label}: {_got}, frame {_bpy.context.scene.frame_current}"
+                )
+        check(
+            f"mayatk/{_name}: the time probe tells a still scene from a moving one, "
+            "and leaves the frame where it was",
+            not _wrong,
+            "; ".join(_wrong),
+        )
+    if len(_time_fns) == 2:
+        check(
+            "mayatk pull templates: the time probe is one text in both",
+            len({_source for _probe, _source in _time_fns.values()}) == 1,
+        )
+    _bpy.ops.wm.read_factory_settings(use_empty=True)
+
     # ---- the Substance bake source ships its HIDDEN members too ----------------
     # Blender's FBX export is selection-based and drops whatever it cannot select,
     # so a high-poly mesh hidden by its own flags or by its collection left the

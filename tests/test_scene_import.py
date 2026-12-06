@@ -1596,6 +1596,27 @@ try:
         "USD template: unkeyed drivers still force the full range",
         "_UNKEYED_DRIVERS" in usd_txt and "motionPath" in usd_txt,
     )
+    # A driver moves nothing by itself. A real rig with no animation and an
+    # 11,250-frame range was sampled on every frame (measured: 160 MB of constant
+    # keys in a 166 MB FBX), so both routes ask first whether anything reads time.
+    def _function_text(text, name):
+        start = text.index("def " + name + "(")
+        return text[start : text.index("\n\n\n", start)]
+
+    _still_gate = "if INCLUDE_ANIMATION and not _reads_time(cmds):"
+    check(
+        "templates: a scene nothing reads time in crosses as a still, on both routes",
+        all(
+            _still_gate in text
+            and text.index("_open_scene(cmds, SRC_PATH)\n") < text.index(_still_gate)
+            for text in (txt, usd_txt)
+        ),
+    )
+    check(
+        "templates: the time probe is one text in both, and counts a node wired to time",
+        _function_text(txt, "_reads_time") == _function_text(usd_txt, "_reads_time")
+        and 'cmds.ls(type="time")' in _function_text(txt, "_reads_time"),
+    )
     check(
         "USD template: only TIME curves counted (animCurveU* are driver VALUES)",
         all(

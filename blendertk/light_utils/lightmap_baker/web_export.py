@@ -13,15 +13,16 @@ what an FBX-built one does --
 * **The record** -- :meth:`~LightmapWebExport.wired_for_export` stamps the scene's
   ``lightmaps`` record (``LightmapRecords._record``, its lengths in meters at the native
   writer's unit) on the scene for the export, which writes it into the first scene's
-  ``extras``; ``ptk.MeshConvert.finish_glb`` lifts it into the file's root ``extras`` as it
-  stands, and takes every record and marker off the nodes.
+  ``extras``; ``ptk.MeshConvert.finish_glb`` moves it, as it stands, to the file's
+  ``data_export`` node, where every GLB holds its records, and takes every marker and
+  other copy off the nodes.
 * **Its files** -- :meth:`~LightmapWebExport.embed_media`: each map the record lights an
   object of the file with rides it as the bufferView named by its file
   (``ptk.SceneRecords.GLB_MEDIA``: 8-bit sRGB PNG whose decoded texels times
   ``extras.scale`` are the map), the reflection probe (``LightmapBaker.bake_probe``) as
-  Radiance -- through ``ptk.MeshConvert.apply_glb_lightmaps``, the FBX route's own pass,
+  OpenEXR -- through ``ptk.MeshConvert.apply_glb_lightmaps``, the FBX route's own pass,
   with Blender's image I/O as its codec (:meth:`encode_hdr_for_web`,
-  :meth:`encode_hdr_radiance`): Blender's Python ships no cv2.
+  :meth:`encode_hdr_exr`): Blender's Python ships no cv2.
 
 No material is wired, cloned or rebound: the second UV map reaches the file on its own
 (Blender's glTF exporter writes every UV layer as a ``TEXCOORD_n``; measured on 5.1.2: a
@@ -207,7 +208,7 @@ class LightmapWebExport(ptk.LoggingMixin):
 
         The twin of ``ptk.ImgUtils.encode_hdr_for_web`` -- the same encode
         (``ptk.ImgUtils.encode_hdr_pixels_for_web``; both suites pin it) --
-        through Blender's own image I/O, so with :meth:`encode_hdr_radiance`
+        through Blender's own image I/O, so with :meth:`encode_hdr_exr`
         this class is the HDR codec a GLB built in Blender hands the pipeline
         (``ptk.MeshConvert.apply_glb_lightmaps(hdr_codec=)``, ``ptk.GlbPipeline.build``):
         Blender's Python has no cv2, pythontk's only float-image codec, and without it a
@@ -236,11 +237,12 @@ class LightmapWebExport(ptk.LoggingMixin):
         """An HDR image file (EXR/HDR) as Radiance ``.hdr`` bytes, by Blender's own writer.
 
         The twin of ``ptk.ImgUtils.encode_hdr_radiance``, which reads through
-        cv2 -- absent from Blender's Python; with :meth:`encode_hdr_for_web`
-        this class is the HDR codec a GLB built in Blender hands the pipeline.
-        The pixels stay as stored (a float image is written linear, no view
-        transform); the rows run top-down (``-Y h +X w``), as every Radiance
-        reader -- three.js' ``RGBELoader`` included -- expects.
+        cv2 -- absent from Blender's Python. A delivery's probe rides as
+        OpenEXR (:meth:`encode_hdr_exr`); this is the Radiance form of the same
+        image, for a reader that wants one. The pixels stay as stored (a float
+        image is written linear, no view transform); the rows run top-down
+        (``-Y h +X w``), as every Radiance reader -- three.js' ``RGBELoader``
+        included -- expects.
 
         Raises:
             ValueError: Blender could not read the file or write the HDR.
@@ -268,6 +270,57 @@ class LightmapWebExport(ptk.LoggingMixin):
                     return fh.read()
         finally:
             bpy.data.images.remove(image)
+
+    @staticmethod
+    def encode_hdr_exr(path: str) -> bytes:
+        """An HDR image file (EXR/HDR) as OpenEXR bytes, by Blender's own writer.
+
+        The twin of ``ptk.ImgUtils.encode_hdr_exr``, which reads through cv2
+        -- absent from Blender's Python; with :meth:`encode_hdr_for_web` this
+        class is the HDR codec a GLB built in Blender hands the pipeline. One
+        flavor whatever wrote the source, as the twin's: RGB, half float,
+        scanlines, ZIP (the delivered lightmaps' writer,
+        ``LightmapBaker._write_lightmap_exr``). The values stay as stored;
+        alpha is dropped; non-finite and negative values, which are no
+        radiance, become zero, and one past the largest half float is held
+        there.
+
+        Raises:
+            ValueError: Blender could not read the file or write the OpenEXR.
+        """
+        import bpy
+        import numpy as np
+
+        try:
+            image = bpy.data.images.load(path, check_existing=False)
+        except RuntimeError as e:
+            raise ValueError(f"Unreadable image: {path} ({e})") from e
+        try:
+            # A loaded image reads its file lazily: asked for its pixels, one
+            # Blender cannot read has none.
+            if not len(image.pixels) or not image.has_data:
+                raise ValueError(f"Unreadable image: {path}")
+            width, height = image.size
+            buf = np.empty(len(image.pixels), dtype=np.float32)
+            image.pixels.foreach_get(buf)
+            pixels = buf.reshape(height, width, image.channels)
+        finally:
+            bpy.data.images.remove(image)
+        if pixels.shape[2] < 3:  # a gray image: its value in every channel
+            pixels = pixels[..., :1].repeat(3, axis=2)
+        # The writer holds +inf at the half-float ceiling, as a lightmap wants
+        # a firefly; in a probe it is no radiance, as the twin encodes it.
+        rgb = np.nan_to_num(pixels[..., :3], nan=0.0, posinf=0.0, neginf=0.0)
+        with ptk.TempArtifacts("probe_exr", policy="scoped") as tmp:
+            out = os.path.join(tmp.dir_path(), "probe.exr")
+            try:
+                LightmapBaker._write_lightmap_exr(out, rgb, color_mode="RGB")
+            except RuntimeError as e:
+                raise ValueError(f"OpenEXR encode failed for {path}") from e
+            if not os.path.isfile(out):
+                raise ValueError(f"OpenEXR encode failed for {path}")
+            with open(out, "rb") as fh:
+                return fh.read()
 
     # ------------------------------------------------------------------ the record
 
@@ -355,11 +408,13 @@ class LightmapWebExport(ptk.LoggingMixin):
         ``TEXCOORD_1``). *manifest* -- the ``lightmaps`` record :meth:`wired_for_export`
         yields -- rides the scene's custom properties into the first scene's ``extras``.
         The written file is then stated as every deliverable states itself
-        (``ptk.MeshConvert.finish_glb``): the record moves to its root ``extras`` as it
+        (``ptk.MeshConvert.finish_glb``): the record moves to its ``data_export`` node as it
         stands, the handoff its carrier's record implies is embedded (when the carrier
-        ships: the whole scene, or *objects* naming it), and no record is left on a node --
+        ships: the whole scene, or *objects* naming it), and no record is left on another node --
         the lightmap markers the exporter wrote as the scene holds them included. Last,
-        the files the record names ride it (:meth:`embed_media`).
+        the files the records name ride it: the lightmaps' (:meth:`embed_media`) and the
+        sounds the cues play (``ptk.MeshConvert.embed_glb_sounds``), as in the FBX
+        route's GLB.
 
         Passing *objects* exports **only those objects**: Blender's exporter has no
         "include ancestors" option, so a mesh list drops the group Empties above it. World
@@ -435,12 +490,33 @@ class LightmapWebExport(ptk.LoggingMixin):
                         del scene[ptk.SceneRecords.LIGHTMAPS.key]
                     else:
                         scene[ptk.SceneRecords.LIGHTMAPS.key] = prior
-        # Finished as the FBX route's build finishes its GLB -- the record lifted
-        # into the root extras, the records and markers off the nodes -- and only
-        # then the files it names, which ride the written file's own buffer.
-        ptk.MeshConvert.finish_glb(path)
-        self.embed_media(path, objects)
+        self._finish_file(path, objects)
         return path
+
+    def _finish_file(
+        self,
+        glb_path: str,
+        objects=None,
+        percentile: Optional[float] = None,
+        media: bool = True,
+    ) -> None:
+        """Finish the native GLB at *glb_path* as the FBX route's build
+        finishes its GLB (``ptk.MeshConvert.finish_glb``: the records on the
+        data_export node, the markers and other copies off the nodes), and
+        only then ride the files its records name in the written file's own
+        buffer: the lightmaps' (:meth:`embed_media`, with *media*) and the
+        sounds the cues play, each resolved by the scene's strips
+        (``ptk.MeshConvert.embed_glb_sounds``). A sound that cannot ride is
+        said, never a failed export, as in the FBX route."""
+        from blendertk.audio_utils._audio_utils import AudioUtils
+
+        ptk.MeshConvert.finish_glb(glb_path)
+        if media:
+            self.embed_media(glb_path, objects, percentile)
+        try:
+            ptk.MeshConvert.embed_glb_sounds(glb_path, track_files=AudioUtils.track_files)
+        except Exception as exc:  # noqa: BLE001 -- a sound is no reason to fail the export
+            self.logger.warning("GLB sounds skipped: %s", exc)
 
     def embed_media(
         self, glb_path: str, objects=None, percentile: Optional[float] = None
@@ -451,8 +527,8 @@ class LightmapWebExport(ptk.LoggingMixin):
         the written file, with Blender's image I/O as its codec (this class: its
         Python ships no cv2): each map the record lights an object of the file
         with rides as the bufferView named by its file (8-bit sRGB PNG, its
-        range as ``extras.scale``), the bake's reflection probe as Radiance, and
-        the record stays in the root ``extras`` as it stands. A native GLB and an
+        range as ``extras.scale``), the bake's reflection probe as OpenEXR, and
+        the record stays on the ``data_export`` node as it stands. A native GLB and an
         FBX-built one so carry the same layout. The files are found where the
         scene's records say (:meth:`LightmapRecords.lightmap_dependencies`'
         locations first, then :meth:`LightmapRecords.search_dirs`). No light
@@ -558,8 +634,8 @@ class LightmapWebExport(ptk.LoggingMixin):
 
         *glb_path* is the GLB the block writes, and on a clean exit that file is always
         stated as every deliverable states itself (``ptk.MeshConvert.finish_glb``: its
-        records in its root ``extras``, the handoff its carrier's record implies, no
-        record on a node) -- baked or not: an unbaked scene's records ride its carrier
+        records on its ``data_export`` node, the handoff its carrier's record implies, no
+        record on another node) -- baked or not: an unbaked scene's records ride its carrier
         too. Baked, the files the record names then ride it (:meth:`embed_media`).
         :meth:`export_glb` does this for its own file; a caller exporting directly passes
         *glb_path*. An export that raises inside the block finishes nothing.
@@ -578,7 +654,7 @@ class LightmapWebExport(ptk.LoggingMixin):
             # the yield), as in the baked branch: the scene is untouched, and the
             # file is finished all the same -- its carrier ships records too.
             if glb_path and os.path.isfile(glb_path):
-                ptk.MeshConvert.finish_glb(glb_path)
+                self._finish_file(glb_path, media=False)
             return
 
         scene = bpy.context.scene
@@ -588,8 +664,7 @@ class LightmapWebExport(ptk.LoggingMixin):
         try:
             yield record
             if glb_path and os.path.isfile(glb_path):
-                ptk.MeshConvert.finish_glb(glb_path)
-                self.embed_media(glb_path, objects, percentile)
+                self._finish_file(glb_path, objects, percentile)
         finally:
             if prior is None:
                 try:

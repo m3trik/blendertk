@@ -845,6 +845,26 @@ try:
     check("repair_fractional_keys on an unanimated object finds no curves",
           btk.repair_fractional_keys([bare]) == {"curves": 0, "snapped": 0, "off_frame": 0})
 
+    # Each function that reads its objects twice takes a generator of them
+    # whole: a spent generator's second read found nothing, so keys were
+    # scanned and none changed.
+    reset()
+    g, fg = keyed_at([(1.4, 0), (5, 1)], "FromGenerator")
+    rep = btk.repair_fractional_keys(o for o in [g])
+    check("repair_fractional_keys snaps the keys of a generator's objects",
+          rep["snapped"] == 1 and frames(fg) == [1.0, 5.0], f"{rep} {frames(fg)}")
+    reset()
+    g, fg = keyed_at([(1, 0), (5, 1), (9, 1), (13, 1)], "FlatFromGenerator")
+    st = btk.optimize_keys(o for o in [g])
+    check("optimize_keys removes the flat keys of a generator's objects",
+          frames(fg) == [1.0, 5.0, 13.0], f"{st} {frames(fg)}")
+    reset()
+    g, fg = keyed_at([(5, 0), (10, 1)], "TieFromGenerator")
+    bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, 20
+    tied = btk.tie_keyframes(o for o in [g])
+    check("tie_keyframes ties a generator's objects", tied == 2 and frames(fg) == [1.0, 5.0, 10.0, 20.0],
+          f"{tied} {frames(fg)}")
+
     # tie / untie
     reset()
     o, fc = keyed_at([(5, 0), (10, 1)], "Tie")

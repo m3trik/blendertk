@@ -582,18 +582,16 @@ class BakeSessionStore(_BakeSessionStoreInternal):
                 baked_action = _BakeSessionStoreInternal._unrecorded_bake(
                     ad, original_action
                 )
+            if ad is None and original_action is not None:
+                # Cleared since, with a bake the key tasks emptied
+                # (``AnimUtils.optimize_keys``): the original needs the data back.
+                ad = obj.animation_data_create()
             if ad is not None:
                 ad.action = original_action
                 _BakeSessionStoreInternal._select_slot(
                     ad, original_action, entry.get("original_slot")
                 )
                 result.restored_actions.append(obj.name)
-            else:
-                # Nothing was reassigned — the object lost its animation_data since
-                # the bake. Don't report a restore that never happened.
-                result.warnings.append(
-                    f"'{obj.name}' has no animation data — original action not reassigned."
-                )
             if (
                 original_action is not None
                 and "original_action_prior_fake_user" in entry

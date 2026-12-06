@@ -2317,21 +2317,28 @@ def _run_session_fidelity_checks():
         gone.name = "AdNoneDriven"
         gone.location = (1.0, 0.0, 0.0)
         gone.keyframe_insert(data_path="location", frame=1)
+        gone_action = gone.animation_data.action
         con = gone.constraints.new("COPY_LOCATION")
         con.target = target
 
         result = SmartBake(objects=[gone, target], bake_blend_shapes=False).execute()
         check("ad-None fixture bake succeeded", result.success, f"{result.baked}")
-        gone.animation_data_clear()
+        gone.animation_data_clear()  # as a key task that emptied the bake does
         restore_result = SmartBake.restore(result.session_id)
+        # The restore hands the original back on new animation data: before
+        # (2026-12-06, review) it warned and left the original at 0 users,
+        # gone at the next save.
         check(
-            "restore with ad=None does NOT report the object as restored",
-            "AdNoneDriven" not in restore_result.restored_actions,
-            f"{restore_result.restored_actions}",
+            "restore with ad=None hands the object its original action back",
+            "AdNoneDriven" in restore_result.restored_actions
+            and gone.animation_data is not None
+            and gone.animation_data.action == gone_action,
+            f"{restore_result.restored_actions} "
+            f"{gone.animation_data and gone.animation_data.action}",
         )
         check(
-            "restore with ad=None warns about the missing animation data",
-            any("animation data" in w for w in restore_result.warnings),
+            "...and warns of nothing",
+            not any("animation data" in w for w in restore_result.warnings),
             f"{restore_result.warnings}",
         )
 

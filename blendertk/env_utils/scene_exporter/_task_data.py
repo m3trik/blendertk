@@ -483,8 +483,11 @@ class _TaskDataMixin:
     def _restore_animation(self, swaps, copies) -> None:
         """Hand every swapped object its own action back, then drop the copies.
 
-        A copy whose object could not take its action back stays (it is that
-        object's animation now) and is named, rather than deleted from under it.
+        An object whose animation data was cleared since (a key task emptied
+        its copy, and the empty went with the data: ``AnimUtils.optimize_keys``)
+        gets the data again to hold its action. A copy whose object could not
+        take its action back stays (it is that object's animation now) and is
+        named, rather than deleted from under it.
         """
         import bpy
 
@@ -494,10 +497,10 @@ class _TaskDataMixin:
                 ad = obj.animation_data
             except ReferenceError:
                 continue  # deleted since: its copy goes with the rest
-            if ad is None:
-                continue  # its animation data was cleared since
             current = None  # the copy it holds, once read
             try:
+                if ad is None:  # cleared since, with the copy it emptied
+                    ad = obj.animation_data_create()
                 current = ad.action
                 self._assign_action(ad, action, identifier)
                 restored += 1

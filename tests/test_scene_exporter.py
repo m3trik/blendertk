@@ -1115,6 +1115,53 @@ try:
         f"actions={sorted(a.name for a in bpy.data.actions)}",
     )
 
+    # (d3) An object whose every curve is static: optimize empties its copy and
+    # the empty is released with its animation data (``_release_emptied``).
+    # The restore still hands the object its own action: before (2026-12-06,
+    # review), it skipped an object holding no animation data and left the
+    # original at 0 users, gone at the next save. A Smart Bake whose baked
+    # curves all go is the same case one restore earlier (its session's).
+    reset_scene()
+    bpy.ops.mesh.primitive_cube_add()
+    _ao_still = bpy.context.active_object
+    _ao_still.name = "GateStaticCube"
+    for _f in (1, 10):
+        _ao_still.location = (1.0, 0.0, 0.0)
+        _ao_still.keyframe_insert("location", index=0, frame=_f)
+    bpy.ops.object.empty_add()
+    _ao_anchor = bpy.context.active_object
+    _ao_anchor.name = "GateStillAnchor"
+    bpy.ops.object.empty_add()
+    _ao_rider = bpy.context.active_object
+    _ao_rider.name = "GateStillRider"
+    _ao_rider.constraints.new("COPY_LOCATION").target = _ao_anchor
+    for _f in (1, 10):
+        _ao_rider.rotation_euler = (0.0, 0.0, 0.25)
+        _ao_rider.keyframe_insert("rotation_euler", index=2, frame=_f)
+    _ao_still_before = (_ao_keys(_ao_still), _ao_keys(_ao_rider))
+    _ao_still_actions = (_ao_still.animation_data.action, _ao_rider.animation_data.action)
+    _ao_actions0 = sorted(a.name for a in bpy.data.actions)
+    _ao_ok = _ao_export(
+        "gate_static", [_ao_still, _ao_anchor, _ao_rider], smart_bake=True
+    )
+
+    def _ao_held(obj):
+        ad = obj.animation_data
+        return ad.action if ad is not None else None
+
+    check(
+        "a curve set the tasks empty: each object comes back on its own action",
+        _ao_ok is True
+        and (_ao_held(_ao_still), _ao_held(_ao_rider)) == _ao_still_actions
+        and (_ao_keys(_ao_still), _ao_keys(_ao_rider)) == _ao_still_before,
+        f"ok={_ao_ok} held={_ao_held(_ao_still)!r}, {_ao_held(_ao_rider)!r}",
+    )
+    check(
+        "...with no copy and no bake left behind",
+        sorted(a.name for a in bpy.data.actions) == _ao_actions0,
+        f"actions={sorted(a.name for a in bpy.data.actions)}",
+    )
+
     # (e) One action on two objects through ONE slot, plus a constrained object
     # Smart Bake swaps onto a fresh action: the restores unwind LIFO -- the
     # bake's session first, then the copies -- and every object is back on its
@@ -2217,13 +2264,15 @@ try:
     )
     usd_path = exp_usd.export_path
     check(
-        "usd output format writes a real USD layer (and no FBX)",
+        "usd output format writes one .usdz package, the layer under a root "
+        "layer, and nothing beside it",
         result is True
-        and os.path.basename(usd_path) == "usd_format.usd"
+        and os.path.basename(usd_path) == "usd_format.usdz"
         and os.path.isfile(usd_path)
         and ptk.UsdFile.is_usd_file(usd_path)
-        and not os.path.exists(os.path.join(usd_dir, "usd_format.fbx")),
-        f"result={result} path={usd_path}",
+        and os.listdir(usd_dir) == ["usd_format.usdz"]
+        and ptk.UsdFile.list_package(usd_path)[:2] == ["usd_format.usda", "usd_format.usdc"],
+        f"result={result} path={usd_path} beside={os.listdir(usd_dir)}",
     )
     try:
         from pxr import Usd
@@ -2289,10 +2338,11 @@ try:
     def _fake_usd_export(
         filepath=None, objects=None, selection_only=True, frame_range=None, **opts
     ):
+        from pxr import Sdf
+
         captured_usd["frame_range"] = frame_range
         captured_usd["opts"] = dict(opts)
-        with open(filepath, "w") as fh:
-            fh.write("#usda 1.0")
+        Sdf.Layer.CreateNew(filepath).Save()  # the layer the package is made of
         return filepath
 
     scene = bpy.context.scene
@@ -2323,10 +2373,11 @@ try:
         str(captured_usd),
     )
 
-    # No USD write ships a carrier (UsdUtils.export leaves every one out,
+    # No layer write ships a carrier (UsdUtils.export leaves every one out,
     # tests/test_usd.py): the writer forces nothing for one (2026-12-04: it
     # forced export_custom_properties so the carrier rode as userProperties
-    # nothing read).
+    # nothing read). Its records ride the package's root layer instead
+    # (tests/test_scene_exporter_dependencies.py).
     from blendertk.node_utils.data_nodes import DataNodes as _UsdDataNodes
 
     usd_carrier_existed = _UsdDataNodes.get_export_node(create=False) is not None
@@ -2335,7 +2386,7 @@ try:
     UsdUtils.export = staticmethod(_fake_usd_export)
     try:
         SceneExporter()._write_usd(
-            os.path.join(usd_dir, "usd_carrier_copy.usd"), [usd_carrier_copy]
+            os.path.join(usd_dir, "usd_carrier_copy.usdz"), [usd_carrier_copy]
         )
     finally:
         UsdUtils.export = orig_usd
@@ -4951,6 +5002,83 @@ try:
         (scene.frame_start, scene.frame_end) == (1, 25),
         f"actual=({scene.frame_start},{scene.frame_end})",
     )
+
+    # A USD holds one timeline and no takes (OpenUSD has none yet: the
+    # stand-in OPENUSD_TAKES), so its animation record states each shot's
+    # range, in seconds, as the takes the FBX above split (mirror of mayatk's;
+    # the user's call, 2026-12-05).
+    exp_usd_takes = SceneExporter()
+    usd_takes_ok = exp_usd_takes.perform_export(
+        export_dir=out_dir,
+        objects=[shot_cube],
+        output_name="takes_usd_test",
+        export_visible=True,
+        tasks={"output_format": "usd", "export_data_node": True},
+    )
+    usd_shots = (
+        ptk.UsdDelivery.records(exp_usd_takes.export_path, keys=["animation"]).get("animation")
+        if usd_takes_ok
+        else None
+    ) or {}
+    usd_fps = usd_shots.get("fps") or 0
+    check(
+        "a USD's animation record states each shot's range, in seconds, as the FBX's takes",
+        usd_takes_ok is True
+        and [
+            (s["clip"], round(s.get("start", -1) * usd_fps, 6), round(s.get("end", -1) * usd_fps, 6))
+            for s in usd_shots.get("shots") or []
+        ]
+        == [(t["name"], t["start"], t["end"]) for t in FbxUtils.declared_takes()],
+        f"result={usd_takes_ok} record={usd_shots} takes={FbxUtils.declared_takes()}",
+    )
+    # Each range lands on the stage's own samples, inside its range: a reader
+    # cuts at seconds times the stage's timeCodesPerSecond.
+    usd_codes, usd_samples, usd_span = [], set(), (0.0, 0.0)
+    if usd_takes_ok:
+        from pxr import Usd
+
+        usd_stage = Usd.Stage.Open(exp_usd_takes.export_path)
+        usd_rate = usd_stage.GetTimeCodesPerSecond()
+        for prim in usd_stage.Traverse():
+            for attr in prim.GetAttributes():
+                if attr.GetName().startswith("xformOp:"):
+                    usd_samples.update(attr.GetTimeSamples())
+        usd_span = (usd_stage.GetStartTimeCode(), usd_stage.GetEndTimeCode())
+        usd_codes = [
+            round(s.get(edge, -1) * usd_rate, 6)
+            for s in usd_shots.get("shots") or []
+            for edge in ("start", "end")
+        ]
+    check(
+        "each shot's range lands on the USD stage's own samples, inside its range",
+        bool(usd_codes)
+        and all(c in usd_samples and usd_span[0] <= c <= usd_span[1] for c in usd_codes),
+        f"codes={usd_codes} span={usd_span} samples={sorted(usd_samples)[:8]}..",
+    )
+    # A shot store that cannot be read stops no USD export: its sampling probe
+    # says the error and states no shot's range. FbxUtils.declared_takes
+    # raises it, so an FBX that splits takes never ships one whole-timeline
+    # take in their place (mirror of mayatk's).
+    from unittest import mock as _st_mock
+
+    def _st_unreadable(*_args, **_kwargs):
+        raise RuntimeError("an unreadable shot store")
+
+    _st_raised = False
+    with _st_mock.patch.object(ptk.ShotStore, "declared_takes", _st_unreadable):
+        try:
+            FbxUtils.declared_takes()
+        except RuntimeError:
+            _st_raised = True
+        _st_ok = SceneExporter().perform_export(
+            export_dir=out_dir,
+            objects=[shot_cube],
+            output_name="takes_usd_unreadable",
+            export_visible=True,
+            tasks={"output_format": "usd", "export_data_node": True},
+        )
+    check("FbxUtils.declared_takes raises a shot store that cannot be read", _st_raised)
+    check("a shot store that cannot be read stops no USD export", _st_ok is True, f"result={_st_ok}")
 
     reset_scene()
     for a in list(bpy.data.actions):

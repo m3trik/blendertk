@@ -1779,6 +1779,22 @@ try:
         and not [m for lvl, m in logged if lvl in ("WARNING", "ERROR")],
         f"{[o.name for o in created]} {logged}",
     )
+    # A reader reports, it never guesses (ptk.FbxMedia.report, 2026-12-06): a
+    # plain file is said at DEBUG alone, and a record the file's note names
+    # and the file lacks is a warning naming it.
+    check(
+        "a plain file is said at DEBUG alone",
+        ("DEBUG", f"FBX takeless.fbx: {ptk.HandoffRecord.PLAIN}.") in logged,
+        logged,
+    )
+    ptk.FbxMedia.set_note(takeless, ptk.HandoffRecord.block("fbx", {"audio": {"version": 1}}))
+    fresh()
+    _created, logged = import_logged(takeless)
+    check(
+        "a record the note names and the file lacks is a warning naming it",
+        ("WARNING", f"FBX takeless.fbx: audio: {ptk.HandoffRecord.MISSING}.") in logged,
+        logged,
+    )
 
     # ---- the curves Blender's importer drops land too (2026-10-17) ----------
     # The importer animates transforms, shape keys and camera lenses only: a
@@ -2648,7 +2664,7 @@ try:
     )
 
     # ---- every record a producer makes is one its declaration reads --------
-    # The shared reader gate (``MeshConvert._current_record``) refuses what a
+    # The shared reader gate (``MeshConvert.glb_record``) refuses what a
     # record's declared shape refuses, so a producer drifting from its shape
     # ships a record nothing applies -- which a test pinning a copy of the
     # producer's own dict never sees. Every producer runs, through the

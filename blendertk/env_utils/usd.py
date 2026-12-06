@@ -352,8 +352,10 @@ class UsdUtils(_UsdUtilsInternal):
         """Export to a USD file — the counterpart of mayatk's ``UsdUtils.export``.
 
         No ``data_export`` carrier ships, given, selected or in the scene: it
-        and its subtree are left out of the write (the records ride the FBX
-        hand-off; written as ``userProperties``, no USD reader read them). A
+        and its subtree are left out of the write. A USD delivery holds one
+        ``data_export`` prim, stated over the layer by the package's one
+        writer for both hosts (``ptk.UsdDelivery``, from the Scene Exporter);
+        a bare layer holds none, its records riding the FBX hand-off. A
         whole-scene write of a scene holding one is the write of every other
         object in the view layer, which the exporter writes the same. Each
         light is then written as its ``LightStatement`` states it, in UsdLux's
@@ -364,7 +366,9 @@ class UsdUtils(_UsdUtilsInternal):
                 given; parent dirs created). A ``.usdz`` path produces a
                 packaged archive: the export and its post-passes run into a
                 scratch text layer (pxr cannot save into a package), which
-                ``ptk.UsdzPackager.from_layer`` packages. Defaults to
+                ``ptk.UsdzPackager.from_layer`` packages, refusing a file of
+                a type a package does not take (``ValueError``, naming it).
+                Defaults to
                 ``<blend-stem>_bridge.usd`` in a fresh ``ptk.TempArtifacts``
                 folder (``btk_bridge``), the textures the writer exports
                 beside it in that folder.
@@ -617,6 +621,7 @@ class UsdUtils(_UsdUtilsInternal):
     @staticmethod
     def sampling_frame_range(
         objects: Optional[List[Any]] = None,
+        takes: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Tuple[float, float]]:
         """The frames a USD export is worth sampling, or ``None`` for a static one.
 
@@ -631,13 +636,24 @@ class UsdUtils(_UsdUtilsInternal):
         * actions only -> their ``frame_range`` union, clamped to the scene range
           (a stray far-out key must not multiply the sample count)
 
+        The scene range is the scene's own, widened to cover *takes*.
+
         Args:
             objects: scope the question to these objects (a selection send);
                 ``None`` asks the whole current scene.
+            takes: The declared takes the delivery states
+                (``{"name", "start", "end"}`` in frames:
+                ``FbxUtils.declared_takes``): the scene's range widens to cover
+                them, as the FBX's bake range does, so a shot running past it
+                ships whole. ``None`` widens nothing.
         """
         import bpy
 
         scene = bpy.context.scene
+        first, last = scene.frame_start, scene.frame_end
+        for take in takes or ():
+            first = min(first, math.floor(take["start"]))
+            last = max(last, math.ceil(take["end"]))
         objects = list(objects) if objects is not None else list(scene.objects)
         lo = hi = None
         for ob in objects:
@@ -645,14 +661,14 @@ class UsdUtils(_UsdUtilsInternal):
             if ob is None:
                 continue
             if ob.constraints:
-                return (scene.frame_start, scene.frame_end)
+                return (first, last)
             data = getattr(ob, "data", None)
             owners = (ob, data, getattr(data, "shape_keys", None))
             for ad in [getattr(o, "animation_data", None) for o in owners if o]:
                 if ad is None:
                     continue
                 if ad.nla_tracks or ad.drivers:
-                    return (scene.frame_start, scene.frame_end)
+                    return (first, last)
                 if ad.action:
                     a, b = ad.action.frame_range
                     lo = a if lo is None else min(lo, a)
@@ -661,8 +677,8 @@ class UsdUtils(_UsdUtilsInternal):
             return None
         # floor/ceil, not int(): int() truncates toward zero, which would clip a
         # key at 20.5 down to 20 (losing motion) and mis-round negative frames.
-        start = max(scene.frame_start, math.floor(lo))
-        end = min(scene.frame_end, math.ceil(hi))
+        start = max(first, math.floor(lo))
+        end = min(last, math.ceil(hi))
         if end < start:  # keys live entirely outside the scene's own time
             return None
         return (start, end)
@@ -1327,10 +1343,13 @@ class UsdUtils(_UsdUtilsInternal):
         """Import a hand-off USD layer the way the bridges do: EVERY prim
         (:attr:`INTERCHANGE_IMPORT_OPTIONS`, *usd_opts* on top), the invisible
         ones landing HIDDEN (:meth:`apply_visibility`) and Maya's primary UV set
-        render-active (:meth:`activate_uv_map`). The mirror of mayatk's
-        ``UsdUtils.import_scene``; returns the objects created."""
+        render-active (:meth:`activate_uv_map`), then what a reader says of
+        the file (``ptk.UsdDelivery.report``), as the FBX import says it. The
+        mirror of mayatk's ``UsdUtils.import_scene``; returns the objects
+        created."""
         opts = dict(UsdUtils.INTERCHANGE_IMPORT_OPTIONS)
         opts.update(usd_opts)
+        given = filepath
         # A layer stating LOD groups as variant sets (Unreal's, the Scene
         # Exporter's) imports one variant alone; expand them so every level
         # arrives (mirror of mayatk's).
@@ -1339,6 +1358,13 @@ class UsdUtils(_UsdUtilsInternal):
         if not opts.get("import_visible_only"):
             UsdUtils.apply_visibility(filepath, imported)
         UsdUtils.activate_uv_map(imported)
+        import logging
+
+        ptk.HandoffRecord.say(
+            lambda: ptk.UsdDelivery.report(given),
+            logging.getLogger(__name__),
+            f"USD {os.path.basename(given)}",
+        )
         return imported
 
     @staticmethod

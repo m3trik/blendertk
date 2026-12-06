@@ -252,23 +252,100 @@ try:
         f"{ {k: resolved.get(k) for k in ('embed_textures', 'path_mode', 'use_tspace')} }",
     )
 
-    # Processed maps stage in scratch for an FBX (it embeds them); only a USD
-    # layer, which references its maps, stages them beside itself.
+    # Processed maps stage in scratch for every format: an FBX embeds them, a
+    # USD package holds them (a ``textures/`` folder beside either was a
+    # sidecar).
     tm = SceneExporter().task_manager
-    tm.begin_run(ptk.ExportRun(export_path=fbx, output_format="fbx"))
-    staging, temp = tm._texture_staging_dir("convert")
-    outside = not os.path.normcase(os.path.abspath(staging)).startswith(
-        os.path.normcase(os.path.abspath(out))
+    for staged_name, staged_format in (("staged.fbx", "fbx"), ("staged.usdz", "usd")):
+        tm.begin_run(
+            ptk.ExportRun(export_path=os.path.join(out, staged_name), output_format=staged_format)
+        )
+        staging = tm._texture_staging_dir("convert")
+        check(
+            f"a {staged_format} run stages its processed maps in scratch",
+            not os.path.normcase(os.path.abspath(staging)).startswith(
+                os.path.normcase(os.path.abspath(out))
+            )
+            and not os.path.exists(os.path.join(out, "textures")),
+            staging,
+        )
+
+    # The same scene as a USD delivery: one ``.usdz`` package, the layer
+    # Blender writes under a root layer that states the scene's records on the
+    # prim ``data_export``, every file the layer or a record names inside --
+    # what the FBX of the scene carries (mirror of mayatk's
+    # TestSelfContainedUsd). Added: 2026-12-05
+    import zipfile
+
+    usd_out = os.path.join(root, "deliverable_usd")
+    os.makedirs(usd_out, exist_ok=True)
+    usd_ok = SceneExporter().perform_export(
+        export_dir=usd_out,
+        objects=[cube, rig.group, rig.shadow_plane, rig.contact],
+        output_name="embedded_deps",
+        export_visible=True,
+        tasks={"export_data_node": True, "output_format": "usd"},
     )
-    check("an FBX run stages its processed maps in scratch", temp and outside, staging)
-    usd = os.path.join(out, "staged.usd")
-    tm.begin_run(ptk.ExportRun(export_path=usd, output_format="usd"))
-    staging, temp = tm._texture_staging_dir("convert")
+    usdz = os.path.join(usd_out, "embedded_deps.usdz")
+    check("the USD export succeeded", bool(usd_ok) and os.path.isfile(usdz))
+    beside = sorted(os.listdir(usd_out))
+    check("nothing ships beside the USD package", beside == ["embedded_deps.usdz"], f"{beside}")
+    packaged = ptk.UsdFile.list_package(usdz) if os.path.isfile(usdz) else []
     check(
-        "a USD layer still stages its maps beside itself",
-        not temp and os.path.dirname(staging) == out,
-        staging,
+        "the package is a text root layer over the layer Blender wrote, well formed",
+        packaged[:2] == ["embedded_deps.usda", "embedded_deps.usdc"]
+        and ptk.UsdzPackager.verify(usdz)["issues"] == [],
+        f"{packaged[:4]}",
     )
+    inside_names = {os.path.basename(arc): arc for arc in packaged}
+    check(
+        "every file the records name, and the sound the cue plays, is inside the package",
+        set(recorded) <= set(inside_names) and inside_names.get(f"{track}.wav") == f"audio/{track}.wav",
+        f"recorded={recorded} packaged={packaged}",
+    )
+    from_fbx = ptk.FbxMedia.records(fbx)
+    from_usd = ptk.UsdDelivery.records(usdz) if os.path.isfile(usdz) else {}
+    # The note describes its own file, and each file names the materials'
+    # images its own way; every other record is the FBX's, value for value.
+    own = {ptk.SceneRecords.HANDOFF.key, ptk.SceneRecords.MATERIALS.key}
+    differing = [k for k in sorted(set(from_fbx) - own) if from_usd.get(k) != from_fbx[k]]
+    check(
+        "the package states the records the FBX of the scene carries",
+        sorted(from_usd) == sorted(from_fbx) and not differing,
+        f"fbx={sorted(from_fbx)} usd={sorted(from_usd)} differing={differing}",
+    )
+    with zipfile.ZipFile(usdz) as package:
+        sound_inside = package.read(f"audio/{track}.wav") if f"audio/{track}.wav" in packaged else b""
+    check(
+        "the package's audio record states the digest of the sound inside",
+        (from_usd.get(ptk.SceneRecords.AUDIO.key) or {}).get("media")
+        == {f"{track}.wav": hashlib.sha256(sound_inside).hexdigest()},
+        f"{(from_usd.get(ptk.SceneRecords.AUDIO.key) or {}).get('media')}",
+    )
+    from pxr import Sdf as _Sdf, Usd as _Usd, UsdShade as _UsdShade
+
+    usd_stage = _Usd.Stage.Open(usdz)
+    carriers = [
+        str(p.GetPath()) for p in usd_stage.Traverse() if ptk.SceneStoreBase.is_carrier(p.GetName())
+    ]
+    check(
+        "the records ride one prim, data_export, under the default prim",
+        carriers == ["/embedded_deps/data_export"],
+        f"{carriers}",
+    )
+    maps = [
+        attr.Get()
+        for prim in usd_stage.Traverse()
+        if prim.IsA(_UsdShade.Shader)
+        for attr in prim.GetAttributes()
+        if isinstance(attr.Get(), _Sdf.AssetPath) and attr.Get().path
+    ]
+    check(
+        "every map the stage names resolves inside the package",
+        bool(maps) and all("embedded_deps.usdz[" in a.resolvedPath for a in maps),
+        f"{[(a.path, a.resolvedPath) for a in maps]}",
+    )
+    del usd_stage
 
     # Exporting again embeds nothing twice.
     again = ptk.FbxMedia.embed_dependencies(fbx, search_dirs=[images])

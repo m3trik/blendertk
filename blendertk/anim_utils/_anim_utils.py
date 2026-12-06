@@ -66,6 +66,33 @@ class _AnimUtilsInternal(object):
         return CoreUtils._animating(ad)
 
     @staticmethod
+    def _release_emptied(objects, pairs):
+        """Stop *objects* being animated through the ``(action, slot)`` *pairs* a pass
+        left without a curve: an object whose every curve was static is no longer
+        animated, as a node whose last static curve went is not in Maya. Its animation
+        data goes whole when nothing else lives there (NLA tracks, drivers), else the
+        action alone; an action left with no user goes too.
+        """
+        if not pairs:
+            return
+        import bpy
+
+        for o in ptk.make_iterable(objects):
+            ad = getattr(o, "animation_data", None)
+            action, slot = _AnimUtilsInternal._animating(ad)
+            if action is None or all(
+                not (action is a and slot == s) for a, s in pairs
+            ):
+                continue
+            if len(ad.nla_tracks) or len(ad.drivers):
+                ad.action = None
+            else:
+                o.animation_data_clear()
+        for action in {id(a): a for a, _ in pairs}.values():
+            if action.users == 0:
+                bpy.data.actions.remove(action)
+
+    @staticmethod
     def _owned_actions(objects):
         """``(object, action, slot)`` once per unique ``(action, slot)`` pair.
 
@@ -1629,6 +1656,12 @@ class AnimUtils(_AnimUtilsInternal):
         so it covers all animated datablocks (objects, shape keys, cameras, materials,
         lights, …), not just one. Checks for *existence* of fcurves, not whether they
         carry non-flat motion. Returns ``False`` when Blender is unavailable.
+
+        Keyed motion only, read without touching the scene: mayatk's also counts a
+        node wired to time (an expression, a simulation, a cache). Blender states
+        that wiring only through its dependency graph, which answers on a frame
+        step; the conversion that must not miss it asks that way, in its own
+        throwaway scene (mayatk's Blender-side templates, ``_reads_time``).
         """
         try:
             import bpy
@@ -2464,7 +2497,11 @@ class AnimUtils(_AnimUtilsInternal):
         """
         import bpy
 
-        pool = list(bpy.data.objects) if objects is None else ptk.make_iterable(objects)
+        pool = (
+            list(bpy.data.objects)
+            if objects is None
+            else ptk.make_iterable(objects, snapshot=True)  # read twice
+        )
         curves = AnimUtils.get_fcurves(pool)
         if not curves:
             return {"curves": 0, "snapped": 0, "off_frame": 0}
@@ -3365,14 +3402,16 @@ class AnimUtils(_AnimUtilsInternal):
 
             pool = list(bpy.data.objects)
         else:
-            pool = ptk.make_iterable(objects)
+            pool = ptk.make_iterable(objects, snapshot=True)  # read twice
         s = {"curves_before": 0, "curves_after": 0, "keys_before": 0, "keys_after": 0}
         if extremes:
             s.update({"reduced": 0, "reduce_keys_removed": 0, "reduce_max_error": 0.0})
         owned = _AnimUtilsInternal._owned_actions(pool)
+        emptied = []
         for i, (o, action, slot) in enumerate(owned):
             if progress_callback is not None:
                 progress_callback(i, len(owned), o.name)
+            static_removed = 0
             for fc in list(_AnimUtilsInternal._slot_fcurves(action, slot)):
                 pts = fc.keyframe_points
                 s["curves_before"] += 1
@@ -3388,6 +3427,7 @@ class AnimUtils(_AnimUtilsInternal):
                         if on_delete is not None:
                             on_delete(fc, None)  # the whole curve goes
                         _AnimUtilsInternal._remove_fcurve(action, slot, fc)
+                        static_removed += 1
                         continue
                 reduced = (
                     _AnimUtilsInternal._reduce_fcurve_to_extremes(
@@ -3413,6 +3453,11 @@ class AnimUtils(_AnimUtilsInternal):
                     gone = before - set(AnimUtils.key_times(fc))
                     if gone:
                         on_delete(fc, sorted(gone))
+            if static_removed and not list(
+                _AnimUtilsInternal._slot_fcurves(action, slot)
+            ):
+                emptied.append((action, slot))
+        _AnimUtilsInternal._release_emptied(pool, emptied)
         if stats is not None:
             stats.update(s)
         return s
@@ -3559,7 +3604,7 @@ class AnimUtils(_AnimUtilsInternal):
 
         scene = bpy.context.scene
         if objects is not None:
-            pool = ptk.make_iterable(objects)
+            pool = ptk.make_iterable(objects, snapshot=True)  # read twice
         else:
             pool = [
                 o

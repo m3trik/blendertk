@@ -3749,7 +3749,7 @@ try:
     # The record's shape (ptk.LightmapRecord) requires each object's
     # ``hierarchy``, its parent chain root first -- what tells apart objects
     # that share a name once an import renames -- and the GLB build's reader
-    # refuses a record without it (MeshConvert._current_record). One shape for
+    # refuses a record without it (MeshConvert.glb_record). One shape for
     # every host, mayatk's DAG path included.
     hy_room = bpy.data.objects.new("hyRoom", None)
     bpy.context.scene.collection.objects.link(hy_room)
@@ -6078,7 +6078,7 @@ try:
                 rc_glb, objects=rc_objs, manifest=rc_manifest, texture_max_size=None
             )
         rc_gltf = rc_glb_json(rc_glb)
-        rc_shipped = (rc_gltf.get("extras") or {}).get(
+        rc_shipped = ptk.SceneRecords.glb_held(rc_gltf).get(
             ptk.SceneRecords.LIGHTMAPS.key
         ) or {}
         rc_entries = {e.get("name"): e for e in rc_shipped.get("objects") or []}
@@ -6260,12 +6260,12 @@ try:
         rc_probed = rc_baker()
         rc_probed.reflection_probe = True
         rc_probes = []
-        rc_probed.bake_probe = lambda maps=None: rc_probes.append(1) or "probe.hdr"
+        rc_probed.bake_probe = lambda maps=None: rc_probes.append(1) or "probe.exr"
         with _mock.patch.object(LightmapBaker, "bake", rc_refusing("per_object")):
             probed = rc_probed.rebake([a, b, c], output_dir=rc_out)
         check(
             "a refused last way: the re-bake still takes the reflection probe, once",
-            probed.probe == "probe.hdr"
+            probed.probe == "probe.exr"
             and rc_probes == [1]
             and sorted(probed.maps) == sorted([a, b]),
             (probed.probe, rc_probes, list(probed.maps)),

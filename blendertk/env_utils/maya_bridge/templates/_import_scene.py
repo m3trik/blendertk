@@ -779,6 +779,31 @@ def scene_lights(cmds, carrier="fbx"):
         return []
 
 
+def _reads_time(cmds):
+    """Whether anything in the scene can change with the frame: a time-input
+    curve, or a node wired to a time node's value (an expression that reads
+    time, a simulation, a cache; a message plug carries none, as the records
+    carrier's keep-alive input). A constraint, an IK handle or a driven key is
+    not on the list: its motion is its driver's, and a driver nothing animates
+    holds one pose. mayatk's ``AnimUtils.scene_has_animation``, restated in Maya's own
+    modules so a bare mayapy can ask; the same text in both conversion
+    templates. Measured on a real rig with no animation and an 11,250-frame
+    range: 595 objects baked on every frame, 160 MB of constant keys in a
+    166 MB FBX."""
+    if cmds.ls(type=("animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT")):
+        return True
+    return any(
+        not plug.endswith(".message")
+        for clock in cmds.ls(type="time") or []
+        for plug in (
+            cmds.listConnections(
+                clock, source=False, destination=True, connections=True, plugs=True
+            )
+            or []
+        )[::2]
+    )
+
+
 def _detect_complex_anim(cmds):
     """Cheap, dependency-free probe: does the scene hold animation FBX's plain bake
     would lose? A proxy for ``SmartBake.analyze`` used to decide whether the (heavier)
@@ -1257,6 +1282,12 @@ def main():
     print("workspace: " + (workspace or "none found (Maya fallback resolution only)"))
     _progress(0, 6, "Opening the scene")
     _open_scene(cmds, SRC_PATH)
+    # A scene nothing reads time in holds one pose, whatever drivers it holds and
+    # however long its playback range: it crosses as a still.
+    global INCLUDE_ANIMATION
+    if INCLUDE_ANIMATION and not _reads_time(cmds):
+        INCLUDE_ANIMATION = False
+        print("animation: nothing in the scene reads time; it crosses as a still.")
     # Before ANY collector: every by-name section is keyed by SHORT name, and Maya
     # lets two nodes share one. Made unique here, once, so no collector has to
     # guess or degrade (see uniquify_short_names).
