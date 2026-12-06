@@ -685,22 +685,27 @@ try:
     )
     # The whole scene ships the data_export carrier, whose handoff record the
     # bake's publish stamped: the file states the handoff it implies, and the
-    # carrier -- records alone, no content -- leaves with them.
+    # carrier -- records alone, no content -- stays, holding them.
     dhandoff = (dgltf.get("extras") or {}).get("handoff")
     check(
         "...with the handoff its carrier's record implies, in ROOT extras",
         isinstance(dhandoff, dict)
         and dhandoff.get("version") == ptk.SceneRecords.HANDOFF.version
         and any(
-            row.get("part") == "lightmaps" and row.get("data") == ["extras." + KEY]
+            row.get("part") == "lightmaps" and row.get("data") == ["data_export." + KEY]
             for row in dhandoff.get("assembly") or []
         ),
         dhandoff and [(r.get("part"), r.get("data")) for r in dhandoff.get("assembly", [])],
     )
+    draw = ptk.MeshConvert.GlbEdit.read(direct_glb, records=False).gltf
+    dcarriers = [n for n in draw.get("nodes", []) if n.get("name") == "data_export"]
     check(
-        "...and no carrier node is left in the file",
-        not any(n.get("name") == "data_export" for n in dgltf.get("nodes", [])),
-        [n.get("name") for n in dgltf.get("nodes", [])],
+        "...and its records ride one data_export node, each its JSON text, as "
+        "the FBX's do",
+        len(dcarriers) == 1
+        and isinstance((dcarriers[0].get("extras") or {}).get(KEY), str)
+        and KEY not in (draw.get("extras") or {}),
+        [(n.get("name"), sorted(n.get("extras") or {})) for n in dcarriers],
     )
     check(
         "...and the record it carries is the native one (the writer's unit), not "
@@ -1378,7 +1383,23 @@ try:
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.ops.mesh.primitive_cube_add()
     bpy.context.active_object.name = "UnbakedCube"
-    FbxUtils.publish_authored({ptk.SceneRecords.SHOTS: {"shots": []}})
+    # A sound the cues play: a strip whose file is on disk, which the native
+    # GLB carries as the FBX route's does (the review, 2026-12-05).
+    import wave
+
+    from blendertk.audio_utils._audio_utils import AudioUtils
+
+    beep = os.path.join(tmp_dir, "beep_src.wav")
+    with wave.open(beep, "wb") as fh:
+        fh.setnchannels(1)
+        fh.setsampwidth(2)
+        fh.setframerate(8000)
+        fh.writeframes(bytes(1600))
+    AudioUtils.add_clip(beep, frame_start=1, name="beep")
+    cue = {"clip": "Take 001", "sound": "beep.wav", "time": 0.0, "offset": 0.0, "stop": 0.1}
+    FbxUtils.publish_authored(
+        {ptk.SceneRecords.SHOTS: {"shots": []}, ptk.SceneRecords.AUDIO: {"cues": [cue]}}
+    )
     check(
         "unbaked fixture: the carrier holds a record and its handoff, no bake",
         ptk.SceneRecords.HANDOFF.load(DataNodes) is not None
@@ -1400,9 +1421,15 @@ try:
         sorted(ub.get("extras") or {}),
     )
     check(
-        "...with no data_export node left",
-        not any(n.get("name") == DataNodes.EXPORT for n in ub.get("nodes", [])),
+        "...its records on the one data_export node",
+        [n.get("name") for n in ub.get("nodes", [])].count(DataNodes.EXPORT) == 1,
         [n.get("name") for n in ub.get("nodes", [])],
+    )
+    check(
+        "...and the sound its cue plays rides it, the view named by its file",
+        any(v.get("name") == "beep.wav" for v in ub.get("bufferViews", []))
+        and "beep.wav" in ((ub.get("extras") or {}).get("audio") or {}).get("media", {}),
+        [v.get("name") for v in ub.get("bufferViews", [])],
     )
     check(
         "...and no record on any node",

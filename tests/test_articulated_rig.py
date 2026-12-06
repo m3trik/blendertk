@@ -2635,7 +2635,7 @@ try:
     )
     bound = manifest["rigs"][0] if manifest and manifest.get("rigs") else {}
     check(
-        "export: extras.articulation binds them",
+        "export: data_export.articulation binds them",
         len(bound.get("joints", [])) == len(joint_names)
         and len(bound.get("grab", [])) == len(grabbed),
         (len(bound.get("joints", [])), len(bound.get("grab", []))),

@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-05 -- Changed: a GLB export carries the sounds its cues play, and its records ride its `data_export` node, as Maya's (`env_utils/scene_exporter/task_manager.py` `create_glb`; `light_utils/lightmap_baker/web_export.py`).** The FBX route hands `AudioUtils.track_files` to pythontk's GLB build; the native glTF route rides them through `MeshConvert.embed_glb_sounds` after `finish_glb`, on every route a native export takes (`LightmapWebExport._finish_file`), a sound that cannot ride said, never a failed export. The records stay on the node Blender's glTF exporter writes them to.
+  - Tests: `tests/test_web_export.py` (the native GLB's records on its one node, the sound its cue plays riding it), `test_audio_utils.py` (the record as it stands, `media` included), `test_lightmap_baker.py`; the export baselines re-recorded (the node added); the affected modules pass.
+
 - **2026-12-05 -- Added: a USD delivery states each shot's range, as Maya's does (`env_utils/scene_exporter/_scene_exporter.py` `_write_usd`).** The write hands `FbxUtils.declared_takes` to pythontk's `SceneExporterBase._usd_records`.
   - Tests: `tests/test_scene_exporter.py`, the checks "a USD's animation record states each shot's range, in seconds, as the FBX's takes" and "each shot's range lands on the USD stage's own samples, inside its range".
 - **2026-12-05 -- Fixed: a shot running past the scene's range shipped cut short in a USD (`env_utils/usd.py` `UsdUtils.sampling_frame_range`), as in Maya.** `sampling_frame_range` takes the declared takes (`takes=`) and widens the scene range it clamps to over them, as the FBX's bake range does; `_write_usd` passes `FbxUtils.declared_takes`.

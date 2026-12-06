@@ -398,8 +398,9 @@ try:
 
     # ---- real exports: the cues as a Scene Exporter write ships them -------
     # The FBX's own take windows and key extents (ptk.FbxFile) against its
-    # ``audio`` record, and the GLB carrying that record as it stands (less
-    # ``media``: a GLB embeds no sound file). Each cue's time, added to where
+    # ``audio`` record, and the GLB carrying that record as it stands, each
+    # sound its cues play riding it as the view of its name (its ``media``
+    # digests restated from those, the FBX's own). Each cue's time, added to where
     # its clip's take starts in the file, lands on the frame the sound
     # starts on in the scene -- mayatk's TestAudioClipsRealExport, the same
     # scenes. Added: 2026-11-05
@@ -437,10 +438,17 @@ try:
         )
         with ptk.MeshConvert.open_glb(glb) as edit:
             carried = (edit.gltf.get("extras") or {}).get(ptk.SceneRecords.AUDIO.key)
+            views = {v.get("name") for v in edit.gltf.get("bufferViews") or []}
+        sounds = {cue["sound"] for cue in (rec or {}).get("cues") or []}
         check(
             f"real export: the {name} GLB carries the record as it stands",
-            carried == {k: v for k, v in (rec or {}).items() if k != "media"},
+            carried == rec,
             f"{carried} vs {rec}",
+        )
+        check(
+            f"real export: each sound the {name} GLB's cues play rides it as the view of its name",
+            sounds and sounds <= views,
+            f"{sorted(sounds)} vs {sorted(n for n in views if n)}",
         )
         return ptk.FbxFile.load(fbx, span_arrays=("KeyTime",)), rec or {"cues": []}
 
@@ -489,7 +497,7 @@ try:
 
     # Exclude Audio (a Settings mode, off by default; mirror of mayatk's
     # TestAudioClipsRealExport): the FBX carries no audio record and embeds
-    # no sound, the GLB no extras.audio, and the scene keeps its strips and the
+    # no sound, the GLB no data_export.audio, and the scene keeps its strips and the
     # record it stored. Added: 2026-11-25
     from blendertk.node_utils.data_nodes import DataNodes
 

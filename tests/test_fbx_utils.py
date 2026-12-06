@@ -2648,7 +2648,7 @@ try:
     )
 
     # ---- every record a producer makes is one its declaration reads --------
-    # The shared reader gate (``MeshConvert._current_record``) refuses what a
+    # The shared reader gate (``MeshConvert.glb_record``) refuses what a
     # record's declared shape refuses, so a producer drifting from its shape
     # ships a record nothing applies -- which a test pinning a copy of the
     # producer's own dict never sees. Every producer runs, through the

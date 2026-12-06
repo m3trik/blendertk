@@ -169,9 +169,9 @@ class TaskManager(
         record must never break the export it records.
 
         With a GLB written, its ``lightmaps`` is recorded as the GLB
-        ships it (mirror of mayatk's): the record as it stands, in the GLB's
-        root ``extras`` (its report's ``lightmap_manifest``). The GLB states its lightmaps once,
-        in ``extras.lightmaps``, each file the record names riding it as the
+        ships it (mirror of mayatk's): the record as it stands, on the GLB's
+        ``data_export`` node (its report's ``lightmap_manifest``). The GLB states its lightmaps once,
+        in ``data_export.lightmaps``, each file the record names riding it as the
         bufferView of its name.
 
         Parameters:
@@ -275,6 +275,9 @@ class TaskManager(
         """
         from blendertk.light_utils.lightmap_baker.web_export import LightmapWebExport
 
+        from blendertk.audio_utils._audio_utils import AudioUtils
+
+        _track_files = AudioUtils.track_files
         src = fbx_path or self.export_path
         self._glb_lightmap_manifest = None
         try:
@@ -294,6 +297,9 @@ class TaskManager(
                 # GLB Key Tolerance: the deviation bound, or None for the
                 # converter's per-frame keys.
                 key_tolerance=self.run.glb_key_tolerance,
+                # The sounds the cues play, where the FBX does not embed them
+                # yet (its dependency pass runs after the GLB).
+                track_files=_track_files,
                 progress=lambda message: self._report_progress(None, None, message),
                 logger=self.logger,
             )

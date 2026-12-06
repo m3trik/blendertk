@@ -13,8 +13,9 @@ what an FBX-built one does --
 * **The record** -- :meth:`~LightmapWebExport.wired_for_export` stamps the scene's
   ``lightmaps`` record (``LightmapRecords._record``, its lengths in meters at the native
   writer's unit) on the scene for the export, which writes it into the first scene's
-  ``extras``; ``ptk.MeshConvert.finish_glb`` lifts it into the file's root ``extras`` as it
-  stands, and takes every record and marker off the nodes.
+  ``extras``; ``ptk.MeshConvert.finish_glb`` moves it, as it stands, to the file's
+  ``data_export`` node, where every GLB holds its records, and takes every marker and
+  other copy off the nodes.
 * **Its files** -- :meth:`~LightmapWebExport.embed_media`: each map the record lights an
   object of the file with rides it as the bufferView named by its file
   (``ptk.SceneRecords.GLB_MEDIA``: 8-bit sRGB PNG whose decoded texels times
@@ -407,11 +408,13 @@ class LightmapWebExport(ptk.LoggingMixin):
         ``TEXCOORD_1``). *manifest* -- the ``lightmaps`` record :meth:`wired_for_export`
         yields -- rides the scene's custom properties into the first scene's ``extras``.
         The written file is then stated as every deliverable states itself
-        (``ptk.MeshConvert.finish_glb``): the record moves to its root ``extras`` as it
+        (``ptk.MeshConvert.finish_glb``): the record moves to its ``data_export`` node as it
         stands, the handoff its carrier's record implies is embedded (when the carrier
-        ships: the whole scene, or *objects* naming it), and no record is left on a node --
+        ships: the whole scene, or *objects* naming it), and no record is left on another node --
         the lightmap markers the exporter wrote as the scene holds them included. Last,
-        the files the record names ride it (:meth:`embed_media`).
+        the files the records name ride it: the lightmaps' (:meth:`embed_media`) and the
+        sounds the cues play (``ptk.MeshConvert.embed_glb_sounds``), as in the FBX
+        route's GLB.
 
         Passing *objects* exports **only those objects**: Blender's exporter has no
         "include ancestors" option, so a mesh list drops the group Empties above it. World
@@ -487,12 +490,33 @@ class LightmapWebExport(ptk.LoggingMixin):
                         del scene[ptk.SceneRecords.LIGHTMAPS.key]
                     else:
                         scene[ptk.SceneRecords.LIGHTMAPS.key] = prior
-        # Finished as the FBX route's build finishes its GLB -- the record lifted
-        # into the root extras, the records and markers off the nodes -- and only
-        # then the files it names, which ride the written file's own buffer.
-        ptk.MeshConvert.finish_glb(path)
-        self.embed_media(path, objects)
+        self._finish_file(path, objects)
         return path
+
+    def _finish_file(
+        self,
+        glb_path: str,
+        objects=None,
+        percentile: Optional[float] = None,
+        media: bool = True,
+    ) -> None:
+        """Finish the native GLB at *glb_path* as the FBX route's build
+        finishes its GLB (``ptk.MeshConvert.finish_glb``: the records on the
+        data_export node, the markers and other copies off the nodes), and
+        only then ride the files its records name in the written file's own
+        buffer: the lightmaps' (:meth:`embed_media`, with *media*) and the
+        sounds the cues play, each resolved by the scene's strips
+        (``ptk.MeshConvert.embed_glb_sounds``). A sound that cannot ride is
+        said, never a failed export, as in the FBX route."""
+        from blendertk.audio_utils._audio_utils import AudioUtils
+
+        ptk.MeshConvert.finish_glb(glb_path)
+        if media:
+            self.embed_media(glb_path, objects, percentile)
+        try:
+            ptk.MeshConvert.embed_glb_sounds(glb_path, track_files=AudioUtils.track_files)
+        except Exception as exc:  # noqa: BLE001 -- a sound is no reason to fail the export
+            self.logger.warning("GLB sounds skipped: %s", exc)
 
     def embed_media(
         self, glb_path: str, objects=None, percentile: Optional[float] = None
@@ -504,7 +528,7 @@ class LightmapWebExport(ptk.LoggingMixin):
         Python ships no cv2): each map the record lights an object of the file
         with rides as the bufferView named by its file (8-bit sRGB PNG, its
         range as ``extras.scale``), the bake's reflection probe as OpenEXR, and
-        the record stays in the root ``extras`` as it stands. A native GLB and an
+        the record stays on the ``data_export`` node as it stands. A native GLB and an
         FBX-built one so carry the same layout. The files are found where the
         scene's records say (:meth:`LightmapRecords.lightmap_dependencies`'
         locations first, then :meth:`LightmapRecords.search_dirs`). No light
@@ -610,8 +634,8 @@ class LightmapWebExport(ptk.LoggingMixin):
 
         *glb_path* is the GLB the block writes, and on a clean exit that file is always
         stated as every deliverable states itself (``ptk.MeshConvert.finish_glb``: its
-        records in its root ``extras``, the handoff its carrier's record implies, no
-        record on a node) -- baked or not: an unbaked scene's records ride its carrier
+        records on its ``data_export`` node, the handoff its carrier's record implies, no
+        record on another node) -- baked or not: an unbaked scene's records ride its carrier
         too. Baked, the files the record names then ride it (:meth:`embed_media`).
         :meth:`export_glb` does this for its own file; a caller exporting directly passes
         *glb_path*. An export that raises inside the block finishes nothing.
@@ -630,7 +654,7 @@ class LightmapWebExport(ptk.LoggingMixin):
             # the yield), as in the baked branch: the scene is untouched, and the
             # file is finished all the same -- its carrier ships records too.
             if glb_path and os.path.isfile(glb_path):
-                ptk.MeshConvert.finish_glb(glb_path)
+                self._finish_file(glb_path, media=False)
             return
 
         scene = bpy.context.scene
@@ -640,8 +664,7 @@ class LightmapWebExport(ptk.LoggingMixin):
         try:
             yield record
             if glb_path and os.path.isfile(glb_path):
-                ptk.MeshConvert.finish_glb(glb_path)
-                self.embed_media(glb_path, objects, percentile)
+                self._finish_file(glb_path, objects, percentile)
         finally:
             if prior is None:
                 try:
