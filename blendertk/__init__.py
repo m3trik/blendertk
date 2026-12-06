@@ -472,6 +472,30 @@ DEFAULT_INCLUDE = {
 #: read raises MovedNameError naming the new home. ``{name: (new home, version)}``;
 #: a move adds its names here in the same change set.
 MOVED_NAMES = {
+    # render_effects is version 3 (2026-12-06; mirror of mayatk's rows): the
+    # record states each curve per take (RenderEffects.export_record), so an
+    # export stages no curve proxy and a still hand-off states the take it plays.
+    "RenderEffects.stage_export_proxies": ("blendertk.RenderEffects.export_record", "0.31.0"),
+    "RenderEffects.scope_export": ("blendertk.RenderEffects.export_record", "0.31.0"),
+    "RenderEffects.remove_export_proxies": ("blendertk.RenderEffects.export_record (no proxy is staged)", "0.31.0"),
+    "RenderEffects.prepare_for_export": ("blendertk.RenderEffects.export_record (no proxy is staged)", "0.31.0"),
+    "RenderEffects.finish_export": ("blendertk.RenderEffects.export_record (no proxy is staged)", "0.31.0"),
+    "RenderEffects.PROXY_MARKER": ("blendertk.RenderEffects.export_record (no proxy is staged)", "0.31.0"),
+    "RenderEffects.PROXY_SEPARATOR": ("blendertk.RenderEffects.export_record (no proxy is staged)", "0.31.0"),
+    "BlenderEmissiveGroups.stage_emission_proxy": (
+        "pythontk.EmissiveGroupsModel.render_effect_materials (no proxy is staged)",
+        "0.31.0",
+    ),
+    "BlenderEmissiveGroups.emission_proxies": (
+        "pythontk.EmissiveGroupsModel.render_effect_materials (no proxy is staged)",
+        "0.31.0",
+    ),
+    "BlenderEmissiveGroups.remove_emission_proxies": (
+        "pythontk.EmissiveGroupsModel.render_effect_materials (no proxy is staged)",
+        "0.31.0",
+    ),
+    "FbxUtils.stage_curve_proxy": ("blendertk.RenderEffects.export_record (no proxy is staged)", "0.31.0"),
+    "FbxUtils.unstage": ("blendertk.FbxUtils.register_export_stager (a stager stages no node)", "0.31.0"),
     # A light crosses as its statement in UsdLux's terms (sidecar version 5),
     # built on the node of its path (2026-12-05).
     "LightUtils.lights_from_records": ("blendertk.MayaSceneImport.build_lights (one light: blendertk.LightStatements.build)", "0.30.0"),
@@ -1050,8 +1074,8 @@ MOVED_NAMES = {
     "EmissiveGroups.refresh_export_metadata": ("blendertk.EmissiveGroups.render_effect_materials", "0.24.0"),
     "EmissiveGroups.merge_carrier": ("blendertk.EmissiveGroups.transfer_in", "0.24.0"),
     "EmissiveGroups.discard_carrier": ("blendertk.EmissiveGroups.transfer_in", "0.24.0"),
-    "EmissiveGroups.create_export_curve_proxies": ("blendertk.EmissiveGroups.stage_export_proxies", "0.24.0"),
-    "EmissiveGroups.remove_export_curve_proxies": ("blendertk.EmissiveGroups.remove_export_proxies", "0.24.0"),
+    "EmissiveGroups.create_export_curve_proxies": ("blendertk.RenderEffects.export_record (no proxy is staged)", "0.24.0"),
+    "EmissiveGroups.remove_export_curve_proxies": ("blendertk.RenderEffects.export_record (no proxy is staged)", "0.24.0"),
     "EmissiveGroups.PROXY_MARKER": ("blendertk.BlenderEmissiveGroups.PROXY_MARKER", "0.24.0"),
     # The Blender half of the old host seam (pythontk's EmissiveGroupsHost rows).
     "BlenderEmissiveGroups.add_members": ("blendertk.BlenderEmissiveGroups.assign", "0.24.0"),
@@ -1073,7 +1097,7 @@ MOVED_NAMES = {
     "BlenderEmissiveGroups.mesh": ("blendertk.BlenderEmissiveGroups.material", "0.24.0"),
     "BlenderEmissiveGroups.merge_stores": ("blendertk.BlenderEmissiveGroups.copies", "0.24.0"),
     "BlenderEmissiveGroups.discard_stores": ("blendertk.BlenderEmissiveGroups.remove_legacy", "0.24.0"),
-    "BlenderEmissiveGroups.publish": ("blendertk.BlenderEmissiveGroups.stage_emission_proxy", "0.24.0"),
+    "BlenderEmissiveGroups.publish": ("pythontk.EmissiveGroupsModel.render_effect_materials", "0.24.0"),
     # The native GLB carries the lightmaps record and its files (2026-11-07):
     # one layout with the FBX route's, so nothing is wired into a material slot,
     # cloned, or stated in the retired block.

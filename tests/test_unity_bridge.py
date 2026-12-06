@@ -340,12 +340,10 @@ try:
             run_handoff(bridge, [], {}) is None,
         )
 
-        # ---- the curve-proxy transport rides the bridge's FBX (2026-10-05) ----
-        # Unity's importers rebind <object>__<channel> and emissive-weight curve
-        # proxies; Blender stages them, and its exporter writes only what is
-        # selected, so they reached the Scene Exporter's FBX and no bridge's:
-        # fades and keyed weights imported static. Mirror of mayatk's bridge,
-        # which names the render_effects stager.
+        # ---- the render effects ride the bridge's FBX (2026-10-05) ----
+        # The keyed channels once reached the Scene Exporter's FBX and no
+        # bridge's: fades and keyed weights imported static. The record the
+        # carrier ships states their curves.
         import pythontk as ptk
         from blendertk.mat_utils.emissive_groups import EmissiveGroups
         from blendertk.node_utils.data_nodes import DataNodes
@@ -383,38 +381,30 @@ try:
             [fader],
             {"ASSET_NAME": "faded"},
         )
-        marked = [
-            o.name
-            for o in bpy.data.objects
-            if o.get(ptk.MeshConvert.CURVE_PROXY_MARKER)
-        ]
         if faded is None:
             check("the animated hand-off returns a result", False)
         else:
-            shipped = ptk.FbxFile.load(faded["file"], raw_payloads=False)
-            models = shipped.object_names("Model")
+            models = ptk.FbxFile.load(faded["file"], raw_payloads=False).object_names("Model")
+            curves = ptk.MeshConvert.record_curves(
+                ptk.FbxMedia.record(faded["file"], ptk.SceneRecords.VISIBILITY.key)
+            )
             check(
-                "the bridge's FBX carries the opacity proxy beside its object",
-                "BridgeFader__opacity" in models,
+                "the bridge's FBX carries the fade's curve and the keyed emissive weight's",
+                set(curves.get("", {}))
+                == {("BridgeFader", "opacity"), ("BridgeMat_glow", "emission")},
+                f"{curves}",
+            )
+            check(
+                "the record rides the carrier and no node carries a curve",
+                DataNodes.EXPORT in models and not [m for m in models if "__" in m],
                 f"{sorted(models)}",
             )
-            check(
-                "the bridge's FBX carries the keyed emissive weight's proxy",
-                "BridgeMat_glow__emission" in models and DataNodes.EXPORT in models,
-                f"{sorted(models)}",
-            )
-            check(
-                "the proxies arrive marked, so the importer finds and removes them",
-                len(shipped.user_properties(ptk.MeshConvert.CURVE_PROXY_MARKER)) >= 2,
-                f"{shipped.user_properties(ptk.MeshConvert.CURVE_PROXY_MARKER)}",
-            )
-        check("the send leaves no proxy in the scene", not marked, f"{marked}")
 
         # ---- the bridge bakes animation with the panel's own params (2026-10-05) ----
         # The Unity panel offers no animation knob, so INCLUDE_ANIMATION never
         # reached the hand-off and Blender's exporter, which writes no take unless
-        # it bakes, shipped none: measured in Unity, the staged proxies arrived as
-        # static nodes. Mirror of mayatk's bridge, whose takes never split either.
+        # it bakes, shipped none: measured in Unity, the fade arrived static.
+        # Mirror of mayatk's bridge.
         check(
             "the Unity bridge's export rows are the Scope alone",
             set(UnityBridge().params_defaults()) == {"SCOPE"},
@@ -424,18 +414,18 @@ try:
         if sent is None:
             check("the panel-params hand-off returns a result", False)
         else:
-            sent_fbx = ptk.FbxFile.load(
-                sent["file"], raw_payloads=False, span_arrays=("KeyTime",)
-            )
-            animated = {
-                target
-                for take in sent_fbx.take_curves().values()
-                for target, *_ in take
-            }
+            sent_takes = ptk.FbxFile.load(sent["file"], raw_payloads=False).take_names()
+            fade = ptk.MeshConvert.record_curves(
+                ptk.FbxMedia.record(sent["file"], ptk.SceneRecords.VISIBILITY.key)
+            ).get("", {}).get(("BridgeFader", "opacity")) or []
             check(
-                "a send with the panel's params ships a take carrying the fade",
-                sent_fbx.take_names() and "BridgeFader__opacity" in animated,
-                f"takes={sent_fbx.take_names()} animated={sorted(animated)}",
+                "a send with the panel's params ships one take, and the fade played on it",
+                len(sent_takes) == 1
+                and fade
+                and (fade[0][0], fade[0][1]) == (0.0, 1.0)
+                and abs(fade[-1][0] * bpy.context.scene.render.fps - 9.0) < 0.01
+                and abs(fade[-1][1]) < 0.01,
+                f"takes={sent_takes} fade={fade[:2]} .. {fade[-1:]}",
             )
         # ---- a send of a scene with shots ships exactly their takes (2026-11-05) ----
         # Every writer of the per-shot takes ships them and no other: Maya's

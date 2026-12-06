@@ -293,42 +293,25 @@ class _AnimationTasksMixin(_TaskDataMixin):
         """
         from blendertk.env_utils.fbx_utils import FbxUtils
 
-        # Stage the write NOW (mirror of mayatk's): the curve-proxy transport
-        # -- Blender's exporter cannot ship custom-property animation, so each
-        # keyed render-effect channel and emissive weight rides one transient
-        # Empty whose scale.x carries the curve (FbxUtils.STAGERS) -- and a
-        # preview that must stand down. The checks after this task and the
-        # hierarchy baseline the write records see the same nodes. The write's
-        # bracket stages again (a stager whose nodes still stand is skipped)
-        # and finishes after the write; a run that stops before it (a declined
-        # check, an empty export set, a cancel) never reaches it, so the finish
-        # is also a deferred restore, run on every exit -- finishing twice is
-        # safe.
+        # Stage the write NOW (mirror of mayatk's: a preview that must stand
+        # down, an old scene's migration): the checks after this task and the
+        # hierarchy baseline the write records see the same scene, and the
+        # producers read the staged scene. The write's bracket stages again
+        # (idempotent) and finishes after the write; a run that stops before
+        # it (a declined check, an empty export set, a cancel) never reaches
+        # it, so the finish is also a deferred restore, run on every exit --
+        # finishing twice is safe.
         table = FbxUtils.stage()
         self.stage_deferred_restore(
             "export_stagers", lambda: FbxUtils._run_stagers("finish", table)
         )
-        # A carrier that already exists joins the export set before the
-        # proxies are read (the keyed emissive weights' proxies hang under
-        # it), and the proxies join before the publish: the frames they claim
-        # are part of the range the write bakes. A carrier
-        # the publish creates joins after it.
+        # Carriers that already exist join the export set BEFORE the publish:
+        # the producers read the set. A carrier the publish creates joins
+        # after it.
         self._include_data_export_node()
-
-        # The proxies of what ships join the export set -- the rule the write
-        # ships them by -- and claim the frames they key: theirs sit outside
-        # the exported objects' own extent by construction. The stagers make
-        # one for every keyed object in the file; another object's would ship
-        # here as a stray Empty and widen the bake range for nothing.
-        shipped = list(self.objects or [])
-        proxies = [
-            p
-            for p in FbxUtils._staged_nodes(table)
-            if p.parent in shipped and p not in shipped
-        ]
-        if proxies:
-            self.objects = shipped + proxies
-            self._cover_frame_range(proxies)
+        # The render effects of what ships claim the frames they key before
+        # the publish cuts them per take (``RenderEffects.export_record``).
+        self._cover_effect_frames()
 
         self._scene_snapshot = self._publish_scene_records()
         self._include_data_export_node()
@@ -490,44 +473,47 @@ class _AnimationTasksMixin(_TaskDataMixin):
         self.stage_deferred_restore("frame_range", restore)
         scene.frame_start, scene.frame_end = int(start), int(end)
 
-    def _cover_frame_range(self, objects) -> None:
-        """Widen the scene's frame range so *objects*' keys all fall inside it.
+    def _cover_effect_frames(self) -> None:
+        """Widen the scene's frame range so the keys of what ships' render
+        effects all fall inside it.
 
-        Blender bakes animation over the SCENE range, so a curve keyed outside
-        it ships flattened to its extrapolated value.  The weight-curve proxies
-        are staged in :meth:`export_data_node`, whose keys sit outside the
-        exported objects' own extent by construction, so the range they need is
-        claimed here rather than inferred by whichever source the Bake Range
-        dial selected.  Only ever widens (never clips someone else's range),
-        and rides the same staged restore.
+        Blender bakes over the SCENE range, and a shotless file's one take is
+        that range: the ``render_effects`` record cuts each curve to it. An
+        effect -- an emissive copy's weight above all, keyed in its material
+        -- can sit outside the exported objects' own key extent, which the
+        Bake Range dial measures, so the range it needs is claimed here.
+        Only ever widens (never clips someone else's range), and rides the
+        same staged restore.
 
-        Both halves are load-bearing.  The immediate widen covers the case
+        Both halves are load-bearing. The immediate widen covers the case
         where Bake Range is OFF (nothing else sets the range at all), and the
         :meth:`_require_range_coverage` claim covers the case where it is not:
         that task runs LAST and would otherwise overwrite this widen with its
-        own measurement -- verified to clip a 300-400 proxy span back to the
-        exported objects' 10-200 before the claim existed.
+        own measurement.
         """
-        from blendertk.anim_utils._anim_utils import AnimUtils
+        from blendertk.env_utils.fbx_utils import FbxUtils
+        from blendertk.mat_utils.render_opacity.render_effects import RenderEffects
 
-        rng = AnimUtils._key_range(AnimUtils.get_fcurves(objects))
-        if rng is None:
+        scope = tuple(o.name for o in self._live_objects()) or None
+        stated = RenderEffects.effect_curves(FbxUtils.export_context(scope=scope))
+        frames = [float(k[0]) for c in stated.get("curves") or () for k in c["keys"]]
+        if not frames:
             return
+        first, last = math.floor(min(frames)), math.ceil(max(frames))
         # Claim FIRST, unconditionally: the widen below is skipped when the
         # scene range already covers these keys, but set_bake_animation_range
-        # runs later and measures the EXPORTED OBJECTS, which is a different
-        # (and routinely narrower) span -- so a scene that needed no widen
-        # still needs the claim, or the proxies ship clipped anyway.
-        self._require_range_coverage(math.floor(rng[0]), math.ceil(rng[1]))
+        # runs later and measures the EXPORTED OBJECTS, a different (and
+        # routinely narrower) span.
+        self._require_range_coverage(first, last)
         scene = self._scene()
-        start = min(scene.frame_start, math.floor(rng[0]))
-        end = max(scene.frame_end, math.ceil(rng[1]))
+        start = min(scene.frame_start, first)
+        end = max(scene.frame_end, last)
         if (start, end) == (scene.frame_start, scene.frame_end):
             return
         self._set_frame_range(start, end)
         self.logger.info(
             f"Widened the export frame range to {int(start)}-{int(end)} so the "
-            "staged keyed-weight curves bake in full."
+            "render effects' keys play in full."
         )
 
     def apply_declared_takes(self, enabled: bool = True):

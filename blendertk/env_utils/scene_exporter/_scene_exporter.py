@@ -1320,8 +1320,7 @@ class SceneExporter(ptk.SceneExporterBase):
     }
 
     def _force_carrier_readability(self, export_objects, fbx_options: dict) -> None:
-        """When the ``data_export`` carrier (or a staged curve proxy) is in the export
-        set, force the two exporter options that make it readable — Blender's FBX
+        """When the ``data_export`` carrier is in the export set, force the two exporter options that make it readable — Blender's FBX
         exporter drops custom properties by default and excluded object types outright,
         so a user preset carrying ``use_custom_props: false`` or an ``object_types``
         without ``EMPTY`` would ship a carrier holding nothing (or no carrier at all) with

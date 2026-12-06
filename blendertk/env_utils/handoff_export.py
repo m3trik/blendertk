@@ -54,13 +54,8 @@ class BlenderExportMixin:
 
     #: ``FbxUtils.STAGERS`` names this bridge's write runs (mirror of mayatk's
     #: ``export_stagers``).  A stager mutates the scene for the write and undoes
-    #: it after; it produces no record.  A bridge whose consumer READS the
-    #: curve-proxy transport (the Unity importers rebind it) names
-    #: ``"render_effects"``: each keyed channel, and each emissive-group
-    #: copy's weight, is staged as one proxy Empty, which the write ships
-    #: beside the object it hangs under.  Not the default: a bake or DCC hand-off has no
-    #: consumer for a ``<node>__opacity`` child and would ship it as a stray
-    #: Empty.  Which RECORDS a hand-off refreshes is
+    #: it after; it produces no record.  None by default: what a stager stages
+    #: serves one consumer.  Which RECORDS a hand-off refreshes is
     #: not a bridge decision: the write runs with a HANDOFF context, which
     #: refreshes exactly the ``ptk.SceneRecords.Kind.DERIVED`` records (the visibility tracks
     #: read the curves themselves, which an artist edits between one push and
@@ -91,6 +86,15 @@ class BlenderExportMixin:
     #: objects, the USD its light prims, so each node arrives for its statement.
     include_lights: bool = False
 
+    #: Whether this bridge plays a send that carries no animation on a take
+    #: of its own (the WebXR page plays such a file as one clip): its context
+    #: then states that take, the scene range (``ExportContext.take_window``),
+    #: so the records that count from a take's start (``audio``,
+    #: ``render_effects``) state their cues and curves as an animated send's
+    #: do. Off by default: a receiver that plays no clip has no take. Mirror
+    #: of mayatk's flag of the same name.
+    plays_still_take: bool = False
+
     #: Whether an animated write splits the scene's declared shots into one
     #: FBX take each (:meth:`FbxUtils.apply_takes_from_node`). On where the far
     #: side plays the FBX's takes: the WebXR preview's GLB carries one clip per
@@ -115,7 +119,9 @@ class BlenderExportMixin:
         the DERIVED records refresh) scoped to what it ships, as the Scene
         Exporter's is -- so its export-scoped records state what it ships, not
         the whole scene. ``None`` scopes nothing out. *writer* is the carrier
-        the send writes, which states the records' unit. Mirror of mayatk's."""
+        the send writes, which states the records' unit. A still send of a
+        bridge that plays one take (:attr:`plays_still_take`) states it, the
+        scene range. Mirror of mayatk's."""
         from blendertk.env_utils.fbx_utils import FbxUtils
 
         scope = (
@@ -123,12 +129,15 @@ class BlenderExportMixin:
             if objects is None
             else tuple(o if isinstance(o, str) else o.name for o in objects)
         )
-        return FbxUtils.export_context(
+        ctx = FbxUtils.export_context(
             mode=ptk.ExportContext.HANDOFF,
             writer=writer,
             writer_options=writer_options,
             scope=scope,
         )
+        if ctx.animated is False and self.plays_still_take:
+            ctx.take_window = FbxUtils._take_window(ptk.ExportContext())  # the scene range
+        return ctx
 
     def _includes_animation(self, params: Dict[str, Any]) -> bool:
         """Whether this send carries animation: ``INCLUDE_ANIMATION`` when
@@ -554,17 +563,7 @@ class BlenderExportMixin:
                 for o in dup_of:
                     if o.parent in dup_of:
                         dup_of[o].parent = dup_of[o.parent]
-                # A curve proxy the open staging hung under a copied object
-                # rides the copy for the write, as Maya's strip copy carries
-                # its children: the write ships a staged node only beside its
-                # parent, and the original stays out of the file. Unity binds a
-                # proxy by its parent's path, so the fade lands on the copy.
-                moved = []  # (proxy, original parent)
                 try:
-                    for node in btk.FbxUtils._staged_nodes():
-                        if node.parent in dup_of:
-                            moved.append((node, node.parent))
-                            node.parent = dup_of[node.parent]
                     for obj, _ in dups:
                         data = getattr(obj, "data", None)
                         if data is not None and hasattr(data, "materials"):
@@ -575,14 +574,6 @@ class BlenderExportMixin:
                         **fbx_opts,
                     )
                 finally:
-                    # Back under its original before the copies go: the
-                    # bracket's finish removes it, but a proxy re-rooted by a
-                    # removed parent would sit at the world origin until then.
-                    for node, original in moved:
-                        try:
-                            node.parent = original
-                        except ReferenceError:
-                            pass
                     for obj, copied_data in dups:
                         try:
                             bpy.data.objects.remove(obj, do_unlink=True)

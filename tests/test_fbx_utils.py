@@ -462,7 +462,7 @@ try:
             {ptk.SceneRecords.MATERIALS: (_row[0], _row[1], "export_recrd")},
         ):
             _typo_producers = FbxUtils.producers([ptk.SceneRecords.MATERIALS])
-        _stage_row = FbxUtils.STAGERS["render_effects"]
+        _stage_row = FbxUtils.STAGERS["shadow_v2_fade"]
         with _rr_mock.patch.dict(
             FbxUtils.STAGERS,
             {
@@ -996,10 +996,11 @@ try:
         f"transport={named_transport} shown={shown_for_write}",
     )
 
-    # ---- staged transport nodes ride beside the object they hang under -------
-    # Blender writes only selected objects, so a curve proxy a stager made
-    # never reached a bridge's FBX: the bracket records what each stager's
-    # prepare returned, and the write selects the ones whose parent ships.
+    # ---- a bracketed write ships the keyed channel in its record -------------
+    # The record states each keyed channel's curve, so the bracket stages no
+    # node: a write ships its objects and the carrier, and the record names
+    # the curves of what it ships (until 2026-12-06 a curve-proxy Empty per
+    # channel rode beside its object, selected with it).
     def keyed_fader(name):
         bpy.ops.mesh.primitive_cube_add()
         obj = bpy.context.active_object
@@ -1013,59 +1014,37 @@ try:
     scene.frame_start, scene.frame_end = 1, 10
     fader = keyed_fader("FadeCube")
     keyed_fader("OtherCube")
-    marker = ptk.MeshConvert.CURVE_PROXY_MARKER
-    proxy_out = os.path.join(tmp, "proxies.fbx")
-    alone_out = os.path.join(tmp, "proxies_alone.fbx")
+    record_out = os.path.join(tmp, "effects_record.fbx")
     check(
-        "render_effects is an export stager, and stages the emissive-group "
-        "copies' weights too (no stager of their own)",
-        "render_effects" in FbxUtils.STAGERS and "emissive_groups" not in FbxUtils.STAGERS,
+        "no export stager stages render effects: the record states the curves",
+        "render_effects" not in FbxUtils.STAGERS,
         f"{sorted(FbxUtils.STAGERS)}",
     )
-    with FbxUtils.export_prepared(stagers=("render_effects",)):
-        FbxUtils.export(filepath=proxy_out, objects=[fader], bake_anim=True)
-    left = [o.name for o in bpy.data.objects if o.get(marker)]
-    shipped_models = ptk.FbxFile.load(proxy_out, raw_payloads=False).object_names(
+    with FbxUtils.export_prepared(FbxUtils.export_context(scope=("FadeCube",))):
+        FbxUtils.export(
+            filepath=record_out, objects=[fader, DataNodes.EXPORT], bake_anim=True
+        )
+    shipped_models = ptk.FbxFile.load(record_out, raw_payloads=False).object_names(
         "Model"
     )
+    shipped_curves = ptk.MeshConvert.record_curves(
+        ptk.FbxMedia.record(record_out, ptk.SceneRecords.VISIBILITY.key)
+    )
     check(
-        "a staged curve proxy ships beside its object; its sibling's stays out",
-        "FadeCube__opacity" in shipped_models
-        and "OtherCube__opacity" not in shipped_models,
+        "the record names the shipped object's curve, its sibling's stays out",
+        {t for by_clip in shipped_curves.values() for t, _c in by_clip} == {"FadeCube"},
+        f"{shipped_curves}",
+    )
+    check(
+        "the write staged no node",
+        not [n for n in shipped_models if "__" in n]
+        and not [o.name for o in bpy.data.objects if "__" in o.name],
         f"{sorted(shipped_models)}",
     )
-    check("the bracket removes the proxies after the write", not left, f"{left}")
-    FbxUtils.export(filepath=alone_out, objects=[fader], bake_anim=True)
-    check(
-        "a write outside a staging bracket ships no proxy",
-        "FadeCube__opacity"
-        not in ptk.FbxFile.load(alone_out, raw_payloads=False).object_names("Model"),
-    )
 
-    # A hidden object cannot be selected, so the write drops it (and says so);
-    # its staged proxy, a fresh visible Empty, shipped anyway, re-rooted at the
-    # file's root -- where Unity applies a proxy's curve to every Renderer.
-    hidden_fader = keyed_fader("HiddenFader")
-    hidden_fader.hide_set(True)
-    hidden_out = os.path.join(tmp, "proxies_hidden.fbx")
-    with FbxUtils.export_prepared(stagers=("render_effects",)):
-        FbxUtils.export(
-            filepath=hidden_out, objects=[fader, hidden_fader], bake_anim=True
-        )
-    hidden_models = ptk.FbxFile.load(hidden_out, raw_payloads=False).object_names(
-        "Model"
-    )
-    check(
-        "a proxy whose object the write drops stays out with it",
-        "HiddenFader" not in hidden_models
-        and "HiddenFader__opacity" not in hidden_models
-        and "FadeCube__opacity" in hidden_models,
-        f"{sorted(hidden_models)}",
-    )
-
-    # The keyed emissive weights' proxies hang under the carrier, linked into
-    # its collections: a carrier in an excluded collection was shown for the
-    # write and its proxies were not, so the weights stayed out of the file.
+    # A carrier in an excluded collection is shown for the write, and its
+    # record carries the keyed emissive weight (it once carried them on proxy
+    # Empties under the carrier, which the exclusion kept out of the file).
     from blendertk.mat_utils.emissive_groups import EmissiveGroups
 
     reset_anim()
@@ -1087,17 +1066,21 @@ try:
     else:
         exclude_carrier(glow_carrier)
         glow_out = os.path.join(tmp, "emissive_excluded.fbx")
-        with FbxUtils.export_prepared(stagers=("render_effects",)):
+        with FbxUtils.export_prepared(FbxUtils.export_context()):
             FbxUtils.export(
                 filepath=glow_out, objects=[glow_cube, glow_carrier], bake_anim=True
             )
         glow_models = ptk.FbxFile.load(glow_out, raw_payloads=False).object_names(
             "Model"
         )
+        glow_curves = ptk.MeshConvert.record_curves(
+            ptk.FbxMedia.record(glow_out, ptk.SceneRecords.VISIBILITY.key)
+        )
         check(
-            "a carrier in an excluded collection ships its keyed weights' proxies",
-            DataNodes.EXPORT in glow_models and "GlowMat_glow__emission" in glow_models,
-            f"{sorted(glow_models)}",
+            "a carrier in an excluded collection ships, its record carrying the keyed weight",
+            DataNodes.EXPORT in glow_models
+            and any(("GlowMat_glow", "emission") in by_clip for by_clip in glow_curves.values()),
+            f"{sorted(glow_models)} {glow_curves}",
         )
         check(
             "the carrier is left in its excluded collection after the write",

@@ -163,14 +163,11 @@ class _FbxUtilsInternal(object):
     def _is_transport_node(obj) -> bool:
         """Is *obj* a node whose payload is its CUSTOM PROPERTIES -- a
         ``data_export`` carrier (``DataNodes.is_carrier``, the record
-        contract's test), or a staged curve proxy
-        (``ptk.MeshConvert.CURVE_PROXY_MARKER``)?"""
+        contract's test)?"""
         from blendertk.node_utils.data_nodes import DataNodes
 
         try:
-            return DataNodes.is_carrier(obj.name) or bool(
-                obj.get(ptk.MeshConvert.CURVE_PROXY_MARKER)
-            )
+            return DataNodes.is_carrier(obj.name)
         except (AttributeError, ReferenceError):
             return False
 
@@ -178,9 +175,8 @@ class _FbxUtilsInternal(object):
     def _force_carrier_readability(objects, options: dict) -> List[str]:
         """Force the options a shipped transport node needs to be READ.
 
-        The ``data_export`` carrier and a staged curve proxy carry their payload
-        as custom properties, which Blender's exporter drops by default, on an
-        Empty, which an ``object_types`` without ``EMPTY`` drops outright --
+        The ``data_export`` carrier carries its payload as custom properties,
+        which Blender's exporter drops by default, on an Empty, which an ``object_types`` without ``EMPTY`` drops outright --
         either way the node arrives holding nothing, or not at all, and nothing
         says so: the failure that looks most like success. Shipping the node
         and shipping what makes it readable are one decision, so no option set
@@ -266,11 +262,9 @@ class _FbxUtilsInternal(object):
         at all (``select_set`` raises). So its flags are cleared and, where
         that is not enough, it is linked to the scene's root collection for the
         block. Lifted from the Scene Exporter's carrier task (2026-10-05), so
-        every writer ships the carrier the same way. A curve proxy staged under
-        the carrier (an emissive group copy's weight) is linked into the carrier's
-        collections, so it is hidden or excluded with it and revealed with it;
-        any other hidden object stays the caller's to decide
-        (:meth:`FbxUtils.export` drops it, and says so).
+        every writer ships the carrier the same way. Any other hidden object
+        stays the caller's to decide (:meth:`FbxUtils.export` drops it, and
+        says so).
         """
         from blendertk.node_utils.data_nodes import DataNodes
 
@@ -278,15 +272,8 @@ class _FbxUtilsInternal(object):
         undo = []
         try:
             for obj in _FbxUtilsInternal._resolved_objects(objects):
-                parent = obj.parent
-                is_carrier = DataNodes.is_carrier(obj.name)
-                rides_carrier = (
-                    parent is not None
-                    and DataNodes.is_carrier(parent.name)
-                    and bool(obj.get(ptk.MeshConvert.CURVE_PROXY_MARKER))
-                )
                 # A linked carrier is not this file's to edit.
-                if not (is_carrier or rides_carrier) or getattr(obj, "library", None):
+                if not DataNodes.is_carrier(obj.name) or getattr(obj, "library", None):
                     continue
                 undo.append(_FbxUtilsInternal._reveal_carrier(obj, view_layer))
             yield
@@ -296,8 +283,7 @@ class _FbxUtilsInternal(object):
 
     @staticmethod
     def _reveal_carrier(carrier, view_layer) -> Callable[[], None]:
-        """Clear whatever hides *carrier* (or a curve proxy riding it) in
-        *view_layer*; return the undo.
+        """Clear whatever hides *carrier* in *view_layer*; return the undo.
 
         The eye is per view layer -- the window's, the one the write selects in
         (windowless, the bare calls read the scene's default layer).
@@ -1224,13 +1210,16 @@ class _FbxUtilsInternal(object):
         clamping never bites on that path.
 
         Returns the number of takes written; 0 (tree untouched) when the file
-        holds no single baked AnimStack to split.
+        holds no single baked AnimStack to split -- none at all where nothing
+        moves, whose takes ``ptk.FbxMedia.hold_takes`` adds after.
         """
         find, finds = _FbxUtilsInternal._find_elem, _FbxUtilsInternal._find_elems
         objects_el = find(root, b"Objects")
         conns_el = find(root, b"Connections")
         takes_el = find(root, b"Takes")
         stacks = finds(objects_el, b"AnimationStack") if objects_el else []
+        if conns_el is not None and not stacks:
+            return 0  # nothing moves: the takes are added after (FbxMedia.hold_takes)
         if conns_el is None or len(stacks) != 1:
             logger.warning(
                 f"Cannot split animation takes: expected one baked AnimStack in "
@@ -2007,7 +1996,6 @@ class FbxUtils(_FbxUtilsInternal):
     HOOKS: Dict[str, Tuple[str, str, str]] = {
         "take_stash": ("blendertk.anim_utils.key_stash._key_stash", "KeyStash", "active"),
         "dependency_dirs": ("blendertk.light_utils.lightmap_baker.lightmap_records", "LightmapRecords", "search_dirs"),
-        "staging_scope": ("blendertk.mat_utils.render_opacity.render_effects", "RenderEffects", "scope_export"),
         "withheld_records": ("blendertk.light_utils.lightmap_baker.lightmap_records", "LightmapRecords", "withheld"),
     }
 
@@ -2074,14 +2062,11 @@ class FbxUtils(_FbxUtilsInternal):
 
     #: Export stagers: name -> (module, class, prepare, finish); a ``None``
     #: finish is a one-way stage; a stager registered for the session runs in
-    #: every bracket.  A ``prepare`` that RETURNS objects staged transport
-    #: nodes: they are recorded until its finish (:attr:`_staged`), and
-    #: :meth:`export` ships each one whose parent ships -- Blender writes only
-    #: what is selected, so a curve proxy hanging under an exported object
-    #: would otherwise stay behind (mayatk's exporter carries a child with its
-    #: parent).
+    #: every bracket (mirror of mayatk's). A stager mutates the scene for the
+    #: write (a preview standing down, an old scene's migration) and undoes it
+    #: after; it produces no record and stages no node.
     STAGERS: Dict[str, Tuple[str, str, str, Optional[str]]] = {
-        # One-way, and before render_effects stages the keys it reads (mirror
+        # One-way, and before the render_effects record reads the keys (mirror
         # of mayatk's row): a shadow plane baked under shadows v2 keyed its
         # fade, which every v3 reader evaluates from the shadows record --
         # stripped, so an old file ships it once. On the planes the write
@@ -2101,15 +2086,6 @@ class FbxUtils(_FbxUtilsInternal):
             "ShadowRig",
             "stage_preview_fade",
             None,
-        ),
-        # The curve-proxy transport (mirror of mayatk's row): one child Empty
-        # per keyed render-effect channel, ``<object>__<channel>``, whose
-        # scale.x carries the curve Unity's RenderEffectsImporter rebinds.
-        "render_effects": (
-            "blendertk.mat_utils.render_opacity.render_effects",
-            "RenderEffects",
-            "stage_export_proxies",
-            "finish_export",
         ),
         # One-way: a marker baked before 2026-09-23 still carries its map's
         # folder, and markers ride every FBX -- lifted into the private record
@@ -2142,12 +2118,6 @@ class FbxUtils(_FbxUtilsInternal):
     _bracket_snapshots: List[ptk.ExportSnapshot] = []
     #: The context of the write in progress (:meth:`write_context`).
     _write_context: Optional[ptk.ExportContext] = None
-    #: Stager name -> the transport nodes its ``prepare`` returned, until its
-    #: ``finish`` runs.  While they stand, preparing that stager again is a
-    #: no-op: a Blender object is a reference, so re-staging (which pre-cleans
-    #: and rebuilds) would free the very nodes an export set already holds --
-    #: where mayatk's re-stage by name is harmless.
-    _staged: Dict[str, List[Any]] = {}
 
     @staticmethod
     def _resolve_row(
@@ -2310,17 +2280,6 @@ class FbxUtils(_FbxUtilsInternal):
             # Written for the bracket's write alone (a transient record, a
             # narrowed one): the bracket puts the file's own copy back.
             cls._bracket_snapshots.append(snapshot)
-        # Staging made before the write knew its scope narrows to it now: the
-        # emissive-group copies' proxies ride the carrier, which every write
-        # ships (the ``staging_scope`` hook; a bracket re-staging after reads
-        # the same context through :meth:`write_context`).
-        if ctx.mode != ptk.ExportContext.AUTHORING:
-            scope = cls.hook("staging_scope")
-            if scope is not None:
-                try:
-                    scope(ctx)
-                except Exception:  # noqa: BLE001 - a scope never costs the publish
-                    logger.warning("The staging was not narrowed to the write.", exc_info=True)
         return snapshot
 
     @classmethod
@@ -2328,19 +2287,9 @@ class FbxUtils(_FbxUtilsInternal):
         """The context of the write in progress: the one its bracket opened
         with, else the one its publish ran under (a writer that stages
         before it publishes, as the Scene Exporter does, stages again after);
-        ``None`` outside an export. A stager whose nodes every write ships
-        -- the emissive-group copies' proxies under the carrier -- stages
-        only what the write ships by it."""
+        ``None`` outside an export. A stager that touches only what the
+        write ships reads its scope here."""
         return cls._write_context
-
-    @staticmethod
-    def unstage(nodes) -> None:
-        """Forget *nodes* among what the stagers staged (:attr:`_staged`),
-        before they are removed: a stager one of whose nodes is gone is
-        forgotten whole, and its other nodes would no longer ride."""
-        gone = {n.as_pointer() for n in nodes}  # fresh wrappers: never ``is``
-        for name, staged in list(FbxUtils._staged.items()):
-            FbxUtils._staged[name] = [n for n in staged if n.as_pointer() not in gone]
 
     @classmethod
     def publish_authored(cls, records) -> ptk.ExportSnapshot:
@@ -2391,73 +2340,23 @@ class FbxUtils(_FbxUtilsInternal):
         """Run one *phase* (``"prepare"`` / ``"finish"``) of every stager in
         *table*, each isolated; ``finish`` runs in reverse order (LIFO).
 
-        The objects a ``prepare`` returns are recorded as staged
-        (:attr:`FbxUtils._staged`) and forgotten at its ``finish`` -- raising
-        or not; a stager whose staged nodes all still stand is not prepared
-        again (see :attr:`FbxUtils._staged`)."""
+        A ``prepare`` is idempotent: a writer that stages before it
+        publishes (the Scene Exporter) stages again in its bracket."""
         items = list(table.items())
         if phase == "finish":
             items.reverse()
         for name, (prepare, finish) in items:
-            if phase == "prepare" and FbxUtils._staged_nodes((name,)):
-                continue  # staged and standing: the export set holds them
             fn = prepare if phase == "prepare" else finish
             if fn is None:
-                if phase == "finish":
-                    FbxUtils._staged.pop(name, None)
                 continue
             try:
-                result = fn()
+                fn()
             except Exception:  # one subsystem's failure must not block others
-                result = None
                 logger.warning(
                     "Export stager %r failed to %s.", name, phase, exc_info=True
                 )
-            if phase == "finish":
-                FbxUtils._staged.pop(name, None)
-                continue
-            if finish is None:
-                # A one-way stage stages no transport node: what it returns
-                # (the planes a fade retirement changed) is the scene's own
-                # and ships as the caller chose -- recorded, each would ship
-                # only beside a selected parent and block the next prepare.
-                continue
-            nodes = FbxUtils._as_staged(result)
-            if nodes:
-                FbxUtils._staged[name] = nodes
         if phase == "finish" and not FbxUtils._export_depth:
             FbxUtils._write_context = None  # the write is over
-
-    @staticmethod
-    def _as_staged(result) -> List[Any]:
-        """The Blender objects among what a stager's ``prepare`` returned --
-        a count, a list of names or ``None`` stage no node."""
-        if not isinstance(result, (list, tuple)):
-            return []
-        try:
-            import bpy
-        except ImportError:
-            return []
-        return [n for n in result if isinstance(n, bpy.types.Object)]
-
-    @staticmethod
-    def _staged_nodes(names: Optional[Iterable[str]] = None) -> List[Any]:
-        """The standing transport nodes the named stagers (``None``: all)
-        staged; a stager one of whose nodes was removed since is forgotten,
-        so its next ``prepare`` stages afresh."""
-        found: List[Any] = []
-        for name in list(FbxUtils._staged) if names is None else names:
-            nodes = FbxUtils._staged.get(name)
-            if not nodes:
-                continue
-            try:
-                for node in nodes:
-                    node.name  # a removed object raises here
-            except ReferenceError:
-                FbxUtils._staged.pop(name, None)
-                continue
-            found.extend(nodes)
-        return found
 
     # -- the bracket -------------------------------------------------------
 
@@ -2710,11 +2609,12 @@ class FbxUtils(_FbxUtilsInternal):
         through :meth:`export` and the Scene Exporter, 2026-11-05: keys 10-100
         under a 1-120 range shipped a 1-120 take declaring 1-120). So no
         Blender write needs its window fitted. A write that carries no
-        animation has none."""
-        if ctx.animated is False:
-            return None
+        animation has none -- unless its writer states the take it plays the
+        file on (``ctx.take_window``: a WebXR push's one clip)."""
         if getattr(ctx, "take_window", None):
             return (float(ctx.take_window[0]), float(ctx.take_window[1]))
+        if ctx.animated is False:
+            return None
         return FbxUtils.bake_range()
 
     #: The range the write in progress will set before it bakes, stated by its
@@ -2823,67 +2723,6 @@ class FbxUtils(_FbxUtilsInternal):
         return len(norm)
 
     @staticmethod
-    def stage_curve_proxy(name: str, parent, fcurve, *markers: str, value=None, interpolation=None):
-        """Stage one transient Empty whose ``scale.x`` carries *fcurve*, for an FBX write.
-
-        The curve-proxy transport shared by every producer that has to ship a
-        per-object (or per-group) float curve: Blender's FBX exporter cannot
-        ship custom-property animation, and Unity flattens what does arrive
-        onto the root Animator with empty paths. Object transform animation,
-        by contrast, keeps its hierarchy path through every consumer -- and
-        scale is the one channel unit conversion never touches. The Empty is
-        parented under *parent*, linked into its collections, keyed with each
-        keyframe of *fcurve* (interpolation copied per key) and stamped with
-        every *markers* custom property -- always including
-        ``ptk.MeshConvert.CURVE_PROXY_MARKER``, which the GLB conversion strips
-        on and the Unity importer recognizes. *value* maps each key's value
-        (``hide_render`` -> the transport's visible-at-1); *interpolation*
-        gives every key one (``"CONSTANT"`` for a stepped channel).
-
-        Returns:
-            The created proxy object, or ``None`` when *name* is already taken
-            (logged by the caller, who knows what the curve was for).
-        """
-        import bpy
-
-        from blendertk.anim_utils._anim_utils import AnimUtils
-
-        if bpy.data.objects.get(name) is not None:
-            return None
-        proxy = bpy.data.objects.new(name, None)  # None data -> Empty
-        for marker in set(markers) | {ptk.MeshConvert.CURVE_PROXY_MARKER}:
-            proxy[marker] = True
-        proxy.parent = parent
-        collections = list(getattr(parent, "users_collection", ()) or ())
-        if not collections:
-            scene = getattr(bpy.context, "scene", None)
-            collections = [scene.collection] if scene is not None else []
-        for coll in collections:
-            coll.objects.link(proxy)
-        # keyframe_insert rather than action.fcurves.new -- slot-aware across
-        # Blender 4.4+/5.x -- then copy each key's interpolation. Keyed on the
-        # frame rounded to 1e-4, not to a whole number: sub-frame keys
-        # (0.4 / 0.6) would otherwise collide onto one entry.
-        for kp in sorted(fcurve.keyframe_points, key=lambda k: k.co[0]):
-            proxy.scale[0] = value(kp.co[1]) if value is not None else kp.co[1]
-            proxy.keyframe_insert(data_path="scale", index=0, frame=kp.co[0])
-        dst = next(
-            (
-                f
-                for f in AnimUtils.get_fcurves([proxy])
-                if f.data_path == "scale" and f.array_index == 0
-            ),
-            None,
-        )
-        if dst is not None:
-            interp = {
-                round(k.co[0], 4): k.interpolation for k in fcurve.keyframe_points
-            }
-            for k in dst.keyframe_points:
-                k.interpolation = interpolation or interp.get(round(k.co[0], 4), k.interpolation)
-        return proxy
-
-    @staticmethod
     def apply_takes_from_node(node=None, attr=None) -> int:
         """Arm the takes the scene declares for the next write.
 
@@ -2954,18 +2793,14 @@ class FbxUtils(_FbxUtilsInternal):
                 are collected instead and logged as a WARNING (count + first names):
                 content loss must never be silent. ``strict=True`` raises
                 ``RuntimeError`` with that list instead of exporting without them.
-                The ``data_export`` carrier (with any curve proxy staged under
-                it) is the exception: a metadata node, it is shown for the write
-                and hidden again after it.
+                The ``data_export`` carrier is the exception: a metadata node,
+                it is shown for the write and hidden again after it.
             **fbx_opts: overrides merged over the defaults, forwarded to
                 ``bpy.ops.export_scene.fbx``.
 
         What the deliverable's own nodes need is the write's to guarantee, not
-        the caller's: the carrier and every staged curve proxy ship readable
-        (``use_custom_props``, ``EMPTY`` -- forced, and said, over options
-        that would drop them); a proxy the open staging made ships with the
-        object it hangs under, and stays out with it when that object cannot
-        be selected (:attr:`STAGERS`); a light the shadow record names as a
+        the caller's: the carrier ships readable (``use_custom_props``,
+        ``EMPTY`` -- forced, and said, over options that would drop it); a light the shadow record names as a
         plane's source passes a type filter without ``LIGHT``; and an animated
         write carries each shipped object's keyed ``hide_render`` as its FBX
         ``Visibility`` curve, which the exporter does not write.
@@ -3024,25 +2859,15 @@ class FbxUtils(_FbxUtilsInternal):
         # after a write that selected *objects* -- even when the write raises -- the
         # scope mayatk's export takes.
         with CoreUtils.window_context_override(), CoreUtils.preserved_selection():
-            # What ships: the objects asked for, else the selection -- plus
-            # each transport node the open staging made under one of them
-            # (STAGERS). A whole-scene write ships the scene, which the type
-            # filter alone narrows.
+            # What ships: the objects asked for, else the selection. A
+            # whole-scene write ships the scene, which the type filter alone
+            # narrows.
             if objects is not None:
                 shipping = _FbxUtilsInternal._resolved_objects(objects)
             elif selection_only:
                 shipping = list(CoreUtils.selected_objects())
             else:
                 shipping = None
-            riders = set()  # the staged nodes' pointers (see the selection below)
-            if selection_only and shipping:
-                staged = FbxUtils._staged_nodes()
-                riders = {node.as_pointer() for node in staged}
-                shipping += [
-                    node
-                    for node in staged
-                    if node.parent in shipping and node not in shipping
-                ]
             written = (
                 shipping if selection_only else list(bpy.context.scene.objects)
             ) or []
@@ -3054,7 +2879,7 @@ class FbxUtils(_FbxUtilsInternal):
                     r for r in repaired if r.partition("=")[0].rstrip("+") in fbx_opts
                 ]
                 (logger.warning if overruled else logger.info)(
-                    "FBX export ships the data_export carrier or a curve proxy: "
+                    "FBX export ships the data_export carrier: "
                     "forced %s%s.",
                     ", ".join(repaired),
                     " over the options given" if overruled else "",
@@ -3077,21 +2902,9 @@ class FbxUtils(_FbxUtilsInternal):
                 dropped = []
                 if shipping is not None:
                     bpy.ops.object.select_all(action="DESELECT")
-                    # Staged nodes last: each ships only beside the object it
-                    # hangs under, so one whose object was dropped (hidden,
-                    # say) stays out too -- re-rooted, its curve would reach
-                    # every Renderer in Unity. The drop is reported for the
-                    # object itself.
-                    for obj in sorted(shipping, key=lambda o: o.as_pointer() in riders):
+                    for obj in shipping:
                         if obj in left_out:
                             continue
-                        parent = obj.parent if obj.as_pointer() in riders else None
-                        if parent is not None:
-                            try:
-                                if not parent.select_get():
-                                    continue
-                            except RuntimeError:  # outside the layer
-                                continue
                         # An unselectable object must not kill the whole export
                         # (an excluded-collection member makes select_set RAISE),
                         # but it will be silently absent from the FBX — a hidden
@@ -3149,6 +2962,19 @@ class FbxUtils(_FbxUtilsInternal):
                             visibility,
                             (scene.frame_start, scene.frame_end),
                             scene.name,
+                        )
+                    if opts.get("bake_anim"):
+                        # Blender's exporter writes no take for a file nothing
+                        # moves in: the takes the records play on are added.
+                        fps = scene.render.fps / scene.render.fps_base
+                        takes = FbxUtils._pending_takes or [
+                            (scene.name, scene.frame_start, scene.frame_end)
+                        ]
+                        ptk.FbxMedia.hold_takes(
+                            filepath,
+                            {name: (start / fps, end / fps) for name, start, end in takes},
+                            shotless=not FbxUtils._pending_takes,
+                            logger=logger,
                         )
         return filepath
 

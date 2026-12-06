@@ -74,8 +74,8 @@ class _UsdUtilsInternal(object):
 
     @staticmethod
     def _carrier_subtrees():
-        """Every ``data_export`` carrier and the objects under it (a staged
-        proxy rides there): what no USD write ships."""
+        """Every ``data_export`` carrier and the objects under it: what no
+        USD write ships (a USD stage states the records in its own layer)."""
         from blendertk.node_utils.data_nodes import DataNodes
 
         carriers = DataNodes.get_export_nodes()

@@ -3,7 +3,7 @@ Run: blender --background --factory-startup --python blendertk/tests/test_render
 
 Verifies: create adds a keyable 'opacity' prop + drives Principled Alpha (single-user material);
 key_fade dual-keys opacity (linear) AND render visibility (stepped) — the Unity-parity invariant;
-sync/prepare_for_export mirror opacity→visibility; remove strips every artifact.
+sync mirrors opacity→visibility; the export record reads the keys as authored; remove strips every artifact.
 """
 
 import sys
@@ -189,7 +189,7 @@ try:
     except RuntimeError:
         check("key_fade auto_create does not hit the create() visibility guard", False)
 
-    # ============================ PREPARE FOR EXPORT (no mirror) ============================
+    # ======================== EXPORT READS THE SCENE AS AUTHORED ========================
     reset()
     c = cube("Hand")
     c.data.materials.append(mat("Hm"))
@@ -202,11 +202,12 @@ try:
     check(
         "no visibility keys after hand-keying opacity", fcurve(c, "hide_render") is None
     )
-    synced = RenderEffects.prepare_for_export()
-    RenderEffects.finish_export()
-    check("prepare_for_export syncs nothing", synced == [], f"{synced}")
+    from blendertk.env_utils.fbx_utils import FbxUtils as _AsAuthored
+
+    with _AsAuthored.export_prepared(_AsAuthored.export_context()):
+        pass
     check(
-        "prepare_for_export writes no visibility mirror",
+        "an export writes no visibility mirror",
         fcurve(c, "hide_render") is None,
     )
     # Authored visibility is left exactly as authored, however few its keys.
@@ -219,12 +220,13 @@ try:
     RenderEffects.set_key(c, "hide_render", 1, 0.0, "CONSTANT")
     RenderEffects.set_key(c, "hide_render", 10, 1.0, "CONSTANT")
     authored = [tuple(kp.co) for kp in fcurve(c, "hide_render").keyframe_points]
-    synced = RenderEffects.prepare_for_export()
+    with _AsAuthored.export_prepared(_AsAuthored.export_context()):
+        pass
     kept = [tuple(kp.co) for kp in fcurve(c, "hide_render").keyframe_points]
     check(
-        "prepare_for_export leaves fewer visibility keys than opacity keys as authored",
-        synced == [] and kept == authored,
-        f"{synced} {kept}",
+        "an export leaves fewer visibility keys than opacity keys as authored",
+        kept == authored,
+        f"{kept}",
     )
 
     # ============================ CREATE GUARD on existing vis keys ============================
@@ -309,70 +311,56 @@ try:
     RenderEffects.create([c])
     RenderEffects.key_fade([c], start=8, end=23, direction="in")
 
-    tracks = RenderEffects.visibility_tracks()
-    track = next((t for t in tracks if t["node"] == c.name), None)
-    check("visibility_tracks finds the keyed object", track is not None)
-    # hide_render is INVERTED on the way out: the published contract is glTF's
-    # (1 == visible), not Blender's (1 == hidden).
-    # Version 2: the track names its channels; the fade's hide_render keys are
-    # the opacity's mirror, so the record names the opacity alone.
+    def _effect_keys():
+        """The scene's effect curves by (target, channel), in frames."""
+        return {
+            (x["target"], x["channel"]): x["keys"]
+            for x in RenderEffects.effect_curves().get("curves") or ()
+        }
+
+    # The fade's hide_render keys are the opacity's mirror, so the record
+    # states the opacity alone; a fade has no setting, so it needs no track.
     check(
-        "the track names the opacity and not its mirror",
-        track == {"node": c.name, "channels": ["opacity"]},
-        detail=repr(track),
+        "effect_curves states the opacity and not its mirror",
+        set(_effect_keys()) == {(c.name, "opacity")},
+        detail=repr(sorted(_effect_keys())),
     )
-    # A keyed hide_render with no opacity is its own channel, and its proxy
-    # carries it visible-at-1 (the contract's, not Blender's hidden-at-1).
+    check(
+        "a fade needs no track",
+        RenderEffects.visibility_tracks() == [],
+        detail=repr(RenderEffects.visibility_tracks()),
+    )
+    # A keyed hide_render with no opacity is its own channel, stated visible at
+    # 1 (the contract's, glTF's) and stepped, where Blender's is hidden at 1.
     bl = cube("Blink")
     RenderEffects.set_key(bl, "hide_render", 1, 0.0, "CONSTANT")
     RenderEffects.set_key(bl, "hide_render", 10, 1.0, "CONSTANT")
-    blink = next((t for t in RenderEffects.visibility_tracks() if t["node"] == bl.name), None)
     check(
-        "a keyed hide_render alone publishes visibility",
-        blink == {"node": bl.name, "channels": ["visibility"]},
-        detail=repr(blink),
-    )
-    staged = {p.name: p for p in RenderEffects.stage_export_proxies()}
-    vis_proxy = staged.get("Blink__visibility")
-    vis_keys = (
-        [
-            (k.co[0], k.co[1], k.interpolation)
-            for k in next(
-                f for f in vis_proxy.animation_data.action.fcurves if f.data_path == "scale"
-            ).keyframe_points
-        ]
-        if vis_proxy is not None
-        and vis_proxy.animation_data
-        and getattr(vis_proxy.animation_data.action, "fcurves", None)
-        else None
-    )
-    RenderEffects.remove_export_proxies()
-    check(
-        "the visibility proxy is stepped and visible at 1",
-        vis_proxy is not None
-        and "Gate__visibility" not in staged
-        and (vis_keys is None or vis_keys == [(1.0, 1.0, "CONSTANT"), (10.0, 0.0, "CONSTANT")]),
-        detail=repr((sorted(staged), vis_keys)),
+        "a keyed hide_render alone is stated stepped and visible at 1",
+        _effect_keys().get((bl.name, "visibility")) == [[1.0, 1.0, "step"], [10.0, 0.0, "step"]],
+        detail=repr(_effect_keys().get((bl.name, "visibility"))),
     )
     bpy.data.objects.remove(bl, do_unlink=True)
 
-    # The record states no frame and no rate: the curves ride the takes.
+    # The record states no frame and no rate: each key is in seconds from its
+    # take's start.
     ptk.SceneRecords.SHOTS.save(DataNodes, {"shots": [{"clip": "Shot_1"}]})
     RenderEffects.refresh_export_metadata()
     published = ptk.SceneRecords.VISIBILITY.load(DataNodes) or {}
     check(
         "refresh_export_metadata publishes the channel",
-        published.get("version") == RenderEffects.SCHEMA_VERSION == 2,
+        published.get("version") == RenderEffects.SCHEMA_VERSION == 3,
     )
     check(
-        "the record holds no frame and no rate",
-        set(published) == {"version", "tracks"},
+        "the record holds its curves, no frame and no rate",
+        set(published) == {"version", "tracks", "curves"}
+        and {(x["target"], x["channel"]) for x in published["curves"]} == {(c.name, "opacity")},
         detail=repr(sorted(published)),
     )
     ptk.SceneRecords.SHOTS.clear(DataNodes)
 
-    # A scoped write states the tracks of what it ships (mirror of mayatk's):
-    # another object's track warned "not in this GLB". Added: 2026-10-31
+    # A scoped write states the curves of what it ships (mirror of mayatk's):
+    # another object's warned "not in this GLB". Added: 2026-10-31
     sc_other = cube("Other")
     sc_other.data.materials.append(mat("OtherM"))
     RenderEffects.create([sc_other])
@@ -380,17 +368,16 @@ try:
     sc_ctx = ptk.ExportContext(scope=(c.name,), nodes=frozenset({c.name}))
     sc_record = RenderEffects.export_record(sc_ctx)
     check(
-        "a scoped write's record names the tracks of what it ships",
+        "a scoped write's record states the curves of what it ships",
         sc_record is not None
-        and [t["node"] for t in sc_record.payload["tracks"]] == [c.name],
-        detail=repr(sc_record and sc_record.payload.get("tracks")),
+        and {x["target"] for x in sc_record.payload["curves"]} == {c.name},
+        detail=repr(sc_record and sc_record.payload.get("curves")),
     )
     sc_whole = RenderEffects.export_record(ptk.ExportContext())
     check(
         "an unscoped write names every keyed object",
         sc_whole is not None
-        and sorted(t["node"] for t in sc_whole.payload["tracks"])
-        == sorted([c.name, sc_other.name]),
+        and {x["target"] for x in sc_whole.payload["curves"]} == {c.name, sc_other.name},
     )
     RenderEffects.remove([sc_other])
     bpy.data.objects.remove(sc_other)
@@ -589,44 +576,21 @@ try:
     tracks = RenderEffects.visibility_tracks()
     t = next((x for x in tracks if x["node"] == "Glow"), None)
     check(
-        "a highlight-only object publishes its channel and colour",
+        "a highlight's track is its color stops",
         t is not None
-        and t["channels"] == ["highlight"]
+        and set(t) <= {"node", "highlight_color", "highlight_color_dim"}
         and t["highlight_color"] == [1.0, 0.0, 0.0],
         detail=repr(t),
     )
-    proxies = RenderEffects.stage_export_proxies()
+    _glow_keys = _effect_keys().get(("Glow", "highlight")) or []
     check(
-        "stage_export_proxies makes one marked Empty per keyed channel",
-        [p.name for p in proxies] == ["Glow__highlight"]
-        and proxies[0].parent is box
-        and proxies[0].get(RenderEffects.PROXY_MARKER),
-        detail=repr([p.name for p in proxies]),
-    )
-    from blendertk.anim_utils._anim_utils import (
-        AnimUtils,
-    )  # slot-aware (4.4+/5.x drop Action.fcurves)
-
-    pfc = (
-        next(
-            (
-                f
-                for f in AnimUtils.get_fcurves([proxies[0]])
-                if f.data_path == "scale" and f.array_index == 0
-            ),
-            None,
-        )
-        if proxies
-        else None
-    )
-    check(
-        "the proxy's scale.x carries the curve",
-        pfc is not None and len(pfc.keyframe_points) == len(fc.keyframe_points),
-    )
-    RenderEffects.remove_export_proxies()
-    check(
-        "remove_export_proxies deletes them",
-        bpy.data.objects.get("Glow__highlight") is None,
+        "the record's curve plays the pulse: the authored keys' values at their frames",
+        _glow_keys
+        and all(
+            any(approx(f, kp.co[0]) and approx(v, kp.co[1]) for f, v, _i in _glow_keys)
+            for kp in fc.keyframe_points
+        ),
+        detail=repr(_glow_keys[:6]),
     )
     RenderEffects.remove([box], channel="highlight")
     check(
@@ -983,22 +947,22 @@ try:
     overlay = RenderEffects.preview_channels(
         ["PreviewPulsed"], channel="opacity", keys=expected, fps=_fps
     )
-    tracks = (overlay.get(_ptk.SceneRecords.VISIBILITY.key) or {}).get("tracks") or [{}]
-    curves = (overlay.get(_ptk.MeshConvert.EFFECT_PREVIEW_KEY) or {}).get("curves") or [{}]
+    _previewed = _ptk.MeshConvert.record_curves(
+        overlay.get(_ptk.SceneRecords.VISIBILITY.key) or {}
+    ).get("", {})
+    _planned = _previewed.get(("PreviewPulsed", "opacity")) or []
     check(
-        "preview_channels overlays the planned fade on the named object",
-        tracks[0] == {"node": "PreviewPulsed", "channels": ["opacity"]}
-        and curves[0].get("target") == "PreviewPulsed"
-        and [[round(t * _fps, 4), v] for t, v in curves[0].get("keys")]
-        == [[round(f, 4), v] for f, v in expected],
-        detail=f"{tracks} {curves}",
+        "preview_channels states the planned fade on the named object",
+        [[round(k[0] * _fps, 3), round(k[1], 6)] for k in _planned]
+        == [[round(f, 3), round(v, 6)] for f, v in expected],
+        detail=f"{_planned} {expected}",
     )
     check(
         "the overlay writes nothing and leaves the object's own pulse out",
         RenderEffects.ATTR_NAME not in p
         and len(RenderEffects._fcurve(p, '["highlight"]').keyframe_points) == pulse_keys
-        and tracks[0]["channels"] == ["opacity"],
-        detail=f"{list(p.keys())} {tracks[0]}",
+        and set(_previewed) == {("PreviewPulsed", "opacity")},
+        detail=f"{list(p.keys())} {sorted(_previewed)}",
     )
 
     # The fade's preview runs the EXPORTER's own function, so it cannot drift
@@ -1011,11 +975,10 @@ try:
         detail=f"{_faded}",
     )
 
-    # ---- render_effects v2 on a real export (mirror of mayatk's) -------------
+    # ---- render_effects v3 on a real export (mirror of mayatk's) -------------
     # Two shots, one take each; a box fading out in the first and in again in
     # the second, a sphere pulsing, a cube switched off and on by hide_render.
     # Read back with ptk.FbxFile and in the GLB built from it. Added: 2026-11-05
-    import json as _json
     import tempfile as _tempfile
 
     from blendertk.anim_utils.shots._shots import ShotStore as _ShotStore
@@ -1043,9 +1006,9 @@ try:
     _out = _tempfile.mkdtemp(prefix="btk_render_effects_v2_")
     _fbx = os.path.join(_out, "effects.fbx")
     try:
-        # The Scene Exporter's shape: one bracket publishes the records and
-        # stages the curve proxies, and the write ships them with the carrier.
-        with _FbxUtils.export_prepared(_FbxUtils.export_context(), stagers=("render_effects",)):
+        # The Scene Exporter's shape: one bracket publishes the records, and
+        # the write ships them on the carrier.
+        with _FbxUtils.export_prepared(_FbxUtils.export_context()):
             _FbxUtils.apply_takes_from_node()
             _FbxUtils.export(
                 filepath=_fbx,
@@ -1056,37 +1019,33 @@ try:
             )
     finally:
         _ShotStore.clear_active()
-    _file = ptk.FbxFile.load(_fbx, decode_arrays=ptk.FbxFile.CURVE_ARRAYS)
-    _raw = [
-        v for _o, k, v in _file.user_property_items() if k == ptk.SceneRecords.VISIBILITY.key
-    ]
-    _record = _json.loads(bytes(_raw[0]).decode("utf-8")) if _raw else {}
+    _record = ptk.FbxMedia.record(_fbx, ptk.SceneRecords.VISIBILITY.key) or {}
+    _takes = ptk.FbxFile.load(_fbx).take_names()
     check(
         "the FBX takes are the shots",
-        sorted(_file.take_names()) == ["ShotA", "ShotB"],
-        detail=repr(_file.take_names()),
+        sorted(_takes) == ["ShotA", "ShotB"],
+        detail=repr(_takes),
     )
     check(
-        "the FBX record is v2 and names each node's channels",
-        _record.get("version") == 2
-        and set(_record) == {"version", "tracks"}
-        and {t["node"]: t["channels"] for t in _record.get("tracks") or ()}
-        == {"blinker": ["visibility"], "fader": ["opacity"], "glower": ["highlight"]},
-        detail=repr(_record),
+        "the FBX record is v3: its curves, and the highlight's color alone a track",
+        _record.get("version") == 3
+        and set(_record) == {"version", "tracks", "curves"}
+        and [t["node"] for t in _record["tracks"]] == ["glower"],
+        detail=repr({k: v for k, v in _record.items() if k != "curves"}),
     )
-    _curves = ptk.MeshConvert.render_effect_curves(_file)
+    _curves = ptk.MeshConvert.record_curves(_record)
     check(
-        "every channel's proxy curve is read off the FBX in each take",
+        "every channel's curve is stated in each take",
         all(
             {("fader", "opacity"), ("glower", "highlight"), ("blinker", "visibility")}
-            <= set(_curves.get(_take, {}))
+            == set(_curves.get(_take, {}))
             for _take in ("ShotA", "ShotB")
         ),
         detail=repr({k: sorted(v) for k, v in _curves.items()}),
     )
-    _zero = 1 / 30.0  # ShotA opens on frame 1, floored to the 1/30 s grid
+    # Seconds from the take's start: ShotA opens on frame 1.
     _at = {
-        round((t + _zero) * 24, 2): v
+        round(t * 24 + 1, 2): v
         for t, v, _i in _curves.get("ShotA", {}).get(("fader", "opacity"), ())
     }
     check(
@@ -1095,16 +1054,16 @@ try:
         detail=repr(sorted(_at.items())[:20]),
     )
     _steps = {
-        round((t + _zero) * 24): round(v)
+        round(t * 24 + 1): round(v)
         for t, v, _i in _curves.get("ShotA", {}).get(("blinker", "visibility"), ())
     }
     check(
-        "the visibility proxy is visible at 1 and off from frame 10",
+        "the visibility is 1 where shown and off from frame 10",
         _steps.get(1) == 1 and _steps.get(10) == 0,
         detail=repr(sorted(_steps.items())),
     )
     _verdict = ptk.ExportVerifier(fbx=_fbx, sidecar=None).run(["check_fbx_render_effects"])
-    check("the record names exactly the proxies", _verdict.ok, _verdict.summary())
+    check("the verifier finds each curve's target in the file", _verdict.ok, _verdict.summary())
     _glb = os.path.join(_out, "effects.glb")
     ptk.MeshConvert.fbx_to_glb(_fbx, dst=_glb, overwrite=True, prompt=False, lightmaps=False)
     with ptk.MeshConvert.open_glb(_glb) as _edit:
@@ -1120,7 +1079,7 @@ try:
             elif _target.get("path") == "scale" and _names.get(_target.get("node")) in ("fader", "blinker"):
                 _played.setdefault(_anim["name"], set()).add((_names[_target["node"]], "gate"))
     check(
-        "the GLB plays each channel in each clip from the file's curves",
+        "the GLB plays each channel in each clip from the record's curves",
         all(
             {("fader", "opacity"), ("glower", "highlight"), ("fader", "gate"), ("blinker", "gate")}
             <= _played.get(_clip, set())
@@ -1134,7 +1093,7 @@ try:
         detail=repr([m.get("alphaMode") for m in _gltf["materials"]]),
     )
     check(
-        "the GLB carries the record verbatim and no proxy",
+        "the GLB carries the record verbatim and no transport node",
         (_gltf.get("extras") or {}).get(ptk.SceneRecords.VISIBILITY.key) == _record
         and not [n for n in _names.values() if n and "__" in n],
         detail=repr(sorted(n for n in _names.values() if n)),
@@ -1142,11 +1101,10 @@ try:
 
     # ---- the same scene pushed with Include Animation off (the default) -----
     # Bug: such a push played the scene's effects until the curves moved into
-    # the takes (render_effects v2); its FBX has no take, so nothing played.
-    # Fixed: 2026-11-05 -- the push states the scene's curves in its build's
-    # preview overlay, in seconds from the bake range's start (where an
-    # animated write opens its clip), and the GLB plays them on its one clip.
-    # A real push; its build fed exactly what the push handed its deliverer.
+    # the takes (render_effects v2); its FBX has no take, so nothing played
+    # (fixed 2026-11-05; since v3 the file's own record states them per shot,
+    # and the build plays each). A real push; its build fed exactly what the
+    # push handed its deliverer.
     import struct as _struct
 
     from blendertk.env_utils.webxr_preview import WebXrPreview as _WebXrPreview
@@ -1161,7 +1119,9 @@ try:
             glb = os.path.join(_out, "pushed.glb")
             overlay = request.get("data_export")
             type(self).seen.update(
-                takes=ptk.FbxFile.load(payload.primary).take_names(), overlay=overlay
+                takes=ptk.FbxFile.load(payload.primary).take_names(),
+                overlay=overlay,
+                record=ptk.FbxMedia.record(payload.primary, ptk.SceneRecords.VISIBILITY.key),
             )
             ptk.MeshConvert.fbx_to_glb(
                 payload.primary, dst=glb, overwrite=True, prompt=False,
@@ -1185,20 +1145,20 @@ try:
     finally:
         _ShotStore.clear_active()
     _seen = _Build.seen
-    _overlay = _seen.get("overlay") or {}
-    _stated = (_overlay.get(ptk.MeshConvert.EFFECT_PREVIEW_KEY) or {}).get("clips") or []
+    _stated = ptk.MeshConvert.record_curves(_seen.get("record") or {})
     check(
-        "an animation-off push writes no take and states one clip per shot",
+        "an animation-off push writes no take and its record states each shot's curves",
         _pushed is not None
         and not _seen.get("takes")
-        and list(_overlay) == [ptk.MeshConvert.EFFECT_PREVIEW_KEY]
-        and [c["name"] for c in _stated] == ["ShotA", "ShotB"]
+        and _seen.get("overlay") is None
+        and sorted(_stated) == ["ShotA", "ShotB"]
         and all(
-            {(c["target"], c["channel"]) for c in _clip["curves"]}
+            set(_by_target)
             == {("fader", "opacity"), ("glower", "highlight"), ("blinker", "visibility")}
-            for _clip in _stated
+            for _by_target in _stated.values()
         ),
-        detail=f"{_pushed} {_seen.get('takes')} {list(_overlay)} {[c.get('name') for c in _stated]}",
+        detail=f"{_pushed} {_seen.get('takes')} {_seen.get('overlay')} "
+        f"{ {k: sorted(v) for k, v in _stated.items()} }",
     )
     _clips = {}
     if _pushed is not None:
@@ -1219,8 +1179,10 @@ try:
             for _ch in _anim["channels"]:
                 _target, _sampler = _ch["target"], _anim["samplers"][_ch["sampler"]]
                 if _target.get("path") == "pointer":
-                    _note = (_ch.get("extras") or {}).get("render_effects") or {}
-                    _key = (_note.get("node"), _note.get("channel"))
+                    _note = (_ch.get("extras") or {}).get("render_effects")
+                    if not _note:
+                        continue  # the node's KHR_node_visibility, glTF's own
+                    _key = (_note["node"], _note["channel"])
                 elif _target.get("path") == "scale":
                     _key = (_pnames.get(_target.get("node")), "gate")
                 else:
@@ -1279,7 +1241,7 @@ try:
     _glow = _a.get(("glower", "highlight"), ([], []))[1]
     _peak = tuple(round(c, 3) for c in max(_glow, key=sum)) if _glow else None
     check(
-        "the pulse peaks in the colour it was keyed with",
+        "the pulse peaks in the color it was keyed with",
         _peak == (1.0, 0.5, 0.0),
         detail=repr(_peak),
     )
@@ -1288,7 +1250,7 @@ try:
     # Bug: a shot in which nothing moves had no glTF animation (glTF forbids
     # an empty one; FBX2glTF drops the take), so the page lost it from its
     # picker and sequence; at HEAD it was a window in the whole-timeline take.
-    # Fixed: 2026-11-07 -- every declared take, and every clip an overlay
+    # Fixed: 2026-11-07 -- every declared take, and every clip the record
     # states, is a clip spanning its shot, a still one by a hold. ShotC
     # (frames 49-72) holds still. Mirror of mayatk's.
     import math as _math
@@ -1336,7 +1298,7 @@ try:
                     _shots = ((_edit.gltf.get("extras") or {}).get(ptk.SceneRecords.SHOTS.key) or {}).get("shots") or []
             # From the clip's t=0 to the shot's end: an animated take's t=0 is
             # its first key floored to the converter's 1/30 s grid (frame 49 at
-            # 24 fps -> 61/30 s); an overlay's clip opens on the shot's first.
+            # 24 fps -> 61/30 s); a still send's clip opens on the shot's first.
             _zero = _math.floor(49 / 24.0 * 30.0) / 30.0 if _animated else 49 / 24.0
             check(
                 f"a still shot is a clip spanning its shot (animation {'on' if _animated else 'off'})",
@@ -1346,10 +1308,9 @@ try:
                 and _shots[2] == {"clip": "ShotC", "description": "the title"},
                 detail=f"{_spans} {_shots[2:] if _shots else _shots}",
             )
-            # The effects play in the shots that key them, whichever way the
-            # push carries them (Bug: an animated push staged no curve proxy,
-            # so its effects played nowhere. Fixed: 2026-11-07, the render
-            # effects stager, as mayatk's WebXrPreview names it).
+            # The effects play in the shots that key them, on either push
+            # (Bug: an animated push carried no curve, so its effects played
+            # nowhere. Fixed: 2026-11-07; since v3 the record carries them).
             check(
                 f"the shots' effects play (animation {'on' if _animated else 'off'})",
                 all(
@@ -1363,10 +1324,10 @@ try:
         _ShotStore.clear_active()
 
     # ---- an emissive group's weight on an animation-off push ---------------
-    # Bug: a group's weight rides its copy's <material>__emission proxy, in the
-    # takes, so an animation-off push played no group's glow. Fixed: 2026-11-07
-    # -- effect_curves states each animated copy's weight
-    # (EmissiveGroups.weight_curves) and the overlay plays it on each shot's
+    # Bug: a group's weight rode a proxy's curve in the takes, so an
+    # animation-off push played no group's glow. Fixed: 2026-11-07 --
+    # effect_curves states each animated copy's weight
+    # (EmissiveGroups.weight_curves), and the GLB plays it on each shot's
     # clip, starting, ending and peaking where the animated push's does.
     # Mirror of mayatk's.
     import struct as _eg_struct

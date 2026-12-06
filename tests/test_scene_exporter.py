@@ -1395,14 +1395,12 @@ try:
             f"sessions={list(_rb_SB.list_sessions())}",
         )
 
-    # ---- keyed-weight curve proxies: staged through the write, gone after --------------------
-    # An emissive group is materials (2026-11-07): its copy's keyed weight rides
-    # one transient Empty, <material>__emission, under the carrier (scale.x
-    # carries the weight -- Blender's FBX exporter ships no material animation),
-    # staged with render_effects' proxies and removed in perform_export's finally.
-    # Prove the full pipeline: FBX carries the animated proxy AND the record's
-    # material entry, and the scene is left clean.
-    from blendertk.mat_utils.emissive_groups import BlenderEmissiveGroups, EmissiveGroups
+    # ---- a keyed emissive weight ships in the render_effects record ----------------------
+    # An emissive group is materials (2026-11-07), and Blender's FBX exporter ships no
+    # material animation: the record states the copy's weight curve, the write staging
+    # no node for it. Prove the full pipeline: the FBX's record carries the curve and
+    # the material's entry, and the scene gains no node.
+    from blendertk.mat_utils.emissive_groups import EmissiveGroups
 
     def _glowing(obj, name):
         """Give *obj* a material that glows (a group's base needs one)."""
@@ -1442,51 +1440,32 @@ try:
         f"result={result}",
     )
     check(
-        "no curve proxy survives in the scene after the export",
-        not any(o.get(BlenderEmissiveGroups.PROXY_MARKER) for o in bpy.data.objects),
-        f"{[o.name for o in bpy.data.objects if o.get(BlenderEmissiveGroups.PROXY_MARKER)]}",
+        "the export adds no node to the scene but the carrier",
+        {o.name for o in bpy.data.objects} <= {"KeyedWeightCube", DataNodes.EXPORT, DataNodes.INTERNAL},
+        f"{[o.name for o in bpy.data.objects]}",
     )
-
-    reset_scene()
-    imported = FbxUtils.import_fbx(keyed_file, use_custom_props=True)
-    iproxy = next(
-        (o for o in imported if o.name.startswith("WeightMat_glow__emission")), None
-    )
-    ifc = next(
-        (
-            f
-            for f in AnimUtils.get_fcurves([iproxy] if iproxy else [])
-            if f.data_path == "scale" and f.array_index == 0
-        ),
-        None,
-    )
-    # Asserted on the curve's SHAPE (starts on, reaches off) rather than on
-    # absolute frames: the FBX round-trip rebases a take by one frame, so
-    # pinning evaluate(<authored frame>) would be testing Blender's importer.
-    ivals = [k.co[1] for k in ifc.keyframe_points] if ifc else []
+    _kw_record = ptk.FbxMedia.record(keyed_file, ptk.SceneRecords.VISIBILITY.key) or {}
+    _kw_keys = ptk.MeshConvert.record_curves(_kw_record).get("", {}).get(("WeightMat_glow", "emission")) or []
     check(
-        "keyed weight animation rides the FBX on the proxy's scale.x",
-        iproxy is not None
-        and ivals
-        and abs(ivals[0] - 1.0) < 0.01
-        and abs(min(ivals) - 0.0) < 0.01,
-        f"proxy={iproxy and iproxy.name} first={ivals[:1]} min={min(ivals) if ivals else None}",
+        "the keyed weight rides the FBX in the record, on from frame 1 and off from frame 10",
+        _kw_keys
+        and abs(_kw_keys[0][1] - 1.0) < 0.01
+        and abs(_kw_keys[-1][1]) < 0.01
+        and abs(next(t for t, v, _i in _kw_keys if v < 0.01) * (bpy.context.scene.render.fps / bpy.context.scene.render.fps_base) - 9.0) < 0.01,
+        f"{_kw_keys[:3]} .. {_kw_keys[-2:]}",
     )
-    icarrier = next((o for o in imported if o.name.startswith(DataNodes.EXPORT)), None)
-    effects_raw = icarrier.get("render_effects") if icarrier else None
     check(
-        "the render_effects record names the copy beside its proxy (what a reader joins on)",
-        bool(effects_raw) and '"material": "WeightMat_glow"' in effects_raw,
-        f"{effects_raw!r}",
+        "the record's material entry names the copy its curve does (what a reader joins on)",
+        [m.get("material") for m in _kw_record.get("materials") or ()] == ["WeightMat_glow"],
+        f"{_kw_record.get('materials')!r}",
     )
 
     # ---- weight curves keyed OUTSIDE the scene range still ship --------------------------
-    # Blender bakes animation over the SCENE frame range, so a proxy keyed past
-    # scene.frame_end would export flattened to its extrapolated value. The
-    # proxies are staged after set_bake_animation_range has run (and that task is
-    # a user checkbox that may be off, as here), so export_data_node widens the
-    # range itself — and the widen must be undone with the rest of the staged
-    # state once the file is on disk.
+    # A shotless file's one take is the SCENE frame range, and the record cuts each
+    # curve to it, so a weight keyed past scene.frame_end would ship as the one value
+    # it holds there. The range task is a user checkbox that may be off, as here, so
+    # export_data_node widens the range itself — and the widen must be undone with the
+    # rest of the staged state once the file is on disk.
     reset_scene()
     bpy.ops.mesh.primitive_cube_add()
     kw2 = bpy.context.active_object
@@ -1518,44 +1497,18 @@ try:
         f"actual=({scene.frame_start},{scene.frame_end})",
     )
 
-    reset_scene()
-    imported = FbxUtils.import_fbx(late_file, use_custom_props=True)
-    lproxy = next(
-        (o for o in imported if o.name.startswith("LateMat_late__emission")), None
-    )
-    lfc = next(
-        (
-            f
-            for f in AnimUtils.get_fcurves([lproxy] if lproxy else [])
-            if f.data_path == "scale" and f.array_index == 0
-        ),
-        None,
-    )
-    # Without the widen the single scene-range take stops at 250, the 300-320
-    # ramp never gets sampled, and every baked value is the extrapolated 1.0 —
-    # so `min(...) == 0.0` is precisely the regression guard.
-    lvals = [k.co[1] for k in lfc.keyframe_points] if lfc else []
+    # Without the widen the one take stops at 250 and the record states the 1.0
+    # the curve holds there, its fall at 320 left out.
+    _late = ptk.MeshConvert.record_curves(
+        ptk.FbxMedia.record(late_file, ptk.SceneRecords.VISIBILITY.key)
+    ).get("", {}).get(("LateMat_late", "emission")) or []
     check(
-        "keys past scene.frame_end are baked in full, not flattened",
-        lproxy is not None
-        and lvals
-        and abs(lvals[0] - 1.0) < 0.01
-        and abs(min(lvals) - 0.0) < 0.01,
-        f"proxy={lproxy and lproxy.name} first={lvals[:1]} min={min(lvals) if lvals else None}",
-    )
-    # Per-action takes are named "<object>|<action>" and are each rebased to
-    # frame 1; the single scene-range take is named "…|Scene". Read off the
-    # IMPORTED objects (bpy.data.actions still holds authoring leftovers).
-    take_names = {
-        o.animation_data.action.name
-        for o in imported
-        if o.animation_data and o.animation_data.action
-    }
-    check(
-        "the weight curve rides ONE scene-range take with the rest of the export "
-        "(per-action takes would rebase it to frame 1, silently misaligning it)",
-        len(take_names) == 1 and next(iter(take_names)).endswith("|Scene"),
-        f"takes={sorted(take_names)}",
+        "keys past scene.frame_end ship in full, in the take's own seconds",
+        _late
+        and abs(_late[0][1] - 1.0) < 0.01
+        and abs(_late[-1][0] * (bpy.context.scene.render.fps / bpy.context.scene.render.fps_base) - 319.0) < 0.01
+        and abs(_late[-1][1]) < 0.01,
+        f"{_late[:2]} .. {_late[-2:]}",
     )
 
     # ---- check_valid_paths is scoped to the textures that actually ship ------------------
@@ -5560,45 +5513,46 @@ try:
         f"kept mid-run={_kept_mid_run} after={_tm_br._required_range_coverage}",
     )
 
-    # REGRESSION (found while reordering): export_data_node stages the emissive
-    # keyed-weight curve proxies -- whose keys sit OUTSIDE the exported objects'
-    # extent by construction -- and widens the scene range for them. Moving the
-    # range task last made it overwrite that widen: a 300-400 proxy span was
-    # clipped back to the objects' 10-200, so the weight curves would have
-    # shipped flattened to their extrapolated value. _cover_frame_range now
-    # CLAIMS its span through _require_range_coverage as well as widening.
+    # REGRESSION (found while reordering): export_data_node widens the scene range
+    # for the render effects of what ships, whose keys can sit OUTSIDE the exported
+    # objects' extent (an emissive copy's weight is keyed in its material). Moving
+    # the range task last made it overwrite that widen: a 300-400 span was clipped
+    # back to the objects' 10-200, so the weight would have shipped as one value.
+    # _cover_effect_frames CLAIMS its span through _require_range_coverage as well
+    # as widening.
+    def _br_glow(manager, name):
+        """An emissive weight keyed 300-400 on an object of *manager*'s export set."""
+        bpy.ops.mesh.primitive_cube_add()
+        obj = bpy.context.active_object
+        obj.name = name
+        _glowing(obj, f"{name}Mat")
+        EmissiveGroups.add_group(f"{name}_on", {obj.name: [0]})
+        EmissiveGroups.key_weight(f"{name}_on", value=0.0, frame=300)
+        EmissiveGroups.key_weight(f"{name}_on", value=1.0, frame=400)
+        manager.objects = list(manager.objects) + [obj]
+
     _tm_br, _scene_br = _br_manager()
-    _br_proxy = bpy.data.objects.new("br_proxy", None)
-    bpy.context.collection.objects.link(_br_proxy)
-    _br_proxy.scale.x = 0.0
-    _br_proxy.keyframe_insert(data_path="scale", frame=300, index=0)
-    _br_proxy.scale.x = 1.0
-    _br_proxy.keyframe_insert(data_path="scale", frame=400, index=0)
-    _tm_br._cover_frame_range([_br_proxy])
+    _br_glow(_tm_br, "BrGlow")
+    _tm_br._cover_effect_frames()
     _covered = (_scene_br.frame_start, _scene_br.frame_end)
     _tm_br.set_bake_animation_range("keys")
     check(
-        "a staged proxy's claimed span survives the range task running last",
+        "a render effect's claimed span survives the range task running last",
         _covered == (1, 400) and _scene_br.frame_end >= 400,
         f"covered={_covered} after={(_scene_br.frame_start, _scene_br.frame_end)}",
     )
 
-    # ...including when the scene range ALREADY covers the proxies, so
-    # _cover_frame_range takes its no-widen-needed early return: the range task
+    # ...including when the scene range ALREADY covers the effects, so
+    # _cover_effect_frames takes its no-widen-needed early return: the range task
     # measures the EXPORTED OBJECTS (10-200 here), a different and narrower
     # span, so the claim has to be registered before that return, not after it.
     _tm_br, _scene_br = _br_manager()
     _scene_br.frame_start, _scene_br.frame_end = 1, 500
-    _br_proxy2 = bpy.data.objects.new("br_proxy2", None)
-    bpy.context.collection.objects.link(_br_proxy2)
-    _br_proxy2.scale.x = 0.0
-    _br_proxy2.keyframe_insert(data_path="scale", frame=300, index=0)
-    _br_proxy2.scale.x = 1.0
-    _br_proxy2.keyframe_insert(data_path="scale", frame=400, index=0)
-    _tm_br._cover_frame_range([_br_proxy2])
+    _br_glow(_tm_br, "BrGlowInside")
+    _tm_br._cover_effect_frames()
     _tm_br.set_bake_animation_range("keys")
     check(
-        "a proxy span the scene range already covered is still claimed",
+        "an effect span the scene range already covered is still claimed",
         _scene_br.frame_end >= 400,
         f"after={(_scene_br.frame_start, _scene_br.frame_end)}",
     )
@@ -6249,41 +6203,41 @@ try:
     bpy.ops.wm.read_factory_settings(use_empty=True)
     reset_scene()
 
-    # ---- a curve proxy ships beside its own object only (2026-10-05) -------------------
-    # The stagers stage a proxy for EVERY keyed object in the file, and the carrier task
-    # folded all of them into the export set: an export of one object shipped another's
-    # <object>__opacity as a root Empty -- which Unity's importer rebinds onto every
-    # Renderer in the prefab -- and widened the bake range to that object's keys.
+    # ---- an export ships the curves of its own objects only (2026-10-05) ---------------
+    # The export of one object once shipped another's opacity curve -- which an engine
+    # plays on whatever carries the name -- and widened the bake range to that object's
+    # keys. The record is scoped to what ships.
     for _o in (bpy.data.objects, bpy.data.actions):
         for _block in list(_o):
             _o.remove(_block)
     bpy.ops.mesh.primitive_cube_add()
     _px_ship = bpy.context.active_object
-    _px_ship.name = "ProxyShipped"
+    _px_ship.name = "EffectShipped"
     bpy.ops.mesh.primitive_cube_add(location=(3, 0, 0))
     _px_other = bpy.context.active_object
-    _px_other.name = "ProxyOther"
+    _px_other.name = "EffectOther"
     for _o in (_px_ship, _px_other):
         for _f, _a in ((1, 1.0), (10, 0.0)):
             _o["opacity"] = _a
             _o.keyframe_insert('["opacity"]', frame=_f)
-    _px_dir = os.path.join(tmp, "proxy_scope")
+    _px_dir = os.path.join(tmp, "effect_scope")
     os.makedirs(_px_dir, exist_ok=True)
     SceneExporter().perform_export(
         export_dir=_px_dir,
         objects=[_px_ship],
-        output_name="proxy_scope",
+        output_name="effect_scope",
         export_visible=True,
         tasks={"export_data_node": True},
     )
-    _px_models = ptk.FbxFile.load(
-        os.path.join(_px_dir, "proxy_scope.fbx"), raw_payloads=False
-    ).object_names("Model")
+    _px_curves = ptk.MeshConvert.record_curves(
+        ptk.FbxMedia.record(
+            os.path.join(_px_dir, "effect_scope.fbx"), ptk.SceneRecords.VISIBILITY.key
+        )
+    )
     check(
-        "a curve proxy ships beside its own object only, never another's",
-        "ProxyShipped__opacity" in _px_models
-        and "ProxyOther__opacity" not in _px_models,
-        f"{sorted(_px_models)}",
+        "an export's record states its own objects' curves, never another's",
+        set(_px_curves.get("", {})) == {("EffectShipped", "opacity")},
+        f"{_px_curves}",
     )
 
     # ---- a leftover carrier the publish removes leaves the export set (2026-11-03) -----
