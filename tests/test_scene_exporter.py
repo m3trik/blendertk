@@ -4956,6 +4956,59 @@ try:
         f"actual=({scene.frame_start},{scene.frame_end})",
     )
 
+    # A USD holds one timeline and no takes (OpenUSD has none yet: the
+    # stand-in OPENUSD_TAKES), so its animation record states each shot's
+    # range, in seconds, as the takes the FBX above split (mirror of mayatk's;
+    # the user's call, 2026-12-05).
+    exp_usd_takes = SceneExporter()
+    usd_takes_ok = exp_usd_takes.perform_export(
+        export_dir=out_dir,
+        objects=[shot_cube],
+        output_name="takes_usd_test",
+        export_visible=True,
+        tasks={"output_format": "usd", "export_data_node": True},
+    )
+    usd_shots = (
+        ptk.UsdDelivery.records(exp_usd_takes.export_path, keys=["animation"]).get("animation")
+        if usd_takes_ok
+        else None
+    ) or {}
+    usd_fps = usd_shots.get("fps") or 0
+    check(
+        "a USD's animation record states each shot's range, in seconds, as the FBX's takes",
+        usd_takes_ok is True
+        and [
+            (s["clip"], round(s.get("start", -1) * usd_fps, 6), round(s.get("end", -1) * usd_fps, 6))
+            for s in usd_shots.get("shots") or []
+        ]
+        == [(t["name"], t["start"], t["end"]) for t in FbxUtils.declared_takes()],
+        f"result={usd_takes_ok} record={usd_shots} takes={FbxUtils.declared_takes()}",
+    )
+    # Each range lands on the stage's own samples, inside its range: a reader
+    # cuts at seconds times the stage's timeCodesPerSecond.
+    usd_codes, usd_samples, usd_span = [], set(), (0.0, 0.0)
+    if usd_takes_ok:
+        from pxr import Usd
+
+        usd_stage = Usd.Stage.Open(exp_usd_takes.export_path)
+        usd_rate = usd_stage.GetTimeCodesPerSecond()
+        for prim in usd_stage.Traverse():
+            for attr in prim.GetAttributes():
+                if attr.GetName().startswith("xformOp:"):
+                    usd_samples.update(attr.GetTimeSamples())
+        usd_span = (usd_stage.GetStartTimeCode(), usd_stage.GetEndTimeCode())
+        usd_codes = [
+            round(s.get(edge, -1) * usd_rate, 6)
+            for s in usd_shots.get("shots") or []
+            for edge in ("start", "end")
+        ]
+    check(
+        "each shot's range lands on the USD stage's own samples, inside its range",
+        bool(usd_codes)
+        and all(c in usd_samples and usd_span[0] <= c <= usd_span[1] for c in usd_codes),
+        f"codes={usd_codes} span={usd_span} samples={sorted(usd_samples)[:8]}..",
+    )
+
     reset_scene()
     for a in list(bpy.data.actions):
         bpy.data.actions.remove(a)

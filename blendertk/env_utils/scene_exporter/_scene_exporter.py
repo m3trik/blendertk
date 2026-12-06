@@ -756,8 +756,8 @@ class SceneExporter(ptk.SceneExporterBase):
 
         The layer is written beside *usd_path*, in the run's stage: animation
         sampled only across the frames that carry motion
-        (:meth:`UsdUtils.sampling_frame_range`; the scene range is set for the
-        call and restored), the objects and their materials under one root
+        (:meth:`UsdUtils.sampling_frame_range`, over the scene range widened to
+        cover the declared takes; it is set for the call and restored), the objects and their materials under one root
         prim named after the file, the stage stating the scene's unit as the
         FBX write does (``apply_unit_scale``). The package then states the
         records of the ``data_export`` carriers the write ships on one prim of
@@ -766,9 +766,14 @@ class SceneExporter(ptk.SceneExporterBase):
         layer), and carries each file the layer or a record names, the sounds
         the cues play included.
         """
+        from blendertk.env_utils.fbx_utils import FbxUtils
+
         options = dict(self.USD_EXPORT_OPTIONS)
         options.update(getattr(self, "_usd_options", None) or {})
-        frame_range = UsdUtils.sampling_frame_range(export_objects)
+        # Every frame a shot spans, as the FBX bakes it: the record states
+        # each shot's range (OPENUSD_TAKES), so the samples hold it whole.
+        declared = FbxUtils.declared_takes()
+        frame_range = UsdUtils.sampling_frame_range(export_objects, declared)
         if frame_range:
             options["export_animation"] = True
             self.logger.info(f"USD: sampling frames {frame_range[0]}-{frame_range[1]}.")
@@ -799,7 +804,6 @@ class SceneExporter(ptk.SceneExporterBase):
         # map read through Separate Color); its render-active UV map is ``st``.
         from blendertk.audio_utils._audio_utils import AudioUtils
         from blendertk.env_utils._env_utils import EnvUtils
-        from blendertk.env_utils.fbx_utils import FbxUtils
         from blendertk.env_utils.material_records import MaterialRecords
 
         # Where the delivery looks for a file a record names, as the FBX's does.
@@ -818,10 +822,13 @@ class SceneExporter(ptk.SceneExporterBase):
             for obj in DataNodes.get_export_nodes()
             if obj in export_objects
         ]
+        # A USD holds no takes: its shots' ranges are the takes an FBX
+        # would split, stated in the record (OPENUSD_TAKES, a stand-in).
+        takes = declared if carriers else ()
         return ptk.UsdDelivery.package(
             written,
             usd_path,
-            self._usd_records(carriers),
+            self._usd_records(carriers, takes),
             search_dirs=dirs,
             walk_root=walk_root,
             track_files=AudioUtils.track_files,

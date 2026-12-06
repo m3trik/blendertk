@@ -621,6 +621,7 @@ class UsdUtils(_UsdUtilsInternal):
     @staticmethod
     def sampling_frame_range(
         objects: Optional[List[Any]] = None,
+        takes: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Tuple[float, float]]:
         """The frames a USD export is worth sampling, or ``None`` for a static one.
 
@@ -635,13 +636,24 @@ class UsdUtils(_UsdUtilsInternal):
         * actions only -> their ``frame_range`` union, clamped to the scene range
           (a stray far-out key must not multiply the sample count)
 
+        The scene range is the scene's own, widened to cover *takes*.
+
         Args:
             objects: scope the question to these objects (a selection send);
                 ``None`` asks the whole current scene.
+            takes: The declared takes the delivery states
+                (``{"name", "start", "end"}`` in frames:
+                ``FbxUtils.declared_takes``): the scene's range widens to cover
+                them, as the FBX's bake range does, so a shot running past it
+                ships whole. ``None`` widens nothing.
         """
         import bpy
 
         scene = bpy.context.scene
+        first, last = scene.frame_start, scene.frame_end
+        for take in takes or ():
+            first = min(first, math.floor(take["start"]))
+            last = max(last, math.ceil(take["end"]))
         objects = list(objects) if objects is not None else list(scene.objects)
         lo = hi = None
         for ob in objects:
@@ -649,14 +661,14 @@ class UsdUtils(_UsdUtilsInternal):
             if ob is None:
                 continue
             if ob.constraints:
-                return (scene.frame_start, scene.frame_end)
+                return (first, last)
             data = getattr(ob, "data", None)
             owners = (ob, data, getattr(data, "shape_keys", None))
             for ad in [getattr(o, "animation_data", None) for o in owners if o]:
                 if ad is None:
                     continue
                 if ad.nla_tracks or ad.drivers:
-                    return (scene.frame_start, scene.frame_end)
+                    return (first, last)
                 if ad.action:
                     a, b = ad.action.frame_range
                     lo = a if lo is None else min(lo, a)
@@ -665,8 +677,8 @@ class UsdUtils(_UsdUtilsInternal):
             return None
         # floor/ceil, not int(): int() truncates toward zero, which would clip a
         # key at 20.5 down to 20 (losing motion) and mis-round negative frames.
-        start = max(scene.frame_start, math.floor(lo))
-        end = min(scene.frame_end, math.ceil(hi))
+        start = max(first, math.floor(lo))
+        end = min(last, math.ceil(hi))
         if end < start:  # keys live entirely outside the scene's own time
             return None
         return (start, end)

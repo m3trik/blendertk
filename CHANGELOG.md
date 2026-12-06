@@ -1,6 +1,11 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-05 -- Added: a USD delivery states each shot's range, as Maya's does (`env_utils/scene_exporter/_scene_exporter.py` `_write_usd`).** The write hands `FbxUtils.declared_takes` to pythontk's `SceneExporterBase._usd_records`.
+  - Tests: `tests/test_scene_exporter.py`, the checks "a USD's animation record states each shot's range, in seconds, as the FBX's takes" and "each shot's range lands on the USD stage's own samples, inside its range".
+- **2026-12-05 -- Fixed: a shot running past the scene's range shipped cut short in a USD (`env_utils/usd.py` `UsdUtils.sampling_frame_range`), as in Maya.** `sampling_frame_range` takes the declared takes (`takes=`) and widens the scene range it clamps to over them, as the FBX's bake range does; `_write_usd` passes `FbxUtils.declared_takes`.
+  - Tests: the check "each shot's range lands on the USD stage's own samples" failed first (frames 26 to 30 unsampled).
+
 - **2026-12-05 -- Changed: the Scene Exporter's USD format writes one `.usdz` package, its records and media inside (`env_utils/scene_exporter/_scene_exporter.py` `_write_usd`; `_task_textures.py`).** As in Maya: the layer Blender writes is made in the run's stage and packaged by `ptk.UsdDelivery`, the records of every `data_export` carrier the write ships on one prim, every file it names inside; a USD run's processed textures are scratch, where they were kept beside the layer.
   - Tests: `tests/test_scene_exporter.py`, `test_scene_exporter_dependencies.py`.
 
