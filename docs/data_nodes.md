@@ -18,8 +18,7 @@ scene["data_internal"]     ID property group, on each Scene     PRIVATE -- never
 └─ <record key>            string: the record's JSON            one per private record
 
 data_export                plain Empty                          DELIVERABLE -- rides every export
-├─ <record key>            string custom property: JSON         one per deliverable record
-└─ <material>__emission    child Empty, curveProxy, one write   an animated material's emission weight
+└─ <record key>            string custom property: JSON         one per deliverable record
 ```
 
 A record is stored as on Maya: one string per key, enveloped or bare, a clear
@@ -48,15 +47,12 @@ state.
 
 ## What the export carries
 
-As on Maya (mayatk's *What an export carries*): Blender's FBX exporter ships no
-material animation, so each animated material's emission weight (an emissive
-group's copy, keyed by the group's weight) ships on a transient child Empty of
-`data_export` named `<material>__emission` by the material's leaf
-(`ptk.SceneRecords.TRANSPORT`), its `scale.x` keyed (marked
-`emissiveGroupProxy` and `curveProxy`; the `render_effects` stager adds it for
-the write and removes it after). The render-effects curves ride
-`<object>__opacity` / `<object>__highlight` / `<object>__visibility`
-children, as on Maya.
+As on Maya (mayatk's *What an export carries*). Blender's FBX exporter ships no
+material animation and no visibility, so every keyed effect reaches a reader as
+a curve of the `render_effects` record (`ptk.SceneRecords.TRANSPORT`): an
+object's visibility, opacity and highlight, and an animated material's emission
+weight (an emissive group's copy, keyed by the group's weight). Nothing is
+staged in the scene for it.
 
 ### Getting the carrier into the FBX
 

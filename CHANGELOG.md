@@ -1,6 +1,7 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-06 -- Added: an FBX states when a faded or hidden object is there, in the property every importer plays (pythontk's `FbxMedia.state_presence`, in the export's finish).** Blender's writer keys no visibility, so only a reader of the `render_effects` record hid one; its `Visibility` is now stepped from the record, take by take.
 - **2026-12-06 -- Changed: an export leaves the narration a sheet's Build placed out of the delivery (`audio_utils/_audio_utils.py` `AudioUtils.export_record`).** It plays from the sheet's own files (`ptk.ShotStore.without_narration`); a strip placed by hand ships as before, and the FBX's and the GLB's note name each line left out.
   - Tests: `tests/test_audio_utils.py`, the narration's real build and export (4 checks).
 - **2026-12-06 -- Changed: an export states the render effects' curves in the `render_effects` record and stages nothing in the scene, as Maya's does (`mat_utils/render_opacity/render_effects.py` `RenderEffects.export_record`, `effect_curves`; `mat_utils/emissive_groups.py`; `env_utils/fbx_utils.py`, `handoff_export.py`, `webxr_preview.py`).** Each keyed visibility, opacity, highlight, emission and tint is cut per take, in seconds (pythontk's version 3), where a proxy Empty per channel was staged for the write, its action with it, and removed after.

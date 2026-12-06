@@ -1099,7 +1099,7 @@ try:
     # ---- a v2 bake's fade keys are retired at export ----
     # Bug: a plane baked under shadows v2 kept its keyed ["opacity"] -- a bake
     # skips a baked plane, and only Set Source and Unbake cleared it -- so its
-    # export still shipped a render_effects track for it, and every v3 reader,
+    # export still shipped its fade in render_effects, and every v3 reader,
     # which evaluates the fade itself, faded it twice. An export strips the
     # keys before any record is produced, holds the fade at the intensity, and
     # says so once. Added: 2026-11-07.
@@ -1110,23 +1110,23 @@ try:
     for f, v in ((1, 0.6), (2, 0.0), (3, 0.4)):
         p[ShadowRig.OPACITY_ATTR] = v
         p.keyframe_insert(f'["{ShadowRig.OPACITY_ATTR}"]', frame=f)
-    _v2_tracked = p.name in [t["node"] for t in RenderEffects.visibility_tracks()]
+    _v2_keyed = p.name in [c["target"] for c in RenderEffects.effect_curves().get("curves", ())]
     with FbxUtils.export_prepared(FbxUtils.export_context()) as _v2_snap:
         _v2_fx = _v2_snap.produced.get("render_effects")
-    _v2_nodes = [t["node"] for t in (_v2_fx.payload.get("tracks", []) if _v2_fx else [])]
+    _v2_nodes = [c["target"] for c in (_v2_fx.payload.get("curves", []) if _v2_fx else [])]
     _v2_left = [
         f for f in action_fcurves(p.animation_data.action) if f.data_path == '["opacity"]'
     ]
     _v2_told = [n for n in _v2_snap.noted.get("shadows", []) if p.name in n]
     check(
-        "an export retires a v2 bake's fade keys: no render_effects track, held, told once",
-        _v2_tracked
+        "an export retires a v2 bake's fade keys: no render_effects curve, held, told once",
+        _v2_keyed
         and p.name not in _v2_nodes
         and not _v2_left
         and approx(float(p[ShadowRig.OPACITY_ATTR]), 1.0, 1e-6)
         and approx(ShadowRig.viewport_fade(p), 0.7, 1e-6)
         and len(_v2_told) == 1,
-        f"tracked {_v2_tracked}, {_v2_nodes}, {len(_v2_left)} curve(s), "
+        f"keyed {_v2_keyed}, {_v2_nodes}, {len(_v2_left)} curve(s), "
         f"{float(p[ShadowRig.OPACITY_ATTR]):.3f}, {ShadowRig.viewport_fade(p):.3f}, "
         f"{_v2_snap.noted}",
     )
