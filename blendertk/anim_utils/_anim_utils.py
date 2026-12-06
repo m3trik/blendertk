@@ -3398,7 +3398,7 @@ class AnimUtils(_AnimUtilsInternal):
 
             pool = list(bpy.data.objects)
         else:
-            pool = ptk.make_iterable(objects)
+            pool = ptk.make_iterable(objects, snapshot=True)  # read twice
         s = {"curves_before": 0, "curves_after": 0, "keys_before": 0, "keys_after": 0}
         if extremes:
             s.update({"reduced": 0, "reduce_keys_removed": 0, "reduce_max_error": 0.0})
@@ -3600,7 +3600,7 @@ class AnimUtils(_AnimUtilsInternal):
 
         scene = bpy.context.scene
         if objects is not None:
-            pool = ptk.make_iterable(objects)
+            pool = ptk.make_iterable(objects, snapshot=True)  # read twice
         else:
             pool = [
                 o

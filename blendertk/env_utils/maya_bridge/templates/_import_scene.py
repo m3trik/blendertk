@@ -781,10 +781,11 @@ def scene_lights(cmds, carrier="fbx"):
 
 def _reads_time(cmds):
     """Whether anything in the scene can change with the frame: a time-input
-    curve, or a node wired to a time node (an expression that reads time, a
-    simulation, a cache). A constraint, an IK handle or a driven key is not on
-    the list: its motion is its driver's, and a driver nothing animates holds
-    one pose. mayatk's ``AnimUtils.scene_has_animation``, restated in Maya's own
+    curve, or a node wired to a time node's value (an expression that reads
+    time, a simulation, a cache; a message plug carries none, as the records
+    carrier's keep-alive input). A constraint, an IK handle or a driven key is
+    not on the list: its motion is its driver's, and a driver nothing animates
+    holds one pose. mayatk's ``AnimUtils.scene_has_animation``, restated in Maya's own
     modules so a bare mayapy can ask; the same text in both conversion
     templates. Measured on a real rig with no animation and an 11,250-frame
     range: 595 objects baked on every frame, 160 MB of constant keys in a
@@ -792,8 +793,14 @@ def _reads_time(cmds):
     if cmds.ls(type=("animCurveTL", "animCurveTA", "animCurveTU", "animCurveTT")):
         return True
     return any(
-        cmds.listConnections(clock, source=False, destination=True)
+        not plug.endswith(".message")
         for clock in cmds.ls(type="time") or []
+        for plug in (
+            cmds.listConnections(
+                clock, source=False, destination=True, connections=True, plugs=True
+            )
+            or []
+        )[::2]
     )
 
 

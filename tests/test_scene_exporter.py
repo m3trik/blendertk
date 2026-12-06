@@ -1115,6 +1115,53 @@ try:
         f"actions={sorted(a.name for a in bpy.data.actions)}",
     )
 
+    # (d3) An object whose every curve is static: optimize empties its copy and
+    # the empty is released with its animation data (``_release_emptied``).
+    # The restore still hands the object its own action: before (2026-12-06,
+    # review), it skipped an object holding no animation data and left the
+    # original at 0 users, gone at the next save. A Smart Bake whose baked
+    # curves all go is the same case one restore earlier (its session's).
+    reset_scene()
+    bpy.ops.mesh.primitive_cube_add()
+    _ao_still = bpy.context.active_object
+    _ao_still.name = "GateStaticCube"
+    for _f in (1, 10):
+        _ao_still.location = (1.0, 0.0, 0.0)
+        _ao_still.keyframe_insert("location", index=0, frame=_f)
+    bpy.ops.object.empty_add()
+    _ao_anchor = bpy.context.active_object
+    _ao_anchor.name = "GateStillAnchor"
+    bpy.ops.object.empty_add()
+    _ao_rider = bpy.context.active_object
+    _ao_rider.name = "GateStillRider"
+    _ao_rider.constraints.new("COPY_LOCATION").target = _ao_anchor
+    for _f in (1, 10):
+        _ao_rider.rotation_euler = (0.0, 0.0, 0.25)
+        _ao_rider.keyframe_insert("rotation_euler", index=2, frame=_f)
+    _ao_still_before = (_ao_keys(_ao_still), _ao_keys(_ao_rider))
+    _ao_still_actions = (_ao_still.animation_data.action, _ao_rider.animation_data.action)
+    _ao_actions0 = sorted(a.name for a in bpy.data.actions)
+    _ao_ok = _ao_export(
+        "gate_static", [_ao_still, _ao_anchor, _ao_rider], smart_bake=True
+    )
+
+    def _ao_held(obj):
+        ad = obj.animation_data
+        return ad.action if ad is not None else None
+
+    check(
+        "a curve set the tasks empty: each object comes back on its own action",
+        _ao_ok is True
+        and (_ao_held(_ao_still), _ao_held(_ao_rider)) == _ao_still_actions
+        and (_ao_keys(_ao_still), _ao_keys(_ao_rider)) == _ao_still_before,
+        f"ok={_ao_ok} held={_ao_held(_ao_still)!r}, {_ao_held(_ao_rider)!r}",
+    )
+    check(
+        "...with no copy and no bake left behind",
+        sorted(a.name for a in bpy.data.actions) == _ao_actions0,
+        f"actions={sorted(a.name for a in bpy.data.actions)}",
+    )
+
     # (e) One action on two objects through ONE slot, plus a constrained object
     # Smart Bake swaps onto a fresh action: the restores unwind LIFO -- the
     # bake's session first, then the copies -- and every object is back on its
