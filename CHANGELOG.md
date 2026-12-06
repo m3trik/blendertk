@@ -1,6 +1,8 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-06 -- Changed: an export leaves the narration a sheet's Build placed out of the delivery (`audio_utils/_audio_utils.py` `AudioUtils.export_record`).** It plays from the sheet's own files (`ptk.ShotStore.without_narration`); a strip placed by hand ships as before, and the FBX's and the GLB's note name each line left out.
+  - Tests: `tests/test_audio_utils.py`, the narration's real build and export (4 checks).
 - **2026-12-06 -- Changed: an export states the render effects' curves in the `render_effects` record and stages nothing in the scene, as Maya's does (`mat_utils/render_opacity/render_effects.py` `RenderEffects.export_record`, `effect_curves`; `mat_utils/emissive_groups.py`; `env_utils/fbx_utils.py`, `handoff_export.py`, `webxr_preview.py`).** Each keyed visibility, opacity, highlight, emission and tint is cut per take, in seconds (pythontk's version 3), where a proxy Empty per channel was staged for the write, its action with it, and removed after.
   - Removed: the staging (`RenderEffects.stage_export_proxies`, `scope_export`, `prepare_for_export`, `finish_export`; `BlenderEmissiveGroups.stage_emission_proxy`; `FbxUtils.stage_curve_proxy`, `unstage`). Each has a moved-names row.
 - **2026-12-06 -- Fixed: a file whose shots only fade, glow or play a sound shipped no take (`env_utils/fbx_utils.py` `FbxUtils.export`).** Blender's exporter writes no animation stack when nothing moves; every declared take, or a shotless scene's range where a record plays in it, is now in the file and held (`ptk.FbxMedia.hold_takes`).

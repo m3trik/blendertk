@@ -548,7 +548,9 @@ class AudioUtils(ptk.LoggingMixin):
         shot the file ships one take over the window it declares
         (``FbxUtils._take_window``): the range the write bakes, which Blender
         samples every frame of and none outside, so what it declares is what
-        it holds. A strip no clip plays is noted on *ctx*.
+        it holds. A strip no clip plays is noted on *ctx*; the narration a
+        sheet's build placed stays the sheet's
+        (``ptk.ShotStore.without_narration``).
 
         Parameters:
             ctx: The export's decisions and the records produced before this
@@ -565,7 +567,7 @@ class AudioUtils(ptk.LoggingMixin):
 
         scene = bpy.context.scene
         fps = cls.get_fps(scene)
-        sounds = cls._timeline_sounds(scene, fps)
+        sounds = ptk.ShotStore.without_narration(cls._timeline_sounds(scene, fps), ctx)
         if not sounds:
             return None
         takes = FbxUtils.declared_takes()
