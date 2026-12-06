@@ -5055,6 +5055,30 @@ try:
         and all(c in usd_samples and usd_span[0] <= c <= usd_span[1] for c in usd_codes),
         f"codes={usd_codes} span={usd_span} samples={sorted(usd_samples)[:8]}..",
     )
+    # A shot store that cannot be read stops no USD export: its sampling probe
+    # says the error and states no shot's range. FbxUtils.declared_takes
+    # raises it, so an FBX that splits takes never ships one whole-timeline
+    # take in their place (mirror of mayatk's).
+    from unittest import mock as _st_mock
+
+    def _st_unreadable(*_args, **_kwargs):
+        raise RuntimeError("an unreadable shot store")
+
+    _st_raised = False
+    with _st_mock.patch.object(ptk.ShotStore, "declared_takes", _st_unreadable):
+        try:
+            FbxUtils.declared_takes()
+        except RuntimeError:
+            _st_raised = True
+        _st_ok = SceneExporter().perform_export(
+            export_dir=out_dir,
+            objects=[shot_cube],
+            output_name="takes_usd_unreadable",
+            export_visible=True,
+            tasks={"output_format": "usd", "export_data_node": True},
+        )
+    check("FbxUtils.declared_takes raises a shot store that cannot be read", _st_raised)
+    check("a shot store that cannot be read stops no USD export", _st_ok is True, f"result={_st_ok}")
 
     reset_scene()
     for a in list(bpy.data.actions):

@@ -2497,7 +2497,11 @@ class AnimUtils(_AnimUtilsInternal):
         """
         import bpy
 
-        pool = list(bpy.data.objects) if objects is None else ptk.make_iterable(objects)
+        pool = (
+            list(bpy.data.objects)
+            if objects is None
+            else ptk.make_iterable(objects, snapshot=True)  # read twice
+        )
         curves = AnimUtils.get_fcurves(pool)
         if not curves:
             return {"curves": 0, "snapped": 0, "off_frame": 0}

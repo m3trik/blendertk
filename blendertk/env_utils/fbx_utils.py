@@ -2745,14 +2745,12 @@ class FbxUtils(_FbxUtilsInternal):
         (``ptk.ShotStore.declared_takes`` -- the record publishes no frames, so
         the store is where a take's range lives at export time); empty when
         none is. Read only: a preview push arms these with no scene side
-        effect."""
+        effect. A store that cannot be read raises: an FBX that splits takes
+        must not ship one whole-timeline take in their place (mirror of
+        mayatk's)."""
         from blendertk.anim_utils.shots._shots import ShotStore
 
-        try:
-            return ShotStore.declared_takes()
-        except Exception as error:  # noqa: BLE001 -- a probe must not fail a write
-            logger.warning(f"The shot store's takes could not be read: {error}")
-            return []
+        return ShotStore.declared_takes()
 
     @staticmethod
     def _declared_take_bounds(takes=None):
