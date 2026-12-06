@@ -306,9 +306,10 @@ class SceneExporter(ptk.SceneExporterBase):
             # A config error: an unknown texture file type, or the removed
             # tasks["version"] (the note names the counter replacing it).
             return False
-        # "usd": the deliverable is a USD layer (mirror of mayatk). Same pipeline
-        # up to the write; the FBX-only knobs (preset, takes, GLB) are reported
-        # inert rather than silently ignored.
+        # "usd": the deliverable is a USD package (.usdz: its records and its
+        # media inside; mirror of mayatk). Same pipeline up to the write; the
+        # FBX-only knobs (preset, takes, GLB) are reported inert rather than
+        # silently ignored.
         self._usd_options = dict(usd_options or {})
         if run.usd:
             for key in ("apply_declared_takes", "set_bake_animation_range"):
@@ -543,14 +544,15 @@ class SceneExporter(ptk.SceneExporterBase):
         # the scene-data sidecar and every post-write read describe it.
         self.task_manager.objects = export_objects
         export_succeeded = False
-        # The FBX is written to, and finished in, a LOCAL stage -- the GLB
-        # conversion, the takes and the embedded maps read or rewrite it there
-        # -- and reaches the output directory once (``_deliver``): a synced
+        # The deliverable is written to, and finished in, a LOCAL stage -- the
+        # GLB conversion, the takes and the embedded maps read or rewrite the
+        # FBX there; a USD's layer, its maps and its package are made there --
+        # and reaches the output directory once (``_deliver``): a synced
         # output folder holds a just-written file while it uploads, and a
         # rewrite in place is then refused. Mirror of mayatk's. GLB-only throws
-        # the staged FBX away; USD writes straight to its destination. A
-        # scoped store: the stage goes when the run ends, unless it holds the
-        # only copy of a deliverable whose placement failed (``keep``).
+        # the staged FBX away. A scoped store: the stage goes when the run
+        # ends, unless it holds the only copy of a deliverable whose placement
+        # failed (``keep``).
         stage_store = stage_dir = None
         # The export bracket (mirror of mayatk's): it stages the scene for the
         # write and finishes it in the ``finally`` below, AFTER the GLB
@@ -560,14 +562,11 @@ class SceneExporter(ptk.SceneExporterBase):
         # by ``export_data_node`` or just below.
         FbxUtils.begin_export()
         try:
-            if run.usd:
-                fbx_write_path = self.export_path
-            else:
-                stage_store = ptk.TempArtifacts.scoped("scene_exporter_stage")
-                stage_dir = stage_store.dir_path()
-                fbx_write_path = os.path.join(
-                    stage_dir, os.path.basename(self.export_path)
-                )
+            stage_store = ptk.TempArtifacts.scoped("scene_exporter_stage")
+            stage_dir = stage_store.dir_path()
+            fbx_write_path = os.path.join(
+                stage_dir, os.path.basename(self.export_path)
+            )
 
             # A run with the carrier tasks off still publishes the scene
             # records exactly once before the write (mirror of mayatk's
@@ -663,22 +662,24 @@ class SceneExporter(ptk.SceneExporterBase):
                 )
 
             # A GLB-only run's FBX is not shipped.
-            if not run.glb_only and not run.usd:
-                # The FBX made to read as its GLB twin does -- each pivot set
-                # its own mesh, the probe's highlight copies (the GLB's) in,
-                # and every file the scene records name by file name (the
-                # lightmaps, the reflection probe, the shadow maps) INSIDE it
-                # -- after the GLB, which binds its own copies. Mirror of
-                # mayatk.
-                FbxUtils.finish_deliverable(
-                    fbx_write_path,
-                    glb=glb_alongside,
-                    search_dirs=self.task_manager._lightmap_search_dirs(),
-                    logger=self.logger,
-                )
-                # The finished files, into place (mirror of mayatk): the FBX is
-                # the deliverable; a GLB that cannot land is dropped from the
-                # sidecar rather than failing the run.
+            if not run.glb_only:
+                if not run.usd:
+                    # The FBX made to read as its GLB twin does -- each pivot
+                    # set its own mesh, the probe's highlight copies (the
+                    # GLB's) in, and every file the scene records name by file
+                    # name (the lightmaps, the reflection probe, the shadow
+                    # maps) INSIDE it -- after the GLB, which binds its own
+                    # copies. Mirror of mayatk. (A USD package is finished by
+                    # its write: ``_write_usd``.)
+                    FbxUtils.finish_deliverable(
+                        fbx_write_path,
+                        glb=glb_alongside,
+                        search_dirs=self.task_manager._lightmap_search_dirs(),
+                        logger=self.logger,
+                    )
+                # The finished files, into place (mirror of mayatk): the FBX or
+                # the USD package is the deliverable; a GLB that cannot land is
+                # dropped from the sidecar rather than failing the run.
                 placed = self._deliver(fbx_write_path, self.export_path)
                 if placed != self.export_path:
                     if placed == fbx_write_path:
@@ -749,15 +750,21 @@ class SceneExporter(ptk.SceneExporterBase):
     USD_EXPORT_OPTIONS: Dict[str, Any] = UsdUtils.DELIVERABLE_EXPORT_OPTIONS
 
     def _write_usd(self, usd_path: str, export_objects: List) -> str:
-        """Write *export_objects* as a USD layer (the ``usd`` output format).
+        """Write *export_objects* as the USD delivery at *usd_path* (the
+        ``usd`` output format): one ``.usdz`` package, its records and its
+        media inside (``ptk.UsdDelivery``). Mirror of mayatk's.
 
-        Samples animation only across the frames that carry motion
-        (:meth:`UsdUtils.sampling_frame_range`); the scene range is set for the
-        call and restored. The objects and their materials stand under one root
-        prim named after the file. No ``data_export`` carrier ships
-        (:meth:`UsdUtils.export` leaves every one out: written as
-        ``userProperties``, no USD reader read it), and the stage states the
-        scene's unit, as the FBX write does (``apply_unit_scale``).
+        The layer is written beside *usd_path*, in the run's stage: animation
+        sampled only across the frames that carry motion
+        (:meth:`UsdUtils.sampling_frame_range`; the scene range is set for the
+        call and restored), the objects and their materials under one root
+        prim named after the file, the stage stating the scene's unit as the
+        FBX write does (``apply_unit_scale``). The package then states the
+        records of the ``data_export`` carriers the write ships on one prim of
+        that name over the layer (:meth:`_usd_records`;
+        :meth:`UsdUtils.export` leaves the nodes themselves out of every
+        layer), and carries each file the layer or a record names, the sounds
+        the cues play included.
         """
         options = dict(self.USD_EXPORT_OPTIONS)
         options.update(getattr(self, "_usd_options", None) or {})
@@ -779,34 +786,51 @@ class SceneExporter(ptk.SceneExporterBase):
         # One root prim, so a stage referencing the deliverable receives every
         # object and the materials scope beside them (UsdUtils.single_root).
         written = UsdUtils.export(
-            filepath=usd_path,
+            filepath=os.path.splitext(usd_path)[0] + ".usdc",
             objects=export_objects,
             selection_only=True,
             frame_range=frame_range,
             single_root=True,
             **options,
         )
-        self.logger.info(f"USD written: {written}")
+        self.logger.info(f"USD layer written: {written}")
         self._author_lod_variants(written, export_objects)
         # The record's materials over Blender's own conversion (which drops a
         # map read through Separate Color); its render-active UV map is ``st``.
+        from blendertk.audio_utils._audio_utils import AudioUtils
         from blendertk.env_utils._env_utils import EnvUtils
         from blendertk.env_utils.fbx_utils import FbxUtils
         from blendertk.env_utils.material_records import MaterialRecords
 
+        # Where the delivery looks for a file a record names, as the FBX's does.
+        dirs, walk_root, _ = FbxUtils._dependency_inputs(written, None, None, (), self.logger)
+
         def read_inputs():
             # A USD names every map (an FBX embeds its material maps itself):
             # each found as the file the scene uses, else where the delivery looks.
-            dirs, walk_root, _ = FbxUtils._dependency_inputs(written, None, None, (), self.logger)
             return MaterialRecords.entries(export_objects), list(dirs) + EnvUtils.texture_search_dirs(), walk_root
 
         self._state_usd_materials(written, ("st",), read_inputs)
-        return written
+        # Every carrier the write ships, as an FBX would (mirror of mayatk's).
+        channels = DataNodes.dump_export_nodes(decode=False)
+        carriers = [
+            (obj.name, obj.parent is None, channels.get(obj.name_full) or {})
+            for obj in DataNodes.get_export_nodes()
+            if obj in export_objects
+        ]
+        return ptk.UsdDelivery.package(
+            written,
+            usd_path,
+            self._usd_records(carriers),
+            search_dirs=dirs,
+            walk_root=walk_root,
+            track_files=AudioUtils.track_files,
+            logger=self.logger,
+        )["path"]
 
     def _author_lod_variants(self, written: str, export_objects: List) -> None:
         """State the written LOD groups as USD variant sets ``LOD`` -- mirror of
-        mayatk's (``ptk.UsdLayers.author_lod_variants``); a ``.usdz`` is said and
-        left as is."""
+        mayatk's (``ptk.UsdLayers.author_lod_variants``)."""
         from blendertk.edit_utils.lods import LodUtils
 
         shipped = set(export_objects)
@@ -916,12 +940,12 @@ class SceneExporter(ptk.SceneExporterBase):
         too.
 
         Parameters:
-            extension: ``.usd`` selects the USD format when *output_format* is
-                not given; anything else FBX.
+            extension: ``.usdz`` (or ``.usd``) selects the USD format when
+                *output_format* is not given; anything else FBX.
             output_format: An :attr:`OUTPUT_EXTENSIONS` key.
         """
         if output_format is None:
-            output_format = "usd" if extension.lower() == ".usd" else "fbx"
+            output_format = "usd" if extension.lower() in (".usdz", ".usd") else "fbx"
         return self.resolve_export_path(
             self.output_name,
             self.export_dir,

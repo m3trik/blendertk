@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-05 -- Changed: the Scene Exporter's USD format writes one `.usdz` package, its records and media inside (`env_utils/scene_exporter/_scene_exporter.py` `_write_usd`; `_task_textures.py`).** As in Maya: the layer Blender writes is made in the run's stage and packaged by `ptk.UsdDelivery`, the records of every `data_export` carrier the write ships on one prim, every file it names inside; a USD run's processed textures are scratch, where they were kept beside the layer.
+  - Tests: `tests/test_scene_exporter.py`, `test_scene_exporter_dependencies.py`.
+
 - **2026-12-05 -- Changed: a GLB built in Blender carries its reflection probe as OpenEXR (`light_utils/lightmap_baker/web_export.py` new `LightmapWebExport.encode_hdr_exr`; `lightmap_baker.py` `LightmapBaker._write_lightmap_exr(color_mode=)`; `env_utils/handoff_export.py`).** pythontk's delivery writes its probe files as OpenEXR now, the format of the lightmaps and the one HDR image a `.usdz` takes, and asks the host's codec for `encode_hdr_exr(path)`. Blender's Python has no cv2, so this class is that codec: the probe is read by Blender and written by the delivered lightmaps' own writer as RGB, half float, ZIP, with non-finite and negative texels zeroed and a value past the half float's largest held there, as pythontk's cv2 twin encodes it. `encode_hdr_radiance` stays, as the Radiance form of the same image.
   - Tests: `tests/test_web_export.py` (new: `encode_hdr_exr` writes OpenEXR read back as `RGB;16F`, 35.0 and 0.5 exact, inf, NaN and a negative zero, 1e6 held at 65504; a native GLB's probe, a direct export's and a Scene Exporter's and a push's ride as OpenEXR, the native one's pixels within 0.1% of the bake's file): 92 checks passed in a fresh background Blender 5.1; the 23 suites the change reaches, 3,039 checks, passed.
 

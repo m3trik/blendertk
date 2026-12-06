@@ -2217,13 +2217,15 @@ try:
     )
     usd_path = exp_usd.export_path
     check(
-        "usd output format writes a real USD layer (and no FBX)",
+        "usd output format writes one .usdz package, the layer under a root "
+        "layer, and nothing beside it",
         result is True
-        and os.path.basename(usd_path) == "usd_format.usd"
+        and os.path.basename(usd_path) == "usd_format.usdz"
         and os.path.isfile(usd_path)
         and ptk.UsdFile.is_usd_file(usd_path)
-        and not os.path.exists(os.path.join(usd_dir, "usd_format.fbx")),
-        f"result={result} path={usd_path}",
+        and os.listdir(usd_dir) == ["usd_format.usdz"]
+        and ptk.UsdFile.list_package(usd_path)[:2] == ["usd_format.usda", "usd_format.usdc"],
+        f"result={result} path={usd_path} beside={os.listdir(usd_dir)}",
     )
     try:
         from pxr import Usd
@@ -2289,10 +2291,11 @@ try:
     def _fake_usd_export(
         filepath=None, objects=None, selection_only=True, frame_range=None, **opts
     ):
+        from pxr import Sdf
+
         captured_usd["frame_range"] = frame_range
         captured_usd["opts"] = dict(opts)
-        with open(filepath, "w") as fh:
-            fh.write("#usda 1.0")
+        Sdf.Layer.CreateNew(filepath).Save()  # the layer the package is made of
         return filepath
 
     scene = bpy.context.scene
@@ -2323,10 +2326,11 @@ try:
         str(captured_usd),
     )
 
-    # No USD write ships a carrier (UsdUtils.export leaves every one out,
+    # No layer write ships a carrier (UsdUtils.export leaves every one out,
     # tests/test_usd.py): the writer forces nothing for one (2026-12-04: it
     # forced export_custom_properties so the carrier rode as userProperties
-    # nothing read).
+    # nothing read). Its records ride the package's root layer instead
+    # (tests/test_scene_exporter_dependencies.py).
     from blendertk.node_utils.data_nodes import DataNodes as _UsdDataNodes
 
     usd_carrier_existed = _UsdDataNodes.get_export_node(create=False) is not None
@@ -2335,7 +2339,7 @@ try:
     UsdUtils.export = staticmethod(_fake_usd_export)
     try:
         SceneExporter()._write_usd(
-            os.path.join(usd_dir, "usd_carrier_copy.usd"), [usd_carrier_copy]
+            os.path.join(usd_dir, "usd_carrier_copy.usdz"), [usd_carrier_copy]
         )
     finally:
         UsdUtils.export = orig_usd

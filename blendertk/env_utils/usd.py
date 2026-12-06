@@ -352,8 +352,10 @@ class UsdUtils(_UsdUtilsInternal):
         """Export to a USD file — the counterpart of mayatk's ``UsdUtils.export``.
 
         No ``data_export`` carrier ships, given, selected or in the scene: it
-        and its subtree are left out of the write (the records ride the FBX
-        hand-off; written as ``userProperties``, no USD reader read them). A
+        and its subtree are left out of the write. A USD delivery holds one
+        ``data_export`` prim, stated over the layer by the package's one
+        writer for both hosts (``ptk.UsdDelivery``, from the Scene Exporter);
+        a bare layer holds none, its records riding the FBX hand-off. A
         whole-scene write of a scene holding one is the write of every other
         object in the view layer, which the exporter writes the same. Each
         light is then written as its ``LightStatement`` states it, in UsdLux's
@@ -364,7 +366,9 @@ class UsdUtils(_UsdUtilsInternal):
                 given; parent dirs created). A ``.usdz`` path produces a
                 packaged archive: the export and its post-passes run into a
                 scratch text layer (pxr cannot save into a package), which
-                ``ptk.UsdzPackager.from_layer`` packages. Defaults to
+                ``ptk.UsdzPackager.from_layer`` packages, refusing a file of
+                a type a package does not take (``ValueError``, naming it).
+                Defaults to
                 ``<blend-stem>_bridge.usd`` in a fresh ``ptk.TempArtifacts``
                 folder (``btk_bridge``), the textures the writer exports
                 beside it in that folder.
