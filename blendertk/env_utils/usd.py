@@ -1360,11 +1360,11 @@ class UsdUtils(_UsdUtilsInternal):
         UsdUtils.activate_uv_map(imported)
         import logging
 
-        try:
-            said = ptk.UsdDelivery.report(given)
-        except ValueError:  # no stage pxr opens on its own
-            said = []
-        ptk.HandoffRecord.say(said, logging.getLogger(__name__), f"USD {os.path.basename(given)}")
+        ptk.HandoffRecord.say(
+            lambda: ptk.UsdDelivery.report(given),
+            logging.getLogger(__name__),
+            f"USD {os.path.basename(given)}",
+        )
         return imported
 
     @staticmethod

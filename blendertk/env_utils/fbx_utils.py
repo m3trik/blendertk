@@ -3329,11 +3329,11 @@ class FbxUtils(_FbxUtilsInternal):
         # note names and it lacks, or records with no note, a warning; a plain
         # file, the usual import, at DEBUG; a file holding all its note names,
         # nothing.
-        try:
-            said = ptk.FbxMedia.report(filepath)
-        except ValueError:  # an ASCII FBX: no reader of ours parses it
-            said = []
-        ptk.HandoffRecord.say(said, log, f"FBX {os.path.basename(filepath)}")
+        ptk.HandoffRecord.say(
+            lambda: ptk.FbxMedia.report(filepath),
+            log,
+            f"FBX {os.path.basename(filepath)}",
+        )
         return created
 
     @staticmethod
