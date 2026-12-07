@@ -580,8 +580,7 @@ class _AnimationTasksMixin(_TaskDataMixin):
                 max(e for _n, _s, e in takes),
             )
             self.logger.info(
-                f"Animation takes: {count} take(s) armed, the ones the shots hold; shot "
-                "metadata embedded on data_export."
+                f"Animation takes: {count} take(s) armed, the ones the shots hold."
             )
         else:
             self.logger.debug("No shots declared: one scene-range take ships.")
@@ -628,7 +627,7 @@ class _AnimationTasksMixin(_TaskDataMixin):
         if snapshot is None:
             return
         try:
-            summary = snapshot.summary()
+            summary = "" if self.run.plain else snapshot.summary()
             if summary:
                 self.logger.info(f"Embedded on data_export: {summary}.")
         except Exception:  # a summary must never break the export it describes

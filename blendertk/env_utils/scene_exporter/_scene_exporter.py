@@ -728,20 +728,6 @@ class SceneExporter(ptk.SceneExporterBase):
 
         return True
 
-    def _deliver(self, staged: str, destination: str) -> str:
-        """Put the finished *staged* file at *destination* (``ptk.FileUtils.deliver_file``).
-
-        Returns where the file is now: *destination* when it landed; else the
-        copy parked beside it, or *staged* itself when the output folder takes
-        nothing -- both named in the log, so the run's output is never lost
-        with its stage. Mirror of mayatk's.
-        """
-        placed, reason = ptk.FileUtils.deliver_file(staged, destination)
-        if reason:
-            self.logger.error(f"Could not write {destination}: {reason}")
-            self.logger.warning(f"The finished file was kept at: {placed}")
-        return placed
-
     #: ``wm.usd_export`` kwargs for the USD output format: the shared interchange
     #: set for a deliverable (``btk.UsdUtils.DELIVERABLE_EXPORT_OPTIONS``; a
     #: MaterialX network is a ``usd_options`` override), the texture files
@@ -820,7 +806,9 @@ class SceneExporter(ptk.SceneExporterBase):
         from blendertk.env_utils.material_records import MaterialRecords
 
         # Where the delivery looks for a file a record names, as the FBX's does.
-        dirs, walk_root, _ = FbxUtils._dependency_inputs(written, None, None, (), self.logger)
+        dirs, walk_root, _ = FbxUtils._dependency_inputs(
+            written, self.task_manager._lightmap_search_dirs(), None, (), self.logger
+        )
 
         def read_inputs():
             # A USD names every map (an FBX embeds its material maps itself):
@@ -846,6 +834,7 @@ class SceneExporter(ptk.SceneExporterBase):
             walk_root=walk_root,
             track_files=AudioUtils.track_files,
             take_window=window,
+            plain=self.task_manager.run.plain,
             logger=self.logger,
         )["path"]
 

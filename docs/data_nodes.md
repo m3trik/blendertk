@@ -73,8 +73,10 @@ writes) repairs them the same way. Pinned by `tests/test_scene_exporter.py`.
 
 The Scene Exporter's default-on *Export Scene Data Node* task
 (`export_data_node`) is the one publish of an export -- `FbxUtils.publish` with
-the run's context -- and adds the carrier in every export mode; a run with the
-task off still publishes once before the write.
+the run's context -- and adds the carrier in every export mode. Turned off, the
+records are published all the same and the finished file lets go of every
+carrier and of the files only a record names; its note says so, and what the
+records state in the format's own terms stays.
 
 **Hand-off bridges**: `BlenderExportMixin.include_data_export` (on for
 `WebXrPreview` and `UnityBridge`, off by default) refreshes the carrier's

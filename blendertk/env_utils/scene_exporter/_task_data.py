@@ -133,6 +133,14 @@ class _TaskDataMixin:
             live.append(obj)
         return live
 
+    def _shipped_objects(self) -> List:
+        """:meth:`_live_objects` as the file holds them: no data node where the
+        run leaves it out (mirror of mayatk's)."""
+        from blendertk.node_utils.data_nodes import DataNodes
+
+        live = self._live_objects()
+        return [o for o in live if not DataNodes.is_carrier(o.name)] if self.run.plain else live
+
     def _scene_safe_output_type(self, path, template):
         """The container the optimization pass may write for *path* under
         *template* — clamped to what a scene image can read (mirror of

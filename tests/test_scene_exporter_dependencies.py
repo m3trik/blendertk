@@ -347,6 +347,106 @@ try:
     )
     del usd_stage
 
+    # Export Scene Data Node off: the same scene but for the node and the
+    # files only a record names, in every format (mirror of mayatk's
+    # test_the_data_node_turned_off_leaves_the_formats_own_scene). 2026-12-07
+    plain_out = os.path.join(root, "plain")
+    os.makedirs(plain_out, exist_ok=True)
+    for plain_format in ("fbx_glb", "usd"):
+        SceneExporter().perform_export(
+            export_dir=plain_out,
+            objects=[cube, rig.group, rig.shadow_plane, rig.contact],
+            output_name="embedded_deps",
+            export_visible=True,
+            tasks={"export_data_node": False, "output_format": plain_format},
+        )
+    plain_fbx, plain_glb, plain_usd = (
+        os.path.join(plain_out, f"embedded_deps.{ext}") for ext in ("fbx", "glb", "usdz")
+    )
+
+    def models(path):
+        return {r["props"][1].split(b"\x00")[0] for r in ptk.FbxFile.load(path).iter_objects() if r["name"] == "Model"}
+
+    check(
+        "data node off: the FBX holds every node but it",
+        models(fbx) - models(plain_fbx) == {b"data_export"} and not ptk.FbxMedia.records(plain_fbx),
+        f"{models(fbx) ^ models(plain_fbx)} {sorted(ptk.FbxMedia.records(plain_fbx))}",
+    )
+    plain_inside = {row["name"] for row in ptk.FbxMedia.embedded(plain_fbx)}
+    plain_entries = {os.path.basename(arc) for arc in ptk.UsdFile.list_package(plain_usd)}
+    check(
+        "data node off: the material's map stays, the lightmap and the horizon map go",
+        all(
+            "Crate_Base_color.png" in held
+            and not {"Crate_Lightmap.exr", os.path.basename(rig.horizon_path)} & held
+            for held in (plain_inside, plain_entries)
+        ),
+        f"fbx={sorted(plain_inside)} usd={sorted(plain_entries)}",
+    )
+    with open(plain_fbx, "rb") as fh:
+        plain_riff = fh.read().count(b"RIFF")
+    check(
+        "data node off: the sound stays in the FBX's and the USD's own slot",
+        plain_riff == 1 and f"{track}.wav" in plain_entries,
+        f"riff={plain_riff} usd={sorted(plain_entries)}",
+    )
+    usd_stage = _Usd.Stage.Open(plain_usd)
+    plain_prims = [p.GetName() for p in usd_stage.Traverse()]
+    check(
+        "data node off: the USD holds no such prim",
+        "Crate" in plain_prims and not [n for n in plain_prims if ptk.SceneStoreBase.is_carrier(n)],
+        f"{plain_prims}",
+    )
+    del usd_stage
+    if os.path.isfile(plain_glb):
+        with ptk.MeshConvert.open_glb(plain_glb) as edit:
+            plain_nodes = {n["name"] for n in edit.gltf["nodes"]}
+            plain_views = [v["name"] for v in edit.gltf["bufferViews"] if "name" in v]
+        check(
+            "data node off: the GLB holds neither it nor a file it names",
+            "Crate" in plain_nodes and "data_export" not in plain_nodes and not plain_views,
+            f"{sorted(plain_nodes)} {plain_views}",
+        )
+    plain_notes = [ptk.FbxMedia.note(plain_fbx), ptk.UsdDelivery.note(plain_usd)]
+    check(
+        "data node off: each file's note names no record and says they were left out",
+        all(
+            note["records"] == {} and [l for l in note["left_out"] if l.startswith("records (")]
+            for note in plain_notes
+        ),
+        f"{[note and (note['records'], note['left_out']) for note in plain_notes]}",
+    )
+
+    # A map is the exported object's own, whatever else the scene baked: the
+    # folders a USD's files were looked for in were the whole scene's,
+    # most-read first (mirror of mayatk's). 2026-12-07
+    others = []
+    for name in ("Stool", "Shelf"):
+        bpy.ops.mesh.primitive_cube_add(size=2)
+        others.append(bpy.context.active_object)
+        others[-1].name = name
+        others[-1].data.uv_layers.new(name="Lightmap")
+    room_map = os.path.join(root, "room", "Room_Lightmap.exr")
+    os.makedirs(os.path.dirname(room_map), exist_ok=True)
+    image.pixels.foreach_set([0.9, 0.9, 0.9, 1.0] * 64)
+    # Each folder holds an old copy of the other's map.
+    for path in (room_map, os.path.join(root, "room", "Crate_Lightmap.exr"), os.path.join(images, "Room_Lightmap.exr")):
+        image.filepath_raw = path
+        image.save()
+    LightmapBaker().commit_lightmap({each.name: room_map for each in others})
+    own_out = os.path.join(root, "own")
+    os.makedirs(own_out, exist_ok=True)
+    SceneExporter().perform_export(
+        export_dir=own_out,
+        objects=[cube],
+        output_name="own",
+        export_visible=True,
+        tasks={"export_data_node": True, "output_format": "usd"},
+    )
+    extracted = ptk.UsdDelivery.extract(os.path.join(own_out, "own.usdz"), own_out, ["Crate_Lightmap.exr"])
+    with open(extracted["Crate_Lightmap.exr"], "rb") as inside, open(lightmap, "rb") as source:
+        check("a USD ships the exported object's own map", inside.read() == source.read())
+
     # Exporting again embeds nothing twice.
     again = ptk.FbxMedia.embed_dependencies(fbx, search_dirs=[images])
     check(

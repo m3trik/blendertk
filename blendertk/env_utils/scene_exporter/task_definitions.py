@@ -788,8 +788,13 @@ class _TaskDefinitionsMixin:
                     body="Ship the shared <b>data_export</b> carrier in the export "
                     "so the metadata stamped on it (the Lightmap Baker's "
                     "lightmaps record, and any other producer's channel) rides "
-                    "into the FBX as user properties.",
+                    "into the file as user properties.",
                     notes=[
+                        "Off, the file holds no such node and no file only it "
+                        "names (lightmaps, shadow maps). Materials, takes and "
+                        "whatever else the format states itself stay, so any "
+                        "importer builds the same scene. A USD has no takes: "
+                        "its shots are then one timeline.",
                         "Every export scope is geometry-driven, so the carrier "
                         "would otherwise be dropped.",
                         "No-op when the scene has no carrier.",

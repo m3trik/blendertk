@@ -139,7 +139,8 @@ class TaskManager(
 
         Empty dict when the carrier is absent, empty, or not part of the
         export set -- the carrier is an Empty no selection holds, so it only
-        ships when the ``export_data_node`` task folded it into the export set, and the
+        ships when the ``export_data_node`` task folded it into the export set -- or
+        the run leaves it out of the file (``ExportRun.plain``): the
         record must only claim what actually shipped. Never raises -- the
         record must not break the export it records.
         """
@@ -147,7 +148,7 @@ class TaskManager(
             from blendertk.node_utils.data_nodes import DataNodes
 
             carrier = DataNodes.get_export_node(create=False)
-            if carrier is None or carrier not in self._live_objects():
+            if carrier is None or carrier not in self._shipped_objects():
                 return {}
             # The deliverable carrier alone: ``dump`` also decodes every
             # private record, only for this to drop them.
@@ -182,7 +183,7 @@ class TaskManager(
         if not export_path or not objects:
             return
         try:
-            paths = SceneDataSidecar.build_full_path_set(objects)
+            paths = SceneDataSidecar.build_full_path_set(self._shipped_objects())
 
             # Adopt this deliverable's on-disk baseline before rolling forward,
             # so history survives the upgrade (mirror of mayatk; no-ops once
