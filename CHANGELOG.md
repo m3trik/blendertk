@@ -1,6 +1,9 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-06 -- Removed: `LightmapWebExport.wired_for_export(carrier=)`, dropped with a warning since 2026-11-07 (`light_utils/lightmap_baker/web_export.py`).**
+- **2026-12-06 -- Fixed: a USD of a scene with no shots played its effects and sounds late (`env_utils/scene_exporter/_scene_exporter.py` `_write_usd`).** The stage states the scene range its records count from (pythontk's `UsdDelivery.package(take_window=)`), as mayatk's does.
+  - Tests: `tests/test_scene_exporter.py` "a shotless USD plays its effects on the frames the scene does".
 - **2026-12-06 -- Added: an FBX states when a faded or hidden object is there, in the property every importer plays (pythontk's `FbxMedia.state_presence`, in the export's finish).** Blender's writer keys no visibility, so only a reader of the `render_effects` record hid one; its `Visibility` is now stepped from the record, take by take.
 - **2026-12-06 -- Changed: an export leaves the narration a sheet's Build placed out of the delivery (`audio_utils/_audio_utils.py` `AudioUtils.export_record`).** It plays from the sheet's own files (`ptk.ShotStore.without_narration`); a strip placed by hand ships as before, and the FBX's and the GLB's note name each line left out.
   - Tests: `tests/test_audio_utils.py`, the narration's real build and export (4 checks).

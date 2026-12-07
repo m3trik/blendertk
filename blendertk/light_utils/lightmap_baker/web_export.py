@@ -602,14 +602,6 @@ class LightmapWebExport(ptk.LoggingMixin):
 
     # ------------------------------------------------------------------ committed-state export
 
-    @ptk.Deprecation.parameter(
-        "carrier",
-        drop=True,
-        remove_in="0.25.0",
-        since="2026-11-07",
-        reason="No material slot carries a lightmap: the GLB carries the record and "
-        "each map as the bufferView of its name.",
-    )
     @contextmanager
     def wired_for_export(
         self,

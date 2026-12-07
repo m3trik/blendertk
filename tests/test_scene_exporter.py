@@ -6240,6 +6240,43 @@ try:
         f"{_px_curves}",
     )
 
+    # A shotless USD plays them on the frames the scene does (2026-12-06, mirror of
+    # mayatk's): the layer samples only what moves, the records count from the range.
+    _uw_scene = bpy.context.scene
+    _uw_range = (_uw_scene.frame_start, _uw_scene.frame_end)
+    _uw_scene.frame_start, _uw_scene.frame_end = 1, 30
+    for _f, _x in ((10, 0.0), (20, 5.0)):
+        _px_other.location.x = _x
+        _px_other.keyframe_insert("location", index=0, frame=_f)
+    for _f, _a in ((1, 1.0), (10, 1.0), (12, 1.0), (18, 0.0)):
+        _px_other["opacity"] = _a
+        _px_other.keyframe_insert('["opacity"]', frame=_f)
+    _uw_exporter = SceneExporter()
+    _uw_ok = _uw_exporter.perform_export(
+        export_dir=_px_dir,
+        objects=[_px_other],
+        output_name="usd_window",
+        export_visible=True,
+        tasks={"output_format": "usd", "export_data_node": True},
+    )
+    _uw_seen = None
+    if _uw_ok:
+        from pxr import Usd
+
+        _uw_stage = Usd.Stage.Open(_uw_exporter.export_path)
+        _uw_prims = [p for p in _uw_stage.Traverse() if p.GetName() == "EffectOther" and p.HasAttribute("visibility")]
+        _uw_seen = (
+            _uw_stage.GetStartTimeCode(),
+            _uw_stage.GetEndTimeCode(),
+            [_uw_prims[0].GetAttribute("visibility").Get(f) for f in (1, 12, 17, 18, 30)] if _uw_prims else None,
+        )
+    check(
+        "a shotless USD plays its effects on the frames the scene does",
+        _uw_seen == (1, 30, ["inherited"] * 3 + ["invisible"] * 2),
+        f"result={_uw_ok} seen={_uw_seen}",
+    )
+    _uw_scene.frame_start, _uw_scene.frame_end = _uw_range
+
     # ---- a leftover carrier the publish removes leaves the export set (2026-11-03) -----
     # A plain append's ``data_export.001`` holding nothing a reader takes goes at the
     # commit (``ptk.SceneStoreBase.migrate``) and leaves the export set with it: left

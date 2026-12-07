@@ -546,20 +546,6 @@ try:
         and ptk.SceneRecords.problems(ptk.SceneRecords.LIGHTMAPS, manifest) == [],
         (manifest, fbx_route),
     )
-    # Retired 2026-11-07: wired_for_export's carrier is dropped, with a warning.
-    # (EXTRAS_KEY, MANIFEST_VERSION and build_manifest went in 0.27.0.)
-    import warnings as _warnings
-
-    with _warnings.catch_warnings(record=True) as _caught:
-        _warnings.simplefilter("always")
-        with web.wired_for_export(carrier="occlusion") as _carried:
-            pass
-    _notes = [str(w.message) for w in _caught if w.category is DeprecationWarning]
-    check(
-        "wired_for_export's carrier is dropped, with a warning (2026-11-07)",
-        _carried == manifest_token and any("'carrier'" in n for n in _notes),
-        _notes,
-    )
     check(
         "the retired EXTRAS_KEY, MANIFEST_VERSION and build_manifest are gone",
         not any(hasattr(LightmapWebExport, n) for n in ("EXTRAS_KEY", "MANIFEST_VERSION", "build_manifest")),
