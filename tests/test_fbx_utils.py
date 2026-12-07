@@ -5,8 +5,10 @@ behavior is covered by ``test_bridges.py``; this exercises the import side + ``s
 Run: blender --background --factory-startup --python blendertk/tests/test_fbx_utils.py
 """
 
-import sys
+import math
 import os
+import struct
+import sys
 import tempfile
 import traceback
 
@@ -2315,7 +2317,16 @@ try:
     scene.frame_start, scene.frame_end = 1, 30
 
     # ---- upstream patches: still needed, and still working ------------------
-    from blendertk.env_utils.upstream_patches import SIBLING_ARMATURES, _armature_tree
+    from blendertk.env_utils.upstream_patches import (
+        KEY_INTERPOLATION,
+        NODE_OFFSETS,
+        NODE_SETTINGS,
+        SIBLING_ARMATURES,
+        _armature_tree,
+        _eased_camera,
+        _offset_tree,
+        _turned_part,
+    )
 
     # The sweep. Every patch declares a probe that reproduces the defect against
     # the STOCK code, so the release that fixes one upstream makes this fail and
@@ -2358,6 +2369,99 @@ try:
     with SIBLING_ARMATURES.applied():
         root.collect_armature_meshes()
     check("a mesh already under its armature still binds", bool(nested.meshes))
+
+    # A locator frozen in place keeps its offset to itself: what hangs under it, at
+    # any depth, a skinned mesh and its bones included, stands where the file says.
+    placed, want = _offset_tree()
+    with NODE_OFFSETS.applied():
+        got = placed()
+    check(
+        "what hangs under a node with an offset of its own stands where the file says",
+        all(abs(a - b) < 1e-4 for name in want for a, b in zip(got[name], want[name])),
+        {name: [round(v, 3) for v in got[name]] for name in want},
+    )
+
+    # A node that holds FBX's settings as attributes turns as the file says, and a
+    # setting the file states both ways is read off its own statement.
+    with NODE_SETTINGS.applied():
+        got = [(data.rot_ord, tuple(data.pre_rot)) for data in (_turned_part(), _turned_part(native=True))]
+    check(
+        "a rotation order stated as a person's property still counts, after a native one",
+        got == [("ZXY", (0.0, 90.0, 0.0)), ("XZY", (0.0, 90.0, 0.0))],
+        got,
+    )
+
+    # Keys arrive as they were set: the file's own times, easing and steps.
+    camera, read = _eased_camera()
+    with KEY_INTERPOLATION.applied():
+        played, keyed = read()
+    bpy.data.cameras.remove(camera)
+    check("an eased span plays as the file says", played == [0.0, 1.25, 4.0, 8.0, 8.0, 2.0], played)
+    check(
+        "on the file's own keys, the step a step",
+        keyed[:2] == [(0.0, "BEZIER"), (4.0, "CONSTANT")] and len(keyed) == 3,
+        keyed,
+    )
+
+    # ...and through a whole file, where an object's curves become a matrix and
+    # back: two keys each, eased (flat tangents), one of them two whole turns.
+    # Blender writes linear keys alone, so the file's own bytes are set.
+    fresh()
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end = 1, 31
+    bpy.ops.mesh.primitive_cube_add()
+    mover = bpy.context.active_object
+    mover.name = "Mover"
+    for frame, x, turn in ((1, 0.0, 0.0), (31, 4.0, 1.0)):
+        mover.location.x, mover.rotation_euler.z = x, turn
+        mover.keyframe_insert("location", index=0, frame=frame)
+        mover.keyframe_insert("rotation_euler", index=2, frame=frame)
+    eased_fbx = os.path.join(tmp, "eased.fbx")
+    FbxUtils.export(
+        filepath=eased_fbx, objects=[mover], bake_anim=True, bake_anim_step=30.0, bake_anim_simplify_factor=0.0
+    )
+    with open(eased_fbx, "rb") as fh:
+        raw = fh.read()
+
+    def edited(raw, name, code, count, edit):
+        """*raw* with each ``name`` array of *count* values passed through *edit*."""
+        head = name + code.encode() + struct.pack("<III", count, 0, 4 * count)
+        first, *rest = raw.split(head)
+        fmt, size = f"<{count}{code}", 4 * count
+        return first + b"".join(
+            head + struct.pack(fmt, *edit(struct.unpack(fmt, part[:size]))) + part[size:] for part in rest
+        )
+
+    # Cubic, its tangents the writer's zeros; and the turn of one radian made two whole ones.
+    raw = edited(raw, b"KeyAttrFlags", "i", 1, lambda _flags: (0x00000408,))
+    raw = edited(
+        raw, b"KeyValueFloat", "f", 2, lambda v: (0.0, 720.0) if abs(v[1] - math.degrees(1.0)) < 1e-3 else v
+    )
+    with open(eased_fbx, "wb") as fh:
+        fh.write(raw)
+    fresh()
+    FbxUtils.import_fbx(eased_fbx)
+    mover = bpy.data.objects["Mover"]
+    curves = {(fc.data_path, fc.array_index): fc for fc in btk.AnimUtils.get_fcurves([mover])}
+    ease = [3 * s * s - 2 * s**3 for s in (0.0, 0.25, 0.5, 1.0)]
+    frames = (1.0, 8.5, 16.0, 31.0)
+    moved = [curves["location", 0].evaluate(f) for f in frames]
+    turned = [curves["rotation_euler", 2].evaluate(f) for f in frames]
+    check(
+        "an object's eased move arrives eased",
+        all(abs(got - 4.0 * want) < 1e-3 for got, want in zip(moved, ease)),
+        moved,
+    )
+    check(
+        "an object's whole turns arrive, eased",
+        all(abs(abs(got) - 4 * math.pi * want) < 1e-3 for got, want in zip(turned, ease)),
+        turned,
+    )
+    check(
+        "on the two keys the file has",
+        {len(fc.keyframe_points) for fc in curves.values()} == {2},
+        {k: len(fc.keyframe_points) for k, fc in curves.items()},
+    )
 
     # ---- every record states its lengths in meters, as the geometry lands --
     # Mirror of mayatk's TestRecordUnits. bpy answers every length in Blender
@@ -2921,6 +3025,107 @@ try:
         )
     finally:
         un_units.system, un_units.scale_length = un_was
+
+    # ---- FBX's own node settings are nobody's custom properties ----------------
+    # Maya's importer makes 124 such attributes on each part that shares a mesh, the
+    # next file states them as a person's properties, and Maya then reads the copy:
+    # the part lands at the world's origin. Added: 2026-12-07 ----------------------
+    def _stated(path, name):
+        """The property names the Model *name* of the file *path* states, each as
+        often as it is there."""
+        for record in ptk.FbxFile.load(path, raw_payloads=False).iter_objects():
+            if record["name"] == "Model" and ptk.FbxFile.display_name(record["props"][1]) == name:
+                block = next(c for c in record["children"] if c["name"] == "Properties70")
+                return [p["props"][0].decode() for p in block["children"]]
+        return []
+
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    own = bpy.context.active_object
+    own.name = "own_part"
+    own["InheritType"], own["BBoxMax"], own["part_number"] = 1, 2.0, "A-12"
+    own_out, own_raw = os.path.join(tmp, "own.fbx"), os.path.join(tmp, "own_raw.fbx")
+    FbxUtils.export(filepath=own_out, objects=[own], use_custom_props=True)
+    bpy.ops.export_scene.fbx(filepath=own_raw, use_custom_props=True)
+    own_names, raw_names = _stated(own_out, "own_part"), _stated(own_raw, "own_part")
+    check(
+        "export: FBX's own settings, held as custom properties, are left out of the file",
+        raw_names.count("InheritType") == 2
+        and own_names.count("InheritType") == 1
+        and "BBoxMax" not in own_names
+        and "part_number" in own_names
+        and own["InheritType"] == 1,  # the scene is not touched
+        (own_names, raw_names),
+    )
+    reset()
+    own_in = {o.name: o for o in FbxUtils.import_fbx(own_raw)}["own_part"]
+    check(
+        "import: FBX's own settings make no custom property, a person's does",
+        not ptk.FbxFile.own_properties(own_in.keys()) and own_in.get("part_number") == "A-12",
+        str(sorted(own_in.keys())),
+    )
+
+    # ---- a hidden group hides what it holds, in a render too --------------------
+    reset()
+    bpy.ops.object.empty_add()
+    hb_group = bpy.context.active_object
+    hb_group.name = "hb_group"
+    for hb_name, hb_parent in (("hb_held", hb_group), ("hb_loose", None)):
+        bpy.ops.mesh.primitive_cube_add()
+        bpy.context.active_object.name = hb_name
+        bpy.context.active_object.parent = hb_parent
+    hb_out = os.path.join(tmp, "hidden_group.fbx")
+    hb_group.hide_viewport = True  # its exporter's one way to say it
+    bpy.ops.export_scene.fbx(filepath=hb_out)
+    reset()
+    hb_in = {o.name: (o.hide_viewport, o.hide_render) for o in FbxUtils.import_fbx(hb_out)}
+    check(
+        "import: a hidden group hides what it holds, in the render too, and nothing else",
+        hb_in == {"hb_group": (True, True), "hb_held": (True, True), "hb_loose": (False, False)},
+        str(hb_in),
+    )
+
+    # ---- a cloud-only texture is named by the import, never opened: that
+    # downloads it. Fixed: 2026-12-07 ---------------------------------------
+    from unittest import mock as _cl_mock
+
+    from bpy_extras import image_utils as _cl_utils
+
+    reset()
+    cl_png = os.path.join(tmp, "cl_wall.png")
+    cl_image = bpy.data.images.new("cl_wall", 4, 4)
+    cl_image.filepath_raw, cl_image.file_format = cl_png, "PNG"
+    cl_image.save()
+    bpy.ops.mesh.primitive_cube_add()
+    cl_mat = bpy.data.materials.new("cl_mat")
+    cl_tree = btk.MatUtils.get_node_tree(cl_mat, create=True)
+    cl_node = cl_tree.nodes.new("ShaderNodeTexImage")
+    cl_node.image = bpy.data.images.load(cl_png)
+    cl_tree.links.new(cl_node.outputs["Color"], cl_tree.nodes["Principled BSDF"].inputs["Base Color"])
+    bpy.context.active_object.data.materials.append(cl_mat)
+    cl_fbx = os.path.join(tmp, "cloud.fbx")
+    bpy.ops.export_scene.fbx(filepath=cl_fbx)
+    cl_opened, cl_load = [], _cl_utils.load_image
+
+    def _cl_spy(path, *args, **kwargs):
+        cl_opened.append(os.path.basename(path))
+        return cl_load(path, *args, **kwargs)
+
+    for cl_cloud in (False, True):
+        reset()
+        for cl_old in list(bpy.data.images):
+            bpy.data.images.remove(cl_old)
+        del cl_opened[:]
+        with _cl_mock.patch.object(_cl_utils, "load_image", _cl_spy), _cl_mock.patch.object(
+            ptk.FileUtils, "is_cloud_placeholder", lambda path: cl_cloud
+        ):
+            FbxUtils.import_fbx(cl_fbx)
+        cl_named = [os.path.normcase(os.path.normpath(i.filepath)) for i in bpy.data.images if i.source == "FILE"]
+        check(
+            f"import: a texture is named{' and not opened where it is cloud-only' if cl_cloud else ' and opened where it is here'}",
+            cl_named == [os.path.normcase(cl_png)] and cl_opened == ([] if cl_cloud else ["cl_wall.png"]),
+            f"{cl_named} {cl_opened}",
+        )
 
     # ---- finish_deliverable: a scene that cannot say where its files are
     # still gets the split, the copies and the drop, which need none of them

@@ -168,6 +168,49 @@ try:
     except FileNotFoundError:
         check("import_usd missing file -> FileNotFoundError", True)
 
+    # ---- an opacity that is coverage is an alpha, whatever states it --------
+    # Blender's importer takes an opacity that is a value, or a map of its own, for
+    # glass (Transmission), though the surface says it is coverage: a delivered
+    # USD's soft shadow arrived as a sheet of black glass (2026-12-07).
+    from blendertk.env_utils.upstream_patches import _opacity_layer
+
+    def opacities(imported):
+        read = {}
+        for obj in (o for o in imported if o.type == "MESH"):
+            nodes = obj.data.materials[0].node_tree.nodes
+            surface = next(n for n in nodes if n.type == "BSDF_PRINCIPLED")
+            read[obj.name] = {}
+            for name in ("Alpha", "Transmission Weight"):
+                socket = surface.inputs[name]
+                source = socket.links[0].from_node.type if socket.links else None
+                read[obj.name][name] = source or round(socket.default_value, 3)
+            read[obj.name]["math"] = sum(n.type == "MATH" for n in nodes)
+        return read
+
+    reset()
+    covered = opacities(UsdUtils.import_usd(_opacity_layer(tmp)))
+    check(
+        "usd: a coverage of one value is the material's alpha",
+        covered["even"] == {"Alpha": 0.3, "Transmission Weight": 0.0, "math": 0},
+        covered["even"],
+    )
+    check(
+        "usd: a coverage map is wired to the alpha",
+        covered["soft"]
+        == {"Alpha": "SEPARATE_COLOR", "Transmission Weight": 0.0, "math": 0},
+        covered["soft"],
+    )
+    check(
+        "usd: a glass stays one",
+        covered["glass"] == {"Alpha": 1.0, "Transmission Weight": 0.7, "math": 0},
+        covered["glass"],
+    )
+    check(
+        "usd: the import leaves no hook of its own registered",
+        not [c for c in bpy.types.USDHook.__subclasses__() if c.is_registered],
+        [c.__name__ for c in bpy.types.USDHook.__subclasses__()],
+    )
+
     # ---- CROSS-VALIDATION: pythontk's zero-dep author vs the real runtime ---
     # Author an OBJ->USDZ with NO pxr/DCC, then make Blender's importer and its
     # bundled pxr accept it — the strongest available proof the hand-authored
@@ -322,6 +365,21 @@ try:
         == ["ic_eye_hidden", "ic_hidden.001"],
         str([o.name for o in UsdUtils.hidden_objects()]),
     )
+    ic_away = bpy.data.collections.new("ic_away")
+    bpy.context.scene.collection.children.link(ic_away)
+    ic_home = up_cube.users_collection[0]
+    ic_away.objects.link(up_cube)
+    ic_home.objects.unlink(up_cube)
+    ic_away.hide_viewport = True
+    bpy.context.view_layer.update()
+    check(
+        "hidden_objects: one a hidden collection alone hides counts too",
+        "ic_up" in {o.name for o in UsdUtils.hidden_objects()},
+        str([o.name for o in UsdUtils.hidden_objects()]),
+    )
+    ic_home.objects.link(up_cube)
+    bpy.data.collections.remove(ic_away)
+    bpy.context.view_layer.update()
     check(
         "export_prim_path spells the exporter's prim (dots sanitized, parent chain)",
         UsdUtils.export_prim_path(monitor_hidden) == "/ic_grp/ic_hidden_001"
@@ -494,6 +552,16 @@ try:
         filepath=vis_out, selection_only=False, **UsdUtils.INTERCHANGE_EXPORT_OPTIONS
     )
     g.hide_viewport = False
+    # Blender shows a mesh whose parent is hidden; USD hides a prim with all beneath
+    # it, so a hidden parent was taking what the screen shows with it.
+    _vis_layer = Sdf.Layer.FindOrOpen(vis_out)
+    check(
+        "export: a hidden group that holds a shown mesh is not stamped invisible",
+        _vis_layer.GetAttributeAtPath("/vis_grp.visibility") is None
+        or _vis_layer.GetAttributeAtPath("/vis_grp.visibility").default != "invisible",
+        _vis_layer.ExportToString()[:400],
+    )
+    UsdUtils.mark_invisible(vis_out, [g])
     reset()
     created = UsdUtils.import_scene(vis_out)
     by_name = {o.name: o for o in created}
@@ -1210,6 +1278,43 @@ try:
         str([(o.name, o.type) for o in back]),
     )
 
+    # A deliverable's UV sets are named by their place, as USD's readers know them;
+    # the writer names the render-active one alone, and a set left "lightmap" was read
+    # by no reader that counts them (Unity's, 2026-12-07). Three sets, the render-active
+    # not the first.
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    room = bpy.context.active_object
+    for uv_name in ("z late.001", "a_lightmap"):
+        room.data.uv_layers.new(name=uv_name)
+    for uv_index, layer in enumerate(room.data.uv_layers):
+        for loop in layer.data:
+            loop.uv = (uv_index / 4.0, 0.0)
+    room.data.uv_layers["z late.001"].active_render = True
+    uv_out = os.path.join(tmp, "uv_room.usda")
+    UsdUtils.export(filepath=uv_out, objects=[room], single_root=True, **deliverable)
+    uv_stage = Usd.Stage.Open(uv_out)
+    uv_mesh = next(p for p in uv_stage.Traverse() if p.GetTypeName() == "Mesh")
+    uv_found = {
+        v.GetPrimvarName(): round(v.Get()[0][0] * 4)
+        for v in UsdGeom.PrimvarsAPI(uv_mesh).GetPrimvars()
+        if v.GetTypeName().role == "TextureCoordinate"
+    }
+    check(
+        "a deliverable's UV sets are st, st1, st2: the render-active, then the rest in their order",
+        uv_found == {"st": 1, "st1": 0, "st2": 2},
+        str(uv_found),
+    )
+    kept_out = os.path.join(tmp, "uv_kept.usda")
+    UsdUtils.export(filepath=kept_out, objects=[room], **dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS))
+    kept_stage = Usd.Stage.Open(kept_out)
+    kept_mesh = next(p for p in kept_stage.Traverse() if p.GetTypeName() == "Mesh")
+    check(
+        "a hand-off keeps the scene's own names",
+        kept_mesh.HasAttribute("primvars:a_lightmap") and not kept_mesh.HasAttribute("primvars:st1"),
+        str([a.GetName() for a in kept_mesh.GetAttributes() if "primvars" in a.GetName()]),
+    )
+
     # A hidden object's stamp and the root: the passes address prims where the
     # writer put them, so the wrap runs last.
     reset()
@@ -1371,6 +1476,7 @@ try:
     check("carrier: a whole-scene export leaves it and its subtree out", not _carried(_whole), _whole)
     bpy.ops.object.select_all(action="DESELECT")
     _crate.select_set(True)
+    _carrier.hide_viewport = False  # shown by hand: a hidden one is never selected
     _carrier.select_set(True)
     _p = _prims(UsdUtils.export(filepath=os.path.join(tmp, "carrier_selected.usda"), selection_only=True))
     check("carrier: a carrier in the live selection is left out", not _carried(_p), _p)

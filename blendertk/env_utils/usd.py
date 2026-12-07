@@ -29,6 +29,7 @@ never requires a running Blender.
 """
 
 from typing import Any, Dict, List, Optional, Tuple
+import contextlib
 import os
 import re
 import math
@@ -80,6 +81,15 @@ class _UsdUtilsInternal(object):
 
         carriers = DataNodes.get_export_nodes()
         return carriers, {o for c in carriers for o in [c, *c.children_recursive]}
+
+    @staticmethod
+    def _uv_orders(objects):
+        """The order of each mesh of *objects*' UV maps as Blender's writer
+        names them: the render-active first, which it names ``st``."""
+        for data in {o.data for o in objects if o.type == "MESH"}:
+            layers = sorted(data.uv_layers, key=lambda uv: not uv.active_render)
+            if len(layers) > 1:
+                yield ["st", *(ptk.UsdLayers.spelled(uv.name) for uv in layers[1:])]
 
     #: Each ``convert_scene_units`` item of Blender's USD writer and the meters
     #: per unit it writes the stage in (its own table, exact); ``CUSTOM``
@@ -202,6 +212,21 @@ class _UsdUtilsInternal(object):
         return state
 
     @staticmethod
+    def _hides_whole(hidden, written=None):
+        """Those of *hidden* that hold nothing the screen shows among *written*
+        (default: every object). Blender shows a mesh whose parent is hidden, where
+        USD hides a prim with all beneath it."""
+        hides, within = set(hidden), None if written is None else set(written)
+        return [
+            obj
+            for obj in hidden
+            if not any(
+                part not in hides and (within is None or part in within)
+                for part in obj.children_recursive
+            )
+        ]
+
+    @staticmethod
     def _restore_hidden(state):
         for o, monitor, render, eye in state:
             try:
@@ -260,6 +285,59 @@ class _UsdUtilsInternal(object):
         return muted
 
     @staticmethod
+    @contextlib.contextmanager
+    def _import_hook(on_import):
+        """Run *on_import* on what each USD import made of its stage
+        (``bpy.types.USDHook``: the stage, and the data each prim became) while open."""
+        import bpy
+
+        hook = type(
+            "BLENDERTK_USDHook_import",
+            (bpy.types.USDHook,),
+            {
+                "bl_idname": "blendertk_usd_import",
+                "bl_label": "blendertk USD import",
+                "on_import": staticmethod(on_import),
+            },
+        )
+        bpy.utils.register_class(hook)
+        try:
+            yield
+        finally:
+            bpy.utils.unregister_class(hook)
+
+    @staticmethod
+    def _show_coverage(context) -> bool:
+        """Show each imported surface's opacity as Alpha where it says it is coverage
+        (UsdPreviewSurface's ``opacityMode`` of ``presence``), which the importer takes
+        for glass (``upstream_patches.USD_COVERAGE``)."""
+        from pxr import UsdShade
+
+        stage = context.get_stage()
+        prims = context.get_prim_map() if hasattr(context, "get_prim_map") else {}
+        for path, made in prims.items():
+            material = UsdShade.Material(stage.GetPrimAtPath(path))
+            surface = material.ComputeSurfaceSource()[0] if material else None
+            mode = surface.GetInput("opacityMode") if surface else None
+            if not mode or mode.Get() != "presence":
+                continue
+            for one in made:
+                tree = getattr(one, "node_tree", None)
+                shaders = [n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"] if tree else ()
+                for shader in shaders:
+                    alpha, glass = (shader.inputs[n] for n in ("Alpha", "Transmission Weight"))
+                    if glass.is_linked:  # 1 - the map; wired any other way, it is left as it is
+                        less = glass.links[0].from_node
+                        if less.type != "MATH" or less.operation != "SUBTRACT" or not less.inputs[1].is_linked:
+                            continue
+                        tree.links.new(less.inputs[1].links[0].from_socket, alpha)
+                        tree.nodes.remove(less)
+                    elif glass.default_value:
+                        alpha.default_value = 1.0 - glass.default_value
+                    glass.default_value = 0.0
+        return True
+
+    @staticmethod
     def _filter_op_options(op, options):
         """*options* restricted to kwargs *op* actually declares, a new dict.
 
@@ -314,9 +392,11 @@ class UsdUtils(_UsdUtilsInternal):
     }
 
     #: The interchange set for a deliverable beside its scene: texture files
-    #: referenced relative to the layer (the Scene Exporter's USD format and
-    #: Export Scene's). Mirror of mayatk's.
-    DELIVERABLE_EXPORT_OPTIONS = dict(INTERCHANGE_EXPORT_OPTIONS, relative_paths=True)
+    #: referenced relative to the layer, and each mesh's UV sets named by their
+    #: place (``st``, ``st1``), as USD's readers know them (:meth:`export`'s
+    #: *number_uv_sets*; the Scene Exporter's USD format and Export Scene's).
+    #: Mirror of mayatk's.
+    DELIVERABLE_EXPORT_OPTIONS = dict(INTERCHANGE_EXPORT_OPTIONS, relative_paths=True, number_uv_sets=True)
 
     #: ``wm.usd_import`` kwargs every hand-off importer starts from: EVERY prim
     #: (the importer's default skips invisible ones outright -- a Maya-hidden
@@ -347,6 +427,7 @@ class UsdUtils(_UsdUtilsInternal):
         include_hidden=True,
         single_root=False,
         apply_unit_scale=True,
+        number_uv_sets=False,
         **usd_opts,
     ):
         """Export to a USD file — the counterpart of mayatk's ``UsdUtils.export``.
@@ -414,6 +495,13 @@ class UsdUtils(_UsdUtilsInternal):
                 (:meth:`_UsdUtilsInternal._unit_options`,
                 :meth:`_UsdUtilsInternal._state_stage_unit`). ``False`` writes
                 one BU as one meter, the writer's own.
+            number_uv_sets: ``True`` names each mesh's UV sets by their place,
+                the render-active first: ``st``, ``st1``, ``st2``
+                (``ptk.UsdLayers.number_uv_sets``). The writer names the
+                render-active one ``st`` and leaves the rest their own, which a
+                reader that knows the sets by number finds none of. For a
+                deliverable; a hand-off keeps the scene's names. mayatk's
+                writer has it as an option (``preserveUVSetNames`` off).
             **usd_opts: overrides merged over the defaults, forwarded to
                 ``bpy.ops.wm.usd_export`` (unknown-to-this-Blender names are
                 dropped with a log line).
@@ -452,6 +540,7 @@ class UsdUtils(_UsdUtilsInternal):
                     include_hidden=include_hidden,
                     single_root=single_root,  # the scratch layer bears the package's stem
                     apply_unit_scale=apply_unit_scale,
+                    number_uv_sets=number_uv_sets,
                     **usd_opts,
                 )
                 return ptk.UsdzPackager.from_layer(layer, filepath)
@@ -531,15 +620,17 @@ class UsdUtils(_UsdUtilsInternal):
             # (``hide_get``/``hide_set``) is per VIEW LAYER, and the exporter
             # reads the window's -- read and cleared windowless, the scene
             # default layer's eye was revealed and the window's re-hidden.
-            hidden, revealed = [], []
+            hidden, revealed, pool = [], [], wanted
             if include_hidden:
-                pool = wanted
                 if pool is None:  # the selection (hidden objects cannot be in it)
                     pool = CoreUtils.selected_objects() if selection_only else None
                 hidden = UsdUtils.hidden_objects(pool)
                 revealed = _UsdUtilsInternal._reveal(
                     bpy.data.objects if pool is None else pool
                 )
+                # One a hidden collection alone hides is not revealed, so not written.
+                flagged = {o for o, monitor, _render, eye in revealed if monitor or eye}
+                hidden = [o for o in hidden if o in flagged]
             if wanted is not None:
                 bpy.ops.object.select_all(action="DESELECT")
                 for obj in wanted:
@@ -578,19 +669,25 @@ class UsdUtils(_UsdUtilsInternal):
                 # them by path. Unconditional -- each is a no-op on a layer
                 # without the defect it repairs.
                 UsdUtils.pin_primvar_indices(filepath)
+                if number_uv_sets:
+                    ptk.UsdLayers.number_uv_sets(filepath, _UsdUtilsInternal._uv_orders(shipped))
                 if opts.get("export_animation"):
                     UsdUtils.collapse_static_xforms(filepath)
                 UsdUtils.mark_skinning_methods(filepath, wanted, root_prim_path)
                 UsdUtils.mark_container_skeletons(filepath)
                 if hidden:
-                    stamped = UsdUtils.mark_invisible(filepath, hidden, root_prim_path)
-                    if stamped < len(hidden):
+                    whole = _UsdUtilsInternal._hides_whole(hidden, pool)
+                    stamped = UsdUtils.mark_invisible(filepath, whole, root_prim_path)
+                    # A hidden group that holds something shown draws nothing itself.
+                    shown = [o for o in hidden if o not in whole and o.type != "EMPTY"]
+                    late = len(whole) - stamped + len(shown)
+                    if late:
                         import logging
 
                         logging.getLogger(__name__).warning(
-                            f"{len(hidden) - stamped} hidden object(s) have no prim "
-                            f"at their expected path under {root_prim_path!r}; "
-                            "they arrive VISIBLE."
+                            f"{late} hidden object(s) arrive VISIBLE: each holds an "
+                            "object that is shown, or has no prim at its expected "
+                            f"path under {root_prim_path!r}."
                         )
                 if ortho:
                     UsdUtils.mark_orthographic(filepath, ortho, root_prim_path)
@@ -753,27 +850,22 @@ class UsdUtils(_UsdUtilsInternal):
         ``_1digit``): every char outside ``[A-Za-z0-9_]`` becomes ``_``. The
         mirror of mayatk's ``UsdUtils.sanitize_prim_name``; the pull templates
         carry dependency-free copies kept in step by hand."""
-        if not name:
-            return "_"
-        name = re.sub(r"[^A-Za-z0-9_]", "_", name)
-        if name[0].isdigit():
-            name = "_" + name
-        return name
+        return ptk.UsdLayers.spelled(name or "")
 
     @staticmethod
     def hidden_objects(objects: Optional[List[Any]] = None) -> List[Any]:
-        """The viewport-hidden objects among *objects* (default: every object in
-        the file): ``hide_viewport`` (the monitor toggle) or the view layer's eye
-        (``hide_get``). What Maya's ``visibility`` off means, and what an FBX
-        carries as hidden; ``hide_render`` alone is a render setting, not a
+        """The objects among *objects* (default: every object in the file) the
+        screen does not show: the monitor toggle (``hide_viewport``), the view
+        layer's eye (``hide_get``) or a collection that is hidden. What Maya's
+        ``visibility`` off means; ``hide_render`` alone is a render setting, not a
         hidden object."""
         import bpy
 
         out = []
         for o in bpy.data.objects if objects is None else objects:
             try:
-                hidden = o.hide_viewport or o.hide_get()
-            except RuntimeError:  # not in the view layer: the eye is undefined
+                hidden = o.hide_viewport or o.hide_get() or not o.visible_get()
+            except RuntimeError:  # not in the view layer: only the toggle is its own
                 hidden = o.hide_viewport
             if hidden:
                 out.append(o)
@@ -1147,7 +1239,9 @@ class UsdUtils(_UsdUtilsInternal):
     ) -> int:
         """Stamp ``visibility = invisible`` on the prims *objects* exported to
         (matched through :meth:`export_prim_path`); return the count. The layer
-        is saved in place. An object whose prim is not in the layer is skipped."""
+        is saved in place. An object whose prim is not in the layer is skipped. USD
+        hides a prim with all beneath it, so a caller stamps no object that holds one
+        Blender shows (:meth:`_UsdUtilsInternal._hides_whole`)."""
         from pxr import Sdf, Usd, UsdGeom
 
         layer = Sdf.Layer.FindOrOpen(filepath)
@@ -1358,6 +1452,9 @@ class UsdUtils(_UsdUtilsInternal):
         if not opts.get("import_visible_only"):
             UsdUtils.apply_visibility(filepath, imported)
         UsdUtils.activate_uv_map(imported)
+        from blendertk.node_utils.data_nodes import DataNodes
+
+        DataNodes.conceal(imported)
         import logging
 
         ptk.HandoffRecord.say(
@@ -1377,6 +1474,9 @@ class UsdUtils(_UsdUtilsInternal):
         were one meter whatever the scene's ``scale_length`` (measured on 5.1:
         a 1 m box landed 1 cm in a 1 BU = 1 cm scene), so the meters one BU
         is are divided into its ``scale``, as Blender's FBX importer does.
+
+        A surface that states its opacity as coverage shows it as Alpha
+        (:meth:`_show_coverage`); Blender's importer takes it for glass.
 
         Args:
             filepath: the USD layer/package to import (``$VARS`` expanded).
@@ -1406,7 +1506,8 @@ class UsdUtils(_UsdUtilsInternal):
             scene = float(f"{Units.metres_per('internal'):.7g}")  # a float32
             opts["scale"] = float(opts.get("scale", props["scale"].default)) / scene
         before = set(bpy.data.objects)
-        with CoreUtils.window_context_override():
+        shown = _UsdUtilsInternal._import_hook(_UsdUtilsInternal._show_coverage)
+        with CoreUtils.window_context_override(), shown:
             bpy.ops.wm.usd_import(filepath=filepath, **opts)
         return [o for o in bpy.data.objects if o not in before]
 

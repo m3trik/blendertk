@@ -4,7 +4,7 @@
 
 :class:`BlenderExportMixin` supplies the two DCC-specific :class:`pythontk.HandoffBridge`
 hooks every Blender-originating bridge shares -- read the selection and export it in
-the request's carrier, FBX (including the strip-materials path) or USD -- so the Maya
+the request's carrier, FBX or USD -- so the Maya
 bridge, the Unity bridge, and any future Blender->X bridge don't each re-implement
 them. Mirror of mayatk's :class:`mayatk.env_utils.handoff_export.MayaExportMixin`.
 
@@ -12,7 +12,7 @@ them. Mirror of mayatk's :class:`mayatk.env_utils.handoff_export.MayaExportMixin
 (``btk.BridgeHost``; mirror of mayatk's): a Scope's objects, what a send of them
 ships, and where an optional package installs.
 
-``import bpy`` is deferred into the strip path so the engine surface resolves under
+``import bpy`` is deferred into the methods so the engine surface resolves under
 headless ``blender --background`` and outside Blender entirely; ``blendertk`` itself
 imports Qt-free.
 """
@@ -31,8 +31,7 @@ class BlenderExportMixin:
 
     Supplies the two DCC-specific :class:`pythontk.HandoffBridge` steps every
     Blender-originating bridge shares -- read the selection and produce the
-    :class:`pythontk.Payload` in the request's carrier (FBX, incl. the
-    strip-materials path, or USD). Bridges needing side artifacts override
+    :class:`pythontk.Payload` in the request's carrier (FBX or USD). Bridges needing side artifacts override
     :meth:`_produce` and call :meth:`_export_payload` themselves with a path whose
     extension names the carrier. Mirror of mayatk's
     :class:`mayatk.env_utils.handoff_export.MayaExportMixin`.
@@ -85,6 +84,14 @@ class BlenderExportMixin:
     #: states each light opts in (``MayaBridge``): the FBX writes the light
     #: objects, the USD its light prims, so each node arrives for its statement.
     include_lights: bool = False
+
+    #: Embed the textures in the FBX when the request does not say: the
+    #: ``EMBED_TEXTURES`` param wins whenever it is given. On where the file
+    #: travels alone (the WebXR preview's GLB). A DCC hand-off opts out
+    #: (``MayaBridge``): both scenes are on one machine, so the receiving scene's
+    #: materials name the sending scene's own files. Mirror of mayatk's flag of the
+    #: same name.
+    embed_textures: bool = True
 
     #: Whether this bridge plays a send that carries no animation on a take
     #: of its own (the WebXR page plays such a file as one clip): its context
@@ -420,6 +427,7 @@ class BlenderExportMixin:
         types = {"MESH", "EMPTY", "ARMATURE", "OTHER"}
         if self._includes_lights(params):
             types.add("LIGHT")
+        embed = bool(params.get("EMBED_TEXTURES", self.embed_textures))
         return dict(
             object_types=types,
             # Mirror of mayatk's pinned ``FBXExportTangents``: an asset that
@@ -428,8 +436,10 @@ class BlenderExportMixin:
             # derivative basis and flips green to compensate, while a baker
             # wants the SAME basis the asset was authored against.
             use_tspace=True,
-            embed_textures=bool(params.get("EMBED_TEXTURES", True)),
-            path_mode=("COPY" if params.get("EMBED_TEXTURES", True) else "AUTO"),
+            embed_textures=embed,
+            # Absolute where nothing is embedded: the payload is scratch, and a
+            # path relative to it means nothing once it is gone.
+            path_mode="COPY" if embed else "ABSOLUTE",
             use_triangles=bool(params.get("TRIANGULATE", False)),
             bake_anim=self._includes_animation(params),
             # One scene-range AnimStack with ABSOLUTE times: the exporter's default
@@ -446,16 +456,11 @@ class BlenderExportMixin:
     ) -> None:
         """Export *objects* to *fbx_path* with FBX options derived from *params*.
 
-        When ``INCLUDE_MATERIALS`` is False the objects are copied (full data copy),
-        their material slots cleared on the copies, the copies exported, then removed
-        -- the originals and the user's selection are untouched (Blender's FBX
-        exporter has no "exclude materials" flag). Only what holds material slots
-        is copied, and whatever hangs under a copy: the rest -- a camera, an
-        Empty -- has nothing to clear, and ships as itself.
-
-        The ``data_export`` carrier (when :attr:`include_data_export`) joins the export
-        set but never the strip copy -- it holds no material slots to clear, and a copy
-        would ship under a ``.001`` name the consumer does not look for.
+        With ``INCLUDE_MATERIALS`` off the shading is taken out of the written file
+        (``ptk.FbxMedia.drop_materials``; Blender's FBX exporter has no flag for it),
+        so the objects ship as themselves, under the names the scene's records join
+        them by. The ``data_export`` carrier (when :attr:`include_data_export`) joins
+        the export set.
         """
         # Inside the export bracket, like the Scene Exporter: the stagers run
         # on entry, and their finish on exit AFTER the file exists (mirror of
@@ -508,97 +513,19 @@ class BlenderExportMixin:
                     self.logger.info(f"Animation: realized {takes} declared take(s).")
 
             try:
-                if bool(params.get("INCLUDE_MATERIALS", True)):
-                    btk.FbxUtils.export_selection_fbx(
-                        filepath=fbx_path, objects=list(objects) + carrier, **fbx_opts
-                    )
-                    return
-
-                # Strip-materials path: export shader-less copies, leave originals alone.
-                import bpy
-
-                src = [
-                    bpy.data.objects.get(o) if isinstance(o, str) else o
-                    for o in objects
-                ]
-                src = [o for o in src if o is not None]
-                # Only what holds material slots is copied -- and whatever hangs
-                # under a copy, so the hierarchy below survives the re-parenting.
-                # The rest has nothing to clear, and a copy of it would ship under
-                # a ``.001`` name: a camera the WebXR preview starts its views at,
-                # found by name, would be found by nothing. It ships as itself.
-                copied = {
-                    o for o in src if hasattr(getattr(o, "data", None), "materials")
-                }
-                grew = True
-                while grew:
-                    grew = False
-                    for o in src:
-                        if o not in copied and o.parent in copied:
-                            copied.add(o)
-                            grew = True
-                kept = [o for o in src if o not in copied]
-                dups = []  # (object, copied_data)
-                dup_of = {}
-                for o in [o for o in src if o in copied]:
-                    nd = o.copy()
-                    copied_data = None
-                    if getattr(o, "data", None) is not None:
-                        copied_data = o.data.copy()
-                        nd.data = copied_data
-                    bpy.context.scene.collection.objects.link(nd)
-                    dups.append((nd, copied_data))
-                    dup_of[o] = nd
-                # Re-parent each copy onto the copy of its parent: ``o.copy()`` keeps
-                # ``.parent`` aimed at the ORIGINAL, which is not in the exported set,
-                # so the exporter would re-root every child and the strip path would
-                # flatten the very hierarchy the closure preserved. The copied
-                # ``matrix_parent_inverse`` stays valid -- the new parent has the
-                # source parent's transform -- so assigning ``.parent`` directly
-                # keeps world placement. A parent that ships as itself keeps its
-                # copied children as they are -- it IS in the file. A parent OUTSIDE
-                # the set stays aimed at the original (unexported -> the exporter
-                # re-roots that child with its world transform, same as before the
-                # closure existed).
-                for o in dup_of:
-                    if o.parent in dup_of:
-                        dup_of[o].parent = dup_of[o.parent]
-                try:
-                    for obj, _ in dups:
-                        data = getattr(obj, "data", None)
-                        if data is not None and hasattr(data, "materials"):
-                            data.materials.clear()
-                    btk.FbxUtils.export_selection_fbx(
-                        filepath=fbx_path,
-                        objects=[d[0] for d in dups] + kept + carrier,
-                        **fbx_opts,
-                    )
-                finally:
-                    for obj, copied_data in dups:
-                        try:
-                            bpy.data.objects.remove(obj, do_unlink=True)
-                        except Exception:
-                            pass
-                        # Drop the orphaned copied datablock so the strip leaves no residue.
-                        if (
-                            copied_data is not None
-                            and getattr(copied_data, "users", 0) == 0
-                        ):
-                            for coll in (
-                                getattr(bpy.data, "meshes", None),
-                                getattr(bpy.data, "curves", None),
-                            ):
-                                try:
-                                    if coll is not None and copied_data.name in coll:
-                                        coll.remove(copied_data)
-                                        break
-                                except Exception:
-                                    pass
+                shaded = bool(params.get("INCLUDE_MATERIALS", True))
+                if not shaded:
+                    fbx_opts["embed_textures"] = False  # none to embed
+                btk.FbxUtils.export_selection_fbx(
+                    filepath=fbx_path, objects=list(objects) + carrier, **fbx_opts
+                )
+                if not shaded:
+                    ptk.FbxMedia.drop_materials(fbx_path)
             finally:
                 if wants_animation:
                     # Armed takes are sticky until cleared (``apply_takes``' own
                     # contract): left armed, the next export would split a file the
-                    # caller never asked to split. Covers BOTH export paths.
+                    # caller never asked to split.
                     btk.FbxUtils.reset_takes()
         finally:
             btk.FbxUtils.end_export()
@@ -612,13 +539,14 @@ class BlenderExportMixin:
         live-verified set, reasons documented there), not a new guess.
 
         Params map where USD has a native answer and are reported where it has
-        none: ``INCLUDE_MATERIALS`` off is ``export_materials=False`` (no strip
-        copies needed); ``INCLUDE_ANIMATION`` samples only the frames that carry
+        none: ``INCLUDE_MATERIALS`` off is ``export_materials=False``;
+        ``INCLUDE_ANIMATION`` samples only the frames that carry
         motion (:meth:`btk.UsdUtils.sampling_frame_range`, threaded through as
         ``frame_range``); ``TRIANGULATE`` maps to ``triangulate_meshes``;
-        ``INCLUDE_LIGHTS``, where the send says it, to ``export_lights``;
-        ``EMBED_TEXTURES`` has no USD equivalent and is logged as inert. Option
-        names this Blender doesn't know are dropped by the engine's RNA filter.
+        ``INCLUDE_LIGHTS``, where the send says it, to ``export_lights``. A
+        layer names the original texture files: there is nothing to embed.
+        Option names this Blender doesn't know are dropped by the engine's RNA
+        filter.
         """
         options = dict(
             btk.UsdUtils.INTERCHANGE_EXPORT_OPTIONS,
@@ -643,11 +571,6 @@ class BlenderExportMixin:
             if frame_range:
                 options["export_animation"] = True
                 options["frame_range"] = frame_range
-        if not bool(params.get("EMBED_TEXTURES", True)):
-            self.logger.info(
-                "USD references the original texture files; EMBED_TEXTURES does "
-                "not apply (a .usdz package would embed them)."
-            )
         return options
 
     def _export_usd(
@@ -655,8 +578,8 @@ class BlenderExportMixin:
     ) -> None:
         """Export *objects* to *usd_path* with USD options derived from *params*.
 
-        The USD twin of :meth:`_export_fbx`. No strip path: ``INCLUDE_MATERIALS``
-        off is a native exporter flag, so the originals are never copied. No
+        The USD twin of :meth:`_export_fbx`; ``INCLUDE_MATERIALS`` off is a native
+        exporter flag. No
         ``data_export`` carrier rides it (:meth:`btk.UsdUtils.export` leaves
         every one out): the records travel with the FBX route.
 

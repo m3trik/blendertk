@@ -365,7 +365,8 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
 
                 block = Behaviors.anchored(block, phase, anchor_override)
 
-                for k in Behaviors.resolve_keys(block, start, end):
+                keys = Behaviors.resolve_keys(block, start, end)
+                for k in keys:
                     interp = _INTERP.get(str(k["tangent"]).lower(), "BEZIER")
                     RenderEffects.set_key(
                         node, target_path, k["time"], k["value"], interp
@@ -373,24 +374,12 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
                     written.append(
                         (BlenderShotsHost.curve_key(node.name, target_path), k["time"])
                     )
-                    # Mirror: stepped render-visibility key so exports carry a
-                    # real visibility curve (hide_render is the inverse).
-                    if mirror_to_vis:
-                        RenderEffects.set_key(
-                            node,
-                            RenderEffects.VIS_PATH,
-                            k["time"],
-                            0.0 if k["value"] > 0 else 1.0,
-                            "CONSTANT",
-                        )
-                        written.append(
-                            (
-                                BlenderShotsHost.curve_key(
-                                    node.name, RenderEffects.VIS_PATH
-                                ),
-                                k["time"],
-                            )
-                        )
+                # The stepped render visibility that goes with them.
+                if mirror_to_vis:
+                    held = lambda k: "step" if _INTERP.get(str(k["tangent"]).lower()) == "CONSTANT" else "linear"  # noqa: E731
+                    ramp = [(k["time"], k["value"], held(k)) for k in keys]
+                    path = BlenderShotsHost.curve_key(node.name, RenderEffects.VIS_PATH)
+                    written.extend((path, frame) for frame in RenderEffects._mirror_visibility(node, ramp))
         return written
 
     @staticmethod

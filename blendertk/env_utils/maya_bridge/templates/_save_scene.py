@@ -3,7 +3,7 @@
 """Import the bridged payload into a headless ``mayapy`` and save it as a Maya scene.
 
 The ``save_as`` half of the Blender->Maya hand-off: same payload and same
-``.manifest.json`` sidecar the interactive ``import`` template consumes, but delivered to
+manifest the interactive ``import`` template consumes, but delivered to
 ``mayapy`` so the Blender artist ends up with a real ``.ma`` on disk instead of an open
 Maya session. Nothing here re-implements the send -- ``MayaBridge`` produces the payload
 exactly once, for both modes. ``mayapy`` (not ``maya -batch``) is the ecosystem's headless
@@ -21,12 +21,12 @@ cache) and of mayatk's own ``_save_scene.py`` running the other direction.
 The import is the interactive ``import`` template's, token for token: the payload goes to
 ``mayatk.BlenderSceneImport.import_payload``, the ONE consumer every Blender payload passes
 through in Maya, which rebuilds the Empties as the right Maya node types, the materials
-from the sidecar's ORIGINAL image files and the scene records, and repairs the names the
+from the manifest's ORIGINAL image files and the scene records, and repairs the names the
 FBX importer escapes. A bare ``mayapy`` without mayatk still saves a clean hierarchy (the
 children heuristic) with the FBX-carried materials, and a console line says what it left
-out. A texture the import would read from temp (the payload's ``.fbm``) is copied to the
-saved scene's ``<sourceimages>/<scene stem>`` first (:func:`media_home`): the file never
-names what the temp sweep reclaims.
+out. A texture the import would read from temp (an image stored only in the .blend) is
+copied to the saved scene's ``<sourceimages>/<scene stem>`` first (:func:`media_home`): the
+payload is removed when this run ends, and the file names nothing of it.
 
 Underscore-prefixed: hidden from the bridge panel's template list (this is not a
 user-pickable send recipe; it belongs to ``MayaBridge.save_as``).
@@ -74,53 +74,62 @@ def _extend_sys_path():
             sys.path.insert(0, entry)
 
 
+def scene_import():
+    """mayatk's importer. Raises ImportError where it, or the pythontk it runs on, is
+    absent or older than the sender's: an older one finds no document inside the
+    payload, and would land the geometry alone without a word."""
+    _extend_sys_path()
+    import pythontk
+    from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+
+    if not (hasattr(pythontk.HandoffManifest, "HOLDERS") and hasattr(BlenderSceneImport, "release_payload")):
+        raise ImportError("the mayatk or pythontk here is older than the sender's: update both")
+    return BlenderSceneImport
+
+
 def media_home():
     """Where the import copies a texture it would read from temp before the save:
     the saved scene's project's ``<sourceimages>/<scene stem>``, the one home of a
-    source's media (``BlenderSceneImport._media_home``). A file saved naming the
-    payload's ``.fbm`` -- what the FBX's own materials read when the sidecar's did
-    not land (measured) -- lost its textures to the temp sweep. Best-effort, as the
-    import's repairs are: a home it cannot find leaves the textures where the import
-    reads them, never the save undone."""
+    source's media (``BlenderSceneImport._media_home``), a ``sourceimages`` beside the
+    file where it is saved in no project. A file saved naming what lies beside the
+    payload loses those textures with it. Best-effort, as the import's repairs are: a
+    home it cannot find never undoes the save."""
     try:
         import pythontk as ptk
 
         workspace = ptk.Workspace.for_path(ARTIFACT_FILE)
-        if workspace is None:
-            return None
-        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+        root = workspace.root if workspace else os.path.dirname(ARTIFACT_FILE)
 
-        return BlenderSceneImport._media_home(ARTIFACT_FILE, workspace.root)
+        return scene_import()._media_home(ARTIFACT_FILE, root)
     except Exception as error:  # noqa: BLE001 -- the repair is best-effort
         print("No media home for {} ({}).".format(ARTIFACT_FILE, error))
         return None
 
 
 def import_payload(cmds, mel):
-    """Import the payload (FBX or USD) and replay its sidecar; return the transforms
+    """Import the payload (FBX or USD) and replay its manifest; return the transforms
     it created.
 
     Through ``mayatk.BlenderSceneImport.import_payload``, the ONE consumer every
     Blender payload passes through in Maya -- this script, its twin and mayatk's own
-    pull (the scene import and the Reference Manager's bake) -- so each sidecar
+    pull (the scene import and the Reference Manager's bake) -- so each manifest
     section, and each repair of what the importer leaves behind, lands the same way
     through every door. Without mayatk here the bare importer runs and the Empties
-    get the children heuristic; the sidecar's materials and scene records are not
+    get the children heuristic; the manifest's materials and scene records are not
     landed. ``import.py`` and ``_save_scene.py`` carry this function and the
     fallback it runs token for token (blendertk's ``test_maya_bridge`` holds them
     so); where a texture read from temp goes is each mode's own
     (:func:`media_home`).
     """
-    _extend_sys_path()
     try:
-        from mayatk.env_utils.blender_bridge._scene_import import BlenderSceneImport
+        engine = scene_import()
     except Exception as error:
         print(
             "mayatk unavailable ({}); importing the payload bare, without the "
-            "sidecar's materials and scene data.".format(error)
+            "manifest's materials and scene data.".format(error)
         )
     else:
-        return BlenderSceneImport(log_level="WARNING").import_payload(
+        return engine(log_level="WARNING").import_payload(
             FBX_PATH, via=CARRIER, shader_type=SHADER_TYPE, media_home=media_home()
         )
     if CARRIER == "usd":
@@ -155,7 +164,7 @@ def import_usd(cmds):
 def restore_usd_locators(cmds, new_nodes):
     """Give the point-marker Empties their locator shapes back (a USD payload, without
     mayatk): every Empty arrives SHAPELESS off a USD layer. The children heuristic;
-    mayatk's repair, which ``import_payload`` runs, honors the sidecar's ``empties``.
+    mayatk's repair, which ``import_payload`` runs, honors the manifest's ``empties``.
     Dependency-free copy of ``BlenderSceneImport._restore_usd_locators``; its loop is
     held token-identical across the three templates that carry it by
     ``mayatk/tests/test_scene_import.py::TestUsdPullRouteContracts::
@@ -253,7 +262,7 @@ def restore_empty_groups(cmds, new_nodes):
     """Strip the locator shape from the imported Empties that are groups (an FBX
     payload, without mayatk): Maya's FBX importer gives every null a locator shape, so
     a sent group hierarchy arrived as locators. The children heuristic; mayatk's
-    repair, which ``import_payload`` runs, honors the sidecar's ``empties`` (an
+    repair, which ``import_payload`` runs, honors the manifest's ``empties`` (an
     author-marked locator survives even with children). Executed against
     ``BlenderSceneImport._restore_empty_groups`` by mayatk's ``test_blender_bridge``.
     """

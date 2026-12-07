@@ -2750,6 +2750,40 @@ try:
         f"{stats}",
     )
 
+    # A curve an author keyed is no bake: what it plays between its keys is in the
+    # handles, so refitting it from the keys alone would move it. One eased move in
+    # a bake is sampled as it plays, and the rest still reduces.
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    au = bpy.context.active_object
+    for f, v in ((0, 0.0), (40, 8.0), (50, 8.0), (90, 0.0)):
+        au.location.x = v
+        au.keyframe_insert("location", index=0, frame=f)
+    for f in range(0, 101):
+        au.location.y = 3.0 * math.sin(f / 10.0)
+        au.keyframe_insert("location", index=1, frame=f)
+    au.location.y = 9.0
+    au.keyframe_insert("location", index=1, frame=130)
+    curves = [_fc(au, 0), _fc(au, 1)]
+    for fc in curves:
+        for k in fc.keyframe_points:
+            k.interpolation = "BEZIER"
+            k.handle_left_type = k.handle_right_type = "AUTO_CLAMPED"
+        fc.update()
+    played = [[fc.evaluate(f) for f in range(131)] for fc in curves]
+    btk.optimize_keys([au], value_tolerance=-1, max_error=1e-3)
+    off = [max(abs(fc.evaluate(f) - v) for f, v in enumerate(was)) for fc, was in zip((_fc(au, 0), _fc(au, 1)), played)]
+    check(
+        "extremes leaves an authored curve as it plays",
+        off[0] < 1e-6 and _times(au, 0) == [0.0, 40.0, 50.0, 90.0],
+        f"{off} {_times(au, 0)}",
+    )
+    check(
+        "extremes reduces a bake that holds an eased move, within its bound",
+        off[1] <= 1e-3 + 1e-6 and len(_times(au, 1)) < 60,
+        f"{off} {len(_times(au, 1))}",
+    )
+
     # ---- flat-key pass: the bulk walk removes what the per-key walk removes ----
     # Unscoped, the pass reads a curve once and rebuilds it once, because a
     # remove() per key shifts the rest of the curve (quadratic on a per-frame

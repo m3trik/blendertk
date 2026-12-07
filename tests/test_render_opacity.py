@@ -754,7 +754,7 @@ try:
     check(
         "key_fade(delete_visibility_keys=True) clears old vis keys, writes the mirror",
         vis is not None
-        and sorted(k.co[0] for k in vis.keyframe_points) == [10.0, 20.0],
+        and sorted((k.co[0], k.co[1]) for k in vis.keyframe_points) == [(10.0, 1.0), (11.0, 0.0), (20.0, 0.0)],
         detail=str(sorted(k.co[0] for k in vis.keyframe_points) if vis else None),
     )
 
@@ -801,7 +801,7 @@ try:
     )
     check(
         "a fade snaps its window and its visibility mirror",
-        opa == [10.0, 26.0] and vis == [10.0, 26.0],
+        opa == [10.0, 26.0] and vis == [10.0, 11.0, 26.0],
         detail=f"{opa} / {vis}",
     )
 
@@ -1473,7 +1473,7 @@ try:
     )
     check(
         "apply_effect: returns every key it wrote, the hide_render mirror included",
-        sorted(t for _c, t in written) == [10.0, 10.0, 22.0, 22.0]
+        sorted(t for _c, t in written) == [10.0, 10.0, 11.0, 22.0, 22.0]
         and len({c for c, _t in written}) == 2,
         detail=f"{written}",
     )

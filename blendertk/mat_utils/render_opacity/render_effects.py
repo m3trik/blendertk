@@ -1082,8 +1082,9 @@ class RenderEffects(ptk.LoggingMixin):
         ``OpacityAttributeMode.write_keys``).
 
         It deletes nothing: a caller replacing keys takes out its own first.
-        *mirror* keys the stepped ``hide_render`` mirror too (hidden when the
-        value is ``<= 0``); by default when *channel* is the presence channel.
+        *mirror* keys the stepped ``hide_render`` mirror too (shown while the
+        ramp is above 0: :meth:`_mirror_visibility`); by default when *channel*
+        is the presence channel.
 
         Parameters:
             curve_key: ``curve_key(object name, data path) -> ledger key``:
@@ -1104,13 +1105,22 @@ class RenderEffects(ptk.LoggingMixin):
             cls.set_key(obj, path, frame, value, interp)
             if curve_key is not None:
                 written.append((curve_key(obj.name, path), float(frame)))
-            if mirror:
-                cls.set_key(
-                    obj, cls.VIS_PATH, frame, 0.0 if value > 0 else 1.0, "CONSTANT"
-                )
-                if curve_key is not None:
-                    written.append((curve_key(obj.name, cls.VIS_PATH), float(frame)))
+        if mirror:
+            held = "step" if interp == "CONSTANT" else "linear"
+            frames = cls._mirror_visibility(obj, [(frame, value, held) for frame, value in keys])
+            if curve_key is not None:
+                written.extend((curve_key(obj.name, cls.VIS_PATH), frame) for frame in frames)
         return written
+
+    @classmethod
+    def _mirror_visibility(cls, obj, keys) -> list:
+        """Key the stepped ``hide_render`` that follows *keys* (``(frame, value,
+        interpolation)``, ``ptk.RampKeys.switch``); the frames keyed. Mirror of
+        mayatk's ``OpacityAttributeMode._mirror_visibility``."""
+        switched = ptk.RampKeys.switch(keys)
+        for frame, shown in switched:
+            cls.set_key(obj, cls.VIS_PATH, frame, float(not shown), "CONSTANT")
+        return [frame for frame, _shown in switched]
 
     @staticmethod
     def scene_store():
@@ -1193,7 +1203,8 @@ class RenderEffects(ptk.LoggingMixin):
 
     @classmethod
     def sync_visibility_from_opacity(cls, objects=None) -> None:
-        """Rebuild the ``hide_render`` curve from the ``opacity`` curve (stepped, hidden when ≤ 0).
+        """Rebuild the ``hide_render`` curve from the ``opacity`` curve (stepped, shown while the
+        curve is above 0: ``ptk.RampKeys.switch``).
 
         Clears existing visibility keys first so repeated calls don't accumulate.
         """
@@ -1202,14 +1213,13 @@ class RenderEffects(ptk.LoggingMixin):
             if fc is None or not fc.keyframe_points:
                 continue
             cls._remove_fc(obj, cls._fcurve(obj, cls.VIS_PATH))
-            for kp in fc.keyframe_points:
-                cls.set_key(
-                    obj,
-                    cls.VIS_PATH,
-                    kp.co[0],
-                    0.0 if kp.co[1] > 0 else 1.0,
-                    "CONSTANT",
-                )
+            cls._mirror_visibility(
+                obj,
+                [
+                    (kp.co[0], kp.co[1], "step" if kp.interpolation == "CONSTANT" else "linear")
+                    for kp in fc.keyframe_points
+                ],
+            )
 
     @classmethod
     def ensure_connections(cls, objects=None) -> None:

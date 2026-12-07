@@ -53,7 +53,12 @@ from blendertk.core_utils._core_utils import CoreUtils
 
 # Blender's own defects we correct, declared once beside the probe that retires
 # each. Import-safe: nothing is applied until a ``with`` block asks for it.
-from blendertk.env_utils.upstream_patches import SIBLING_ARMATURES
+from blendertk.env_utils.upstream_patches import (
+    KEY_INTERPOLATION,
+    NODE_OFFSETS,
+    NODE_SETTINGS,
+    SIBLING_ARMATURES,
+)
 
 # Bridge/export defaults: geometry + hierarchy, modifiers applied, selection-only — the safe
 # hand-off set (the same defaults the bridges relied on when this lived in ``core_utils``).
@@ -253,12 +258,13 @@ class _FbxUtilsInternal(object):
     @contextlib.contextmanager
     def _carriers_shippable(objects):
         """Make every local ``data_export`` carrier among *objects* selectable
-        for the block -- a write -- and put its hide state back after it.
+        for the block -- a write -- and put it back out of sight after it (one
+        saved visible by an older version too).
 
         A selection-based write ships only what it can select, and the carrier
-        is a metadata node whose hiding is incidental: hidden
-        (``hide_viewport``, the view layer's eye, ``hide_select``) it would be
-        dropped, and in a hidden or excluded collection it cannot be selected
+        is a metadata node kept out of the viewport (``DataNodes.conceal``):
+        hidden (``hide_viewport``, the view layer's eye, ``hide_select``) it
+        would be dropped, and in a hidden or excluded collection it cannot be selected
         at all (``select_set`` raises). So its flags are cleared and, where
         that is not enough, it is linked to the scene's root collection for the
         block. Lifted from the Scene Exporter's carrier task (2026-10-05), so
@@ -320,10 +326,7 @@ class _FbxUtilsInternal(object):
             except RuntimeError:
                 pass
         if any(state) or linked is not None:
-            logger.info(
-                "%s was hidden: shown for the write, hidden again after it.",
-                carrier.name,
-            )
+            logger.debug("%s is hidden: shown for the write.", carrier.name)
 
         def undo():
             try:
@@ -332,7 +335,9 @@ class _FbxUtilsInternal(object):
             except (RuntimeError, ReferenceError):
                 pass
             try:
-                carrier.hide_select, carrier.hide_viewport = state[0], state[1]
+                # Off whatever it was: a carrier stays out of sight, and one an older
+                # version left shown is put so by its first write.
+                carrier.hide_select, carrier.hide_viewport = state[0], True
                 if state[2]:
                     carrier.hide_set(True, view_layer=view_layer)
             except (RuntimeError, ReferenceError):
@@ -1415,6 +1420,28 @@ class _FbxUtilsInternal(object):
     }
 
     @staticmethod
+    @contextlib.contextmanager
+    def _cloud_images_named():
+        """The importer names a cloud-only texture without opening it: Blender reads a
+        file it loads, which downloads it, and a transfer needs only its path."""
+        from bpy_extras import image_utils
+
+        from blendertk.mat_utils._mat_utils import _MatUtilsInternal
+
+        load = image_utils.load_image
+
+        def named(imagepath, *args, **kwargs):
+            if ptk.FileUtils.is_cloud_placeholder(imagepath):
+                return _MatUtilsInternal._named_image(os.path.normpath(imagepath))
+            return load(imagepath, *args, **kwargs)
+
+        image_utils.load_image = named
+        try:
+            yield
+        finally:
+            image_utils.load_image = load
+
+    @staticmethod
     def _take_layout(filepath: str, log: logging.Logger) -> Tuple[Any, Any]:
         """``(ptk.FbxFile, its take_layout())`` of *filepath*, its curve arrays
         read once -- the channels the importer drops are read off the same
@@ -1963,6 +1990,55 @@ class _FbxUtilsInternal(object):
                 f"FBX {os.path.basename(filepath)}: landed what Blender's importer "
                 "drops -- " + "; ".join(parts)
             )
+
+
+    @staticmethod
+    def _drop_format_settings(filepath, written) -> int:
+        """Take FBX's own node settings, held by *written* as custom properties
+        (``ptk.FbxFile.own_properties``), out of the file just written; return how
+        many went.
+
+        A scene that imported a file stating them as a person's properties, before
+        :meth:`import_fbx` left them out, holds them still, and the exporter writes
+        each beside the node's real one: Maya then reads the copy and the part lands
+        at the world's origin. The scene is not touched. A name another object
+        holds as a property of its own stays.
+        """
+        own, kept = set(), set()
+        for obj in written:
+            names = set(obj.keys())
+            found = ptk.FbxFile.own_properties(names)
+            own |= found
+            kept |= names - found
+        if not own - kept:
+            return 0
+        dropped = ptk.FbxMedia.drop_redundant_properties(filepath, markers=sorted(own - kept))["markers"]
+        logger.info(
+            "FBX export: %s of FBX's own node settings, held as custom properties, left out of the file.",
+            dropped,
+        )
+        return dropped
+
+    @staticmethod
+    def _hide_below(created) -> int:
+        """Hide what hangs under each hidden node of *created*, and keep all of it
+        out of a render; return how many objects that changed.
+
+        A node's ``Visibility`` off hides its whole subtree in FBX, as in the
+        programs that write it; Blender's importer switches off the one object, in
+        the viewport alone, so what a hidden group holds was shown. A show/hide
+        curve is inherited the same way (:meth:`_inherited_visibility`).
+        """
+        arrived = set(created)
+        changed = 0
+        for obj in created:
+            if not obj.hide_viewport:
+                continue
+            for part in (obj, *obj.children_recursive):
+                if part in arrived and not (part.hide_viewport and part.hide_render):
+                    part.hide_viewport = part.hide_render = True
+                    changed += 1
+        return changed
 
 
 class FbxUtils(_FbxUtilsInternal):
@@ -2898,7 +2974,7 @@ class FbxUtils(_FbxUtilsInternal):
                 FbxUtils._admit_shadow_sources(written, opts) if selection_only else []
             )
 
-            with FbxUtils._carriers_shippable(shipping or ()):
+            with FbxUtils._carriers_shippable(written):
                 dropped = []
                 if shipping is not None:
                     bpy.ops.object.select_all(action="DESELECT")
@@ -2976,6 +3052,8 @@ class FbxUtils(_FbxUtilsInternal):
                             shotless=not FbxUtils._pending_takes,
                             logger=logger,
                         )
+        if opts.get("use_custom_props"):
+            _FbxUtilsInternal._drop_format_settings(filepath, written)
         return filepath
 
     #: The curves Blender's FBX importer drops that :meth:`import_fbx` lands
@@ -3043,12 +3121,22 @@ class FbxUtils(_FbxUtilsInternal):
         channel-takes and none arrived. Each lands here (*channels*) exactly where the
         Maya bridge's pull lands it, in the same take structure: stepped
         ``hide_viewport`` / ``hide_render`` keys (a group's inherited by every
-        descendant without its own, as Maya shows them), a custom property's fcurve
+        descendant without its own, as Maya shows them, and a hidden group's parts
+        hidden with it), a custom property's fcurve
         through ``RenderEffects.apply_channel_records``.
 
         Every sibling armature binds its meshes here, which the stock importer does not do
         (``env_utils.upstream_patches.SIBLING_ARMATURES``) -- so this wrapper is the only
-        supported way to import an FBX that carries more than one skeleton.
+        supported way to import an FBX that carries more than one skeleton. Keys arrive
+        as they were set, too: the stock importer makes every one linear, so easing,
+        steps and whole turns were lost (``upstream_patches.KEY_INTERPOLATION``).
+        What hangs under a locator that was frozen in place stands where the file
+        says, not moved by the locator's offset again (``upstream_patches.NODE_OFFSETS``).
+        A setting of the format itself that a file states as a person's property
+        (``ptk.FbxFile.own_properties``: Maya's importer makes such attributes) is
+        read as the setting it is (``upstream_patches.NODE_SETTINGS``), and is no
+        custom property here. A cloud-only texture is named and not opened, which
+        would download it.
         """
         import bpy
 
@@ -3100,13 +3188,28 @@ class FbxUtils(_FbxUtilsInternal):
                     layout, parked, alternatives = None, [], []
             before = set(bpy.data.objects)
             before_actions = set(bpy.data.actions)
+            before_images = set(bpy.data.images)
             # Same contract as export above: io_scene_fbx reads context internally
             # (it selects the imported objects), so a window must be in context —
             # driven bare from tentacle's Qt event-pump timer, context.window is
             # None and the op raises.
-            with CoreUtils.window_context_override(), SIBLING_ARMATURES.applied():
-                bpy.ops.import_scene.fbx(filepath=source, **fbx_opts)
+            with CoreUtils.window_context_override(), SIBLING_ARMATURES.applied(), NODE_OFFSETS.applied():
+                with NODE_SETTINGS.applied(), KEY_INTERPOLATION.applied(), _FbxUtilsInternal._cloud_images_named():
+                    bpy.ops.import_scene.fbx(filepath=source, **fbx_opts)
             created = [o for o in bpy.data.objects if o not in before]
+        for image in bpy.data.images:
+            # The importer spells a texture through the FBX's own folder
+            # (``<fbx folder>/../../maps/wall.png``), so the file went missing
+            # with that folder: named where it is.
+            if image not in before_images and ".." in image.filepath and not image.filepath.startswith("//"):
+                image.filepath = os.path.normpath(image.filepath)
+        from blendertk.node_utils.data_nodes import DataNodes
+
+        for obj in created:
+            for name in ptk.FbxFile.own_properties(obj.keys()):
+                del obj[name]
+        _FbxUtilsInternal._hide_below(created)
+        DataNodes.conceal(created)
         if dropped and layout is not None:
             # Before the takes settle: a parked take's curves ride its stash.
             try:

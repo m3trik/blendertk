@@ -577,7 +577,7 @@ class SceneExporter(ptk.SceneExporterBase):
             # request (see _emit_progress).
             self._progress_cancellable = False
             if run.usd:
-                self._write_usd(fbx_write_path, export_objects)
+                self._write_usd(fbx_write_path, export_objects, run.drop_rig_apparatus)
             else:
                 # Resolve -> repair -> report -> write, in that order: the settings
                 # report must describe the kwargs actually handed to the exporter,
@@ -749,7 +749,9 @@ class SceneExporter(ptk.SceneExporterBase):
     #: mayatk's ``USD_EXPORT_OPTIONS``.
     USD_EXPORT_OPTIONS: Dict[str, Any] = UsdUtils.DELIVERABLE_EXPORT_OPTIONS
 
-    def _write_usd(self, usd_path: str, export_objects: List) -> str:
+    def _write_usd(
+        self, usd_path: str, export_objects: List, drop_rig_apparatus: bool = False
+    ) -> str:
         """Write *export_objects* as the USD delivery at *usd_path* (the
         ``usd`` output format): one ``.usdz`` package, its records and its
         media inside (``ptk.UsdDelivery``). Mirror of mayatk's.
@@ -770,6 +772,8 @@ class SceneExporter(ptk.SceneExporterBase):
 
         options = dict(self.USD_EXPORT_OPTIONS)
         options.update(getattr(self, "_usd_options", None) or {})
+        if drop_rig_apparatus:  # Exclude Rig Helpers, as the FBX write takes it
+            options["only_deform_bones"] = True
         # Every frame a shot spans, as the FBX bakes it: the record states
         # each shot's range (OPENUSD_TAKES), so the samples hold it whole.
         try:

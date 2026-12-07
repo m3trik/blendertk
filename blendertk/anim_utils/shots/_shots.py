@@ -1777,7 +1777,7 @@ class _BlenderShotTransfer(object):
     """Blender's :class:`pythontk.ShotTransferHost`: how the hand-off codec
     (``pythontk.ShotTransfer``) names a Blender curve and finds a key.
 
-    Mirror of mayatk's: the Maya bridge's ``.manifest.json`` carries the store
+    Mirror of mayatk's: the Maya bridge's manifest carries the store
     (``ptk.ShotStore.export_transfer`` / ``apply_transfer``), and these only say
     how Blender spells it -- a claim's curve by its identity
     (:meth:`BlenderShotsHost.curve_key`), as the object(s) it animates and the

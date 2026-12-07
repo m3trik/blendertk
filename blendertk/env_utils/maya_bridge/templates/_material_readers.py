@@ -569,7 +569,7 @@ def _material_entry(cmds, mat, node_type, name, objects, files, carrier_material
     Each map is stated by the channel it drives and how it reaches it (the
     output read, an inversion), its file spelled as ``_material_files`` spells
     one (workspace-resolved, a tile set by the tile its node holds); a map whose
-    image is not on disk is left out, and said in ``unread``. *files* are every
+    image is not on disk names it as this scene does. *files* are every
     file of the material: those no map states are the entry's ``files``, which
     the Blender side places by name. *carrier_material* is the material's name
     in the carrier file, stated where it is not *name*.

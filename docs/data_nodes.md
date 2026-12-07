@@ -17,7 +17,7 @@ anything.
 scene["data_internal"]     ID property group, on each Scene     PRIVATE -- never exported
 └─ <record key>            string: the record's JSON            one per private record
 
-data_export                plain Empty                          DELIVERABLE -- rides every export
+data_export                Empty, kept out of the viewport      DELIVERABLE -- rides every export
 └─ <record key>            string custom property: JSON         one per deliverable record
 ```
 
@@ -33,8 +33,8 @@ state.
 |---|---|---|
 | Private carrier | a `network` node | one scene ID property group, `scene["data_internal"]` -- outside every object-set export by construction, no Outliner row |
 | Private scope | one scene per file | **per scene**: each scene of a multi-scene `.blend` keeps its own group, and the store reads and writes the active scene's |
-| Deliverable carrier | a locked, hidden `transform` + zero-scale locator | a plain Empty, whose custom properties Blender's FBX exporter writes as user properties |
-| Carrier visibility | stays hidden; Maya exports hidden nodes in a selection | may be hidden: the write shows it for its `use_selection` funnel (linking it to the scene root while its collection is hidden or excluded) and hides it again after |
+| Deliverable carrier | a locked, hidden `transform` + zero-scale locator | an Empty, whose custom properties Blender's FBX exporter writes as user properties |
+| Carrier visibility | stays hidden; Maya exports hidden nodes in a selection | out of the viewport, listed in the Outliner (`DataNodes.conceal`): the write shows it for its `use_selection` funnel (linking it to the scene root while its collection is hidden or excluded) and hides it again after |
 | Duplicate carrier | the scene's is the root-level `data_export`; one under a group is its module's, never adopted | names are unique per library; an FBX re-import lands as `data_export.001`, which the store ignores. Only the file's own `data_export` is written; a library-linked one is listed by `get_export_nodes` (Maya's `NS:data_export`). An unlinked carrier is relinked on the next write |
 | Carrier lifetime | a `keepAlive` input stops Maya deleting the node | a property group has no inputs |
 | Legacy layout | -- | a file saved before 2026-09-18 kept private records on a `data_internal` **Empty** and the shot store / key stash as top-level `scene["shot_store"]` / `scene["key_stash"]`. Reads find them without migrating; the first private write **folds** them: each scene's top-level pair into its own group, the Empty's properties into every local scene's group, then the Empty goes (a legacy value found beside the group wins: an older blendertk wrote it). Until then the export sets drop the Empty by name. A library-linked `data_internal` is never read or folded |

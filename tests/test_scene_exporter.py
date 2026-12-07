@@ -1414,8 +1414,6 @@ try:
         obj.data.materials.append(mat)
         return mat
 
-    from blendertk.anim_utils._anim_utils import AnimUtils
-
     reset_scene()
     bpy.ops.mesh.primitive_cube_add()
     kw = bpy.context.active_object
@@ -3349,6 +3347,31 @@ try:
         and not (set(_rh_ctrl) & _rh_names["dropped"])
         and set(_rh_body + _rh_hold) <= _rh_names["dropped"],
         f"{sorted(_rh_names['dropped'])}",
+    )
+    # A USD holds the bones the FBX does: the row was inert there. Added: 2026-12-06
+    from pxr import Usd as _RhUsd, UsdSkel as _RhSkel
+
+    _rh_joints = {}
+    for _label, _tasks in (("kept", {}), ("dropped", {"drop_rig_apparatus": True})):
+        SceneExporter().perform_export(
+            export_dir=_rh_dir,
+            objects=[_rh_mesh, _rh_arm],
+            output_name=f"rig_helpers_usd_{_label}",
+            tasks=dict(_tasks, output_format="usd"),
+        )
+        _rh_stage = _RhUsd.Stage.Open(os.path.join(_rh_dir, f"rig_helpers_usd_{_label}.usdz"))
+        _rh_joints[_label] = {
+            str(j).rsplit("/", 1)[-1]
+            for p in _rh_stage.Traverse()
+            if p.IsA(_RhSkel.Skeleton)
+            for j in _RhSkel.Skeleton(p).GetJointsAttr().Get()
+        }
+    check(
+        "Exclude Rig Helpers: a USD's skeleton drops the control bones too",
+        set(_rh_ctrl) <= _rh_joints["kept"]
+        and not (set(_rh_ctrl) & _rh_joints["dropped"])
+        and set(_rh_body + _rh_hold) <= _rh_joints["dropped"],
+        f"{sorted(_rh_joints['kept'])} -> {sorted(_rh_joints['dropped'])}",
     )
     check(
         "Exclude Rig Helpers is a default-on settings mode (a DCC hand-off opts out)",

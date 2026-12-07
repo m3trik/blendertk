@@ -139,10 +139,11 @@ class _TaskDefinitionsMixin:
                 "setChecked": True,
             },
             # A mode, not a task: ``ExportRun.from_tasks`` pops it into the flag
-            # the FBX write reads. Blender's rig apparatus lives in the armature
+            # the write reads. Blender's rig apparatus lives in the armature
             # -- control and mechanism BONES -- so the mirror of mayatk's census
-            # is the exporter's own ``use_armature_deform_only``, which keeps a
-            # non-deform bone only when deform bones hang under it.
+            # is each exporter's own deform-only mode (an FBX's
+            # ``use_armature_deform_only``, a USD's ``only_deform_bones``), which
+            # keeps a non-deform bone only when deform bones hang under it.
             "drop_rig_apparatus": {
                 "widget_type": "QCheckBox",
                 "panel": "settings",
@@ -150,8 +151,8 @@ class _TaskDefinitionsMixin:
                 "setToolTip": TooltipFormat.fmt(
                     title="Exclude Rig Helpers",
                     body="Write only the armature bones that deform a mesh: the "
-                    "control and mechanism bones of a rig stay out of the FBX, "
-                    "and so out of the GLB built from it.",
+                    "control and mechanism bones of a rig stay out of the written "
+                    "file, whatever its format.",
                     notes=[
                         "The baked motion is already on the deform bones; the "
                         "rest draw nothing and deform nothing, yet each ships "
@@ -161,7 +162,7 @@ class _TaskDefinitionsMixin:
                         "so the hierarchy that carries them survives.",
                         "Helper OBJECTS (empties or curves a rig uses as "
                         "targets) still ship; Maya's twin also names those.",
-                        "The scene is not changed. No effect on a USD export.",
+                        "The scene is not changed.",
                     ],
                 ),
                 "setChecked": True,

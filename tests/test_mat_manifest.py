@@ -8,8 +8,10 @@ data -- in either key order.
 """
 
 import os
+import shutil
 import struct
 import sys
+import tempfile
 import traceback
 import zlib
 
@@ -468,13 +470,6 @@ try:
             len(refused) == 1 and refused[0].startswith("roughness:") and read["maps"] == [],
             (refused, read),
         )
-        absent = os.path.join(work, "absent.png")
-        mat, tree, refused, read = wired("wire absent", [stated("baseColor", absent)])
-        check(
-            "wire: an image that cannot be opened is said, by its file",
-            len(refused) == 1 and "absent.png" in refused[0] and read["maps"] == [],
-            (refused, read),
-        )
         mat, tree, refused, read = wired("wire bent normal", [stated("normal", rgb, output="g")])
         check(
             "wire: a normal map is read whole, or not built",
@@ -483,11 +478,74 @@ try:
         )
         bare, tree, bsdf = graphed("wire_bare")
         tree.nodes.remove(bsdf)
+        # 2026-12-07: a path with no file behind it was refused, so the receiving
+        # material had nothing to relink.
+        _gone = os.path.normpath("X:/missing/wired_Roughness.png")
+        mat, tree, refused, read = wired("WIRE_GONE", [stated("roughness", _gone, output="g"), stated("metallic", _gone, output="b")])
+        _held = [n.image for n in tree.nodes if n.type == "TEX_IMAGE"]
+        check(
+            "wire: an image that is not on disk is named all the same, once",
+            refused == []
+            and len(_held) == 1
+            and (_held[0].source, os.path.normpath(_held[0].filepath)) == ("FILE", _gone)
+            and not _held[0].has_data
+            and _held[0].colorspace_settings.name == "Non-Color"
+            and {(m["channel"], os.path.normpath(m["file"]), m.get("output")) for m in read["maps"]}
+            == {("roughness", _gone, "g"), ("metallic", _gone, "b")},
+            f"{refused} {_held} {read['maps']}",
+        )
+        # A cloud-only file downloads when it is opened, and naming one opened it: a
+        # real scene's first hop waited 531 s on files nothing needed (2026-12-07).
+        # No file is here to open, so opening one would raise.
+        from unittest import mock
+
+        from blendertk.mat_utils._mat_utils import _MatUtilsInternal as _Opener
+
+        _cloud = os.path.normpath("X:/cloud/wired_Base_Color.png")
+        with mock.patch.object(ptk.FileUtils, "is_cloud_placeholder", lambda path: "cloud" in str(path)):
+            _first, _second = (_Opener._open_image(_cloud) for _ in range(2))
+        check(
+            "open: a cloud-only image is named and not read, once",
+            _first == _second
+            and (_first.source, os.path.normpath(_first.filepath)) == ("FILE", _cloud)
+            and not _first.has_data,
+            f"{_first} {_second}",
+        )
+        _again = wired("WIRE_GONE2", [stated("roughness", _gone)])[1]
+        check(
+            "wire: and a second material names the same image",
+            [n.image for n in _again.nodes if n.type == "TEX_IMAGE"] == _held,
+        )
         check(
             "wire: a material with no Principled BSDF refuses every map",
             len(MatManifest.wire(bare, [stated("baseColor", rgb)])) == 1
             and len(MatManifest.wire(None, [stated("baseColor", rgb)])) == 1,
         )
+
+        # A stated map is as complete as the engine's: a set of tiles opened as the
+        # one tile its statement names, and an emission map stood at the Principled
+        # BSDF's own strength, 0 (2026-12-07).
+        tile_dir = tempfile.mkdtemp(prefix="btk_tiles_")
+        tiles = [os.path.join(tile_dir, f"rock_Base_Color.{tile}.png") for tile in (1001, 1002)]
+        lone = os.path.join(tile_dir, "wall_Base_Color.1024.png")
+        for file in (*tiles, lone):
+            png(file, False)
+        sets = []
+        for name, file in (("wire tiles", tiles[0]), ("wire tiles again", tiles[1]), ("wire lone", lone)):
+            mat, tree, refused, read = wired(name, [stated("baseColor", file), stated("emission", rgb)])
+            sets.append([n.image for n in tree.nodes if n.bl_idname == "ShaderNodeTexImage"][0])
+        check(
+            "wire: one tile of a set opens the whole set, once; a lone numbered file stays one image",
+            [(i.source, len(i.tiles)) for i in sets] == [("TILED", 2), ("TILED", 2), ("FILE", 1)]
+            and sets[0] == sets[1],
+            [(i.name, i.source, len(i.tiles)) for i in sets],
+        )
+        check(
+            "wire: an emission map shines",
+            read["props"]["emission_weight"] == 1.0,
+            read["props"],
+        )
+        shutil.rmtree(tile_dir, ignore_errors=True)
 
         # --- builds: what wire builds on a shader, asked before a material is there ---
         principled = "ShaderNodeBsdfPrincipled"
@@ -496,8 +554,13 @@ try:
             all(MatManifest.builds(principled, m) for maps in cases.values() for m in maps),
         )
         check(
+            "builds: an occlusion, whole or a component, multiplied into Base Color",
+            MatManifest.builds(principled, stated("ambientOcclusion", rgb))
+            and MatManifest.builds(principled, stated("ambientOcclusion", rgb, output="g")),
+        )
+        check(
             "builds: not a channel with no input, a read no node makes, a bent normal, another shader",
-            not MatManifest.builds(principled, stated("ambientOcclusion", rgb))
+            not MatManifest.builds(principled, stated("displacement", rgb))
             and not MatManifest.builds(principled, stated("roughness", rgb, scale=2.0, bias=0.5))
             and not MatManifest.builds(principled, stated("normal", rgb, output="g"))
             and not MatManifest.builds("ShaderNodeBsdfDiffuse", stated("baseColor", rgb)),

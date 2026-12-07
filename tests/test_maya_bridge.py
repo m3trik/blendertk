@@ -98,7 +98,7 @@ try:
     )
     check(
         "import template: export-options placeholders present (panel visibility)",
-        "__INCLUDE_MATERIALS__" in import_txt and "__EMBED_TEXTURES__" in import_txt,
+        "__INCLUDE_MATERIALS__" in import_txt and "__EMBED_TEXTURES__" not in import_txt,
     )
     check(
         "unified template exposes both scene-behavior options",
@@ -113,7 +113,8 @@ try:
     )
     check(
         "import template: the payload lands through mayatk's one consumer",
-        'BlenderSceneImport(log_level="WARNING").import_payload(' in import_txt
+        'engine(log_level="WARNING").import_payload(' in import_txt
+        and "import BlenderSceneImport" in import_txt
         and "FBX_PATH, via=CARRIER, shader_type=SHADER_TYPE" in import_txt,
     )
     check(
@@ -269,6 +270,7 @@ try:
         "USD_EXTENSIONS",
         "USD_IMPORT_OPTIONS",
         "_extend_sys_path",
+        "scene_import",
         "import_payload",
         "import_usd",
         "restore_usd_locators",
@@ -319,8 +321,9 @@ try:
 
     # 2026-12-03: a save whose sidecar materials did not land named the payload's
     # .fbm in temp (measured: the FBX's own materials read it, and the temp sweep
-    # reclaims it). The save hands the import its scene's media home; the
-    # interactive send leaves its session to save.
+    # reclaims it). The save hands the import its scene's media home, and the
+    # interactive send its open project's (2026-12-06: the payload goes once the
+    # scene has it, so what the scene reads of it must not).
     def _returned(text, name):
         fn = next(
             (
@@ -339,13 +342,13 @@ try:
         ]
 
     check(
-        "save template: a texture read from temp is copied to the scene's media home",
+        "both templates: a texture read from temp is copied to the scene's media home",
         "media_home=media_home()" in (_save.get("import_payload") or "")
-        and "BlenderSceneImport._media_home(ARTIFACT_FILE, workspace.root)"
-        in _returned(save_txt, "media_home")
-        and _returned(import_txt, "media_home") == ["None"],
-        f"save={_returned(save_txt, 'media_home')} "
-        f"send={_returned(import_txt, 'media_home')}",
+        and _returned(save_txt, "media_home")
+        == ["scene_import()._media_home(ARTIFACT_FILE, root)", "None"]
+        and _returned(import_txt, "media_home")
+        == ["FbxUtils._source_media_dir(SOURCE_SCENE)", "None"],
+        f"save={_returned(save_txt, 'media_home')} send={_returned(import_txt, 'media_home')}",
     )
     # A repair, so best-effort as the import's are: a home it cannot find leaves
     # the textures where the import reads them; raised, it undid the whole save.
@@ -394,15 +397,13 @@ try:
         sa_bridge.params_defaults() == DEFAULTS,
         f"{sa_bridge.params_defaults()}",
     )
-    # These hand-offs feed a game engine: the rebuild targets Maya's game shader
-    # unless the user says otherwise. Stingray is also the only family that
-    # DECLARES its texture slots, so its maps survive the trip back out rather
-    # than being re-guessed from filenames. Paired with the Maya-side pull
-    # default (mayatk: BlenderSceneImport.import_scene) -- same rebuild, so the
-    # two must not disagree; each side pins its own.
+    # Each material keeps its own images: the game shader where its slots take them
+    # as they are, else Standard Surface, which reads a packed map. Paired with the
+    # Maya-side pull default (mayatk: BlenderSceneImport.import_scene) -- same
+    # rebuild, so the two must not disagree; each side pins its own.
     check(
-        "default rebuild shader is the game shader",
-        DEFAULTS["SHADER_TYPE"] == "stingray",
+        "default rebuild shader is each material's own",
+        DEFAULTS["SHADER_TYPE"] == "auto",
         DEFAULTS["SHADER_TYPE"],
     )
 
@@ -675,7 +676,6 @@ try:
             tmp_fbx,
             {
                 "INCLUDE_MATERIALS": True,
-                "EMBED_TEXTURES": True,
                 "TRIANGULATE": True,
                 "APPLY_UNIT_SCALE": True,
             },
@@ -685,36 +685,61 @@ try:
             captured["names"] == [cube.name],
         )
         check(
-            "export(full): opts map params",
+            "export(full): opts map params, the textures named where they are",
             captured["opts"].get("use_triangles") is True
-            and captured["opts"].get("embed_textures") is True
-            and captured["opts"].get("path_mode") == "COPY"
+            and captured["opts"].get("embed_textures") is False
+            and captured["opts"].get("path_mode") == "ABSOLUTE"
             and captured["opts"].get("apply_unit_scale") is True,
         )
 
-        # strip materials
-        reset()
-        bpy.ops.mesh.primitive_cube_add()
-        cube = bpy.context.active_object
-        btk.assign_mat([cube], btk.create_mat("standard", name="MB2"))
-        orig_count = len(cube.data.materials)
-        captured.clear()
-        bridge._export_fbx([cube], tmp_fbx, {"INCLUDE_MATERIALS": False})
-        check(
-            "strip: exported copies, not the original",
-            cube.name not in captured["names"] and len(captured["names"]) == 1,
-        )
-        check("strip: exported copies have no materials", captured["mat_counts"] == [0])
-        check(
-            "strip: original keeps its materials",
-            len(cube.data.materials) == orig_count and orig_count > 0,
-        )
-        check(
-            "strip: temp copies removed from the scene",
-            all(n not in bpy.data.objects for n in captured["names"]),
-        )
     finally:
         btk.FbxUtils.export_selection_fbx = orig_export
+
+    # ---- A send without materials: the objects themselves, none shaded --------
+    # It copied the objects and exported the stripped copies, whose ``.001``
+    # names no record of the scene joins (2026-12-06).
+    reset()
+    um_dir = tempfile.mkdtemp(prefix="btk_unshaded_")
+    try:
+        um_image = bpy.data.images.new("um_wall", 4, 4)
+        um_image.filepath_raw = os.path.join(um_dir, "um_wall.png")
+        um_image.file_format = "PNG"
+        um_image.save()
+        um_mat = btk.create_mat("standard", name="UM")
+        um_tex = um_mat.node_tree.nodes.new("ShaderNodeTexImage")
+        um_tex.image = um_image
+        um_bsdf = next(n for n in um_mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+        um_mat.node_tree.links.new(um_tex.outputs["Color"], um_bsdf.inputs["Base Color"])
+        um_root = bpy.data.objects.new("um_group", None)
+        bpy.context.scene.collection.objects.link(um_root)
+        bpy.ops.mesh.primitive_cube_add()
+        um_cube = bpy.context.active_object
+        um_cube.name = "um_kid"
+        um_cube.parent = um_root
+        btk.assign_mat([um_cube], um_mat)
+        um_before = {o.name for o in bpy.data.objects}, {m.name for m in bpy.data.meshes}
+        um_fbx = os.path.join(um_dir, "unshaded.fbx")
+        MayaBridge(maya_path="C:/fake/maya.exe")._export_fbx(
+            [um_root, um_cube], um_fbx, {"INCLUDE_MATERIALS": False, "EMBED_TEXTURES": True}
+        )
+        um_file = ptk.FbxFile.load(um_fbx)
+        check(
+            "no materials: the objects ship under their own names",
+            sorted(um_file.object_names("Model")) == ["um_group", "um_kid"],
+            str(um_file.object_names("Model")),
+        )
+        check(
+            "no materials: the file holds no material, texture or image",
+            not any(um_file.object_names(k) for k in ("Material", "Texture", "Video")),
+        )
+        check(
+            "no materials: the scene is as it was, materials included",
+            um_before
+            == ({o.name for o in bpy.data.objects}, {m.name for m in bpy.data.meshes})
+            and [m.name for m in um_cube.data.materials] == [um_mat.name],
+        )
+    finally:
+        shutil.rmtree(um_dir, ignore_errors=True)
 
     # ---- USD carrier (bpy; ``btk.UsdUtils.export`` stubbed) ------------------
     # The same send produced as a USD layer: opt-in beside FBX, native
@@ -937,12 +962,35 @@ try:
     mix.data_type = "RGBA"
     mat.node_tree.links.new(tex_node.outputs["Color"], mix.inputs["A"])
     mat.node_tree.links.new(mix.outputs["Result"], bsdf.inputs["Base Color"])
-    # Packed-only image (no file on disk) -> an entry with no file, which says
-    # so (``unread``): a named warning Maya-side.
+    # A generated image (no file, no stored bytes) -> an entry with no file,
+    # which says so (``unread``): a named warning Maya-side.
     packed = bpy.data.materials.new("MB_packed")
     btk.MatUtils.get_node_tree(packed, create=True)
     packed_tex = packed.node_tree.nodes.new("ShaderNodeTexImage")
     packed_tex.image = bpy.data.images.new("MB_generated", 4, 4)
+    # Images stored in the .blend alone, one in a format Maya cannot open. Each
+    # was an entry with no file, so it never reached Maya (2026-12-06).
+    stored = bpy.data.materials.new("MB_stored")
+    btk.MatUtils.get_node_tree(stored, create=True)
+    stored_bsdf = next(n for n in stored.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
+    stored_dir = tempfile.mkdtemp(prefix="btk_stored_")
+    stored_images = []
+    for stored_name, stored_format, stored_socket in (
+        ("MB_sign_Base_Color", "PNG", "Base Color"),
+        ("MB_sign_Roughness", "WEBP", "Roughness"),
+    ):
+        made = bpy.data.images.new(stored_name, 4, 4)
+        made.file_format = stored_format
+        made.filepath_raw = os.path.join(stored_dir, f"{stored_name}.{stored_format.lower()}")
+        made.save()
+        kept = bpy.data.images.load(made.filepath_raw)
+        kept.pack()
+        bpy.data.images.remove(made)
+        stored_images.append(kept)
+        stored_tex = stored.node_tree.nodes.new("ShaderNodeTexImage")
+        stored_tex.image = kept
+        stored.node_tree.links.new(stored_tex.outputs["Color"], stored_bsdf.inputs[stored_socket])
+    shutil.rmtree(stored_dir)
     # A material of values alone: its entry states them (2026-12-03; it was
     # skipped as "flat colors ride the FBX fine", and FBX's material model
     # holds no metal or roughness).
@@ -965,8 +1013,11 @@ try:
     cube_b.data.materials.append(packed)
     cube_b.data.materials.append(flat)
     cube_b.data.materials.append(bare)
+    cube_b.data.materials.append(stored)
 
     manifest_fbx = os.path.join(tempfile.gettempdir(), "btk_mb_manifest.fbx")
+    manifest_media = os.path.splitext(manifest_fbx)[0] + ".media"
+    shutil.rmtree(manifest_media, ignore_errors=True)
     manifest_path = manifest_fbx + ".manifest.json"
     if os.path.isfile(manifest_path):
         os.remove(manifest_path)
@@ -980,7 +1031,7 @@ try:
     entries = {e["name"]: e for e in manifest["materials"]}
     check(
         "manifest: one entry per material that states a map, an image or a value",
-        set(entries) == {"MB_textured", "MB_packed", "MB_flat"},
+        set(entries) == {"MB_textured", "MB_packed", "MB_flat", "MB_stored"},
         f"{sorted(entries)}",
     )
     check(
@@ -1019,7 +1070,7 @@ try:
     # 2026-12-03: the entry with no file was what the Maya side warned of by
     # name; its values now build the material, so the entry says the image.
     check(
-        "manifest: packed-only image -> file-less entry that says so (named warning, not silence)",
+        "manifest: a generated image -> file-less entry that says so (named warning, not silence)",
         entries["MB_packed"]["maps"] == []
         and not entries["MB_packed"].get("files")
         and len(entries["MB_packed"].get("unread") or ()) == 1
@@ -1027,6 +1078,29 @@ try:
         and ptk.MaterialReading.check(entries["MB_packed"]) == [],
         f"{entries['MB_packed']}",
     )
+    sent_files = {m["channel"]: m["file"] for m in entries["MB_stored"]["maps"]}
+    check(
+        "manifest: an image stored in the .blend alone is sent as a file beside the payload",
+        {c: os.path.basename(f) for c, f in sent_files.items()}
+        == {"baseColor": "MB_sign_Base_Color.png", "roughness": "MB_sign_Roughness.png"}
+        and all(
+            os.path.isfile(f)
+            and os.path.normcase(f).startswith(os.path.normcase(manifest_media) + os.sep)
+            and open(f, "rb").read(4) == bytes((0x89, 0x50, 0x4E, 0x47))
+            for f in sent_files.values()
+        )
+        and not entries["MB_stored"].get("unread"),
+        f"{entries['MB_stored']}",
+    )
+    check(
+        "manifest: the scene's own images are left as they are",
+        [i.file_format for i in stored_images] == ["PNG", "WEBP"]
+        and all(i.packed_file is not None for i in stored_images)
+        and stored_images[1].filepath.endswith(".webp")
+        and not [i for i in bpy.data.images if i.name.startswith("MB_sign") and i not in stored_images],
+        f"{[(i.name, i.file_format, i.filepath) for i in bpy.data.images]}",
+    )
+    shutil.rmtree(manifest_media, ignore_errors=True)
     check(
         "manifest: scene_materials lists the sibling with no entry (clash guard)",
         "MB_bare" in manifest["scene_materials"],

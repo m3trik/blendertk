@@ -45,6 +45,66 @@ try:
         for key in list(scene.keys()):
             del scene[key]
 
+    # --- the carrier is plumbing: out of the viewport, in every file ---------------
+    # It stayed visible because a selection write ships only what it can select;
+    # every writer has shown it for itself since 2026-10-05 (2026-12-06).
+    import tempfile as _tempfile
+
+    from blendertk.env_utils.fbx_utils import FbxUtils
+    from blendertk.env_utils.usd import UsdUtils
+
+    reset()
+    carrier = DataNodes.ensure_export()
+    check(
+        "the export Empty is kept out of the viewport",
+        carrier.hide_viewport and not carrier.visible_get(),
+    )
+    carrier.hide_viewport = False
+    DataNodes.write(DELIVERABLE, "x", "1")
+    check("a record's write leaves it as it is shown", not carrier.hide_viewport)
+    with _tempfile.TemporaryDirectory() as _dir:
+        bpy.ops.mesh.primitive_cube_add()
+        cube = bpy.context.active_object
+        for how, objects in (("selection", [cube, carrier]), ("whole scene", None)):
+            carrier.hide_viewport = False
+            path = os.path.join(_dir, "carried.fbx")
+            FbxUtils.export(path, objects=objects, selection_only=objects is not None, use_custom_props=True)
+            check(
+                f"a {how} write ships one saved visible, and hides it",
+                DataNodes.EXPORT in ptk.FbxFile.load(path).object_names("Model")
+                and carrier.hide_viewport,
+            )
+        reset()
+        bpy.ops.mesh.primitive_cube_add()
+        DataNodes.ensure_export().hide_viewport = False
+        bpy.ops.export_scene.fbx(filepath=path, use_custom_props=True)
+        reset()
+        created = FbxUtils.import_fbx(path)
+        landed = bpy.data.objects[DataNodes.EXPORT]
+        check(
+            "an imported file's carrier lands hidden",
+            landed in created and landed.hide_viewport,
+        )
+        check(
+            "nothing else an import brings is hidden",
+            [o.name for o in created if o.hide_viewport] == [DataNodes.EXPORT],
+        )
+        from pxr import Usd, UsdGeom
+
+        layer = os.path.join(_dir, "carried.usda")
+        stage = Usd.Stage.CreateNew(layer)
+        for prim in ("/data_export", "/box"):
+            UsdGeom.Xform.Define(stage, prim)
+        stage.GetRootLayer().Save()
+        reset()
+        UsdUtils.import_scene(layer)
+        check(
+            "a USD's carrier too",
+            [(o.name, o.hide_viewport) for o in sorted(bpy.data.objects, key=lambda o: o.name)]
+            == [("box", False), ("data_export", True)],
+            f"{[(o.name, o.hide_viewport) for o in bpy.data.objects]}",
+        )
+
     # --- the store contract: read / write / values per scope ---------------------
     reset()
     check("read on an empty scene -> None", DataNodes.read(PRIVATE, "x") is None)

@@ -235,10 +235,26 @@ class DataNodes(ptk.SceneStoreBase):
             if create:
                 obj = bpy.data.objects.new(cls.EXPORT, None)  # None data -> Empty
                 bpy.context.scene.collection.objects.link(obj)
+                cls.conceal([obj])
         elif create and bpy.context.scene not in obj.users_scene:
             # By identity, not name: a linked module's carrier shares the name.
             bpy.context.scene.collection.objects.link(obj)
         return obj
+
+    @classmethod
+    def conceal(cls, objects) -> None:
+        """Keep every ``data_export`` among *objects* (an import's, a module's
+        too) out of the viewport: pipeline plumbing, not the artist's content.
+        The Outliner still lists it; Blender has no way to keep an object out
+        of it. A linked one is its library's, and stays as it is.
+
+        ``hide_viewport``, not the view layer's eye, which Show Hidden Objects
+        clears. Called where one is made or imported, and after a write, which
+        shows it for itself (``FbxUtils._carriers_shippable``): a record
+        written during one must not hide it."""
+        for obj in objects:
+            if obj.library is None and cls.is_carrier(obj.name):
+                obj.hide_viewport = True
 
     @classmethod
     def _taken_message(cls, obj) -> str:
@@ -305,8 +321,7 @@ class DataNodes(ptk.SceneStoreBase):
         """Get or create the ``data_export`` Empty. Idempotent. Returns the object.
 
         Mirror of ``mtk.DataNodes.ensure_export`` (there a locked, hidden
-        transform; here a plain Empty -- Blender's FBX exporter can only ship a
-        selectable, visible object, so the carrier is deliberately not hidden).
+        transform; here an Empty kept out of the viewport, :meth:`conceal`).
 
         Raises:
             WriteRefused: A module's parented ``data_export`` holds the name

@@ -9,6 +9,7 @@ effects).
 """
 
 import html as _html
+import math
 
 from contextlib import contextmanager
 from typing import List, Optional, Tuple
@@ -965,6 +966,52 @@ class _AnimUtilsInternal(object):
         return removed
 
     @staticmethod
+    def _write_fitted_keys(fc, keys):
+        """Make *keys* the whole of *fc*: ``(time, value, in slope, out slope,
+        interpolation)`` each, two or more, in time order.
+
+        The handles sit at the spans' thirds and carry the slopes, so a
+        ``BEZIER`` span plays the cubic those slopes describe
+        (``ptk.MathUtils.evaluate_hermite``). ``ALIGNED`` where the slope runs
+        through the key, ``FREE`` where it breaks there."""
+        pts = fc.keyframe_points
+        pts.clear()
+        pts.add(len(keys))
+        last = len(keys) - 1
+        for k, (x, y, m_in, m_out, interpolation) in enumerate(keys):
+            key = pts[k]
+            key.co = (x, y)
+            key.interpolation = interpolation
+            dt_l = x - keys[k - 1][0] if k > 0 else keys[1][0] - x
+            dt_r = keys[k + 1][0] - x if k < last else x - keys[k - 1][0]
+            htype = "ALIGNED" if m_in == m_out else "FREE"
+            key.handle_left_type = htype
+            key.handle_right_type = htype
+            key.handle_left = (x - dt_l / 3.0, y - m_in * dt_l / 3.0)
+            key.handle_right = (x + dt_r / 3.0, y + m_out * dt_r / 3.0)
+        fc.update()
+
+    @staticmethod
+    def _eased_spans(fc, times, values):
+        """The spans of *fc* (index of the key each starts at) that ease over more
+        than a frame: what plays there is in the handles, not in the keys."""
+        import bpy
+
+        bezier = bpy.types.Keyframe.bl_rna.properties["interpolation"].enum_items["BEZIER"].value
+        pts = fc.keyframe_points
+        eased = []
+        for i, mode in enumerate(AnimUtils.key_interpolations(fc)[:-1]):
+            dt = times[i + 1] - times[i]
+            if mode != bezier or dt <= 1.001:
+                continue
+            chord = (values[i + 1] - values[i]) / dt
+            near = 1e-5 * max(1.0, abs(values[i]), abs(values[i + 1]))
+            handles = (pts[i].handle_right, pts[i + 1].handle_left)
+            if any(abs(y - (values[i] + chord * (x - times[i]))) > near for x, y in handles):
+                eased.append(i)
+        return eased
+
+    @staticmethod
     def _reduce_fcurve_to_extremes(fc, tolerance, max_error=None):
         """Reduce a baked fcurve to its shape-defining keys and refit the handles.
 
@@ -975,7 +1022,8 @@ class _AnimUtilsInternal(object):
         sparse curve traces the bake within the bound.  A hold stays exactly flat (``FREE`` handles, the
         facing one level); elsewhere the handles are ``ALIGNED``.  Returns
         ``(keys_removed, max_error)`` or ``None`` when the curve has stepped keys (no
-        tween to refit) or nothing to drop."""
+        tween to refit), eases over most of its length (an author's keys, no bake) or
+        has nothing to drop."""
         import bpy
         import numpy as np
 
@@ -991,28 +1039,24 @@ class _AnimUtilsInternal(object):
         # Bulk reads: per-key RNA access dominated this pass on a production bake
         # (25.9 M keys in 64 s, the reduction math itself about a fifth of it).
         times, values = AnimUtils.key_arrays(fc)
+        eased = _AnimUtilsInternal._eased_spans(fc, times, values)
+        if eased:
+            if 2 * sum(times[i + 1] - times[i] for i in eased) > times[-1] - times[0]:
+                return None
+            # A bake with a move of its own in it: that one is sampled as it plays.
+            for i in reversed(eased):
+                between = range(math.floor(times[i]) + 1, math.ceil(times[i + 1]))
+                times[i + 1 : i + 1] = [float(f) for f in between]
+                values[i + 1 : i + 1] = [fc.evaluate(f) for f in between]
         keep, in_slopes, out_slopes = ptk.MathUtils.reduce_samples(
             times, values, value_tolerance=tolerance, max_error=max_error
         )
-        if len(keep) == n:
+        if len(keep) >= n:
             return None
-        kept = [(times[i], values[i]) for i in keep]
-        pts.clear()
-        pts.add(len(kept))
-        last = len(kept) - 1
-        for k, (x, y) in enumerate(kept):
-            key = pts[k]
-            key.co = (x, y)
-            key.interpolation = "BEZIER"
-            m_in, m_out = in_slopes[k], out_slopes[k]
-            dt_l = x - kept[k - 1][0] if k > 0 else kept[1][0] - x
-            dt_r = kept[k + 1][0] - x if k < last else x - kept[k - 1][0]
-            htype = "ALIGNED" if m_in == m_out else "FREE"
-            key.handle_left_type = htype
-            key.handle_right_type = htype
-            key.handle_left = (x - dt_l / 3.0, y - m_in * dt_l / 3.0)
-            key.handle_right = (x + dt_r / 3.0, y + m_out * dt_r / 3.0)
-        fc.update()
+        _AnimUtilsInternal._write_fitted_keys(
+            fc,
+            [(times[i], values[i], a, b, "BEZIER") for i, a, b in zip(keep, in_slopes, out_slopes)],
+        )
         # The written curve IS this Hermite fit -- each segment's handles sit at its
         # thirds carrying the fitted slopes -- so its deviation from the samples comes
         # from one numpy evaluation rather than an fc.evaluate per sample.
@@ -1020,7 +1064,7 @@ class _AnimUtilsInternal(object):
             times, values, keep, in_slopes, out_slopes
         )
         error = float(np.max(np.abs(fitted - np.asarray(values, dtype=float))))
-        return len(times) - len(kept), error
+        return n - len(keep), error
 
     @staticmethod
     def _simplify_fcurve(fc, tolerance, candidate=None):
