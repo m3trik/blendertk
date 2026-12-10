@@ -1,83 +1,45 @@
 # blendertk Test Suite
 
-Suites need the real Blender runtime (`bpy`) — **except** the Qt-only ones,
-which run under the workspace `.venv` (see below). Hard rule from
-[`AGENTS.md`](../AGENTS.md): NEVER attach to or test against a **running**
-Blender — `run_tests.py` launches a fresh
-`blender --background --factory-startup --python <suite>` process per suite.
-No exceptions for speed.
+Run blendertk's suites in a Blender of the tooling's own, and write a new one.
 
-## Layout
+## Before you start
+
+- **Never a Blender a person opened.** `run_tests.py` launches a fresh `blender --background --factory-startup
+  --python <suite>` per suite, or with `--reuse` one background Blender this tooling launched and keeps ([AGENTS.md](../AGENTS.md)).
+- **A Blender install.** The runner takes `--blender`, else `BLENDERTK_BLENDER`, else the newest install, else
+  `PATH`.
+- **The workspace `.venv`** for the Qt-only suites: headless Blender ships no Qt binding.
 
 | Path | What | How it runs |
 |:---|:---|:---|
-| `tests/test_*.py` | Main suites, one per production module | `run_tests.py`, auto-discovered by glob |
-| `tests/blender_smoke_test.py` | Bootstrap / public-surface smoke test | discovered alongside the main suites |
-| `tests/*_slot_check.py` | Slot-wiring harnesses (emit the same sentinel) | discovered alongside the main suites |
-| `tests/*_gui_check.py`, `tests/*_live_e2e.py` | Manual GUI / end-to-end scripts | by hand only — not discovered |
-| `tests/temp_tests/` | Gitignored scratch (repro/probe scripts, saved `.blend`/render artifacts) | ad hoc; suites clean up after themselves |
+| `tests/test_*.py` | one suite per production module | `run_tests.py`, found by glob |
+| `tests/blender_smoke_test.py` | the bootstrap and public-surface smoke test | with the suites |
+| `tests/*_gui_check.py`, `tests/*_live_e2e.py` | GUI and end-to-end scripts | by hand only, never found |
+| `tests/temp_tests/` | scratch: repro scripts, saved `.blend`s, renders | ad hoc |
 
-## Suite conventions
+## Steps
 
-No `base_test.py` / `conftest.py` here — each suite is a **self-contained
-script** run by a fresh headless Blender:
-
-- Bootstraps `sys.path` itself (repo root + sibling `pythontk`, plus `uitk`
-  for the Qt suites); `import bpy` happens inside the `try` body.
-- Collects `OK <name>` / `FAIL <name>` lines via a local `check()` helper and
-  ends with one sentinel line `===RESULT: PASS|FAIL===`, ideally carrying an
-  `(ok/attempted)` tally (authoritative over the runner's line-counting) or
-  `(skipped)`.
-- unittest-based suites (e.g. `test_cancel_provider.py`) translate their
-  `TestResult` into the same tally — a suite that omits the sentinel is
-  recorded FAILED however green its assertions were.
-- A suite that dies before its sentinel (import error, crash) is charged one
-  failure; one that passes while reporting zero checks is flagged "silent".
-
-## Running
+**Run the suites:**
 
 ```powershell
-python run_tests.py                  # every suite (updates the README badge)
-python run_tests.py bevel xform_utils    # named suites (test_ prefix optional; no badge)
-python run_tests.py --list           # list discovered suites
-python run_tests.py --blender <path>     # explicit blender.exe
-python run_tests.py --suite-timeout 900  # per-suite kill timer (default 600s)
-python run_tests.py --no-badge       # skip the README badge update
-
-# PowerShell wrapper (thin; prefers the workspace .venv python):
-powershell -File blendertk/tests/Run-Tests.ps1 [-BlenderExe <path>]
-
-# one suite by hand:
-& "C:\Program Files\Blender Foundation\Blender 5.1\blender.exe" `
-  --background --factory-startup --python tests\test_edit_utils.py
+python run_tests.py                       # every suite (updates the README badge)
+python run_tests.py bevel xform_utils     # named suites (the test_ prefix optional; no badge)
+python run_tests.py --list                # the suites it finds
+python run_tests.py --reuse               # in a kept background Blender (faster; a fresh run is the reference)
+python run_tests.py --suite-timeout 900   # the per-suite kill timer (600 s by default)
+python run_tests.py --no-badge            # no README badge update
 ```
 
-`run_tests.py` resolves Blender via `--blender` > `BLENDERTK_BLENDER` >
-newest install > PATH, runs each suite in its own fresh headless Blender,
-and aggregates the `===RESULT===` sentinels. Totals count **individual
-checks** — the unit every sibling package reports
-(`m3trik/docs/TEST_BADGE_STANDARD.md`). A hung suite is killed after
-`--suite-timeout` and charged a failure instead of stalling the run. The
-`docs/README.md` badge updates only on a full, unscoped run (`--no-badge`
-skips). Exit code 1 if any suite failed.
+One suite by hand: `blender --background --factory-startup --python tests\test_edit_utils.py`.
+`Run-Tests.ps1` is a thin PowerShell wrapper that prefers the workspace `.venv`'s Python.
 
-## Qt-only suites (workspace `.venv`)
-
-Headless Blender ships no Qt binding, so suites that need **Qt, not bpy**
-(`test_blender_ui_handler.py`, `test_blender_native_menus.py`,
-`test_cancel_provider.py`, the panel/slots harnesses) print
-`===RESULT: PASS=== (skipped)` under the Blender harness; `run_tests.py`
-detects the skip and re-runs the suite under the workspace `.venv`
-interpreter — that result is the one counted (a suite that skips in both
-stays SKIP). Direct run: `.venv\Scripts\python.exe tests\test_blender_ui_handler.py`.
-These sandbox QSettings via `uitk/tests/conftest.py` and refuse to run
-without it — never against the live per-user store.
-
-## Writing tests
+**Write a suite.** Each is a self-contained script a fresh headless Blender runs: no `base_test.py`, no
+`conftest.py`. Copy an existing suite's `sys.path` header (the repo root, the sibling `pythontk`, and `uitk` for the
+Qt suites), then:
 
 ```python
-import sys, os, traceback
-# ... sys.path bootstrap (copy an existing suite's header) ...
+import traceback
+
 lines = []
 def check(name, cond, detail=""):
     lines.append(f"{'OK  ' if cond else 'FAIL'} {name}{(' | ' + detail) if detail else ''}")
@@ -95,9 +57,23 @@ print(f"===RESULT: {'PASS' if ok else 'FAIL'}=== "
       f"({sum(1 for l in lines if l.startswith('OK'))}/{len(lines)})")
 ```
 
-One suite per production module; new `test_*.py` files are picked up
-automatically, no registration needed. Artifacts (saved `.blend`s,
-screenshots) go under `tests/temp_tests/`, cleaned up by the suite that made
-them; reproduction/debug scripts live there too, never in the main suite.
-Mirror mayatk's suite names where the modules correspond so parity stays
-mechanical.
+A new `test_*.py` is found with no registration. Name it as mayatk's suite for the same module, so parity stays
+mechanical. A suite cleans up what it writes under `tests/temp_tests/`; repro and debug scripts live there, never in
+a suite. A unittest-based suite (`test_cancel_provider.py`) turns its `TestResult` into the same lines and sentinel.
+
+## Check it worked
+
+- **Each suite ends on one sentinel**, `===RESULT: PASS|FAIL===`, with its `(ok/attempted)` tally or `(skipped)`.
+  The totals count individual checks, as every sibling package does
+  ([TEST_BADGE_STANDARD](https://github.com/m3trik/m3trik/blob/main/docs/design/TEST_BADGE_STANDARD.md)).
+- **A suite without its sentinel failed**, however green its checks: a crash or import error before it is charged
+  one failure, a hung suite is killed at its timer and charged one, and a pass with zero checks is flagged silent.
+- **A Qt-only suite** (`test_blender_ui_handler.py`, `test_blender_native_menus.py`, `test_cancel_provider.py`, the
+  panel harnesses) prints `(skipped)` under Blender, and the runner runs it again under the `.venv`; that result
+  counts. These sandbox QSettings through `uitk/tests/conftest.py` and refuse to run without it.
+- **The exit code** is 1 when any suite failed; the `docs/README.md` badge moves only on a full, unscoped run.
+
+## Links
+
+- [mayatk's test suite](https://github.com/m3trik/mayatk/blob/main/tests/README.md), whose suite names this one
+  mirrors.

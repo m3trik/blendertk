@@ -13,7 +13,7 @@ for tubes the auto slice can't resolve (sharp curves that double back along the 
 
 Maya's surface-normal / edge-loop-topology methods are **not** mirrored 1:1 — they exist in Maya to
 work around its low-level API; the shared slice + the explicit-edge override cover the same need
-(see ``tentacle/docs/PARITY_PORTING_PLAN.md``). ``import bpy`` / ``bmesh`` are deferred into the call
+(see ``tentacle/docs/design/parity.md``). ``import bpy`` / ``bmesh`` are deferred into the call
 bodies so importing this module never needs a running Blender.
 """
 

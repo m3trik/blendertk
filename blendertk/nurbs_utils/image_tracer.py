@@ -10,7 +10,7 @@ nurbs_utils._nurbs_utils.NurbsUtils` curve build + 2D-fill bake + plane/duplicat
 The panel is tentacle's ``slots/tools/image_tracer.py``: one Slots class for both hosts, over this
 class as ``btk.ImageTracer``.
 
-Divergences (documented for parity — see ``tentacle/docs/PARITY_PORTING_PLAN.md``):
+Divergences (documented for parity — see ``tentacle/docs/design/parity.md``):
   * **One curve object, one cyclic POLY spline per contour** (Maya made one transform per contour).
     Nested contours then become **holes** under Blender's 2D even-odd fill — so ``create_mesh``
     (planarSrf+nurbsToPoly) and ``create_negative_space_mesh`` (boundary rect + contour holes)

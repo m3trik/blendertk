@@ -26,7 +26,7 @@ baked curves (a playing curve would put its stale bake back at the next frame ch
 and the input check would leave it there -- measured); they are unmuted for each save
 and when the handlers go (:meth:`SolverHandler.uninstall`).
 
-Divergence from Maya (``docs/STRUCTURE.md``): a Maya scene moves on its end control in
+Divergence from Maya (``docs/design/structure.md``): a Maya scene moves on its end control in
 any Maya; a Blender file opened without blendertk plays its baked IK and its FK, but
 dragging its end control there moves nothing.
 """

@@ -9,7 +9,7 @@ Blender this tooling launched and keeps between runs -- and aggregates the
 ``===RESULT===`` sentinels. Each suite reports its checks as ``OK <name>`` / ``FAIL <name>``
 lines, so the totals here -- and the README badge -- count *individual checks*,
 the same unit every sibling package reports. See
-m3trik/docs/TEST_BADGE_STANDARD.md.
+m3trik/docs/design/TEST_BADGE_STANDARD.md.
 
 Run with:
     python run_tests.py                       # every suite

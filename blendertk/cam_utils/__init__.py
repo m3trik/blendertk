@@ -1,7 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Camera utilities (clipping, camera datablock helpers).
+"""Cameras, visibility per camera.
 
-Public surface is registered via the root ``DEFAULT_INCLUDE`` + ``bootstrap_package`` — this
-module file is a docstring-only marker (mirrors the mayatk subpackage convention).
+- ``CamUtils``: clip planes, and Maya-style tumble, track, dolly and roll in the viewport.
+- ``CameraVisibility``: what one camera sees, after Maya's Per Camera Visibility.
 """

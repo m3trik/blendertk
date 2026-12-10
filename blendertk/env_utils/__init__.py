@@ -1,8 +1,18 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Environment / scene-file utilities — Blender library-linking (reference) helpers,
-mirroring mayatk's ``env_utils`` home for the Reference Manager tool.
+"""Scene Exporter, FBX and USD, ``BlenderConnection``, scene files, workspaces shared with Maya, references,
+hierarchy sync, the Maya and Unity bridges, the live WebXR preview, a docked script console.
 
-Public surface is registered via the root ``DEFAULT_INCLUDE`` + ``bootstrap_package`` — this
-module file is a docstring-only marker (mirrors the mayatk subpackage convention).
+- ``EnvUtils``, ``ReferenceManager``: scene files, linked libraries, and the workspace they are browsed in.
+- ``FbxUtils``, ``UsdUtils``: FBX and USD in and out, with ``upstream_patches`` (defects in Blender's own Python
+  corrected).
+- ``WorkspaceMap``: Blender's adapter for pythontk's workspace map.
+- ``MaterialRecords``, ``BridgeHost``: the ``materials`` record's producer, and the export hooks the hand-off bridges
+  share.
+- ``WebXrPreview``: the selection pushed to a live browser preview.
+- ``BlenderConnection``, ``BlenderSceneFiles``: a headless Blender run and read, and the ``blender`` operation host
+  the tooling runs.
+- ``ScriptConsole``: Blender's script output, docked.
+- :mod:`.maya_bridge`, :mod:`.unity_bridge`, :mod:`.scene_exporter`, :mod:`.hierarchy_sync`: the hand-offs, the
+  export, the hierarchy diff.
 """

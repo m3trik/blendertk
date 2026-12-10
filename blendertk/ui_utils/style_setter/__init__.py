@@ -1,8 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Direct import is not necessary or wanted.
+"""Style Setter: Blender's interface matched to another DCC's look through Blender's own theme presets (``StyleSetter``).
 
-Modules are lazy loaded and their exposure is defined in the package's root level main
-``__init__``. The engine lives in :mod:`_style_setter`; the shipped native theme presets
-live in ``styles/`` (same dir name as mayatk's ``style_setter/styles/``, for parity).
+The engine is :mod:`_style_setter`; the shipped theme presets are in ``styles/`` (the folder name mayatk's
+``style_setter/styles/`` uses).
 """

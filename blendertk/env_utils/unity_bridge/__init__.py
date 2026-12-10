@@ -1,3 +1,3 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Subpackage — see root ``blendertk.__init__`` for public API."""
+"""The Unity hand-off's Blender half (``UnityBridge``), and the export rows its panel shows (``Parameters``)."""

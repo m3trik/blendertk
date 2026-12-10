@@ -1,7 +1,8 @@
 # !/usr/bin/python
 # coding=utf-8
-"""UV utilities (UV-coordinate moves, UV-set cleanup).
+"""UV tools, Texture Combine (atlas combine, UV and texture transfer), the RizomUV bridge.
 
-Public surface is registered via the root ``DEFAULT_INCLUDE`` + ``bootstrap_package`` — this
-module file is a docstring-only marker (mirrors the mayatk subpackage convention).
+- ``UvUtils``: UVs moved, packed and unfolded, UV sets cleaned up, an external auto-unwrap round trip.
+- ``TextureTransfer``: a mesh's textures moved from one UV layout to another, with no bake.
+- :mod:`.rizom_bridge`, :mod:`.texture_combine`: RizomUV, and several materials combined into one.
 """

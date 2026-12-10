@@ -135,10 +135,10 @@ class ShadowRig(ptk.LoggingMixin):
     _MATERIAL_OPACITY_PATH = 'nodes["opacity"].outputs[0].default_value'
     #: Rig types, in the order the panel lists them -- the record's
     #: (``ptk.ShadowRecord.RIG_TYPES``). ``projected`` draws one
-    #: silhouette the drivers re-place; ``horizon`` adds a coverage-aware
-    #: horizon map (``pythontk.ShadowHorizon``) the engine samples per frame
-    #: so the outline follows a runtime light — see
-    #: ``mayatk/docs/shadow_rig_morphing.md``.
+    #: silhouette the drivers re-place; ``horizon`` adds a height-field map
+    #: (``pythontk.ShadowHorizon``) the engine marches per frame so the
+    #: outline follows a runtime light — see
+    #: ``pythontk/docs/reference/formats/shadow_planes.md``.
     RIG_TYPES = ptk.ShadowRecord.RIG_TYPES
     _TYPE_PROP = "shadowRigType"
     #: The engine places the quad from the source object at runtime while this
@@ -185,7 +185,7 @@ class ShadowRig(ptk.LoggingMixin):
     #: "local +X, then the horizontal axis 90 deg from it" — but the vectors
     #: are written in the EXPORTER's axes: Maya's local +Z exports as FBX +Z,
     #: while Blender's exporter maps local +Y to FBX -Z, so the same rotation
-    #: is ``(0, 0, -1)`` here (``mayatk/docs/shadow_rig_morphing.md``).
+    #: is ``(0, 0, -1)`` here (``pythontk/docs/reference/formats/shadow_planes.md``).
     HORIZON_FRAME = ((1.0, 0.0, 0.0), (0.0, 0.0, -1.0))
     #: The ``shadows`` schema this producer writes -- stamped by the
     #: ``ptk.SceneRecords.SHADOWS`` declaration, never spelled here.
@@ -3154,7 +3154,7 @@ class ShadowRig(ptk.LoggingMixin):
     @classmethod
     def plane_record(cls, plane, unit_scale=None):
         """One plane's ``shadows`` v4 record (the engine contract in
-        ``mayatk/docs/shadow_rig_morphing.md``): the join key, the source and
+        ``pythontk/docs/reference/formats/shadow_planes.md``): the join key, the source and
         contact objects the engine reads at runtime, the projection model's
         inputs and the canvas it places, the fade's terms (the source's ramp
         ``ptk.ShadowRecord.SOURCE_RAMP``, which the preview ramps over too),

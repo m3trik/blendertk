@@ -15,7 +15,7 @@ internals):
 * **Rigging node-graph builders are out of scope.** mayatk's ``Matrices`` also ships
   ``offsetParentMatrix`` / ``multMatrix`` / ``blendMatrix`` / ``aimMatrix`` / IK-FK / space-switch
   node builders. Blender rigging is constraint/driver-based, not matrix-node-graph based (see
-  ``rig_utils`` absent-by-design in ``docs/STRUCTURE.md``), so those have no Blender analog.
+  ``rig_utils`` absent-by-design in ``docs/design/structure.md``), so those have no Blender analog.
 
 ``import bpy`` is never needed here (objects are passed in); ``mathutils`` is imported lazily into
 each call body so resolving the package surface never requires a running Blender.

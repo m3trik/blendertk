@@ -6,7 +6,7 @@
 material wired to the image (alpha → Principled Alpha when the image carries an alpha channel).
 
 Divergence from mayatk (documented for parity bookkeeping — see
-``tentacle/docs/PARITY_PORTING_PLAN.md``): Maya offers Stingray PBS / standardSurface / lambert
+``tentacle/docs/design/parity.md``): Maya offers Stingray PBS / standardSurface / lambert
 shader types; Blender has the single Principled BSDF, so ``mat_type`` is accepted for API parity but
 always builds a Principled material. Planes are built **upright in the XZ plane** (facing the front
 view) rather than driven by Maya's ``axis`` normal vector. ``import bpy`` is deferred into the call

@@ -1,3 +1,10 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Subpackage — see root ``blendertk.__init__`` for public API."""
+"""The Marmoset Toolbag bridge: Blender's glue (``MarmosetBridge``) over the engine that drives Toolbag from outside
+(``MarmosetEngine``).
+
+- ``ToolbagHelpers``, ``TemplateParams``, :mod:`.templates`: what the Toolbag template scripts share, their token
+  values, and the scripts.
+- ``ToolbagLog``: Toolbag's log found, classified and tailed live.
+- ``Parameters``: what its panel exposes; :mod:`.marmoset_rpc`: the JSON-RPC bridge to a running Toolbag.
+"""

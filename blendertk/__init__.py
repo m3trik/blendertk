@@ -19,7 +19,7 @@ Mirror at the *name + behavior* level, not signatures (mayatk speaks string-node
 bpy speaks object refs). Where a domain's data model diverges (rigging, NURBS, shader
 graphs) the name mirror is relaxed in favor of Blender-idiomatic names. Prefer a native
 ``bpy.ops`` / ``bmesh.ops`` over reimplementing a mayatk algorithm. Parity SSoT:
-``tentacle/docs/PARITY_AUDIT.md`` (measured) + ``PARITY_PORTING_PLAN.md`` (port-this-next recipes).
+``tentacle/docs/PARITY_AUDIT.md`` (measured) + ``tentacle/docs/design/parity.md`` (how a tool is ported).
 """
 
 # Include spec — mirrors mayatk's namespace layout. Main ``_*_utils`` modules use "*"
