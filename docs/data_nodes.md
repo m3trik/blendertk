@@ -17,9 +17,8 @@ anything.
 scene["data_internal"]     ID property group, on each Scene     PRIVATE -- never exported
 └─ <record key>            string: the record's JSON            one per private record
 
-data_export                plain Empty                          DELIVERABLE -- rides every export
-├─ <record key>            string custom property: JSON         one per deliverable record
-└─ <material>__emission    child Empty, curveProxy, one write   an animated material's emission weight
+data_export                Empty, kept out of the viewport      DELIVERABLE -- rides every export
+└─ <record key>            string custom property: JSON         one per deliverable record
 ```
 
 A record is stored as on Maya: one string per key, enveloped or bare, a clear
@@ -34,8 +33,8 @@ state.
 |---|---|---|
 | Private carrier | a `network` node | one scene ID property group, `scene["data_internal"]` -- outside every object-set export by construction, no Outliner row |
 | Private scope | one scene per file | **per scene**: each scene of a multi-scene `.blend` keeps its own group, and the store reads and writes the active scene's |
-| Deliverable carrier | a locked, hidden `transform` + zero-scale locator | a plain Empty, whose custom properties Blender's FBX exporter writes as user properties |
-| Carrier visibility | stays hidden; Maya exports hidden nodes in a selection | may be hidden: the write shows it for its `use_selection` funnel (linking it to the scene root while its collection is hidden or excluded) and hides it again after |
+| Deliverable carrier | a locked, hidden `transform` + zero-scale locator | an Empty, whose custom properties Blender's FBX exporter writes as user properties |
+| Carrier visibility | stays hidden; Maya exports hidden nodes in a selection | out of the viewport, listed in the Outliner (`DataNodes.conceal`): the write shows it for its `use_selection` funnel (linking it to the scene root while its collection is hidden or excluded) and hides it again after |
 | Duplicate carrier | the scene's is the root-level `data_export`; one under a group is its module's, never adopted | names are unique per library; an FBX re-import lands as `data_export.001`, which the store ignores. Only the file's own `data_export` is written; a library-linked one is listed by `get_export_nodes` (Maya's `NS:data_export`). An unlinked carrier is relinked on the next write |
 | Carrier lifetime | a `keepAlive` input stops Maya deleting the node | a property group has no inputs |
 | Legacy layout | -- | a file saved before 2026-09-18 kept private records on a `data_internal` **Empty** and the shot store / key stash as top-level `scene["shot_store"]` / `scene["key_stash"]`. Reads find them without migrating; the first private write **folds** them: each scene's top-level pair into its own group, the Empty's properties into every local scene's group, then the Empty goes (a legacy value found beside the group wins: an older blendertk wrote it). Until then the export sets drop the Empty by name. A library-linked `data_internal` is never read or folded |
@@ -43,20 +42,17 @@ state.
 | Writer stamp | the scene file spelled from its own project | the same, except a UNC path keeps its leading `\\`: a forward-slash `//` reads as Blender's file-relative prefix |
 | Files written since the last save (`ptk.PendingFiles`: a bake's lightmaps wait in a session folder until the save) | committed at `kBeforeSave` of the open scene; an autosave or a `.ma` export is a copy and commits nothing; dropped at `kAfterOpen` / `kAfterNew` | committed in `save_pre`, after the records are re-spelled (the target does not exist yet, so a stamp naming it would read as a gone file's). `save_pre` cannot tell a Save As from a Save Copy (both hand it the new path while `bpy.data.filepath` is still the old one), so both commit as a fork: nothing over a file the open one reads, a taken name moved to the next free one. After a copy, the open file keeps the records the commit wrote (its maps are home, no longer in the session): a copy can cost the open file a name, never a map. Dropped at `load_post`: an open, a revert, or File ▸ New |
 | Before-export hook | `kBeforeExport` republishes opted-in records for any FBX export | **none** -- `bpy.app.handlers` has no FBX-export event, so a plain File ▸ Export ships whatever the carrier holds; producers also publish at authoring time (`FbxUtils.publish_authored`), and `enable_export_producer` records the opt-in for parity |
-| Stagers (`FbxUtils.STAGERS`) | `render_effects`, `lightmap_folder_hints` | the same two (the `render_effects` stager stages the emissive groups' weight proxies too). The Scene Exporter stages them all; a hand-off bridge runs only the rows it names (`export_stagers`). Session stagers (the shadow preview) `prepare` in every bracket and before a publish outside one, but `finish` only when a bracket closes |
+| Stagers (`FbxUtils.STAGERS`) | one-way migrations (an old shadow plane's keyed fade, `lightmap_folder_hints`) | the same. The Scene Exporter stages them all; a hand-off bridge runs only the rows it names (`export_stagers`). Session stagers (the shadow preview) `prepare` in every bracket and before a publish outside one, but `finish` only when a bracket closes |
 | Crossing a carrier's non-record properties | value and curve move | the value moves; the curve does not |
 
 ## What the export carries
 
-As on Maya (mayatk's *What an export carries*): Blender's FBX exporter ships no
-material animation, so each animated material's emission weight (an emissive
-group's copy, keyed by the group's weight) ships on a transient child Empty of
-`data_export` named `<material>__emission` by the material's leaf
-(`ptk.SceneRecords.TRANSPORT`), its `scale.x` keyed (marked
-`emissiveGroupProxy` and `curveProxy`; the `render_effects` stager adds it for
-the write and removes it after). The render-effects curves ride
-`<object>__opacity` / `<object>__highlight` / `<object>__visibility`
-children, as on Maya.
+As on Maya (mayatk's *What an export carries*). Blender's FBX exporter ships no
+material animation and no visibility, so every keyed effect reaches a reader as
+a curve of the `render_effects` record (`ptk.SceneRecords.TRANSPORT`): an
+object's visibility, opacity and highlight, and an animated material's emission
+weight (an emissive group's copy, keyed by the group's weight). Nothing is
+staged in the scene for it.
 
 ### Getting the carrier into the FBX
 
@@ -77,8 +73,10 @@ writes) repairs them the same way. Pinned by `tests/test_scene_exporter.py`.
 
 The Scene Exporter's default-on *Export Scene Data Node* task
 (`export_data_node`) is the one publish of an export -- `FbxUtils.publish` with
-the run's context -- and adds the carrier in every export mode; a run with the
-task off still publishes once before the write.
+the run's context -- and adds the carrier in every export mode. Turned off, the
+records are published all the same and the finished file lets go of every
+carrier and of the files only a record names; its note says so, and what the
+records state in the format's own terms stays.
 
 **Hand-off bridges**: `BlenderExportMixin.include_data_export` (on for
 `WebXrPreview` and `UnityBridge`, off by default) refreshes the carrier's

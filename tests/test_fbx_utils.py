@@ -5,8 +5,10 @@ behavior is covered by ``test_bridges.py``; this exercises the import side + ``s
 Run: blender --background --factory-startup --python blendertk/tests/test_fbx_utils.py
 """
 
-import sys
+import math
 import os
+import struct
+import sys
 import tempfile
 import traceback
 
@@ -41,6 +43,47 @@ try:
             bpy.data.objects.remove(o, do_unlink=True)
 
     tmp = tempfile.mkdtemp(prefix="btk_fbx_")
+
+    # ---- an authoring publish whose record JSON cannot carry ----------------
+    # Each tool's publish returned its record's text, which encodes again: the
+    # commit had refused the non-finite number, said it and left the carrier as
+    # stored, and the tool then raised it out of the bake or edit that published.
+    # It answers what the commit stored now: nothing (2026-12-09).
+    import json as _json
+    from unittest import mock as _mock
+
+    from blendertk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+    from blendertk.mat_utils.render_opacity.render_effects import RenderEffects
+    from blendertk.node_utils.data_nodes import DataNodes
+    from blendertk.rig_utils.articulated_rig._articulated_rig import ArticulatedRig
+    from blendertk.rig_utils.shadow_rig._shadow_rig import ShadowRig
+
+    reset()
+    for _spec, _tool, _producer in (
+        (ptk.SceneRecords.LIGHTMAPS, LightmapRecords, "_record"),
+        (ptk.SceneRecords.VISIBILITY, RenderEffects, "export_record"),
+        (ptk.SceneRecords.ARTICULATION, ArticulatedRig, "export_record"),
+        (ptk.SceneRecords.SHADOWS, ShadowRig, "export_record"),
+    ):
+        _stored = _json.dumps({"version": _spec.version})
+        _spec.write_text(DataNodes, _stored)
+        _nan = ptk.Record(_spec, {"version": _spec.version, "value": float("nan")})
+        try:
+            with _mock.patch.object(
+                _tool, _producer, classmethod(lambda cls, *a, _r=_nan, **k: _r)
+            ):
+                _got, _raised = _tool.refresh_export_metadata(), None
+        except Exception as _error:  # noqa: BLE001 -- the defect under test
+            _got, _raised = None, _error
+        finally:
+            FbxUtils.disable_export_producer(_spec)
+        check(
+            f"{_tool.__name__}: a record JSON cannot carry publishes nothing, left as stored",
+            _raised is None and _got is None and _spec.read_text(DataNodes) == _stored,
+            f"raised={_raised!r} got={_got!r} stored={_spec.read_text(DataNodes)!r}",
+        )
+        _spec.write_text(DataNodes, None)
+    reset()
 
     # ---- FbxUtils.export(objects=...) + import round-trip -------------------
     reset()
@@ -462,7 +505,7 @@ try:
             {ptk.SceneRecords.MATERIALS: (_row[0], _row[1], "export_recrd")},
         ):
             _typo_producers = FbxUtils.producers([ptk.SceneRecords.MATERIALS])
-        _stage_row = FbxUtils.STAGERS["render_effects"]
+        _stage_row = FbxUtils.STAGERS["shadow_v2_fade"]
         with _rr_mock.patch.dict(
             FbxUtils.STAGERS,
             {
@@ -530,8 +573,20 @@ try:
         and os.path.isfile(exp_out)
         and os.path.getsize(exp_out) > 0,
     )
-    # (Round-trip import of a light is skipped: Blender 5.1's bundled io_scene_fbx
-    #  importer raises on lights — CyclesLightSettings.cast_shadow — unrelated to export.)
+    # A delivered FBX states its lights: read back through FbxUtils, the light and
+    # the mesh beside it arrive (upstream_patches.LIGHT_SHADOWS), then go again so
+    # the GLB below writes the scene the export wrote.
+    try:
+        arrived = FbxUtils.import_fbx(exp_out)
+        said = sorted(o.type for o in arrived)
+    except Exception as error:  # the stock importer aborts: nothing imported
+        arrived, said = [], str(error)[-300:]
+    check(
+        "an FBX holding a light imports through FbxUtils, the mesh beside it too",
+        {"LIGHT", "MESH"} <= {o.type for o in arrived},
+        said,
+    )
+    bpy.data.batch_remove(arrived)
 
     # ---- GLB sidecar: the slot's 'Also Export GLB' native glTF call ---------
     glb_out = os.path.join(tmp, "exporter.glb")
@@ -996,10 +1051,11 @@ try:
         f"transport={named_transport} shown={shown_for_write}",
     )
 
-    # ---- staged transport nodes ride beside the object they hang under -------
-    # Blender writes only selected objects, so a curve proxy a stager made
-    # never reached a bridge's FBX: the bracket records what each stager's
-    # prepare returned, and the write selects the ones whose parent ships.
+    # ---- a bracketed write ships the keyed channel in its record -------------
+    # The record states each keyed channel's curve, so the bracket stages no
+    # node: a write ships its objects and the carrier, and the record names
+    # the curves of what it ships (until 2026-12-06 a curve-proxy Empty per
+    # channel rode beside its object, selected with it).
     def keyed_fader(name):
         bpy.ops.mesh.primitive_cube_add()
         obj = bpy.context.active_object
@@ -1013,59 +1069,37 @@ try:
     scene.frame_start, scene.frame_end = 1, 10
     fader = keyed_fader("FadeCube")
     keyed_fader("OtherCube")
-    marker = ptk.MeshConvert.CURVE_PROXY_MARKER
-    proxy_out = os.path.join(tmp, "proxies.fbx")
-    alone_out = os.path.join(tmp, "proxies_alone.fbx")
+    record_out = os.path.join(tmp, "effects_record.fbx")
     check(
-        "render_effects is an export stager, and stages the emissive-group "
-        "copies' weights too (no stager of their own)",
-        "render_effects" in FbxUtils.STAGERS and "emissive_groups" not in FbxUtils.STAGERS,
+        "no export stager stages render effects: the record states the curves",
+        "render_effects" not in FbxUtils.STAGERS,
         f"{sorted(FbxUtils.STAGERS)}",
     )
-    with FbxUtils.export_prepared(stagers=("render_effects",)):
-        FbxUtils.export(filepath=proxy_out, objects=[fader], bake_anim=True)
-    left = [o.name for o in bpy.data.objects if o.get(marker)]
-    shipped_models = ptk.FbxFile.load(proxy_out, raw_payloads=False).object_names(
+    with FbxUtils.export_prepared(FbxUtils.export_context(scope=("FadeCube",))):
+        FbxUtils.export(
+            filepath=record_out, objects=[fader, DataNodes.EXPORT], bake_anim=True
+        )
+    shipped_models = ptk.FbxFile.load(record_out, raw_payloads=False).object_names(
         "Model"
     )
+    shipped_curves = ptk.MeshConvert.record_curves(
+        ptk.FbxMedia.record(record_out, ptk.SceneRecords.VISIBILITY.key)
+    )
     check(
-        "a staged curve proxy ships beside its object; its sibling's stays out",
-        "FadeCube__opacity" in shipped_models
-        and "OtherCube__opacity" not in shipped_models,
+        "the record names the shipped object's curve, its sibling's stays out",
+        {t for by_clip in shipped_curves.values() for t, _c in by_clip} == {"FadeCube"},
+        f"{shipped_curves}",
+    )
+    check(
+        "the write staged no node",
+        not [n for n in shipped_models if "__" in n]
+        and not [o.name for o in bpy.data.objects if "__" in o.name],
         f"{sorted(shipped_models)}",
     )
-    check("the bracket removes the proxies after the write", not left, f"{left}")
-    FbxUtils.export(filepath=alone_out, objects=[fader], bake_anim=True)
-    check(
-        "a write outside a staging bracket ships no proxy",
-        "FadeCube__opacity"
-        not in ptk.FbxFile.load(alone_out, raw_payloads=False).object_names("Model"),
-    )
 
-    # A hidden object cannot be selected, so the write drops it (and says so);
-    # its staged proxy, a fresh visible Empty, shipped anyway, re-rooted at the
-    # file's root -- where Unity applies a proxy's curve to every Renderer.
-    hidden_fader = keyed_fader("HiddenFader")
-    hidden_fader.hide_set(True)
-    hidden_out = os.path.join(tmp, "proxies_hidden.fbx")
-    with FbxUtils.export_prepared(stagers=("render_effects",)):
-        FbxUtils.export(
-            filepath=hidden_out, objects=[fader, hidden_fader], bake_anim=True
-        )
-    hidden_models = ptk.FbxFile.load(hidden_out, raw_payloads=False).object_names(
-        "Model"
-    )
-    check(
-        "a proxy whose object the write drops stays out with it",
-        "HiddenFader" not in hidden_models
-        and "HiddenFader__opacity" not in hidden_models
-        and "FadeCube__opacity" in hidden_models,
-        f"{sorted(hidden_models)}",
-    )
-
-    # The keyed emissive weights' proxies hang under the carrier, linked into
-    # its collections: a carrier in an excluded collection was shown for the
-    # write and its proxies were not, so the weights stayed out of the file.
+    # A carrier in an excluded collection is shown for the write, and its
+    # record carries the keyed emissive weight (it once carried them on proxy
+    # Empties under the carrier, which the exclusion kept out of the file).
     from blendertk.mat_utils.emissive_groups import EmissiveGroups
 
     reset_anim()
@@ -1087,17 +1121,21 @@ try:
     else:
         exclude_carrier(glow_carrier)
         glow_out = os.path.join(tmp, "emissive_excluded.fbx")
-        with FbxUtils.export_prepared(stagers=("render_effects",)):
+        with FbxUtils.export_prepared(FbxUtils.export_context()):
             FbxUtils.export(
                 filepath=glow_out, objects=[glow_cube, glow_carrier], bake_anim=True
             )
         glow_models = ptk.FbxFile.load(glow_out, raw_payloads=False).object_names(
             "Model"
         )
+        glow_curves = ptk.MeshConvert.record_curves(
+            ptk.FbxMedia.record(glow_out, ptk.SceneRecords.VISIBILITY.key)
+        )
         check(
-            "a carrier in an excluded collection ships its keyed weights' proxies",
-            DataNodes.EXPORT in glow_models and "GlowMat_glow__emission" in glow_models,
-            f"{sorted(glow_models)}",
+            "a carrier in an excluded collection ships, its record carrying the keyed weight",
+            DataNodes.EXPORT in glow_models
+            and any(("GlowMat_glow", "emission") in by_clip for by_clip in glow_curves.values()),
+            f"{sorted(glow_models)} {glow_curves}",
         )
         check(
             "the carrier is left in its excluded collection after the write",
@@ -2332,7 +2370,23 @@ try:
     scene.frame_start, scene.frame_end = 1, 30
 
     # ---- upstream patches: still needed, and still working ------------------
-    from blendertk.env_utils.upstream_patches import SIBLING_ARMATURES, _armature_tree
+    from blendertk.env_utils.upstream_patches import (
+        KEY_INTERPOLATION,
+        LIGHT_SHADOWS,
+        NODE_OFFSETS,
+        NODE_SETTINGS,
+        PROPERTY_REPRS,
+        SIBLING_ARMATURES,
+        TURNED_PARENTS,
+        _armature_tree,
+        _beam_child,
+        _written_properties,
+        _read_spot,
+        _written_spot,
+        _eased_camera,
+        _offset_tree,
+        _turned_part,
+    )
 
     # The sweep. Every patch declares a probe that reproduces the defect against
     # the STOCK code, so the release that fixes one upstream makes this fail and
@@ -2375,6 +2429,147 @@ try:
     with SIBLING_ARMATURES.applied():
         root.collect_armature_meshes()
     check("a mesh already under its armature still binds", bool(nested.meshes))
+
+    # A locator frozen in place keeps its offset to itself: what hangs under it, at
+    # any depth, a skinned mesh and its bones included, stands where the file says.
+    placed, want = _offset_tree()
+    with NODE_OFFSETS.applied():
+        got = placed()
+    check(
+        "what hangs under a node with an offset of its own stands where the file says",
+        all(abs(a - b) < 1e-4 for name in want for a, b in zip(got[name], want[name])),
+        {name: [round(v, 3) for v in got[name]] for name in want},
+    )
+
+    # A node that holds FBX's settings as attributes turns as the file says, and a
+    # setting the file states both ways is read off its own statement.
+    with NODE_SETTINGS.applied():
+        got = [(data.rot_ord, tuple(data.pre_rot)) for data in (_turned_part(), _turned_part(native=True))]
+    check(
+        "a rotation order stated as a person's property still counts, after a native one",
+        got == [("ZXY", (0.0, 90.0, 0.0)), ("XZY", (0.0, 90.0, 0.0))],
+        got,
+    )
+
+    # What hangs under a light is written in the light's FBX frame: 1 m down a
+    # spot's beam is its -Y.
+    with TURNED_PARENTS.applied() as active:
+        got = _beam_child()
+    check(
+        "a spot's child is written down the spot's FBX beam",
+        active and max(abs(a - b) for a, b in zip(got, (0.0, -1.0, 0.0))) < 1e-4,
+        got,
+    )
+
+    # A custom property FBX cannot hold is left out, not written as a repr; a
+    # string still goes as it is.
+    with PROPERTY_REPRS.applied() as active:
+        got = _written_properties()
+    check(
+        "a group and an ID pointer custom property are left out of the FBX, a string kept",
+        active and set(got) == {"text"},
+        got,
+    )
+
+    # A light the FBX writer wrote is read, keeping its energy, color, cone and
+    # shadow as the reader means them (energy = Intensity / 100; the shadow from
+    # CastShadows, the property every writer states it in).
+    with LIGHT_SHADOWS.applied() as active:
+        stated, read = _read_spot()
+    kept = ("energy", "spot_size", "spot_blend", "use_shadow")
+    check(
+        "a spot the FBX writer wrote is read, its energy, color, cone and shadow kept",
+        active
+        and read is not None
+        and all(abs(read[key] - stated[key]) < 1e-4 for key in kept)
+        and all(abs(a - b) < 1e-4 for a, b in zip(read["color"], stated["color"])),
+        read,
+    )
+    check(
+        "and Cycles' light settings hold no cast_shadow after it",
+        not hasattr(vars(bpy.types.Light)["cycles"].keywords["type"], "cast_shadow"),
+    )
+
+    # The glTF writer's spot, once pythontk states it: an inner angle below the
+    # outer and a color within 0 to 1, as KHR_lights_punctual holds them.
+    got = _written_spot(restated=True)
+    check(
+        "a spot the glTF writer wrote against the spec is stated within it",
+        got["spot"]["innerConeAngle"] < got["spot"]["outerConeAngle"] and max(got["color"]) <= 1.0,
+        got,
+    )
+
+    # Keys arrive as they were set: the file's own times, easing and steps.
+    camera, read = _eased_camera()
+    with KEY_INTERPOLATION.applied():
+        played, keyed = read()
+    bpy.data.cameras.remove(camera)
+    check("an eased span plays as the file says", played == [0.0, 1.25, 4.0, 8.0, 8.0, 2.0], played)
+    check(
+        "on the file's own keys, the step a step",
+        keyed[:2] == [(0.0, "BEZIER"), (4.0, "CONSTANT")] and len(keyed) == 3,
+        keyed,
+    )
+
+    # ...and through a whole file, where an object's curves become a matrix and
+    # back: two keys each, eased (flat tangents), one of them two whole turns.
+    # Blender writes linear keys alone, so the file's own bytes are set.
+    fresh()
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end = 1, 31
+    bpy.ops.mesh.primitive_cube_add()
+    mover = bpy.context.active_object
+    mover.name = "Mover"
+    for frame, x, turn in ((1, 0.0, 0.0), (31, 4.0, 1.0)):
+        mover.location.x, mover.rotation_euler.z = x, turn
+        mover.keyframe_insert("location", index=0, frame=frame)
+        mover.keyframe_insert("rotation_euler", index=2, frame=frame)
+    eased_fbx = os.path.join(tmp, "eased.fbx")
+    FbxUtils.export(
+        filepath=eased_fbx, objects=[mover], bake_anim=True, bake_anim_step=30.0, bake_anim_simplify_factor=0.0
+    )
+    with open(eased_fbx, "rb") as fh:
+        raw = fh.read()
+
+    def edited(raw, name, code, count, edit):
+        """*raw* with each ``name`` array of *count* values passed through *edit*."""
+        head = name + code.encode() + struct.pack("<III", count, 0, 4 * count)
+        first, *rest = raw.split(head)
+        fmt, size = f"<{count}{code}", 4 * count
+        return first + b"".join(
+            head + struct.pack(fmt, *edit(struct.unpack(fmt, part[:size]))) + part[size:] for part in rest
+        )
+
+    # Cubic, its tangents the writer's zeros; and the turn of one radian made two whole ones.
+    raw = edited(raw, b"KeyAttrFlags", "i", 1, lambda _flags: (0x00000408,))
+    raw = edited(
+        raw, b"KeyValueFloat", "f", 2, lambda v: (0.0, 720.0) if abs(v[1] - math.degrees(1.0)) < 1e-3 else v
+    )
+    with open(eased_fbx, "wb") as fh:
+        fh.write(raw)
+    fresh()
+    FbxUtils.import_fbx(eased_fbx)
+    mover = bpy.data.objects["Mover"]
+    curves = {(fc.data_path, fc.array_index): fc for fc in btk.AnimUtils.get_fcurves([mover])}
+    ease = [3 * s * s - 2 * s**3 for s in (0.0, 0.25, 0.5, 1.0)]
+    frames = (1.0, 8.5, 16.0, 31.0)
+    moved = [curves["location", 0].evaluate(f) for f in frames]
+    turned = [curves["rotation_euler", 2].evaluate(f) for f in frames]
+    check(
+        "an object's eased move arrives eased",
+        all(abs(got - 4.0 * want) < 1e-3 for got, want in zip(moved, ease)),
+        moved,
+    )
+    check(
+        "an object's whole turns arrive, eased",
+        all(abs(abs(got) - 4 * math.pi * want) < 1e-3 for got, want in zip(turned, ease)),
+        turned,
+    )
+    check(
+        "on the two keys the file has",
+        {len(fc.keyframe_points) for fc in curves.values()} == {2},
+        {k: len(fc.keyframe_points) for k, fc in curves.items()},
+    )
 
     # ---- every record states its lengths in meters, as the geometry lands --
     # Mirror of mayatk's TestRecordUnits. bpy answers every length in Blender
@@ -2939,6 +3134,176 @@ try:
     finally:
         un_units.system, un_units.scale_length = un_was
 
+    # ---- FBX's own node settings are nobody's custom properties ----------------
+    # Maya's importer makes 124 such attributes on each part that shares a mesh, the
+    # next file states them as a person's properties, and Maya then reads the copy:
+    # the part lands at the world's origin. Added: 2026-12-07 ----------------------
+    def _stated(path, name):
+        """The property names the Model *name* of the file *path* states, each as
+        often as it is there."""
+        for record in ptk.FbxFile.load(path, raw_payloads=False).iter_objects():
+            if record["name"] == "Model" and ptk.FbxFile.display_name(record["props"][1]) == name:
+                block = next(c for c in record["children"] if c["name"] == "Properties70")
+                return [p["props"][0].decode() for p in block["children"]]
+        return []
+
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    own = bpy.context.active_object
+    own.name = "own_part"
+    own["InheritType"], own["BBoxMax"], own["part_number"] = 1, 2.0, "A-12"
+    own_out, own_raw = os.path.join(tmp, "own.fbx"), os.path.join(tmp, "own_raw.fbx")
+    FbxUtils.export(filepath=own_out, objects=[own], use_custom_props=True)
+    bpy.ops.export_scene.fbx(filepath=own_raw, use_custom_props=True)
+    own_names, raw_names = _stated(own_out, "own_part"), _stated(own_raw, "own_part")
+    check(
+        "export: FBX's own settings, held as custom properties, are left out of the file",
+        raw_names.count("InheritType") == 2
+        and own_names.count("InheritType") == 1
+        and "BBoxMax" not in own_names
+        and "part_number" in own_names
+        and own["InheritType"] == 1,  # the scene is not touched
+        (own_names, raw_names),
+    )
+    reset()
+    own_in = {o.name: o for o in FbxUtils.import_fbx(own_raw)}["own_part"]
+    check(
+        "import: FBX's own settings make no custom property, a person's does",
+        not ptk.FbxFile.own_properties(own_in.keys()) and own_in.get("part_number") == "A-12",
+        str(sorted(own_in.keys())),
+    )
+
+    # ---- a hidden group hides what it holds, in a render too --------------------
+    reset()
+    bpy.ops.object.empty_add()
+    hb_group = bpy.context.active_object
+    hb_group.name = "hb_group"
+    for hb_name, hb_parent in (("hb_held", hb_group), ("hb_loose", None)):
+        bpy.ops.mesh.primitive_cube_add()
+        bpy.context.active_object.name = hb_name
+        bpy.context.active_object.parent = hb_parent
+    hb_out = os.path.join(tmp, "hidden_group.fbx")
+    hb_group.hide_viewport = True  # its exporter's one way to say it
+    bpy.ops.export_scene.fbx(filepath=hb_out)
+    reset()
+    hb_in = {o.name: (o.hide_viewport, o.hide_render) for o in FbxUtils.import_fbx(hb_out)}
+    check(
+        "import: a hidden group hides what it holds, in the render too, and nothing else",
+        hb_in == {"hb_group": (True, True), "hb_held": (True, True), "hb_loose": (False, False)},
+        str(hb_in),
+    )
+
+    # ---- a cloud-only texture is named by the import, never opened: that
+    # downloads it. Fixed: 2026-12-07 ---------------------------------------
+    from unittest import mock as _cl_mock
+
+    from bpy_extras import image_utils as _cl_utils
+
+    reset()
+    cl_png = os.path.join(tmp, "cl_wall.png")
+    cl_image = bpy.data.images.new("cl_wall", 4, 4)
+    cl_image.filepath_raw, cl_image.file_format = cl_png, "PNG"
+    cl_image.save()
+    bpy.ops.mesh.primitive_cube_add()
+    cl_mat = bpy.data.materials.new("cl_mat")
+    cl_tree = btk.MatUtils.get_node_tree(cl_mat, create=True)
+    cl_node = cl_tree.nodes.new("ShaderNodeTexImage")
+    cl_node.image = bpy.data.images.load(cl_png)
+    cl_tree.links.new(cl_node.outputs["Color"], cl_tree.nodes["Principled BSDF"].inputs["Base Color"])
+    bpy.context.active_object.data.materials.append(cl_mat)
+    cl_fbx = os.path.join(tmp, "cloud.fbx")
+    bpy.ops.export_scene.fbx(filepath=cl_fbx)
+    cl_opened, cl_load = [], _cl_utils.load_image
+
+    def _cl_spy(path, *args, **kwargs):
+        cl_opened.append(os.path.basename(path))
+        return cl_load(path, *args, **kwargs)
+
+    for cl_cloud in (False, True):
+        reset()
+        for cl_old in list(bpy.data.images):
+            bpy.data.images.remove(cl_old)
+        del cl_opened[:]
+        with _cl_mock.patch.object(_cl_utils, "load_image", _cl_spy), _cl_mock.patch.object(
+            ptk.FileUtils, "is_cloud_placeholder", lambda path: cl_cloud
+        ):
+            FbxUtils.import_fbx(cl_fbx)
+        cl_named = [os.path.normcase(os.path.normpath(i.filepath)) for i in bpy.data.images if i.source == "FILE"]
+        check(
+            f"import: a texture is named{' and not opened where it is cloud-only' if cl_cloud else ' and opened where it is here'}",
+            cl_named == [os.path.normcase(cl_png)] and cl_opened == ([] if cl_cloud else ["cl_wall.png"]),
+            f"{cl_named} {cl_opened}",
+        )
+
+    # ...nor where the importer asks a map what it holds: it reads a transparency
+    # map's channels to wire it, and a diffuse map's depth to take its alpha, and
+    # either read opened the file (measured 2026-12-07 by access times). Each file
+    # here is cloud-only as Windows marks one (its offline attribute), and a read
+    # is seen in its last-access time. Fixed: 2026-12-09.
+    if os.name == "nt":
+        import ctypes
+        import time as _ta_time
+
+        _ta_attrs = ctypes.windll.kernel32
+
+        def _ta_offline(path, on):
+            stated = _ta_attrs.GetFileAttributesW(path)
+            _ta_attrs.SetFileAttributesW(path, (stated | 0x1000) if on else (stated & ~0x1000))
+
+        def _ta_age(path):
+            stamp = _ta_time.time() - 3 * 86400  # a read moves it, an hour off or more
+            os.utime(path, (stamp, os.stat(path).st_mtime))
+            return stamp
+
+        reset()
+        for ta_old in list(bpy.data.images):
+            bpy.data.images.remove(ta_old)
+        ta_files = {}
+        for ta_name in ("ta_wall", "ta_cut"):
+            ta_image = bpy.data.images.new(ta_name, 4, 4, alpha=False)
+            ta_image.filepath_raw, ta_image.file_format = os.path.join(tmp, f"{ta_name}.png"), "PNG"
+            ta_image.save()
+            ta_files[ta_name] = os.path.normcase(ta_image.filepath_raw)
+        bpy.ops.mesh.primitive_cube_add()
+        ta_mat = bpy.data.materials.new("ta_mat")
+        ta_tree = btk.MatUtils.get_node_tree(ta_mat, create=True)
+        for ta_name, ta_socket in (("ta_wall", "Base Color"), ("ta_cut", "Alpha")):
+            ta_node = ta_tree.nodes.new("ShaderNodeTexImage")
+            ta_node.image = bpy.data.images.load(ta_files[ta_name])
+            ta_tree.links.new(ta_node.outputs["Color"], ta_tree.nodes["Principled BSDF"].inputs[ta_socket])
+        bpy.context.active_object.data.materials.append(ta_mat)
+        ta_fbx = os.path.join(tmp, "cloud_transparency.fbx")
+        bpy.ops.export_scene.fbx(filepath=ta_fbx)
+        ta_aged = _ta_age(ta_files["ta_cut"])
+        with open(ta_files["ta_cut"], "rb") as ta_fh:
+            ta_fh.read()
+        ta_live = os.stat(ta_files["ta_cut"]).st_atime - ta_aged > 3600  # the detector works here
+        reset()
+        for ta_old in list(bpy.data.images):
+            bpy.data.images.remove(ta_old)
+        ta_aged = {path: _ta_age(path) for path in ta_files.values()}
+        try:
+            for path in ta_files.values():
+                _ta_offline(path, True)
+            ta_cloud = all(ptk.FileUtils.is_cloud_placeholder(path) for path in ta_files.values())
+            FbxUtils.import_fbx(ta_fbx)
+        finally:
+            for path in ta_files.values():
+                _ta_offline(path, False)
+        ta_read = sorted(
+            os.path.basename(path) for path, stamp in ta_aged.items() if os.stat(path).st_atime - stamp > 3600
+        )
+        ta_named = {
+            os.path.normcase(os.path.normpath(bpy.path.abspath(i.filepath)))
+            for i in bpy.data.images
+            if i.source == "FILE" and i.users
+        }
+        check(
+            "import: a cloud-only transparency map and diffuse map are named and not opened",
+            ta_cloud and ta_named == set(ta_files.values()) and (not ta_live or not ta_read),
+            f"cloud={ta_cloud} named={sorted(ta_named)} read={ta_read} detector={'live' if ta_live else 'off'}",
+        )
+
     # ---- finish_deliverable: a scene that cannot say where its files are
     # still gets the split, the copies and the drop, which need none of them
     # (mirror of mayatk). Added: 2026-10-19 --------------------------------
@@ -2968,6 +3333,303 @@ try:
         and (fd_seen.get("search_dirs"), fd_seen.get("walk_root"), fd_seen.get("files"))
         == (["D:/maps"], "", []),
         fd_seen,
+    )
+
+    # ---- state_lights: the written FBX states each light as its statement ----
+    # Measured 2026-12-08: Blender's writer states a light as its energy times
+    # 100, a point's watts like a sun's strength, which no reader takes for the
+    # light Blender draws.
+    from blendertk.light_utils.light_statements import LightStatements
+
+    reset()
+    sl_made = {}
+    for sl_name, sl_kind, sl_energy in (
+        ("SL_Lamp", "POINT", 100.0),
+        ("SL_Spot", "SPOT", 250.0),
+        ("SL_Sun", "SUN", 2.0),
+    ):
+        sl_data = bpy.data.lights.new(sl_name, sl_kind)
+        sl_data.energy = sl_energy
+        sl_made[sl_name] = bpy.data.objects.new(sl_name, sl_data)
+        bpy.context.scene.collection.objects.link(sl_made[sl_name])
+    sl_rig = bpy.data.objects.new("SL_Rig", None)
+    bpy.context.scene.collection.objects.link(sl_rig)
+    sl_made["SL_Lamp"].parent = sl_rig
+    sl_pairs, _sl_notices = LightStatements.read(list(sl_made.values()))
+    sl_path = FbxUtils.export(
+        filepath=os.path.join(tmp, "lights.fbx"),
+        objects=[sl_rig, *sl_made.values()],
+        object_types={"EMPTY", "LIGHT"},
+    )
+    sl_wrote = {
+        light["name"]: light["rows"].get("Intensity")
+        for light in ptk.FbxFile.load(sl_path, raw_payloads=False).lights()
+    }
+    sl_report = FbxUtils.state_lights(sl_path)
+    sl_file = ptk.FbxFile.load(sl_path, raw_payloads=False)
+    sl_rows = {light["name"]: light["rows"] for light in sl_file.lights()}
+    sl_off = []
+    for sl_obj, sl_statement in sl_pairs:
+        sl_want = ptk.MeshConvert.fbx_light_values(
+            ptk.LightStatement.punctual(sl_statement), sl_file.meters_per_unit()
+        )
+        sl_got = sl_rows.get(sl_obj.name, {})
+        if sl_got.get("LightType") != sl_want["LightType"] or abs(
+            sl_got.get("Intensity", 0.0) - sl_want["Intensity"]
+        ) > 1e-6 * sl_want["Intensity"]:
+            sl_off.append((sl_obj.name, sl_got.get("Intensity"), sl_want["Intensity"]))
+    check(
+        "state_lights: each light of the written FBX is its statement, by the FBX convention",
+        len(sl_pairs) == 3
+        and sorted(sl_report["stated"]) == ["|SL_Rig|SL_Lamp", "|SL_Spot", "|SL_Sun"]
+        and not sl_off,
+        (sl_report, sl_off),
+    )
+    check(
+        "state_lights: Blender's writer states a point's watts times 100, not the light",
+        abs((sl_wrote.get("SL_Lamp") or 0.0) - 10000.0) < 1e-3
+        and (sl_rows.get("SL_Lamp", {}).get("Intensity") or 0.0) > 100.0 * sl_wrote["SL_Lamp"],
+        (sl_wrote, sl_rows.get("SL_Lamp")),
+    )
+    # A light whose energy the scene keys: Blender's FBX writer keys none of a
+    # light's values (measured 2026-12-08: no curve into the light, its
+    # Intensity the frame's), so the file states it at rest, and says so.
+    import logging
+
+    sl_data = sl_made["SL_Lamp"].data
+    sl_data.keyframe_insert("energy", frame=1)
+    sl_data.energy = 400.0
+    sl_data.keyframe_insert("energy", frame=10)
+    bpy.context.scene.frame_set(1)
+    sl_anim = FbxUtils.export(
+        filepath=os.path.join(tmp, "lights_keyed.fbx"),
+        objects=[sl_rig, *sl_made.values()],
+        object_types={"EMPTY", "LIGHT"},
+    )
+    sl_said = []
+
+    class _SlSaid(logging.Handler):
+        def emit(self, record):
+            sl_said.append(record.getMessage())
+
+    sl_log = logging.getLogger("test_fbx_utils.state_lights")
+    sl_log.setLevel(logging.INFO)
+    sl_handler = _SlSaid()
+    sl_log.addHandler(sl_handler)
+    try:
+        sl_anim_report = FbxUtils.state_lights(sl_anim, logger=sl_log)
+    finally:
+        sl_log.removeHandler(sl_handler)
+    check(
+        "state_lights: a light the scene animates ships at rest, and is named once",
+        sl_anim_report["animated"] == []
+        and "|SL_Rig|SL_Lamp" in sl_anim_report["stated"]
+        and sum(line.startswith("FBX: ") and "SL_Lamp" in line and "animated" in line for line in sl_said) == 1
+        and not any("SL_Spot" in line and "animated" in line for line in sl_said),
+        (sl_anim_report, sl_said),
+    )
+    sl_data.animation_data_clear()
+    # A light the read states nothing of (a point at radius 0 with normalize
+    # off: UsdLux has no such light) keeps Blender's numbers in the file, and
+    # is named once, with the read's reason, as the GLB pass names its own.
+    sl_bare = bpy.data.objects.new("SL_Bare", bpy.data.lights.new("SL_Bare", "POINT"))
+    sl_bare.data.shadow_soft_size = 0.0
+    sl_bare.data.normalize = False
+    bpy.context.scene.collection.objects.link(sl_bare)
+    sl_bare_fbx = FbxUtils.export(
+        filepath=os.path.join(tmp, "lights_bare.fbx"),
+        objects=[sl_bare, sl_made["SL_Sun"]],
+        object_types={"LIGHT"},
+    )
+    del sl_said[:]
+    sl_log.addHandler(sl_handler)
+    try:
+        sl_bare_report = FbxUtils.state_lights(sl_bare_fbx, logger=sl_log)
+    finally:
+        sl_log.removeHandler(sl_handler)
+    check(
+        "state_lights: a light the read cannot state is named once, with why",
+        not LightStatements.read([sl_bare])[0]
+        and sl_bare_report["stated"] == ["|SL_Sun"]
+        and sum("SL_Bare" in line and "left as written" in line for line in sl_said) == 1
+        and not any("SL_Lamp" in line or "SL_Spot" in line for line in sl_said),
+        (sl_bare_report, sl_said),
+    )
+    bpy.data.objects.remove(sl_bare)
+    # A hand-off's FBX states its lights as the Scene Exporter's does
+    # (BlenderExportMixin._export_fbx): the web preview's, whose GLB conversion
+    # reads an FBX by the convention, so the page gets each light's statement.
+    from blendertk.env_utils.webxr_preview import WebXrPreview as _SlPreview
+
+    sl_now = dict(LightStatements.read(list(sl_made.values()))[0])
+    sl_preview = os.path.join(tmp, "preview_lights.fbx")
+    _SlPreview()._export_fbx(
+        [sl_rig, *sl_made.values()],
+        sl_preview,
+        {"INCLUDE_LIGHTS": True, "EMBED_TEXTURES": False},
+    )
+    sl_glb = ptk.MeshConvert.fbx_to_glb(
+        sl_preview,
+        dst=os.path.join(tmp, "preview_lights.glb"),
+        overwrite=True,
+        prompt=False,
+        lightmaps=False,
+    )
+    with ptk.MeshConvert.open_glb(sl_glb) as sl_edit:
+        sl_gltf = sl_edit.gltf
+    sl_lights = (
+        ((sl_gltf.get("extensions") or {}).get("KHR_lights_punctual") or {}).get("lights")
+        or []
+    )
+    sl_shone = {
+        n["name"][: -len("_light")]: sl_lights[n["extensions"]["KHR_lights_punctual"]["light"]]
+        for n in sl_gltf.get("nodes") or []
+        if "KHR_lights_punctual" in (n.get("extensions") or {})
+        and str(n.get("name", "")).endswith("_light")
+    }
+    sl_glb_off = []
+    for sl_obj, sl_statement in sl_now.items():
+        sl_want = ptk.LightStatement.punctual(sl_statement)["intensity"]
+        sl_got = (sl_shone.get(sl_obj.name) or {}).get("intensity", 0.0)
+        if abs(sl_got - sl_want) > 1e-5 * sl_want:
+            sl_glb_off.append((sl_obj.name, sl_got, sl_want))
+    check(
+        "hand-off FBX: the web preview's GLB carries each light as its statement",
+        len(sl_shone) == 3 and not sl_glb_off,
+        (sl_glb_off, sorted(sl_shone)),
+    )
+
+    # ---- what hangs under a light or a camera stands where the scene has it --
+    # Measured 2026-12-08: Blender's writer turns a light (a camera) to FBX's
+    # axes and not what hangs under it, so a part under a spot stood 0.9 m off,
+    # turned about the light's X axis (upstream_patches.TURNED_PARENTS).
+    from mathutils import Euler, Matrix, Quaternion, Vector
+
+    def tp_object(name, data, parent=None, at=(0, 0, 0), turn=(0, 0, 0)):
+        made = bpy.data.objects.new(name, data)
+        bpy.context.scene.collection.objects.link(made)
+        made.location, made.rotation_euler, made.parent = at, turn, parent
+        return made
+
+    def tp_mesh(name):
+        data = bpy.data.meshes.new(name)
+        data.from_pydata([(0, 0, 0), (0.1, 0, 0), (0, 0.1, 0)], [], [(0, 1, 2)])
+        return data
+
+    reset()
+    tp_scene = bpy.context.scene
+    tp_scene.frame_start, tp_scene.frame_end = 1, 10
+    tp_ref = tp_object("TP_Ref", None)
+    tp_spot = tp_object(
+        "TP_Spot", bpy.data.lights.new("TP_Spot", "SPOT"), at=(-0.5, 1.0, 0.8), turn=(0.3, 0.2, 0.5)
+    )
+    tp_part = tp_object("TP_Part", tp_mesh("TP_Part"), tp_spot, at=(0.4, 0.3, -0.6), turn=(0.1, 0.0, 0.2))
+    tp_bolt = tp_object("TP_Bolt", tp_mesh("TP_Bolt"), tp_part, at=(0.0, 0.2, 0.1))
+    tp_cam = tp_object(
+        "TP_Cam", bpy.data.cameras.new("TP_Cam"), at=(2.0, -1.0, 1.0), turn=(1.1, 0.0, 0.6)
+    )
+    tp_lens = tp_object("TP_Lens", tp_mesh("TP_Lens"), tp_cam, at=(0.1, 0.2, -0.3))
+    for tp_frame, tp_x in ((1, 0.1), (10, 0.9)):
+        tp_lens.location.x = tp_x
+        tp_lens.keyframe_insert("location", index=0, frame=tp_frame)
+    tp_scene.frame_set(10)
+    tp_lens_end = tp_lens.matrix_world.copy()
+    tp_scene.frame_set(1)
+    tp_want = {o.name: o.matrix_world.copy() for o in (tp_part, tp_bolt, tp_lens)}
+    tp_path = FbxUtils.export(
+        filepath=os.path.join(tmp, "turned_parents.fbx"),
+        objects=[tp_ref, tp_spot, tp_cam, tp_part, tp_bolt, tp_lens],
+        object_types={"EMPTY", "MESH", "LIGHT", "CAMERA"},
+        bake_anim=True,
+    )
+    tp_file = ptk.FbxFile.load(tp_path, raw_payloads=False, decode_arrays=True)
+    tp_records = {r["props"][0]: r for r in tp_file.iter_objects() if r["props"]}
+    tp_models = {oid: r for oid, r in tp_records.items() if r["name"] == "Model"}
+    tp_ids = {tp_file.object_name(r): oid for oid, r in tp_models.items()}
+    tp_links = tp_file.connections()
+    tp_above = {c: p for kind, c, p, _ in tp_links if kind == "OO" and c in tp_models and p in tp_models}
+
+    def tp_world(oid, moved=None):
+        """A Model's world matrix as the file states it: Blender writes no
+        pre-rotation or pivot, so each node is its Lcl values."""
+        rows = {
+            bytes(row["props"][0]).decode("utf-8", "replace"): list(row["props"][4:])
+            for block in tp_models[oid]["children"]
+            if block["name"] == "Properties70"
+            for row in block["children"]
+        }
+        at = list(rows.get("Lcl Translation", (0.0, 0.0, 0.0)))
+        for axis, value in (moved or {}).items():
+            at[axis] = value
+        local = Matrix.LocRotScale(
+            Vector(at),
+            Euler([math.radians(a) for a in rows.get("Lcl Rotation", (0.0, 0.0, 0.0))], "XYZ"),
+            Vector(rows.get("Lcl Scaling", (1.0, 1.0, 1.0))),
+        )
+        return tp_world(tp_above[oid]) @ local if oid in tp_above else local
+
+    def tp_apart(a, b):
+        return round(max(abs(x - y) for ra, rb in zip(a, b) for x, y in zip(ra, rb)), 4)
+
+    # Against the empty at the origin, so the file's axes and units drop out.
+    tp_origin = tp_world(tp_ids["TP_Ref"]).inverted()
+    tp_off = {n: tp_apart(tp_origin @ tp_world(tp_ids[n]), want) for n, want in tp_want.items()}
+    check(
+        "FBX: what hangs under a light or a camera, at any depth, stands where the scene has it",
+        max(tp_off.values()) < 1e-4,
+        tp_off,
+    )
+    # Its keys too: the camera's child's last key, each axis the file keys.
+    tp_curve_nodes = {
+        c for kind, c, p, prop in tp_links if kind == "OP" and p == tp_ids["TP_Lens"] and prop == "Lcl Translation"
+    }
+    tp_last = {
+        "XYZ".index(prop[-1]): next(
+            k["props"][0] for k in tp_records[c]["children"] if k["name"] == "KeyValueFloat"
+        )[-1]
+        for kind, c, p, prop in tp_links
+        if kind == "OP" and p in tp_curve_nodes and c in tp_records
+    }
+    tp_end_off = tp_apart(tp_origin @ tp_world(tp_ids["TP_Lens"], tp_last), tp_lens_end)
+    check(
+        "FBX: a keyed child of a camera moves where the scene has it",
+        bool(tp_last) and tp_end_off < 1e-4,
+        (tp_end_off, tp_last),
+    )
+    # ...and the GLB converted from the file places a light's and a camera's
+    # where the scene does: the conversion turns each to glTF's axes on a
+    # child of its own (pythontk's `_Lights.turned_child`).
+    tp_glb = ptk.MeshConvert.fbx_to_glb(
+        tp_path, dst=os.path.join(tmp, "turned_parents.glb"), overwrite=True, prompt=False, lightmaps=False
+    )
+    with ptk.MeshConvert.open_glb(tp_glb) as tp_edit:
+        tp_gltf = tp_edit.gltf
+    tp_placed = {}
+
+    def tp_walk(index, above):
+        node = tp_gltf["nodes"][index]
+        x, y, z, w = node.get("rotation", (0.0, 0.0, 0.0, 1.0))
+        world = above @ Matrix.LocRotScale(
+            Vector(node.get("translation", (0.0, 0.0, 0.0))),
+            Quaternion((w, x, y, z)),
+            Vector(node.get("scale", (1.0, 1.0, 1.0))),
+        )
+        tp_placed[node.get("name")] = world
+        for child in node.get("children") or ():
+            tp_walk(child, world)
+
+    for tp_root in tp_gltf["scenes"][tp_gltf.get("scene", 0)]["nodes"]:
+        tp_walk(tp_root, Matrix())
+    # glTF's axes (Y up) and meters; a node's own scale keeps the file's units.
+    tp_glb_off = {
+        n: round((Vector((t.x, -t.z, t.y)) - want.translation).length, 4)
+        for n, want in tp_want.items()
+        for t in [tp_placed[n].translation]
+    }
+    check(
+        "GLB from the FBX: what hangs under a light or a camera stands where the scene has it",
+        max(tp_glb_off.values()) < 1e-4,
+        tp_glb_off,
     )
 
     import shutil

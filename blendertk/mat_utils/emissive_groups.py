@@ -18,10 +18,9 @@ live in the copy's node tree's own action. Refused by name: a material with
 none (a Diffuse BSDF alone has no emission in glTF either; an Emission shader
 delivers unlit, its glow its base colour, so a weight on it would play
 nowhere -- as Maya refuses a surfaceShader), a strength a link drives (keying
-its value would change nothing), a strength of 0 and a black emission colour. Blender's FBX exporter ships no material animation, so an export
-stages each animated copy's weight on a ``<material>__emission`` Empty under
-the ``data_export`` carrier (``FbxUtils.stage_curve_proxy``), removed after
-the write.
+its value would change nothing), a strength of 0 and a black emission colour. Blender's FBX exporter ships no
+material animation: each animated copy's weight rides the ``render_effects``
+record's curves (``RenderEffects.effect_curves``), which every reader plays.
 
 A tint multiplies the Principled BSDF's unlinked ``Emission Color``: the copy
 keeps the base's colour (``emissiveGroupColour`` on its tree) and its colour
@@ -53,8 +52,9 @@ class _BlenderEmissiveGroupsInternal:
     TAG_COLOUR = "emissiveGroupColour"
     #: A copy's named states, ``{name: {"tint", "weight"}}`` as JSON.
     TAG_STATES = "emissiveGroupStates"
-    #: Marks the weight proxies this tool stages (beside the transport's own
-    #: marker), so its cleanup takes only its own.
+    #: Marked the weight proxies exports staged before the ``render_effects``
+    #: record stated the curves: one left in a scene by an interrupted export
+    #: is said (:meth:`extra_warnings`), its fix to delete it.
     PROXY_MARKER = "emissiveGroupProxy"
     #: Material settings a copy keeps in step with its base, beside its nodes.
     SETTINGS = ("surface_render_method", "blend_method", "use_backface_culling", "alpha_threshold")
@@ -703,56 +703,6 @@ class BlenderEmissiveGroups(_BlenderEmissiveGroupsInternal, ptk.PureEmissiveGrou
     def set_emission_states(self, material: str, states: Dict[str, Dict[str, Any]]) -> None:
         self._mat(material).node_tree[self.TAG_STATES] = json.dumps(states)
 
-    # Export --------------------------------------------------------------
-
-    def stage_emission_proxy(self, material: str, name: str, factor: float, tint: Optional[int] = None):
-        from blendertk.env_utils.fbx_utils import FbxUtils
-
-        if tint is None:
-            fc = self._fcurve(material)
-        else:  # the tint's channel: its colour channel over the base's
-            fc = self._tint_fcurves(material)[tint]
-            factor = factor / self._tint_reference(material)[tint]
-        if fc is None:
-            return None
-        try:
-            carrier = DataNodes.ensure_export()
-        except DataNodes.WriteRefused:
-            # No scene carrier to hang the proxy under: the publish says why.
-            return None
-        return FbxUtils.stage_curve_proxy(
-            name, carrier, fc, self.PROXY_MARKER, value=lambda v: v * factor
-        )
-
-    def emission_proxies(self) -> List[str]:
-        import bpy
-
-        return [o.name for o in bpy.data.objects if o.get(self.PROXY_MARKER)]
-
-    def remove_emission_proxies(self, names=None) -> List[str]:
-        import bpy
-
-        from blendertk.env_utils.fbx_utils import FbxUtils
-
-        wanted = None if names is None else set(names)
-        doomed = [
-            o
-            for o in bpy.data.objects
-            if o.get(self.PROXY_MARKER) and (wanted is None or o.name in wanted)
-        ]
-        # Forgotten first: the writer ships the staged nodes, and one gone
-        # from under it would drop the rest of its stager's.
-        FbxUtils.unstage(doomed)
-        removed = []
-        for obj in doomed:
-            data = getattr(obj, "animation_data", None)
-            action = data.action if data is not None else None
-            removed.append(obj.name)
-            bpy.data.objects.remove(obj, do_unlink=True)
-            if action is not None and action.users == 0:
-                bpy.data.actions.remove(action)
-        return removed
-
     def undo_step(self, label: str):
         return CoreUtils.undo_chunk(label)
 
@@ -823,13 +773,13 @@ class BlenderEmissiveGroups(_BlenderEmissiveGroupsInternal, ptk.PureEmissiveGrou
         return removed
 
     def extra_warnings(self) -> List[str]:
-        """Leftover weight proxies: export-transient, so one outside an export
-        means an interrupted run failed to clean up."""
+        """A weight proxy an export staged before the record stated the
+        curves, left by an interrupted run: nothing reads it now."""
         import bpy
 
         return [
-            f"Leftover export curve proxy {obj.name!r} (an export was "
-            "interrupted) -- remove_export_proxies() clears it."
+            f"Leftover export curve proxy {obj.name!r} (an earlier export was "
+            "interrupted): nothing reads it now; delete it."
             for obj in bpy.data.objects
             if obj.get(self.PROXY_MARKER)
         ]

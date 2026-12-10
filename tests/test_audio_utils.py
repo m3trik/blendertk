@@ -629,6 +629,54 @@ try:
         and got == [("ShotA", 15, 0, 20), ("ShotB", 21, 6, 30)],
         f"{windows} {got}",
     )
+
+    # A step's line plays from the sheet's own file (mayatk's
+    # test_a_sheets_narration_stays_the_sheets_and_the_note_says_so): the build
+    # places its strip, neither delivery carries it, and each note says so.
+    from blendertk.anim_utils.shots.shot_manifest._shot_manifest import BlenderShotManifest
+
+    reset_scene()
+    bpy.ops.mesh.primitive_cube_add()
+    mover = bpy.context.active_object
+    mover.name = "mover"
+    for frame, x in ((1, 0.0), (40, 10.0)):
+        mover.location.x = x
+        mover.keyframe_insert("location", index=0, frame=frame)
+    line_wav = os.path.join(export_dir, "line.wav")
+    make_wav(line_wav, seconds=0.5)
+    step = ptk.BuilderStep(step_id="A01", section="A", section_title="", description="d")
+    step.objects.append(ptk.BuilderObject(name="mover"))
+    step.objects.append(
+        ptk.BuilderObject(
+            name="A01_OpenTheDoor", kind="audio", behaviors=["set_clip"], source_path=line_wav
+        )
+    )
+    BlenderShotManifest(ShotStore.active(), disabled_behaviors=()).sync(
+        [step], ranges={"A01": (1, 40)}
+    )
+    check(
+        "narration premise: the build placed the line's strip",
+        bool(AudioUtils.get_clip("A01_OpenTheDoor")),
+    )
+    strip_wav("click", 10, 14)
+    _fbx, rec = real_export("narrated", [mover])
+    check(
+        "narration: the delivery carries the hand-placed sound alone",
+        {c["sound"] for c in rec["cues"]} == {"click.wav"},
+        rec["cues"],
+    )
+    said = "audio: the narration, which plays from the sheet's files (A01_OpenTheDoor.wav)"
+    narrated = os.path.join(export_dir, "narrated.fbx")
+    with ptk.MeshConvert.open_glb(os.path.join(export_dir, "narrated.glb")) as edit:
+        glb_note = ptk.HandoffRecord.glb_note(edit.gltf)
+    check(
+        "narration: each file's note names it, and the FBX embeds none of it",
+        said in ptk.FbxMedia.note(narrated)["left_out"]
+        and said in glb_note["left_out"]
+        and [m["name"] for m in ptk.FbxMedia.embedded(narrated)] == ["click.wav"],
+        f"{ptk.FbxMedia.note(narrated)['left_out']} {glb_note['left_out']}",
+    )
+    check("narration: the scene keeps its strip", bool(AudioUtils.get_clip("A01_OpenTheDoor")))
     reset_scene()
     shutil.rmtree(export_dir, ignore_errors=True)
     ShotStore._prefs_dir_override = None

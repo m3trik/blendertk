@@ -573,6 +573,25 @@ try:
 
     check("an asset bridge still ships no lights", "LIGHT" not in UnityBridge()._fbx_options({})["object_types"])
     check("the Maya send's USD writes its lights", bridge._usd_options({}).get("export_lights") is True)
+    # The carrier states each light by the FBX convention, from the statement
+    # its sidecar sends: a carrier opened alone reads the light the receiver
+    # builds from the sidecar (which still wins: it builds every light it meets).
+    carrier = os.path.join(scratch_dir, "carrier.fbx")
+    bridge._export_fbx([grp, key], carrier, {"EMBED_TEXTURES": False})
+    sent = LS.entries([key], aim=True)[0][0]
+    carrier_file = ptk.FbxFile.load(carrier, raw_payloads=False)
+    carried = {light["name"]: light["rows"] for light in carrier_file.lights()}.get("Key", {})
+    sent_rows = ptk.MeshConvert.fbx_light_values(
+        ptk.LightStatement.punctual(sent["light"]), carrier_file.meters_per_unit()
+    )
+    check(
+        "the Maya send's carrier states its light as the sidecar does, by the FBX convention",
+        all(
+            abs(carried.get(name, 0.0) - sent_rows[name]) <= 1e-6 * max(abs(sent_rows[name]), 1.0)
+            for name in ("Intensity", "OuterAngle")
+        ),
+        (carried, sent_rows),
+    )
 
 except Exception as e:
     traceback.print_exc()

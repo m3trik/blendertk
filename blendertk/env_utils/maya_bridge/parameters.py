@@ -6,8 +6,8 @@ Each entry maps a placeholder token (e.g. ``__FRAME_VIEW__``) to a widget spec. 
 selected template for these tokens, shows only the matching widgets, and substitutes the user
 values into the template before launching Maya (via :func:`StrUtils.replace_delimited`).
 
-Export-affecting knobs (``INCLUDE_MATERIALS`` / ``EMBED_TEXTURES`` / ``APPLY_UNIT_SCALE`` /
-``INCLUDE_ANIMATION`` / ``TRIANGULATE``) are read by :class:`MayaBridge` to configure the
+Export-affecting knobs (``INCLUDE_MATERIALS`` / ``APPLY_UNIT_SCALE`` / ``INCLUDE_ANIMATION`` /
+``TRIANGULATE``) are read by :class:`MayaBridge` to configure the
 Blender-side FBX export; import-affecting knobs (``CLEAR_SCENE`` / ``FRAME_VIEW``) are substituted
 into the Maya import template. Each template references the subset it exposes.
 
@@ -40,36 +40,33 @@ PARAMS: "dict[str, AttributeSpec]" = {
         kind="bool",
         default=DEFAULTS["INCLUDE_MATERIALS"],
         tooltip=(
-            "Carry materials/shading across. When off, the selection is exported with its material\n"
-            "slots cleared (geometry only)."
+            "Carry the materials across; Maya's read this scene's own texture files. An image\n"
+            "stored only in the .blend is written to the Maya project's sourceimages.\n"
+            "Off sends the geometry alone."
         ),
-    ),
-    "EMBED_TEXTURES": AttributeSpec(
-        key="EMBED_TEXTURES",
-        label="Embed Textures",
-        kind="bool",
-        default=DEFAULTS["EMBED_TEXTURES"],
-        tooltip="Copy the texture files alongside the FBX so Maya resolves the maps.",
     ),
     # Which Maya shader the rebuild targets. The values are mayatk.GameShader's own
     # (Maya's vocabulary, so it lives with the bridge that targets Maya, not in
     # uitk); the Maya-side pull takes the same choice as an ``import_scene``
-    # keyword. Stingray leads: the only family that DECLARES its texture slots, so a
-    # material round-trips back out with its maps intact.
+    # keyword. Auto leads: Stingray binds whole images alone, so for a packed map it
+    # would name files this scene's material does not.
     "SHADER_TYPE": AttributeSpec(
         key="SHADER_TYPE",
         label="Rebuild Shader",
         kind="choice",
         default=DEFAULTS["SHADER_TYPE"],
         choices=[
+            ("Auto", "auto"),
             ("Stingray PBS", "stingray"),
             ("Standard Surface", "standard_surface"),
             ("OpenPBR Surface", "open_pbr"),
         ],
         tooltip=(
             "Which Maya shader the materials are rebuilt as:\n"
-            "\u2022 Stingray PBS \u2014 the game shader; its declared texture slots\n"
-            "  round-trip back out intact. Needs the shaderFX plugin.\n"
+            "\u2022 Auto \u2014 Stingray PBS where its slots take each image as it is, else\n"
+            "  Standard Surface, which reads a packed map. Every material keeps its own files.\n"
+            "\u2022 Stingray PBS \u2014 the game shader, for all. A packed map is written out as\n"
+            "  separate images. Needs the shaderFX plugin.\n"
             "\u2022 Standard Surface \u2014 renders anywhere, no plugin needed.\n"
             "\u2022 OpenPBR Surface \u2014 the open PBR standard; needs a recent Maya 2025+.\n"
             "A type this Maya cannot build falls back to Standard Surface."
@@ -104,8 +101,8 @@ PARAMS: "dict[str, AttributeSpec]" = {
             "memberships, markers, locked gaps and the samples planted on shot bounds)\n"
             "and the Emissive Groups (slots, defaults, face membership) -- rebuilt 1:1 on\n"
             "the far side.\n\n"
-            "Neither FBX nor USD can hold them, so they travel as data beside the file\n"
-            "(the same manifest the materials ride). Memberships are scoped to what is\n"
+            "FBX and USD have no place of their own for them, so they travel as data in\n"
+            "the file's header (with the materials). Memberships are scoped to what is\n"
             "sent; the shots themselves always cross. A scene that already has shots or\n"
             "groups gains the sent ones beside its own instead of losing them, and\n"
             "anything renamed or re-slotted on the way is named in the log.\n\n"
@@ -120,7 +117,7 @@ PARAMS: "dict[str, AttributeSpec]" = {
         default=DEFAULTS["INCLUDE_LIGHTS"],
         tooltip=(
             "Send the selected lights.\n\n"
-            "Each also travels as data beside the file (type, power, color, size and\n"
+            "Each also travels as data in the file's header (type, power, color, size and\n"
             "cone, in USD's light terms), and Maya builds the light from it rather than\n"
             "from the file's own conversion. A light with no such statement (an\n"
             "ellipse area light) is named in the log.\n\n"

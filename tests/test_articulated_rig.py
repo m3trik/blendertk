@@ -2738,6 +2738,87 @@ try:
         btk.ArticulatedRig is ArticulatedRig,
     )
 
+    # The plan stamped on the armature is the articulation record's whole content
+    # in Blender's form: the delivery states it once, in the record. Measured
+    # 2026-12-09: a re-import listed a rig whose rebuild raised, and Maya refuses
+    # it outright (its node is not the one the plan names).
+    stamped = []
+    if os.path.isfile(fbx_path):
+        stamped = ptk.FbxFile.load(fbx_path).user_properties(ArticulatedRig.DATA_ATTR)
+    stamped += [n["name"] for n in nodes if ArticulatedRig.DATA_ATTR in json.dumps(n.get("extras") or {})]
+    check(
+        "export: the delivery holds the plan in its record alone, no node's copy",
+        not stamped and bound,
+        stamped,
+    )
+    # The rig's ID pointers (its parts, its control shapes) mean nothing outside
+    # the .blend: Blender's FBX writer wrote each as its Python repr, a memory
+    # address, which a re-import read back as text.
+    pointers = []
+    if os.path.isfile(fbx_path):
+        delivered = ptk.FbxFile.load(fbx_path)
+        pointers = [
+            (k, delivered.user_properties(k))
+            for k in (ArticulatedRig.PARTS_ATTR, ArticulatedRig.NODES_ATTR)
+            if delivered.user_properties(k)
+        ]
+    check(
+        "export: the delivery holds none of the rig's ID pointers, as text or otherwise",
+        not pointers,
+        pointers,
+    )
+    plan_text = rig.group[ArticulatedRig.DATA_ATTR]
+    reset()
+    imported = btk.FbxUtils.import_fbx(fbx_path, stash=False) if os.path.isfile(fbx_path) else []
+    armatures = [o for o in imported if o.type == "ARMATURE"]
+    bones = set(armatures[0].data.bones.keys()) if armatures else set()
+    carrier = next((o for o in imported if ptk.SceneStoreBase.is_carrier(o.name)), None)
+    check(
+        "export: the delivery imports again: its joints, its parts, its takes and its record",
+        len(armatures) == 1
+        and all(j in bones for j in joint_names)
+        and all(g in bpy.data.objects for g in grabbed)
+        and armatures[0].animation_data is not None
+        and armatures[0].animation_data.action is not None
+        and carrier is not None
+        and ptk.SceneRecords.ARTICULATION.key in carrier.keys(),
+        (len(armatures), sorted(set(joint_names) - bones), [g for g in grabbed if g not in bpy.data.objects], carrier and list(carrier.keys())),
+    )
+    check(
+        "export: ... and lists no rig its tools cannot drive",
+        ArticulatedRig.scene_rigs() == [],
+        [r.group.name for r in ArticulatedRig.scene_rigs()],
+    )
+    # A delivery written before the plan left it re-imports stamped, its parts'
+    # pointers the writer's text. Measured 2026-12-09: the rig was listed,
+    # fk_state read it and rebuild raised AttributeError on that text.
+    listed, refused, rebuilt = [], None, None
+    if armatures:
+        older = armatures[0]
+        older[ArticulatedRig.DATA_ATTR] = plan_text
+        older[ArticulatedRig.PARTS_ATTR] = (
+            f'<bpy id prop: owner="OB{older.name}", '
+            f'name="{ArticulatedRig.PARTS_ATTR}", address=0x0>'
+        )
+        listed = ArticulatedRig.scene_rigs()
+        for found in listed:
+            try:
+                found.rebuild()
+                rebuilt = "rebuilt"
+            except Exception as error:  # noqa: BLE001 - the outcome is the check
+                rebuilt = repr(error)
+        try:
+            ArticulatedRig(older)
+        except ValueError as error:
+            refused = str(error)
+        except Exception as error:  # noqa: BLE001 - the outcome is the check
+            rebuilt = rebuilt or repr(error)
+    check(
+        "export: an older delivery, stamped, lists no rig: its parts' pointers did not survive the file",
+        armatures and not listed and refused,
+        ([r.group.name for r in listed], rebuilt, refused),
+    )
+
     # ============================================================== Saved
     # A saved rig plays with Auto Run off: its drivers run no Python.
     arm, rest = setup()

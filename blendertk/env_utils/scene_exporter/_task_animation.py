@@ -2,11 +2,11 @@
 # coding=utf-8
 """Animation-phase export tasks (mirror of mayatk's): the smart bake and its
 restore, key optimization / snap / tie, the bake range, the data_export
-carrier with its staged curve proxies, and the declared takes.
+carrier, and the declared takes.
 """
 
 import math
-from typing import Optional, Tuple, Union
+from typing import Optional, Tuple
 
 import pythontk as ptk
 
@@ -15,7 +15,7 @@ from blendertk.env_utils.scene_exporter._task_data import _TaskDataMixin
 
 class _AnimationTasksMixin(_TaskDataMixin):
     """Animation-phase export tasks (mirror of mayatk's): the smart bake and its
-    restore, key optimization / snap / tie, the bake range, the data_export carrier with its staged curve proxies, and the declared takes."""
+    restore, key optimization / snap / tie, the bake range, the data_export carrier, and the declared takes."""
 
     def smart_bake(self):
         """Pre-bake constrained/driven objects before export.
@@ -118,35 +118,6 @@ class _AnimationTasksMixin(_TaskDataMixin):
         snapped = AnimUtils.snap_keys(self.objects)
         self.logger.info(f"Snapped {snapped} keyframe(s).")
 
-    #: Bake Range sources, in the order the combo offers them. Mirrors mayatk's
-    #: tokens exactly, so one export template means the same thing in both DCCs.
-    BAKE_RANGE_MODES = ("auto", "keys", "scene")
-
-    def _require_range_coverage(self, start, end) -> None:
-        """Claim a frame span the export's bake range MUST cover.
-
-        The seam every claimant uses instead of writing the range itself.
-        ``set_bake_animation_range`` runs last and widens to the union of every
-        claim, so a task that stages animation the write has to carry cannot
-        have its span silently clipped by whichever range source the user
-        picked -- and a future claimant registers here rather than editing the
-        range task.
-
-        Two claimants today: the declared takes (a shot can outrun the last
-        keyframe, and shipping metadata for a clip the file truncates is wrong
-        in every deliverable at once) and, in blendertk, the staged
-        keyed-weight curve proxies (whose keys sit outside the exported
-        objects' own extent by construction).
-        """
-        current = self._required_range_coverage
-        if current is None:
-            self._required_range_coverage = (start, end)
-        else:
-            self._required_range_coverage = (
-                min(current[0], start),
-                max(current[1], end),
-            )
-
     def _bake_range_from_shots(self):
         """The union of the scene's declared shots, or None when there are none.
 
@@ -220,20 +191,9 @@ class _AnimationTasksMixin(_TaskDataMixin):
         if mode is None:  # OFF — as optimize_keys: the panel filters its own OFF
             return None  # row out, so this is a headless caller's falsy value
 
-        resolved, source = self._bake_range_for_mode(mode)
-
-        # Never clip a span another task claimed (:meth:`_require_range_coverage`),
-        # whatever the selected source measured.
-        required = self._required_range_coverage
-        if required:
-            if resolved is None:
-                resolved, source = required, "required coverage"
-            else:
-                widened = (min(resolved[0], required[0]), max(resolved[1], required[1]))
-                if widened != resolved:
-                    resolved = widened
-                    source += ", widened to cover the required span"
-
+        # Never clip a span another task claimed, whatever the selected source
+        # measured.
+        resolved, source = self._covering_range(*self._bake_range_for_mode(mode))
         if resolved is None:
             self.logger.debug(
                 f"Nothing to measure for bake range mode {mode!r}. Skipping."
@@ -244,24 +204,6 @@ class _AnimationTasksMixin(_TaskDataMixin):
         self._set_frame_range(start, end)
         self.logger.info(f"Set bake range to {start}-{end} ({source}).")
         return None
-
-    def _bake_range_token(self, mode: Union[bool, str, None]) -> Optional[str]:
-        """The Bake Range row's *mode* as a :attr:`BAKE_RANGE_MODES` token, or
-        ``None`` for OFF; a legacy ``True`` reads as ``"keys"`` (mirror of
-        mayatk's).
-
-        Raises:
-            ValueError: An unknown mode.
-        """
-        if not mode:
-            return None
-        mode = "keys" if mode is True else str(mode).strip().lower()
-        if mode not in self.BAKE_RANGE_MODES:
-            raise ValueError(
-                f"Unknown bake range mode {mode!r}; expected one of "
-                f"{', '.join(self.BAKE_RANGE_MODES)}."
-            )
-        return mode
 
     def _bake_range_for_mode(self, mode: str) -> Tuple[Optional[Tuple], str]:
         """What Bake Range *mode* (a token) measures, and what it measured --
@@ -293,42 +235,25 @@ class _AnimationTasksMixin(_TaskDataMixin):
         """
         from blendertk.env_utils.fbx_utils import FbxUtils
 
-        # Stage the write NOW (mirror of mayatk's): the curve-proxy transport
-        # -- Blender's exporter cannot ship custom-property animation, so each
-        # keyed render-effect channel and emissive weight rides one transient
-        # Empty whose scale.x carries the curve (FbxUtils.STAGERS) -- and a
-        # preview that must stand down. The checks after this task and the
-        # hierarchy baseline the write records see the same nodes. The write's
-        # bracket stages again (a stager whose nodes still stand is skipped)
-        # and finishes after the write; a run that stops before it (a declined
-        # check, an empty export set, a cancel) never reaches it, so the finish
-        # is also a deferred restore, run on every exit -- finishing twice is
-        # safe.
+        # Stage the write NOW (mirror of mayatk's: a preview that must stand
+        # down, an old scene's migration): the checks after this task and the
+        # hierarchy baseline the write records see the same scene, and the
+        # producers read the staged scene. The write's bracket stages again
+        # (idempotent) and finishes after the write; a run that stops before
+        # it (a declined check, an empty export set, a cancel) never reaches
+        # it, so the finish is also a deferred restore, run on every exit --
+        # finishing twice is safe.
         table = FbxUtils.stage()
         self.stage_deferred_restore(
             "export_stagers", lambda: FbxUtils._run_stagers("finish", table)
         )
-        # A carrier that already exists joins the export set before the
-        # proxies are read (the keyed emissive weights' proxies hang under
-        # it), and the proxies join before the publish: the frames they claim
-        # are part of the range the write bakes. A carrier
-        # the publish creates joins after it.
+        # Carriers that already exist join the export set BEFORE the publish:
+        # the producers read the set. A carrier the publish creates joins
+        # after it.
         self._include_data_export_node()
-
-        # The proxies of what ships join the export set -- the rule the write
-        # ships them by -- and claim the frames they key: theirs sit outside
-        # the exported objects' own extent by construction. The stagers make
-        # one for every keyed object in the file; another object's would ship
-        # here as a stray Empty and widen the bake range for nothing.
-        shipped = list(self.objects or [])
-        proxies = [
-            p
-            for p in FbxUtils._staged_nodes(table)
-            if p.parent in shipped and p not in shipped
-        ]
-        if proxies:
-            self.objects = shipped + proxies
-            self._cover_frame_range(proxies)
+        # The render effects of what ships claim the frames they key before
+        # the publish cuts them per take (``RenderEffects.export_record``).
+        self._cover_effect_frames()
 
         self._scene_snapshot = self._publish_scene_records()
         self._include_data_export_node()
@@ -358,16 +283,6 @@ class _AnimationTasksMixin(_TaskDataMixin):
         if carrier not in (self.objects or []):
             self.objects = list(self.objects or []) + [carrier]
             self.logger.info("data_export carrier added to the export set.")
-
-    def ensure_scene_records_published(self):
-        """Publish once if no task did (mirror of mayatk's): the write's
-        fallback for a run with the carrier tasks off.  What its producers
-        noted is logged as the carrier task's publish logs it
-        (:meth:`_log_snapshot_notes`): with that task off, this is the run's
-        only publish, and the only place a stale shot is named."""
-        if self._scene_snapshot is None:
-            self._scene_snapshot = self._publish_scene_records()
-            self._log_snapshot_notes()
 
     def _publish_scene_records(self, only=None):
         """``FbxUtils.publish`` with THIS run's context (mirror of mayatk's).
@@ -409,6 +324,9 @@ class _AnimationTasksMixin(_TaskDataMixin):
                 ),
                 # Exclude Audio: the deliverable carries no audio record.
                 excluded=self.run.excluded_records,
+                # Its notes are this run's report (``_log_snapshot_notes``):
+                # the assembly logs none of them too.
+                reported=True,
             )
             if not FbxUtils._export_depth:
                 staged = dict(FbxUtils._session_stagers)
@@ -490,44 +408,47 @@ class _AnimationTasksMixin(_TaskDataMixin):
         self.stage_deferred_restore("frame_range", restore)
         scene.frame_start, scene.frame_end = int(start), int(end)
 
-    def _cover_frame_range(self, objects) -> None:
-        """Widen the scene's frame range so *objects*' keys all fall inside it.
+    def _cover_effect_frames(self) -> None:
+        """Widen the scene's frame range so the keys of what ships' render
+        effects all fall inside it.
 
-        Blender bakes animation over the SCENE range, so a curve keyed outside
-        it ships flattened to its extrapolated value.  The weight-curve proxies
-        are staged in :meth:`export_data_node`, whose keys sit outside the
-        exported objects' own extent by construction, so the range they need is
-        claimed here rather than inferred by whichever source the Bake Range
-        dial selected.  Only ever widens (never clips someone else's range),
-        and rides the same staged restore.
+        Blender bakes over the SCENE range, and a shotless file's one take is
+        that range: the ``render_effects`` record cuts each curve to it. An
+        effect -- an emissive copy's weight above all, keyed in its material
+        -- can sit outside the exported objects' own key extent, which the
+        Bake Range dial measures, so the range it needs is claimed here.
+        Only ever widens (never clips someone else's range), and rides the
+        same staged restore.
 
-        Both halves are load-bearing.  The immediate widen covers the case
+        Both halves are load-bearing. The immediate widen covers the case
         where Bake Range is OFF (nothing else sets the range at all), and the
         :meth:`_require_range_coverage` claim covers the case where it is not:
         that task runs LAST and would otherwise overwrite this widen with its
-        own measurement -- verified to clip a 300-400 proxy span back to the
-        exported objects' 10-200 before the claim existed.
+        own measurement.
         """
-        from blendertk.anim_utils._anim_utils import AnimUtils
+        from blendertk.env_utils.fbx_utils import FbxUtils
+        from blendertk.mat_utils.render_opacity.render_effects import RenderEffects
 
-        rng = AnimUtils._key_range(AnimUtils.get_fcurves(objects))
-        if rng is None:
+        scope = tuple(o.name for o in self._live_objects()) or None
+        stated = RenderEffects.effect_curves(FbxUtils.export_context(scope=scope))
+        frames = [float(k[0]) for c in stated.get("curves") or () for k in c["keys"]]
+        if not frames:
             return
+        first, last = math.floor(min(frames)), math.ceil(max(frames))
         # Claim FIRST, unconditionally: the widen below is skipped when the
         # scene range already covers these keys, but set_bake_animation_range
-        # runs later and measures the EXPORTED OBJECTS, which is a different
-        # (and routinely narrower) span -- so a scene that needed no widen
-        # still needs the claim, or the proxies ship clipped anyway.
-        self._require_range_coverage(math.floor(rng[0]), math.ceil(rng[1]))
+        # runs later and measures the EXPORTED OBJECTS, a different (and
+        # routinely narrower) span.
+        self._require_range_coverage(first, last)
         scene = self._scene()
-        start = min(scene.frame_start, math.floor(rng[0]))
-        end = max(scene.frame_end, math.ceil(rng[1]))
+        start = min(scene.frame_start, first)
+        end = max(scene.frame_end, last)
         if (start, end) == (scene.frame_start, scene.frame_end):
             return
         self._set_frame_range(start, end)
         self.logger.info(
             f"Widened the export frame range to {int(start)}-{int(end)} so the "
-            "staged keyed-weight curves bake in full."
+            "render effects' keys play in full."
         )
 
     def apply_declared_takes(self, enabled: bool = True):
@@ -594,8 +515,7 @@ class _AnimationTasksMixin(_TaskDataMixin):
                 max(e for _n, _s, e in takes),
             )
             self.logger.info(
-                f"Animation takes: {count} take(s) armed, the ones the shots hold; shot "
-                "metadata embedded on data_export."
+                f"Animation takes: {count} take(s) armed, the ones the shots hold."
             )
         else:
             self.logger.debug("No shots declared: one scene-range take ships.")
@@ -627,54 +547,6 @@ class _AnimationTasksMixin(_TaskDataMixin):
             self.logger.warning("The declared takes could not be read.", exc_info=True)
             return None
         return ptk.FbxMedia.keep_takes(fbx_path, declared, logger=self.logger)
-
-    #: The panel that acts on a record's export notes (mirror of mayatk's):
-    #: record key -> (link label, panel name), opened by ``action://show``.
-    NOTE_PANELS = {ptk.SceneRecords.SHOTS.key: ("Open Shots", "shots")}
-
-    def _log_data_node_summary(self):
-        """Log what this run published on ``data_export`` -- the snapshot's
-        own summary (mirror of mayatk's), so a silently-empty export is
-        distinguishable from a populated one -- and what a producer left out
-        of it (:meth:`_log_snapshot_notes`).  Best-effort: never aborts the
-        export it describes."""
-        snapshot = self._scene_snapshot
-        if snapshot is None:
-            return
-        try:
-            summary = snapshot.summary()
-            if summary:
-                self.logger.info(f"Embedded on data_export: {summary}.")
-        except Exception:  # a summary must never break the export it describes
-            self.logger.debug("data_export summary skipped.", exc_info=True)
-        self._log_snapshot_notes()
-
-    def _log_snapshot_notes(self):
-        """Log, as warnings, what a producer noted of this run's publish
-        (``ExportSnapshot.noted``), each with a link to the panel that acts on
-        it (:attr:`NOTE_PANELS`).  Every publish path calls it -- the carrier
-        task's summary and the fallback publish of a run with that task off
-        (mirror of mayatk's).  Best-effort: never aborts the export."""
-        snapshot = self._scene_snapshot
-        if snapshot is None:
-            return
-        try:
-            for key, notes in snapshot.noted.items():
-                link = self._note_link(key)
-                for note in notes:
-                    self.logger.warning(f"{note} {link}" if link else note)
-        except Exception:  # a note must never break the export it describes
-            self.logger.debug("data_export notes skipped.", exc_info=True)
-
-    def _note_link(self, key: str) -> str:
-        """The link to the panel that acts on *key*'s notes, ``""`` when none
-        is declared -- the panel's name as plain text through a logger that
-        builds no links (:meth:`_log_link`)."""
-        entry = self.NOTE_PANELS.get(key)
-        if entry is None:
-            return ""
-        label, panel = entry
-        return self._log_link(label, "show", ui=panel)
 
     def _restore_bake_session(self) -> None:
         """Undo :meth:`smart_bake`'s session -- the restore that task stages.

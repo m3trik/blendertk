@@ -507,37 +507,62 @@ class _MatUtilsInternal:
     _STORED_IMAGE_DAYS = 7
 
     @staticmethod
-    def _stored_image_file(image):
+    def _stored_image_file(image, store=None, refuse=()):
         """The file of *image* for a reader that takes its bytes now (a
-        delivery, which embeds them): its own (:meth:`_abspath`; a tile set
-        keeps its token), or, for an image stored in the .blend whose file is
-        not on disk, its stored bytes written out under its own file name.
+        delivery, which embeds them; a send, whose reader copies them): its own
+        (:meth:`_abspath`; a tile set keeps its token), or, for an image stored
+        in the .blend whose file is not on disk, its stored bytes written out
+        under its own file name; one in a format the reader cannot open, on
+        disk or stored, is written as a PNG.
 
-        The copy is a temp artifact (``ptk.TempArtifacts``: one folder per
-        content, written once, never beside the scene) and the datablock is
-        left as it is. It is swept by age, so it is never for a reader that
-        keeps the path (a hand-off another scene will reference). '' when the
-        image has neither a file nor stored bytes."""
+        The copy is written once, in a folder of its content's own, never
+        beside the scene, and the datablock is left as it is. It is scratch, so
+        it is never for a reader that keeps the path. '' when the image has
+        neither a file nor stored bytes.
+
+        Parameters:
+            image: A Blender image.
+            store: The folder the copies go in, their reader's to remove.
+                Default: a ``ptk.TempArtifacts`` store, swept by age.
+            refuse: The ``file_format`` values the reader cannot open; an
+                image in one, on disk or stored, is written as a PNG.
+        """
         import hashlib
 
         from blendertk.core_utils._core_utils import CoreUtils
 
         path = _MatUtilsInternal._abspath(image)
         stored = getattr(image, "packed_file", None)
-        if stored is None or image.source == "TILED" or (path and os.path.isfile(path)):
+        on_disk = bool(path) and os.path.isfile(path)
+        refused = image.file_format in refuse
+        if image.source == "TILED" or (on_disk and not refused) or (stored is None and not on_disk):
             return path
-        data = bytes(stored.data)
+        if on_disk:  # refused: its own file is what the image reads
+            with open(path, "rb") as handle:
+                data = handle.read()
+        else:
+            data = bytes(stored.data)
         name = os.path.basename(path) if path else CoreUtils.strip_dup_suffix(image.name)
-        if not os.path.splitext(name)[1]:
+        if refused:
+            name = os.path.splitext(name)[0] + ".png"
+        elif not os.path.splitext(name)[1]:
             name += _MatUtilsInternal._IMAGE_EXTENSIONS.get(image.file_format, ".png")
-        folder = ptk.TempArtifacts(
-            _MatUtilsInternal._STORED_IMAGE_STORE,
-            policy="detached",  # read after this call: by the export's embed
-            max_age_days=_MatUtilsInternal._STORED_IMAGE_DAYS,
-            sweep_interval=3600.0,
-        ).dir_path(name=hashlib.blake2b(data, digest_size=8).hexdigest())
+        content = hashlib.blake2b(data, digest_size=8).hexdigest()
+        if store:
+            folder = os.path.join(store, content)
+            os.makedirs(folder, exist_ok=True)
+        else:
+            folder = ptk.TempArtifacts(
+                _MatUtilsInternal._STORED_IMAGE_STORE,
+                policy="detached",  # read after this call: by the export's embed
+                max_age_days=_MatUtilsInternal._STORED_IMAGE_DAYS,
+                sweep_interval=3600.0,
+            ).dir_path(name=content)
         target = os.path.join(folder, name)
-        if os.path.isfile(target) and os.path.getsize(target) == len(data):
+        if refused:
+            if not os.path.isfile(target):
+                _MatUtilsInternal._write_as_png(image, target)
+        elif os.path.isfile(target) and os.path.getsize(target) == len(data):
             try:
                 os.utime(target)  # in use: its age starts again
             except OSError:
@@ -546,6 +571,24 @@ class _MatUtilsInternal:
             with open(target, "wb") as handle:
                 handle.write(data)
         return target
+
+    @staticmethod
+    def _write_as_png(image, path):
+        """Write *image*'s pixels to *path* as a PNG, through a copy of the
+        datablock: saving one changes the format and the file it names."""
+        import bpy
+
+        copy = image.copy()
+        try:
+            # Read before the format changes: a copy with no pixels loaded is
+            # saved as its stored bytes, whatever its format says (measured on
+            # 5.1: a WebP named .png).
+            len(copy.pixels)
+            copy.file_format = "PNG"
+            copy.filepath_raw = path
+            copy.save()
+        finally:
+            bpy.data.images.remove(copy)
 
     # Tiled-image tokens are ``ptk.TiledPath``'s one table. A ``u#_v#`` set is
     # stored as ``<UVTILE>``: Blender rewrites the path when a tile of one is
@@ -906,6 +949,50 @@ class _MatUtilsInternal:
         if found is not None or rendered:
             return found
         return next((n for n in tree.nodes if n.type == "BSDF_PRINCIPLED"), None)
+
+    @staticmethod
+    def _named_image(path):
+        """An image that names the file *path* and has read nothing of it: Blender's own
+        placeholder for a lost file. One that is there is read when something shows it."""
+        import bpy
+
+        image = bpy.data.images.new(os.path.basename(path), 1, 1)
+        image.source = "FILE"
+        image.filepath = path
+        return image
+
+    @staticmethod
+    def _open_image(path):
+        """The image of the file *path*, loaded once; raises ``RuntimeError`` for one
+        that does not open. A cloud-only file is named alone (:meth:`_named_image`):
+        Blender reads a file it loads, which downloads it. One tile of a set opens the whole set: ``TILED`` makes
+        Blender read the path as its ``<UDIM>`` / ``<UVTILE>`` pattern and find every
+        sibling (measured, 5.1). A LONE tile-numbered file stays one image: tiling
+        would move it off 0-1 UV space onto the tile its number names."""
+        import bpy
+
+        tiles = ptk.MapFactory.get_tile_paths(path)
+        if len(tiles) > 1:
+            for image in bpy.data.images:
+                if image.source == "TILED" and tiles[0] in ptk.MapFactory.get_tile_paths(
+                    _MatUtilsInternal._abspath(image)
+                ):
+                    return image
+        if ptk.FileUtils.is_cloud_placeholder(path):
+            there = os.path.normcase(os.path.normpath(path))
+            image = next(
+                (
+                    i
+                    for i in bpy.data.images
+                    if i.filepath and os.path.normcase(os.path.normpath(_MatUtilsInternal._abspath(i))) == there
+                ),
+                None,
+            ) or _MatUtilsInternal._named_image(path)
+        else:
+            image = bpy.data.images.load(path, check_existing=True)
+        if len(tiles) > 1:
+            image.source = "TILED"
+        return image
 
     @staticmethod
     def _multiply_into(tree, socket, source):
@@ -1831,15 +1918,24 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
             )
             return {}
 
-        # 4. Batch reprocess via the shared pythontk factory (the SSoT — same as Maya).
+        # 4. Batch reprocess via the shared pythontk factory (the SSoT — same as Maya): each
+        #    material's own files, one set per base name (a blend holds several). Two materials may
+        #    read different maps under one name, from two folders, beside maps they share. No file
+        #    the scene reads is written over.
+        mat_sets = {}
+        for mat, recs in mat_images.items():
+            files = sorted(path for _image, path in recs)
+            own = ptk.MapFactory.group_textures_by_set(files).values()
+            mat_sets[mat] = [tuple(each) for each in own]
+        read = (_MatUtilsInternal._abspath(image) for image in bpy.data.images)
         batch = dict(cfg)
         for k in ("max_workers", "move_to_folder", "dry_run"):
             batch.pop(k, None)
         try:
             processed = ptk.MapFactory.prepare_maps(
-                sorted(all_files),
+                {files: list(files) for sets in mat_sets.values() for files in sets},
                 output_dir=move_to,
-                group_by_set=True,
+                held=ptk.FileDependencies.holding(filter(None, read)),
                 max_workers=cfg.get("max_workers", 1) or 1,
                 **batch,
             )
@@ -1847,52 +1943,28 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
             cls.logger.error(f"Texture reprocessing failed: {error}")
             return {}
 
-        # 5. Normalize the factory result to ``{set_name: [files]}`` keyed the same way
-        #    ``group_textures_by_set`` keys the originals (a bare list == one set).
-        #    Each batch reads its files against each other (a set named for a lobe, ``Hero_Coat``,
-        #    keeps its base maps): the originals as one batch, each output set as one.
-        orig_sets = ptk.MapFactory.group_textures_by_set(sorted(all_files))
-        orig_types = ptk.MapFactory.resolve_map_types(sorted(all_files))
-        if isinstance(processed, list):
-            set_name = next(iter(orig_sets), "__single__")
-            processed = {set_name: processed}
-        file_to_set = {
-            _MatUtilsInternal._norm(f): set_name
-            for set_name, files in orig_sets.items()
-            for f in files
-        }
-        out_by_set_type, out_by_type, out_types = {}, {}, {}
-        for set_name, files in processed.items():
-            set_types = ptk.MapFactory.resolve_map_types(files)
-            out_types.update(set_types)
-            for f in files:
-                mt = set_types[f]
-                if mt is None:
-                    continue
-                out_by_set_type[(set_name, mt)] = f
-                out_by_type.setdefault(mt, f)
-        single_set = len(processed) == 1
-
-        # An input map can be *renamed* on output via the registry's input fallbacks (e.g. a
-        # ``Diffuse`` input becomes a ``Base_Color`` output). Invert the fallback table so each
-        # original node can find the output map it turned into — matched by exact type first, then
-        # by any output type the input is a recognized source for.
+        # 5. An input map can be *renamed* on output via the registry's input fallbacks (e.g. a
+        #    ``Diffuse`` input becomes a ``Base_Color`` output). Invert the fallback table so each
+        #    original node can find the output map it turned into — matched by exact type first,
+        #    then by any output type the input is a recognized source for. Each side is read as one
+        #    batch (a set named for a lobe, ``Hero_Coat``, keeps its base maps).
         in_to_outs = {}
         for out_type, sources in ptk.MapRegistry().get_fallbacks().items():
             for src in sources:
                 in_to_outs.setdefault(src, []).append(out_type)
 
-        def _matched_output(orig, set_name):
-            it = orig_types.get(orig) or ptk.MapFactory.resolve_map_type(orig, key=True)
-            for ot in [it] + in_to_outs.get(it, []):
-                hit = out_by_set_type.get((set_name, ot))
-                if (
-                    hit is None and single_set
-                ):  # fall back to map-type when the set name drifts
-                    hit = out_by_type.get(ot)
-                if hit and os.path.isfile(hit):
-                    return hit
-            return None
+        def _matched_outputs(files):
+            """``{original: (the file it became, its map type)}`` for one set."""
+            made = ptk.MapFactory.resolve_map_types(processed.get(files) or ())
+            by_type = {map_type: path for path, map_type in made.items() if map_type}
+            matched = {}
+            for orig, map_type in ptk.MapFactory.resolve_map_types(files).items():
+                for out_type in [map_type] + in_to_outs.get(map_type, []):
+                    hit = by_type.get(out_type)
+                    if hit and os.path.isfile(hit):
+                        matched[orig] = (hit, out_type)
+                        break
+            return matched
 
         # 6. Repath each material's image nodes to the matched processed output.
         results = {}
@@ -1907,21 +1979,17 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
             # grouped record — line-by-line logging puts a paragraph break
             # between every texture.
             mat_log = []
+            matched = {}
+            for files in mat_sets[mat]:
+                matched.update(_matched_outputs(files))
             for image, orig in recs:
-                new = _matched_output(
-                    orig, file_to_set.get(_MatUtilsInternal._norm(orig))
-                )
+                new, map_type = matched.get(orig, (None, None))
                 if new:
                     MatUtils.repath_image(image, new)
                     out_files.append(new)
                     updated += 1
                     if report:
-                        mt = (
-                            out_types.get(new)
-                            or ptk.MapFactory.resolve_map_type(new, key=True)
-                            or "?"
-                        )
-                        mat_log.append(f"{mt:<24} {os.path.basename(new)}")
+                        mat_log.append(f"{map_type:<24} {os.path.basename(new)}")
                 else:
                     skipped += 1
                     if report:
@@ -3573,7 +3641,7 @@ class MatUtils(_MatUtilsInternal):
         return GraphRestorer.restore(data, name=name, textures=textures)
 
     @staticmethod
-    def resolve_pbr_plan(textures, config=None):
+    def resolve_pbr_plan(textures, config=None, extract_missing=True):
         """Classify ``textures`` and reduce them to ONE source per Principled input.
 
         The redundancy call is delegated to the SHARED ``ptk.MapFactory.filter_redundant_maps``
@@ -3597,6 +3665,9 @@ class MatUtils(_MatUtilsInternal):
             textures: texture file paths. First file per map type wins; non-files are skipped.
             config: resolved workflow config (``ptk.MapRegistry().resolve_config``). Decides
                 whether a packed map is a wanted output (keep) or redundant (drop/extract).
+            extract_missing: write a channel only a dropped packed map holds to a file beside it.
+                ``False`` writes nothing (the packed map is kept), for images that are another
+                scene's.
 
         Returns:
             dict with keys:
@@ -3629,7 +3700,9 @@ class MatUtils(_MatUtilsInternal):
             before = dict(
                 by_type
             )  # filter_redundant_maps deletes dropped keys in place
-            report = ptk.MapFactory.filter_redundant_maps(by_type, config=config)
+            report = ptk.MapFactory.filter_redundant_maps(
+                by_type, config=config, extract_missing=extract_missing
+            )
             # The redundancy filter cannot see normal-vs-normal: the three types
             # have no `replaces` relationship yet all drive the Principled Normal
             # input, so a set carrying two used to wire it twice. target_format is
@@ -3710,8 +3783,6 @@ class MatUtils(_MatUtilsInternal):
         Returns:
             the created material, or None if no texture classified.
         """
-        import bpy
-
         if plan is None:
             plan = MatUtils.resolve_pbr_plan(textures, config=config)
         by_type = plan["by_type"]
@@ -3745,13 +3816,7 @@ class MatUtils(_MatUtilsInternal):
 
         def _img(path, non_color):
             node = nt.nodes.new("ShaderNodeTexImage")
-            node.image = bpy.data.images.load(path, check_existing=True)
-            if len(ptk.MapFactory.get_tile_paths(path)) > 1:
-                # One tile of a set: TILED makes Blender read the path as its
-                # <UDIM>/<UVTILE> pattern and find every sibling (measured, 5.1).
-                # A LONE tile-numbered file stays one image: tiling would move it
-                # off 0-1 UV space onto the tile its number names.
-                node.image.source = "TILED"
+            node.image = _MatUtilsInternal._open_image(path)
             node.image.colorspace_settings.name = "Non-Color" if non_color else "sRGB"
             node.location = (-900, state["y"])
             state["y"] -= 300

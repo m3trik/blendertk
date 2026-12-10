@@ -353,10 +353,10 @@ try:
     # values), owned here by the bridge that targets Maya -- uitk carries no host's.
     shader = _mb_params.PARAMS["SHADER_TYPE"]
     check(
-        "maya_bridge Rebuild Shader offers GameShader's own values, Stingray first",
+        "maya_bridge Rebuild Shader offers each material's own, then GameShader's own values",
         [value for _label, value in shader.choices]
-        == ["stingray", "standard_surface", "open_pbr"]
-        and shader.default == "stingray",
+        == ["auto", "stingray", "standard_surface", "open_pbr"]
+        and shader.default == "auto",
         f"{shader.choices} default={shader.default}",
     )
 

@@ -487,12 +487,13 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             :attr:`DATA_ATTR`.
 
     Raises:
-        ValueError: *armature* is not an articulated rig's, or carries a record copied
-            from another rig (a Shift+D duplicate).
+        ValueError: *armature* is not an articulated rig's, carries a record copied
+            from another rig (a Shift+D duplicate), or carries a plan without its
+            parts' pointers (a re-imported delivery).
     """
 
     #: The plan the rig was built from, JSON on the armature object, in its space.
-    DATA_ATTR = "articulatedRigData"
+    DATA_ATTR = ptk.ArticulationPlan.DATA_ATTR
     #: ID pointers from the armature to every object the build made (the control
     #: shapes, by joint id): ownership by pointer, so a teardown deletes exactly those,
     #: however renamed.
@@ -576,6 +577,14 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         arm = self._object(armature)
         if arm is None or arm.type != "ARMATURE" or self.DATA_ATTR not in arm.keys():
             raise ValueError(f"{armature!r} is not an articulated rig armature.")
+        if not self._holds_parts(arm):
+            # The plan without the rig's hold on its parts: an FBX keeps no ID
+            # pointer, so a re-imported delivery written with the stamp has one
+            # (its pointers text, if anything) and no tool could drive it.
+            raise ValueError(
+                f"{arm.name!r} carries a rig's plan but not its parts (a re-imported "
+                "delivery?); build the rig again from its parts."
+            )
         data = self.scene_data(arm) or {}
         self._group_uuid = data.get("group_uuid")
         if not self._claims(arm, self._group_uuid):
@@ -593,6 +602,14 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             SolverHandler.ensure_installed()
 
     # ================================================================ lookup
+    @classmethod
+    def _holds_parts(cls, arm) -> bool:
+        """Whether *arm* holds its parts' ID pointers (:attr:`PARTS_ATTR`, a group
+        every build writes)."""
+        import idprop
+
+        return isinstance(arm.get(cls.PARTS_ATTR), idprop.types.IDPropertyGroup)
+
     @classmethod
     def _claims(cls, arm, group_uuid: Optional[str]) -> bool:
         """Whether *arm* is the rig *group_uuid* names in the scenes holding it: no
@@ -2921,10 +2938,11 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         import blendertk as btk  # the root: env_utils ranks above rig_utils
 
         record = cls.export_record(ptk.ExportContext(mode=ptk.ExportContext.AUTHORING))
-        btk.FbxUtils.publish_authored({ptk.SceneRecords.ARTICULATION: record})
+        snapshot = btk.FbxUtils.publish_authored({ptk.SceneRecords.ARTICULATION: record})
         if record is not None:
             btk.FbxUtils.enable_export_producer(ptk.SceneRecords.ARTICULATION)
-        return record.text if record is not None else None
+        # What the commit stored; one it refused is said there, left as stored.
+        return snapshot.published(ptk.SceneRecords.ARTICULATION)
 
     # ================================================================ joints
     def _joint_of(self, node) -> int:

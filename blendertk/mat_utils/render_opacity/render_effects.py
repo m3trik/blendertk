@@ -9,13 +9,10 @@ color ramp — the channels the deliverables carry. ``key_fade`` animates a fade
 **mirrors it onto the object's render visibility** (stepped, hidden when opacity ≤ 0), as mayatk
 mirrors it onto ``visibility``. ``key_fade`` / ``key_pulse`` key from the scene's effect recipe
 (``scene_recipe``) unless told otherwise, as the Shot Manifest's build does through ``apply_effect``
--- every key landing through the one writer, ``write_keys``. The exports read the authored channels, not that mirror: for an FBX
-write ``prepare_for_export`` stages one transient curve proxy per keyed channel (a child
-``<object>__<channel>`` whose ``scale.x`` carries the curve; ``finish_export`` removes them), which
-Unity's ``RenderEffectsImporter`` rebinds -- it reconstructs a fade from the visibility mirror only
-for a file exported before that transport existed -- and the GLB derives presence from the authored
-channels (an opacity at 0 is presence, by the ``render_effects`` contract). ``prepare_for_export``
-writes no visibility mirror.
+-- every key landing through the one writer, ``write_keys``. The exports read the authored channels,
+not that mirror: the ``render_effects`` record states each keyed channel's curve per take
+(``export_record``), so a write stages nothing, and every reader derives presence from the authored
+channels (an opacity at 0 is presence, by the ``render_effects`` contract).
 
 **Divergences from Maya (documented, not reductions):**
   - **No attribute-vs-material split** -- in either DCC now: the viewport material binding (Maya's
@@ -54,13 +51,6 @@ class RenderEffects(ptk.LoggingMixin):
     #: ``ChannelSpec.attrs``, what the shot system reads as content beside the
     #: transform channels.
     PROP_PATHS = tuple(f'["{n}"]' for n in CHANNELS + HIGHLIGHT_COLOR_STOPS.keys)
-    #: Custom property stamping a transient curve-proxy Empty: the GLB
-    #: conversion strips nodes carrying it and the Unity importer rebinds and
-    #: deletes them. Read off its contract (``ptk.SceneRecords.TRANSPORT``), not
-    #: ``ptk.MeshConvert``, which would load the mesh converter with this module.
-    PROXY_MARKER = ptk.SceneRecords.TRANSPORT.marker
-    #: ``<object>__<channel>`` (``ptk.SceneRecords.TRANSPORT``).
-    PROXY_SEPARATOR = ptk.SceneRecords.TRANSPORT.separator
     # The render-visibility channel mirrored from opacity (Blender's m_Enabled analog).
     VIS_PATH = "hide_render"
 
@@ -170,8 +160,6 @@ class RenderEffects(ptk.LoggingMixin):
         objs = cls._resolve(objects) if objects is not None else list(bpy.data.objects)
         out: dict = {}
         for obj in objs:
-            if obj.get(cls.PROXY_MARKER):
-                continue
             fcurves: dict = {}
             if getattr(obj, "animation_data", None):
                 for fc in AnimUtils.get_fcurves(obj):
@@ -180,7 +168,7 @@ class RenderEffects(ptk.LoggingMixin):
                         fcurves.setdefault(path[2:-2], {})[fc.array_index] = fc
             records: dict = {}
             for prop in dict.fromkeys(list(declared) + list(fcurves)):
-                if prop not in obj.keys() or prop == cls.PROXY_MARKER:
+                if prop not in obj.keys():
                     continue
                 value = obj[prop]
                 curves = fcurves.get(prop, {})
@@ -843,69 +831,13 @@ class RenderEffects(ptk.LoggingMixin):
                 pass
 
     @classmethod
-    def stage_export_proxies(cls):
-        """Stage one transient Empty per keyed channel per object, for the FBX write.
-
-        Blender's FBX exporter cannot ship custom-property animation, so each
-        keyed channel gets a child Empty named ``<object>__<channel>`` whose
-        ``scale.x`` carries the curve -- the same idiom EmissiveGroups uses for
-        its weights and the transport mayatk stages for the same channels
-        (``ptk.SceneRecords.TRANSPORT``), so every reader rebinds both DCCs'
-        files identically. The channels are the ones :meth:`visibility_tracks`
-        publishes, ``visibility`` among them: Blender's exporter writes no
-        visibility animation (``FbxUtils`` adds the native channel for Unity's
-        own reader), and FBX2glTF carries none in any form (measured
-        2026-11-05).
-        Marked with :attr:`PROXY_MARKER`; :meth:`remove_export_proxies` deletes
-        them -- the ``render_effects`` row of ``FbxUtils.STAGERS`` stages and
-        finishes both around every bracketed write. Stale proxies from
-        an interrupted export are pre-cleaned here.
-
-        Returns:
-            The created proxy objects (empty when nothing is keyed).
-        """
-        import bpy
-        from blendertk.env_utils.fbx_utils import FbxUtils
-
-        cls.remove_export_proxies()
-        proxies = []
-        transport = ptk.SceneRecords.TRANSPORT
-        for obj in list(bpy.data.objects):
-            for attr, fc, options in cls._staged_channels(obj):
-                name = transport.proxy_name(obj.name, attr)
-                proxy = FbxUtils.stage_curve_proxy(name, obj, fc, **options)
-                if proxy is None:
-                    cls.logger.warning(
-                        "Curve-proxy name %r is taken by an existing object -- %s's %s "
-                        "animation will not ship this export.",
-                        name,
-                        obj.name,
-                        attr,
-                    )
-                    continue
-                proxies.append(proxy)
-        if proxies:
-            cls.logger.info(
-                "Staged %d render-effect curve prox%s: %s",
-                len(proxies),
-                "y" if len(proxies) == 1 else "ies",
-                ", ".join(p.name for p in proxies),
-            )
-        # The emissive-group copies' weights ride the same transport (material
-        # targets under the carrier): this record's stager stages all of it.
-        from blendertk.mat_utils.emissive_groups import EmissiveGroups
-
-        return proxies + EmissiveGroups.stage_export_proxies(FbxUtils.write_context())
-
-    @classmethod
-    def _staged_channels(cls, obj) -> list:
-        """``(channel, fcurve, options)`` for every channel of *obj* a curve
-        proxy carries (:meth:`stage_export_proxies`, :meth:`effect_curves`):
-        each keyed render-effect property, and a keyed ``hide_render`` no
-        ``opacity`` mirrors onto -- *options* map its values to the
-        contract's (shown at 1) and step it (``FbxUtils.stage_curve_proxy``).
-        Empty for an un-animated object or a proxy itself."""
-        if not getattr(obj, "animation_data", None) or obj.get(cls.PROXY_MARKER):
+    def _keyed_channels(cls, obj) -> list:
+        """``(channel, fcurve, options)`` for every channel of *obj* the
+        record states (:meth:`effect_curves`): each keyed render-effect
+        property, and a keyed ``hide_render`` no ``opacity`` mirrors onto --
+        *options* map its values to the contract's (shown at 1) and step it
+        (:meth:`_segment_keys`). Empty for an un-animated object."""
+        if not getattr(obj, "animation_data", None):
             return []
         staged = []
         for attr in cls.CHANNELS:
@@ -931,13 +863,11 @@ class RenderEffects(ptk.LoggingMixin):
 
     @classmethod
     def effect_curves(cls, ctx: Optional[ptk.ExportContext] = None) -> dict:
-        """The scene's render-effect curves as a write's curve proxies carry
-        them, in the scene's frames -- for a write that carries no take to
-        hold them: the WebXR push with animation off states them for its build
-        (``ptk.MeshConvert.effect_preview_curves``). Mirror of mayatk's.
+        """The scene's render-effect curves, in the scene's frames: what the
+        record states, cut per take (:meth:`export_record`,
+        ``ptk.MeshConvert.clip_effect_curves``). Mirror of mayatk's.
 
-        Each curve is one :meth:`stage_export_proxies` would stage, each key
-        ``[frame, value, interpolation]`` -- its segment's: ``"step"``
+        Each key is ``[frame, value, interpolation]`` -- its segment's: ``"step"``
         (``CONSTANT``) or ``"linear"``, and any other segment as the curve's
         own values at each frame inside it, linear between. ``visibility`` is
         ``hide_render`` inverted (the contract's 1 is shown), stepped. Each
@@ -945,32 +875,26 @@ class RenderEffects(ptk.LoggingMixin):
         ``emission`` (``EmissiveGroups.weight_curves``), a keyed tint as its
         ``tint_r``, ``tint_g`` and ``tint_b`` (``EmissiveGroups.tint_curves``).
 
-        ``start`` is the frame an animated write puts at its clip's t=0: the
-        start of the range Blender's writer bakes (``FbxUtils.bake_range``:
-        every frame of it, a key at each end), so a push places an effect
-        where it would with animation on.
-
         Parameters:
             ctx: The write's decisions (``nodes``): only the curves of the
                 objects it ships.
 
         Returns:
-            ``{"curves": [{"target", "channel", "keys"}], "start": frame,
-            "fps": rate}``, or ``{}`` when no effect is keyed.
+            ``{"curves": [{"target", "channel", "keys"}], "fps": rate}``, or
+            ``{}`` when no effect is keyed.
         """
         import bpy
-        from blendertk.env_utils.fbx_utils import FbxUtils
 
         curves = []
         for obj in bpy.data.objects:
             if ctx is not None and not ctx.ships(obj.name):
                 continue
-            for channel, fc, options in cls._staged_channels(obj):
+            for channel, fc, options in cls._keyed_channels(obj):
                 keys = cls._segment_keys(fc, **options)
                 if keys:
                     curves.append({"target": obj.name, "channel": channel, "keys": keys})
-        # Each animated emissive-group copy's weight, as its
-        # ``<material>__emission`` proxy carries it (that tool's stager).
+        # Each animated emissive-group copy's weight, as its material's
+        # ``emission``.
         from blendertk.mat_utils.emissive_groups import EmissiveGroups
 
         def copy_keys(copy):
@@ -981,15 +905,13 @@ class RenderEffects(ptk.LoggingMixin):
         curves += EmissiveGroups.tint_curves(lambda fc: cls._segment_keys(fc) if fc is not None else [], ctx)
         if not curves:
             return {}
-        span = FbxUtils.bake_range()
-        start = span[0] if span else min(c["keys"][0][0] for c in curves)
-        return {"curves": curves, "start": float(start), "fps": cls._scene_fps()}
+        return {"curves": curves, "fps": cls._scene_fps()}
 
     @staticmethod
     def _segment_keys(fc, value=None, interpolation=None) -> list:
         """*fc*'s keys as ``[frame, value, interpolation]``, each segment's
         interpolation stated (:meth:`effect_curves`); *value* and
-        *interpolation* as :meth:`_staged_channels`' options give them."""
+        *interpolation* as :meth:`_keyed_channels`' options give them."""
         import math
 
         points = sorted(fc.keyframe_points, key=lambda k: k.co[0])
@@ -1012,48 +934,6 @@ class RenderEffects(ptk.LoggingMixin):
                 if time < frame < following:
                     out.append([float(frame), float(mapped(fc.evaluate(frame))), "linear"])
         return out
-
-    @classmethod
-    def remove_export_proxies(cls):
-        """Delete every staged render-effect curve proxy and its action. Idempotent."""
-        import bpy
-
-        removed = []
-        for obj in [
-            o
-            for o in bpy.data.objects
-            if o.get(cls.PROXY_MARKER) and cls.PROXY_SEPARATOR in o.name
-        ]:
-            ad = getattr(obj, "animation_data", None)
-            action = ad.action if ad is not None else None
-            removed.append(obj.name)
-            bpy.data.objects.remove(obj, do_unlink=True)
-            if action is not None and action.users == 0:
-                bpy.data.actions.remove(action)
-        return removed
-
-    @classmethod
-    def finish_export(cls):
-        """Undo :meth:`prepare_for_export`'s staging (mirror of mayatk's)."""
-        from blendertk.mat_utils.emissive_groups import EmissiveGroups
-
-        EmissiveGroups.remove_export_proxies()
-        cls.remove_export_proxies()
-
-    @classmethod
-    def scope_export(cls, ctx) -> list:
-        """Narrow this record's staging to the write's scope once a publish
-        knows it (``FbxUtils.HOOKS["staging_scope"]``): an emissive-group
-        copy's proxy rides the carrier, which every write ships, so a writer
-        that staged before its scoped publish drops the proxies of copies it
-        does not ship. A node's proxy needs nothing: it rides its node.
-
-        Returns:
-            The proxies removed.
-        """
-        from blendertk.mat_utils.emissive_groups import EmissiveGroups
-
-        return EmissiveGroups.scope_export_proxies(ctx)
 
     @classmethod
     def remove(cls, objects=None, mode=None, channel=None):
@@ -1202,8 +1082,9 @@ class RenderEffects(ptk.LoggingMixin):
         ``OpacityAttributeMode.write_keys``).
 
         It deletes nothing: a caller replacing keys takes out its own first.
-        *mirror* keys the stepped ``hide_render`` mirror too (hidden when the
-        value is ``<= 0``); by default when *channel* is the presence channel.
+        *mirror* keys the stepped ``hide_render`` mirror too (shown while the
+        ramp is above 0: :meth:`_mirror_visibility`); by default when *channel*
+        is the presence channel.
 
         Parameters:
             curve_key: ``curve_key(object name, data path) -> ledger key``:
@@ -1224,13 +1105,22 @@ class RenderEffects(ptk.LoggingMixin):
             cls.set_key(obj, path, frame, value, interp)
             if curve_key is not None:
                 written.append((curve_key(obj.name, path), float(frame)))
-            if mirror:
-                cls.set_key(
-                    obj, cls.VIS_PATH, frame, 0.0 if value > 0 else 1.0, "CONSTANT"
-                )
-                if curve_key is not None:
-                    written.append((curve_key(obj.name, cls.VIS_PATH), float(frame)))
+        if mirror:
+            held = "step" if interp == "CONSTANT" else "linear"
+            frames = cls._mirror_visibility(obj, [(frame, value, held) for frame, value in keys])
+            if curve_key is not None:
+                written.extend((curve_key(obj.name, cls.VIS_PATH), frame) for frame in frames)
         return written
+
+    @classmethod
+    def _mirror_visibility(cls, obj, keys) -> list:
+        """Key the stepped ``hide_render`` that follows *keys* (``(frame, value,
+        interpolation)``, ``ptk.RampKeys.switch``); the frames keyed. Mirror of
+        mayatk's ``OpacityAttributeMode._mirror_visibility``."""
+        switched = ptk.RampKeys.switch(keys)
+        for frame, shown in switched:
+            cls.set_key(obj, cls.VIS_PATH, frame, float(not shown), "CONSTANT")
+        return [frame for frame, _shown in switched]
 
     @staticmethod
     def scene_store():
@@ -1313,7 +1203,8 @@ class RenderEffects(ptk.LoggingMixin):
 
     @classmethod
     def sync_visibility_from_opacity(cls, objects=None) -> None:
-        """Rebuild the ``hide_render`` curve from the ``opacity`` curve (stepped, hidden when ≤ 0).
+        """Rebuild the ``hide_render`` curve from the ``opacity`` curve (stepped, shown while the
+        curve is above 0: ``ptk.RampKeys.switch``).
 
         Clears existing visibility keys first so repeated calls don't accumulate.
         """
@@ -1322,14 +1213,13 @@ class RenderEffects(ptk.LoggingMixin):
             if fc is None or not fc.keyframe_points:
                 continue
             cls._remove_fc(obj, cls._fcurve(obj, cls.VIS_PATH))
-            for kp in fc.keyframe_points:
-                cls.set_key(
-                    obj,
-                    cls.VIS_PATH,
-                    kp.co[0],
-                    0.0 if kp.co[1] > 0 else 1.0,
-                    "CONSTANT",
-                )
+            cls._mirror_visibility(
+                obj,
+                [
+                    (kp.co[0], kp.co[1], "step" if kp.interpolation == "CONSTANT" else "linear")
+                    for kp in fc.keyframe_points
+                ],
+            )
 
     @classmethod
     def ensure_connections(cls, objects=None) -> None:
@@ -1340,23 +1230,6 @@ class RenderEffects(ptk.LoggingMixin):
         """
         return None
 
-    @classmethod
-    def prepare_for_export(cls) -> list:
-        """Stage the curve-proxy transport for an FBX write; write nothing else.
-
-        Mirror of mayatk's: one transient child per keyed channel carries the
-        per-object curve (:meth:`stage_export_proxies`), and :meth:`finish_export`
-        removes them after the write. No ``hide_render`` mirror is written for an
-        opacity keyed by hand -- an opacity at 0 is presence by the
-        ``render_effects`` contract. The staging covers every keyed channel in
-        the file.
-
-        The return is always empty (it named the objects whose visibility was
-        re-synced).
-        """
-        cls.stage_export_proxies()
-        return []
-
     # ------------------------------------------------------------------ in-band export metadata
     #: ``data_export`` channel of the ``ptk.SceneRecords.VISIBILITY`` record
     #: (``render_effects``; mirror of mayatk's ``RenderEffects.DATA_CHANNEL``).
@@ -1366,17 +1239,16 @@ class RenderEffects(ptk.LoggingMixin):
 
     @classmethod
     def visibility_tracks(cls) -> list:
-        """Every object carrying a keyed render effect, as ``render_effects`` v2
-        tracks: ``{"node", "channels", "highlight_color"?, "highlight_color_dim"?}``.
+        """Each object whose keyed render effects have settings, as
+        ``render_effects`` v3 tracks: ``{"node", "highlight_color"?,
+        "highlight_color_dim"?}``.
 
-        Mirror of mayatk's ``RenderEffects.visibility_tracks``: a track names
-        the channels its object carries -- ``visibility`` (``hide_render``,
-        published inverted by its proxy: the contract's 1 is visible),
-        ``opacity``, ``highlight`` -- and the curves ride the transport
-        (:meth:`stage_export_proxies`), never the record. An object with a
-        keyed ``opacity`` publishes no ``visibility``: its ``hide_render`` keys
-        are that channel's mirror (``key_fade`` writes it), and opacity at 0 is
-        presence by the record's contract.
+        Mirror of mayatk's ``RenderEffects.visibility_tracks``: the curves
+        name the channels (:meth:`effect_curves`); a track holds only what
+        they scale: the highlight's color stops, the object's own. An object
+        stating no dim end states nothing for it, so the reader falls back to
+        THAT end's default (black) rather than to the bright color; an object
+        with no stop needs no track.
         """
         import bpy
 
@@ -1387,34 +1259,18 @@ class RenderEffects(ptk.LoggingMixin):
             # objects are un-animated.
             if not getattr(obj, "animation_data", None):
                 continue
-            if obj.get(cls.PROXY_MARKER):
-                continue  # a transport node, never a track of its own
-            keyed = [
-                attr
-                for attr in cls.CHANNELS
-                if (fc := cls._fcurve(obj, f'["{attr}"]')) is not None
-                and len(fc.keyframe_points)
-            ]
-            vis = cls._fcurve(obj, cls.VIS_PATH)
-            track = {"node": obj.name, "channels": []}
-            if vis is not None and len(vis.keyframe_points) and cls.ATTR_NAME not in keyed:
-                track["channels"].append("visibility")
-            track["channels"].extend(keyed)
-            if cls.HIGHLIGHT_ATTR in keyed:
-                # One published key per end the object actually carries. An
-                # object stating no dim end states nothing for it, so the
-                # reader falls back to THAT end's default (black) rather than
-                # to the bright color.
-                for prop, key in zip(
-                    cls.HIGHLIGHT_COLOR_STOPS.keys, cls.HIGHLIGHT_TRACK_STOPS.keys
-                ):
-                    if prop not in obj:
-                        continue
-                    try:
-                        track[key] = [float(c) for c in list(obj[prop])[:3]]
-                    except (TypeError, ValueError):
-                        pass
-            if track["channels"]:
+            fc = cls._fcurve(obj, f'["{cls.HIGHLIGHT_ATTR}"]')
+            if fc is None or not len(fc.keyframe_points):
+                continue
+            track = {"node": obj.name}
+            for prop, key in zip(cls.HIGHLIGHT_COLOR_STOPS.keys, cls.HIGHLIGHT_TRACK_STOPS.keys):
+                if prop not in obj:
+                    continue
+                try:
+                    track[key] = [float(c) for c in list(obj[prop])[:3]]
+                except (TypeError, ValueError):
+                    pass
+            if len(track) > 1:
                 tracks.append(track)
         return tracks
 
@@ -1425,27 +1281,36 @@ class RenderEffects(ptk.LoggingMixin):
         (``FbxUtils.PRODUCERS``, mirror of mayatk's).  Pure: it reads the
         curves and never writes.
 
-        Version 2: which objects carry which channels (:meth:`visibility_tracks`)
-        and their colors. The curves are the file's own, each on its proxy in
-        each take the write bakes (:meth:`stage_export_proxies`), so no frame
-        and no rate is published: a curve scopes to its clip by construction.
+        Version 3: each keyed channel's curve (:meth:`effect_curves`) cut per
+        take by ``ptk.MeshConvert.clip_effect_curves``, in seconds from the
+        take's start, and the settings they scale: the objects' highlight
+        colors (:meth:`visibility_tracks`) and the emissive-group copies'
+        material entries. The takes are the scene's shots, one each
+        (``FbxUtils.declared_takes``), as the audio cues are cut; with no
+        shots the file's one take over the window it declares
+        (``FbxUtils._take_window``: the range Blender's writer bakes).
 
         Parameters:
             ctx: The export's decisions (``nodes``). A scoped write keeps the
-                tracks of the objects it ships (mirror of mayatk's; the record
-                is ``export_scoped``).
+                curves and tracks of the objects it ships (mirror of mayatk's;
+                the record is ``export_scoped``).
 
         Returns:
             The record, or ``None`` when no effect is keyed (the publisher then
             clears the channel).
         """
-        tracks = [track for track in cls.visibility_tracks() if ctx.ships(track["node"])]
-        # Each animated emissive-group copy is a material entry: its weight
-        # rides its ``<material>__emission`` proxy (staged with this record's).
+        from blendertk.env_utils.fbx_utils import FbxUtils
         from blendertk.mat_utils.emissive_groups import EmissiveGroups
 
+        tracks = [track for track in cls.visibility_tracks() if ctx.ships(track["node"])]
         materials = EmissiveGroups.render_effect_materials(ctx)
-        payload = ptk.MeshConvert.build_visibility_tracks(tracks, materials)
+        stated = cls.effect_curves(ctx)
+        curves = []
+        if stated:
+            takes = FbxUtils.declared_takes()
+            window = None if takes else FbxUtils._take_window(ctx)
+            curves = ptk.MeshConvert.clip_effect_curves(stated["curves"], takes, stated["fps"], window=window)
+        payload = ptk.MeshConvert.build_visibility_tracks(tracks, materials, curves)
         return ptk.SceneRecords.VISIBILITY.make(payload) if payload is not None else None
 
     @classmethod
@@ -1463,15 +1328,17 @@ class RenderEffects(ptk.LoggingMixin):
         from blendertk.env_utils.fbx_utils import FbxUtils
 
         record = cls.export_record(ptk.ExportContext(mode=ptk.ExportContext.AUTHORING))
-        FbxUtils.publish_authored({ptk.SceneRecords.VISIBILITY: record})
-        if record is None:
+        # What the commit stored; one it refused is said there, left as stored.
+        text = FbxUtils.publish_authored({ptk.SceneRecords.VISIBILITY: record}).published(
+            ptk.SceneRecords.VISIBILITY
+        )
+        if text is None:
             return None
         cls.logger.info(
-            "Render effects: published %d track(s); their curves ride each "
-            "export's curve proxies.",
-            len(record.payload.get("tracks") or []),
+            "Render effects: published %d curve(s).",
+            len(record.payload.get("curves") or []),
         )
-        return record.text
+        return text
 
     @staticmethod
     def _scene_fps() -> float:

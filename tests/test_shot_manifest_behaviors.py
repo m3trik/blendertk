@@ -100,8 +100,8 @@ def _run_checks():
         f"{op}",
     )
     check(
-        "apply_behavior: hide_render mirrored + stepped (hidden at 0, visible at 1)",
-        vis == [(10.0, 1.0, "CONSTANT"), (25.0, 0.0, "CONSTANT")],
+        "apply_behavior: hide_render follows it, stepped: shown while it is above 0",
+        vis == [(10.0, 1.0, "CONSTANT"), (11.0, 0.0, "CONSTANT"), (25.0, 0.0, "CONSTANT")],
         f"{vis}",
     )
     check(

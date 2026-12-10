@@ -409,6 +409,38 @@ _NODE_TABLE = {
         },
         "plain": {},
     },
+    # mayaUsd's node: what Maya's USD import builds.
+    "usdPreviewSurface": {
+        "kind": "shader",
+        "inputs": {
+            "diffuseColor": "baseColor",
+            "emissiveColor": "emission",
+            "roughness": "roughness",
+            "metallic": "metallic",
+            "opacity": "opacity",
+            "normal": "normal",
+            "occlusion": "ambientOcclusion",
+            "clearcoat": "coat",
+            "clearcoatRoughness": "coatRoughness",
+        },
+        "plain": {
+            "roughness": "r",
+            "metallic": "r",
+            "ambientOcclusion": "r",
+            "coat": "r",
+            "coatRoughness": "r",
+        },
+        "values": {
+            "diffuseColor": "base_color",
+            "metallic": "metallic",
+            "roughness": "roughness",
+            "emissiveColor": "emission_color",
+            "opacity": "opacity",
+            "clearcoat": "coat_weight",
+            "clearcoatRoughness": "coat_roughness",
+            "ior": "specular_ior",
+        },
+    },
 }
 
 # The plug types whose three children are one color's, or one vector's, components.
@@ -569,7 +601,7 @@ def _material_entry(cmds, mat, node_type, name, objects, files, carrier_material
     Each map is stated by the channel it drives and how it reaches it (the
     output read, an inversion), its file spelled as ``_material_files`` spells
     one (workspace-resolved, a tile set by the tile its node holds); a map whose
-    image is not on disk is left out, and said in ``unread``. *files* are every
+    image is not on disk names it as this scene does. *files* are every
     file of the material: those no map states are the entry's ``files``, which
     the Blender side places by name. *carrier_material* is the material's name
     in the carrier file, stated where it is not *name*.

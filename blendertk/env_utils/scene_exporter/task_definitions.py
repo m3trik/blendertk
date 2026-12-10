@@ -139,10 +139,11 @@ class _TaskDefinitionsMixin:
                 "setChecked": True,
             },
             # A mode, not a task: ``ExportRun.from_tasks`` pops it into the flag
-            # the FBX write reads. Blender's rig apparatus lives in the armature
+            # the write reads. Blender's rig apparatus lives in the armature
             # -- control and mechanism BONES -- so the mirror of mayatk's census
-            # is the exporter's own ``use_armature_deform_only``, which keeps a
-            # non-deform bone only when deform bones hang under it.
+            # is each exporter's own deform-only mode (an FBX's
+            # ``use_armature_deform_only``, a USD's ``only_deform_bones``), which
+            # keeps a non-deform bone only when deform bones hang under it.
             "drop_rig_apparatus": {
                 "widget_type": "QCheckBox",
                 "panel": "settings",
@@ -150,8 +151,8 @@ class _TaskDefinitionsMixin:
                 "setToolTip": TooltipFormat.fmt(
                     title="Exclude Rig Helpers",
                     body="Write only the armature bones that deform a mesh: the "
-                    "control and mechanism bones of a rig stay out of the FBX, "
-                    "and so out of the GLB built from it.",
+                    "control and mechanism bones of a rig stay out of the written "
+                    "file, whatever its format.",
                     notes=[
                         "The baked motion is already on the deform bones; the "
                         "rest draw nothing and deform nothing, yet each ships "
@@ -161,7 +162,7 @@ class _TaskDefinitionsMixin:
                         "so the hierarchy that carries them survives.",
                         "Helper OBJECTS (empties or curves a rig uses as "
                         "targets) still ship; Maya's twin also names those.",
-                        "The scene is not changed. No effect on a USD export.",
+                        "The scene is not changed.",
                     ],
                 ),
                 "setChecked": True,
@@ -471,13 +472,12 @@ class _TaskDefinitionsMixin:
                         "container, which still supplies bit depth and budget.",
                         "Each destination clamps what it cannot carry: a "
                         "scene file node and an FBX cannot read KTX2, so the "
-                        "scene keeps its own container there, and a GLB falls "
-                        "back to the web default (WebP) for anything glTF "
-                        "cannot embed (PNG/JPEG/WebP/KTX2 are the ones it "
-                        "can).",
+                        "scene keeps its own container there, and a GLB's "
+                        "images keep theirs for anything glTF cannot embed "
+                        "(PNG/JPEG/WebP/KTX2 are the ones it can).",
                         "Applied by <b>Optimize Textures</b> for scene maps; "
-                        "a GLB deliverable is re-encoded whether or not that "
-                        "pass runs.",
+                        "a GLB's images take a type named here whether or not "
+                        "that pass runs.",
                     ],
                 ),
                 # Registry-derived: the item list comes from pythontk's
@@ -787,8 +787,13 @@ class _TaskDefinitionsMixin:
                     body="Ship the shared <b>data_export</b> carrier in the export "
                     "so the metadata stamped on it (the Lightmap Baker's "
                     "lightmaps record, and any other producer's channel) rides "
-                    "into the FBX as user properties.",
+                    "into the file as user properties.",
                     notes=[
+                        "Off, the file holds no such node and no file only it "
+                        "names (lightmaps, shadow maps). Materials, takes and "
+                        "whatever else the format states itself stay, so any "
+                        "importer builds the same scene. A USD has no takes: "
+                        "its shots are then one timeline.",
                         "Every export scope is geometry-driven, so the carrier "
                         "would otherwise be dropped.",
                         "No-op when the scene has no carrier.",
@@ -1025,8 +1030,3 @@ class _TaskDefinitionsMixin:
                 "add": self._frame_rate_options,
             },
         }
-
-    @property
-    def definitions(self) -> Dict[str, Dict[str, Any]]:
-        """Return all definitions combined for backward compatibility."""
-        return {**self.task_definitions, **self.check_definitions}

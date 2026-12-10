@@ -55,6 +55,29 @@ class Units(ptk.HelpMixin):
     }
     #: A display angle unit's short name -> ``system_rotation``.
     ANGLE_UNITS: dict = {"deg": "DEGREES", "rad": "RADIANS"}
+    #: The meters one Blender unit is in the file each of Blender's writers
+    #: writes, by writer (``ptk.ExportContext.register_writer_units``,
+    #: registered as this module is imported; ``FbxUtils._writer_unit`` and
+    #: the light pass's GLB read them). Mirror of mayatk's.
+    WRITER_UNITS: dict = {
+        # io_scene_fbx scales by scale_length only with apply_unit_scale on
+        # (its default), and by global_scale always: off, one BU is one meter.
+        "fbx": lambda scene, options: (
+            (scene if options.get("apply_unit_scale", True) else 1.0)
+            * float(options.get("global_scale", 1.0))
+        ),
+        # Blender's native glTF and USD writers ignore scale_length: one BU is
+        # one meter (measured: a 1 BU = 1 cm scene's node at 100 BU wrote 100
+        # to the glTF, 2026-10-17, and 100 m to the USD under every
+        # convert_scene_units, its metersPerUnit and root scale agreeing,
+        # 2026-10-31). This library's USD export converts from the scene's
+        # unit (apply_unit_scale, on by default): its file holds one BU as
+        # scale_length meters under every convert_scene_units.
+        "gltf": lambda scene, options: 1.0,
+        "usd": lambda scene, options: (
+            scene if options.get("apply_unit_scale", True) else 1.0
+        ),
+    }
 
     @staticmethod
     def working_as(
@@ -198,3 +221,10 @@ class _WorkingAs(contextlib.ContextDecorator):
         if saved is not None:
             self._write(Units._settings(), saved)
         return False
+
+
+# A registration that must run at import (CODE_STANDARD section 4): the shared
+# table states no host's rows, and each reader of Blender's imports this module
+# first (it reads the scene's unit here), so they are stated before any is
+# read. Mirror of mayatk's.
+ptk.ExportContext.register_writer_units("blender", Units.WRITER_UNITS)

@@ -11,8 +11,8 @@ GLB is exported from Blender natively. One layout, two containers: a native GLB 
 what an FBX-built one does --
 
 * **The record** -- :meth:`~LightmapWebExport.wired_for_export` stamps the scene's
-  ``lightmaps`` record (``LightmapRecords._record``, its lengths in meters at the native
-  writer's unit) on the scene for the export, which writes it into the first scene's
+  ``lightmaps`` record (``LightmapRecords._record``, its lengths in meters at the unit
+  the finished file holds a Blender unit in) on the scene for the export, which writes it into the first scene's
   ``extras``; ``ptk.MeshConvert.finish_glb`` moves it, as it stands, to the file's
   ``data_export`` node, where every GLB holds its records, and takes every marker and
   other copy off the nodes.
@@ -329,10 +329,8 @@ class LightmapWebExport(ptk.LoggingMixin):
         """The scene's ``lightmaps`` record as a native GLB carries it, or ``None``.
 
         ``LightmapRecords._record`` -- the FBX route's record, entry for entry --
-        its lengths in meters at the native glTF writer's unit
-        (``ptk.ExportContext.writer_unit``: Blender's glTF exporter writes one
-        Blender unit as one meter whatever the scene's ``scale_length``; the
-        FBX route's record reads the scene's, which that writer honors).
+        its lengths in meters at the unit the finished GLB holds a Blender unit
+        in (:meth:`_file_unit`: the scene's, as the FBX route's).
         ``None`` for a scene with no committed bake, and -- warned with its fix
         -- for one whose record is refused (a lightmap layer off the second UV
         map, ``ptk.LightmapRecord.UvSetRefused``).
@@ -341,55 +339,37 @@ class LightmapWebExport(ptk.LoggingMixin):
             objects: Scope it to these objects (``None``: the file), as a
                 scoped export narrows the record.
         """
-        from blendertk.core_utils.units import Units
-
-        unit = ptk.ExportContext.writer_unit(
-            "blender", "gltf", Units.metres_per("internal")
-        )
+        unit = LightmapWebExport._file_unit()
         record = ptk.LightmapRecord.unless_refused(
             lambda: LightmapRecords._record(objects, unit_scale=unit),
             LightmapRecords.logger,
         )
         return dict(record.payload) if record is not None else None
 
+    #: Each GLB :meth:`_finish_file` finished in this session, by its absolute
+    #: path, with the stamp (size, modified time) it left the file with: a file
+    #: found as it was left is in meters already, so a second finish (a caller's
+    #: :meth:`wired_for_export` around :meth:`export_glb` of one path) never
+    #: scales its roots twice. Every other step restates the file whole.
+    _finished: Dict[str, Tuple[int, int]] = {}
+
+    @staticmethod
+    def _stamp(path: str) -> Tuple[int, int]:
+        """The file at *path*'s size and modified time, in nanoseconds."""
+        info = os.stat(path)
+        return info.st_size, info.st_mtime_ns
+
+    @staticmethod
+    def _file_unit() -> float:
+        """The meters one Blender unit is in the GLB this class finishes: the
+        scene's (``Units.metres_per``), where :meth:`_state_units` puts the
+        written file, taken to 7 digits (``scale_length`` is a float32: 0.01
+        reads 0.0099999998)."""
+        from blendertk.core_utils.units import Units
+
+        return float(f"{Units.metres_per('internal'):.7g}")
+
     # ------------------------------------------------------------------ export
-
-    @classmethod
-    def lights_left_out(cls, path: str, objects=None, logger=None) -> List[str]:
-        """Name, once for *path*, each light a delivery GLB leaves out: the light
-        objects among *objects* (``None``: the scene's).
-
-        A delivery GLB states no light (the glTF exporter's ``export_lights``
-        off, in every Blender GLB write; the Scene Exporter's GLB, built from
-        an FBX that keeps its lights, is stripped and named by its build,
-        ``ptk.MeshConvert.strip_glb_baked_lights``): ``KHR_lights_punctual`` would state each light a
-        second time, in the exporter's units beside the statement, with no area
-        light, exposure or color temperature, and nothing reads it (the web
-        viewer lights by the lightmaps, Unity reads the FBX).
-
-        Parameters:
-            logger: Where the names are said (default: this exporter's), so a
-                caller's own log holds them.
-
-        Returns:
-            The names, in scene order.
-        """
-        import bpy
-
-        if objects is None:
-            pool = list(bpy.context.scene.objects)
-        else:
-            pool = [
-                bpy.data.objects.get(o) if isinstance(o, str) else o
-                for o in ptk.make_iterable(objects)
-            ]
-        names = [o.name for o in pool if getattr(o, "type", None) == "LIGHT"]
-        if names:
-            (logger or cls.logger).warning(
-                f"{os.path.basename(path)} carries no lights: {', '.join(names)} "
-                "left out (a delivery GLB states none)."
-            )
-        return names
 
     def export_glb(
         self,
@@ -407,13 +387,16 @@ class LightmapWebExport(ptk.LoggingMixin):
         no second translation, and every UV map ships (the lightmaps' second as
         ``TEXCOORD_1``). *manifest* -- the ``lightmaps`` record :meth:`wired_for_export`
         yields -- rides the scene's custom properties into the first scene's ``extras``.
-        The written file is then stated as every deliverable states itself
+        The written file is then put in glTF's meters (:meth:`_state_units`: the writer
+        ignores the scene's unit) and stated as every deliverable states itself
         (``ptk.MeshConvert.finish_glb``): the record moves to its ``data_export`` node as it
         stands, the handoff its carrier's record implies is embedded (when the carrier
         ships: the whole scene, or *objects* naming it), and no record is left on another node --
-        the lightmap markers the exporter wrote as the scene holds them included. Last,
-        the files the records name ride it: the lightmaps' (:meth:`embed_media`) and the
-        sounds the cues play (``ptk.MeshConvert.embed_glb_sounds``), as in the FBX
+        the lightmap markers the exporter wrote as the scene holds them included. Each
+        light it holds is then its statement (:meth:`_state_lights`): the numbers and the
+        ``<node>_light`` child the FBX route's GLB has, an area light named and left out.
+        Last, the files the records name ride it: the lightmaps' (:meth:`embed_media`) and
+        the sounds the cues play (``ptk.MeshConvert.embed_glb_sounds``), as in the FBX
         route's GLB.
 
         Passing *objects* exports **only those objects**: Blender's exporter has no
@@ -465,14 +448,13 @@ class LightmapWebExport(ptk.LoggingMixin):
                     if obj is not None:
                         obj.select_set(True)
 
-            self.lights_left_out(path, objects)
             resized = self._downsize_images(texture_max_size)
             try:
                 bpy.ops.export_scene.gltf(
                     filepath=path,
                     export_format="GLB",
                     use_selection=use_selection,
-                    export_lights=False,  # a delivery GLB states none (lights_left_out)
+                    export_lights=True,  # each then its statement (_state_lights)
                     export_extras=True,
                     export_apply=False,
                     export_yup=True,
@@ -501,22 +483,105 @@ class LightmapWebExport(ptk.LoggingMixin):
         media: bool = True,
     ) -> None:
         """Finish the native GLB at *glb_path* as the FBX route's build
-        finishes its GLB (``ptk.MeshConvert.finish_glb``: the records on the
-        data_export node, the markers and other copies off the nodes), and
-        only then ride the files its records name in the written file's own
-        buffer: the lightmaps' (:meth:`embed_media`, with *media*) and the
-        sounds the cues play, each resolved by the scene's strips
+        finishes its GLB: in glTF's meters first (:meth:`_state_units`), then
+        ``ptk.MeshConvert.finish_glb`` (the records on the data_export node,
+        the markers and other copies off the nodes), state
+        each light it holds (:meth:`_state_lights`), and only then ride the
+        files its records name in the written file's own buffer: the
+        lightmaps' (:meth:`embed_media`, with *media*) and the sounds the cues
+        play, each resolved by the scene's strips
         (``ptk.MeshConvert.embed_glb_sounds``). A sound that cannot ride is
-        said, never a failed export, as in the FBX route."""
+        said, never a failed export, as in the FBX route. A file this session
+        finished and nothing wrote since keeps its units (:attr:`_finished`)."""
         from blendertk.audio_utils._audio_utils import AudioUtils
 
+        key = os.path.abspath(glb_path)
+        if LightmapWebExport._finished.get(key) != self._stamp(glb_path):
+            self._state_units(glb_path)
         ptk.MeshConvert.finish_glb(glb_path)
+        self._state_lights(glb_path)
         if media:
             self.embed_media(glb_path, objects, percentile)
         try:
             ptk.MeshConvert.embed_glb_sounds(glb_path, track_files=AudioUtils.track_files)
         except Exception as exc:  # noqa: BLE001 -- a sound is no reason to fail the export
             self.logger.warning("GLB sounds skipped: %s", exc)
+        LightmapWebExport._finished[key] = self._stamp(glb_path)
+
+    def _state_units(self, glb_path: str) -> float:
+        """Put the GLB Blender's glTF writer wrote at *glb_path* in glTF's
+        meters (``ptk.MeshConvert.scale_glb_roots``: its roots and their
+        keys), by the meters a Blender unit is in the finished file
+        (:meth:`_file_unit`) over those the writer wrote it as
+        (``ptk.ExportContext.writer_unit``: one, whatever the scene's
+        ``scale_length``; glTF-Blender-IO issue 365). A light's values ignore
+        its node's scale, so the light pass states them in meters. A file the
+        writer wrote in the finished unit is left as written.
+
+        Returns:
+            The factor the roots were scaled by (1.0: none).
+
+        Raises:
+            ValueError: A root's keys the pass cannot rewrite; nothing is
+                written.
+        """
+        unit = self._file_unit()  # imports Units, which registers the rows
+        written = ptk.ExportContext.writer_unit("blender", "gltf", unit)
+        factor = unit / float(f"{written:.7g}")
+        if abs(factor - 1.0) <= 1e-9:
+            return 1.0
+        ptk.MeshConvert.scale_glb_roots(glb_path, factor)
+        return factor
+
+    def _state_lights(self, glb_path: str) -> Dict[str, List[str]]:
+        """Make each light Blender's glTF writer put in *glb_path* its
+        statement (``ptk.MeshConvert.state_written_glb_lights``): the numbers
+        and the ``<node>_light`` child the FBX route's GLB of the scene has.
+
+        The writer's own numbers are another rule (measured on 5.1: its
+        default lighting mode multiplies every light by 683, a color
+        temperature is folded into the color past 1, and a light sits on its
+        object's node, turned); its node names are the objects', which join
+        each light of the scene whose node the file holds to its statement
+        (``LightStatements._file_entries``), whoever chose what it holds (a
+        caller's own export inside :meth:`wired_for_export` too). The file is
+        in glTF's meters by then (:meth:`_state_units`), which the pass states
+        a point's or a spot's candela in. A light the
+        pass cannot state is named and leaves the file, as does every light
+        of a file it cannot rewrite: the writer's numbers ship nowhere. The
+        writer keys none of a light's values (``export_pointer_animation``
+        off), so one whose data the scene animates is stated at the scene's
+        frame, and named.
+
+        Returns:
+            The pass's report (``"stated"``, ``"left_out"``, ``"animated"``).
+        """
+        from blendertk.light_utils.light_statements import LightStatements
+
+        import bpy
+
+        with ptk.MeshConvert.open_glb(glb_path) as edit:  # read: the JSON alone
+            gltf = edit.gltf
+            held = ((gltf.get("extensions") or {}).get("KHR_lights_punctual") or {}).get("lights")
+            written = {str(node.get("name")) for node in gltf.get("nodes") or ()}
+        if not held:
+            return {"stated": [], "left_out": [], "animated": []}
+        lights = [o for o in bpy.context.scene.objects if o.type == "LIGHT" and o.name in written]
+        entries, _refused = LightStatements._file_entries(lights)  # the pass names those
+        try:  # its own session: a pass that raises writes nothing
+            report = ptk.MeshConvert.state_written_glb_lights(
+                glb_path, entries, logger=self.logger
+            )
+        except ValueError as error:  # a buffer the pass cannot rewrite
+            dropped = ptk.MeshConvert.strip_glb_baked_lights(glb_path)
+            self.logger.warning(
+                "GLB: no light for %s (its lights could not be stated: %s).",
+                ", ".join(dropped),
+                error,
+            )
+            return {"stated": [], "left_out": dropped, "animated": []}
+        LightStatements._name_animated("GLB", report["stated"], self.logger)
+        return report
 
     def embed_media(
         self, glb_path: str, objects=None, percentile: Optional[float] = None
@@ -534,13 +599,10 @@ class LightmapWebExport(ptk.LoggingMixin):
         locations first, then :meth:`LightmapRecords.search_dirs`). No light
         is drawn into the probe: the record holds none (``lightmaps`` version
         4), and the export hands the pass none (``apply_glb_lightmaps``'
-        ``lights``). A light a native export wrote all the same
-        (``KHR_lights_punctual``, which :meth:`export_glb` never asks for)
-        then leaves it, as it leaves an FBX-built one
-        (``ptk.MeshConvert.strip_glb_baked_lights``): a reader that does not
-        know it is baked would light the scene twice. A file with no record,
-        or a path that is not there, is left as found; a second run adds
-        nothing.
+        ``lights``). The file's own lights stay as they are: a reader that
+        lights the file by its lightmaps leaves them off over the bake (the
+        web viewer does). A file with no record, or a path that is not there,
+        is left as found; a second run adds nothing.
 
         Parameters:
             glb_path: The GLB the native export wrote (modified in place).
@@ -562,11 +624,9 @@ class LightmapWebExport(ptk.LoggingMixin):
         for folder in LightmapRecords.search_dirs(objects):
             if folder and folder not in dirs:
                 dirs.append(folder)
-        bound = ptk.MeshConvert.apply_glb_lightmaps(
+        return ptk.MeshConvert.apply_glb_lightmaps(
             glb_path, search_dirs=dirs, percentile=percentile, hdr_codec=type(self)
         )
-        ptk.MeshConvert.strip_glb_baked_lights(glb_path)
-        return bound
 
     def _downsize_images(self, max_size: Optional[int]) -> List[Any]:
         """Scale every source image whose longest edge exceeds *max_size*; return those touched.
@@ -602,14 +662,6 @@ class LightmapWebExport(ptk.LoggingMixin):
 
     # ------------------------------------------------------------------ committed-state export
 
-    @ptk.Deprecation.parameter(
-        "carrier",
-        drop=True,
-        remove_in="0.25.0",
-        since="2026-11-07",
-        reason="No material slot carries a lightmap: the GLB carries the record and "
-        "each map as the bufferView of its name.",
-    )
     @contextmanager
     def wired_for_export(
         self,
@@ -625,8 +677,9 @@ class LightmapWebExport(ptk.LoggingMixin):
         stamps the scene's ``lightmaps`` record (:meth:`native_record`) on the scene for
         the duration -- the native exporter writes it into the first scene's ``extras``
         -- and yields it: pass it to :meth:`export_glb`, or export with
-        ``bpy.ops.export_scene.gltf(export_extras=True)`` directly. Nothing in the scene
-        is wired or copied: the record and the UV maps are all a native export needs.
+        ``bpy.ops.export_scene.gltf(export_extras=True)`` directly and pass that file
+        as *glb_path*. Nothing in the scene is wired or copied: the record and the UV
+        maps are all a native export needs.
 
         A scene with no committed bake yields ``None`` and touches nothing in the SCENE,
         which is what makes it safe to wrap around *every* GLB export unconditionally: the
@@ -635,10 +688,13 @@ class LightmapWebExport(ptk.LoggingMixin):
         *glb_path* is the GLB the block writes, and on a clean exit that file is always
         stated as every deliverable states itself (``ptk.MeshConvert.finish_glb``: its
         records on its ``data_export`` node, the handoff its carrier's record implies, no
-        record on another node) -- baked or not: an unbaked scene's records ride its carrier
-        too. Baked, the files the record names then ride it (:meth:`embed_media`).
-        :meth:`export_glb` does this for its own file; a caller exporting directly passes
-        *glb_path*. An export that raises inside the block finishes nothing.
+        record on another node), each light it holds its statement (:meth:`_state_lights`)
+        -- baked or not: an unbaked scene's records ride its carrier too. Baked, the files the record names then ride it (:meth:`embed_media`).
+        :meth:`export_glb` does this for its own file; a caller exporting directly must
+        pass *glb_path*: the record states the finished file's units (:meth:`_state_units`
+        puts the written file in them), so a file left as the writer wrote it disagrees
+        with its record wherever the scene's unit is not a meter. An export that raises
+        inside the block finishes nothing.
 
         Parameters:
             objects: Scope the record to these objects (``None``: the file).

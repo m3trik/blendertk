@@ -19,7 +19,7 @@ of blendertk); the Qt-only bridge slots that call this stay Qt-free too.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import pythontk as ptk
 
@@ -46,6 +46,9 @@ _SLOT_SOCKETS: Dict[str, tuple] = {
         if channel != "specularWeight"
     },
 }
+
+# How a reading states an image stored in the .blend (``MatManifest.reading``).
+_Stored = Union[bool, Callable[[Any], str]]
 
 # Slots whose input is a tangent-space normal: restored through a Normal Map node.
 _NORMAL_SLOTS = ("normal", "coatNormal")
@@ -212,7 +215,7 @@ class MatManifest(ptk.HelpMixin):
         return manifest
 
     @classmethod
-    def reading(cls, mat, stored: bool = False) -> Dict[str, Any]:
+    def reading(cls, mat, stored: _Stored = False) -> Dict[str, Any]:
         """*mat* read into a ``ptk.MaterialReading``'s mapping: each image by
         the channel of its Principled BSDF it drives and how it reaches it
         (the output read, a scale and bias), and, in ``unread``, each channel
@@ -237,8 +240,9 @@ class MatManifest(ptk.HelpMixin):
                 disk, by a copy of its bytes written out for it
                 (``_MatUtilsInternal._stored_image_file``: a temp artifact, so
                 only for a reader that takes the bytes now, a delivery; never
-                one that keeps the path). Off, an image is stated by its own
-                path, on disk or not.
+                one that keeps the path). A callable states each image itself
+                (``image -> path``, '' for none). Off, an image is stated by
+                its own path, on disk or not.
         """
         return cls._read(mat, stored)[0]
 
@@ -257,7 +261,7 @@ class MatManifest(ptk.HelpMixin):
         return cls._read(mat)[1]
 
     @classmethod
-    def _read(cls, mat, stored: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    def _read(cls, mat, stored: _Stored = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """``(reading, {channel: Image Texture node})`` of *mat*, from one
         capture of its graph (:meth:`reading`)."""
         graph, nodes = cls._graph(mat, stored)
@@ -268,7 +272,7 @@ class MatManifest(ptk.HelpMixin):
         )
 
     @classmethod
-    def _graph(cls, mat, stored: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    def _graph(cls, mat, stored: _Stored = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
         """``(graph, {id: node})``: *mat*'s node graph in the walk's form
         (``ptk.MaterialWalk.graph`` over ``GraphCollector``'s capture, by
         :attr:`NODE_TABLE`), each image stated by its file as a path of this
@@ -285,13 +289,16 @@ class MatManifest(ptk.HelpMixin):
         return ptk.MaterialWalk.graph(document, cls.NODE_TABLE, shader=shader.name), nodes
 
     @classmethod
-    def _state_files(cls, document, tree, prefix: str, stored: bool, nodes: Dict[str, Any]) -> None:
+    def _state_files(cls, document, tree, prefix: str, stored: _Stored, nodes: Dict[str, Any]) -> None:
         """State each image of *document* (a capture of *tree*) by its file as
         this machine opens it, a group's images too, and list each node in
         *nodes* under the id the walk gives it (``group/inner``)."""
         from blendertk.mat_utils._mat_utils import _MatUtilsInternal
 
-        file_of = _MatUtilsInternal._stored_image_file if stored else _MatUtilsInternal._abspath
+        if callable(stored):
+            file_of = stored
+        else:
+            file_of = _MatUtilsInternal._stored_image_file if stored else _MatUtilsInternal._abspath
         for entry in document.get("nodes") or ():
             node = tree.nodes.get(entry.get("id"))
             if node is None:
@@ -352,7 +359,7 @@ class MatManifest(ptk.HelpMixin):
             stated = {"channel": slot, "file": path}
             if slot == "opacity":
                 img = cls._find_or_load_image(path)
-                if img is not None and cls._has_alpha(img):
+                if cls._has_alpha(img):
                     stated["output"] = "a"
             maps.append(stated)
         return maps
@@ -447,9 +454,8 @@ class MatManifest(ptk.HelpMixin):
         receiver knows which maps need nothing of its engine.
 
         False for any node but the Principled BSDF, for a channel it has no
-        input for (an occlusion stays the engine's where its name places it;
-        :meth:`wire` multiplies in one no name places), and for a read no
-        node here makes.
+        input for (an occlusion is multiplied into Base Color), and for a read
+        no node here makes.
         """
         if node_type != "ShaderNodeBsdfPrincipled":
             return False
@@ -457,7 +463,8 @@ class MatManifest(ptk.HelpMixin):
         turn = (read.get("scale", 1.0), read.get("bias", 0.0))
         channel = str(stated.get("channel"))
         # A height map is the normal input's, through a Bump node.
-        if turn not in cls._TURNS or not _SLOT_SOCKETS.get("normal" if channel == "bump" else channel):
+        slot = "normal" if channel == "bump" else channel
+        if turn not in cls._TURNS or not (_SLOT_SOCKETS.get(slot) or channel in ptk.MaterialWalk.MULTIPLIED.values()):
             return False
         return not (channel in _NORMAL_SLOTS and (read.get("output") or turn != cls._TURNS[0]))
 
@@ -478,8 +485,8 @@ class MatManifest(ptk.HelpMixin):
         map takes its color for a color channel, else as data (never
         Blender's load default: a PNG loads as sRGB, so a roughness map
         arrived gamma-decoded); one read by its alpha alone keeps its own.
-        A material given an opacity map is set to show it, as the engine sets
-        one it builds (``create_pbr_material``).
+        A material given an opacity or an emission map is set to show it, as the
+        engine sets one it builds (``create_pbr_material``).
 
         Parameters:
             mat: The material to build on.
@@ -488,8 +495,8 @@ class MatManifest(ptk.HelpMixin):
         Returns:
             What could not be built, a sentence each (``channel: why``): a
             channel the Principled BSDF has no input for and nothing here
-            multiplies in, an image that cannot be opened, a scale and bias
-            that is no inversion.
+            multiplies in, a scale and bias that is no inversion. An image that is
+            lost or does not open is named all the same.
         """
         import os
 
@@ -549,9 +556,6 @@ class MatManifest(ptk.HelpMixin):
             node = images.get(file)
             if node is None:
                 image = cls._find_or_load_image(file)
-                if image is None:
-                    refused.append(f"{channel}: its image could not be opened ({file})")
-                    continue
                 if file in spaces:
                     try:
                         image.colorspace_settings.name = spaces[file]
@@ -598,6 +602,8 @@ class MatManifest(ptk.HelpMixin):
             tree.links.new(source, socket)
             if channel == "opacity":
                 _MatUtilsInternal._enable_alpha_blend(mat)
+            elif channel == "emission":  # the node's own strength is 0
+                _MatUtilsInternal._set_principled_inputs(shader, {"Emission Strength": 1.0})
         return refused
 
     @staticmethod
@@ -612,9 +618,13 @@ class MatManifest(ptk.HelpMixin):
 
     @staticmethod
     def _find_or_load_image(tex_path: str):
-        """Return an existing ``bpy.data.images`` entry for *tex_path*, or load a new one."""
+        """The image of *tex_path*, a tile's whole set, loaded once. One that is lost or
+        does not open is named all the same (``_named_image``), for a person to relink."""
         import os
+
         import bpy
+
+        from blendertk.mat_utils._mat_utils import _MatUtilsInternal
 
         norm = os.path.normpath(tex_path)
         for img in bpy.data.images:
@@ -624,6 +634,6 @@ class MatManifest(ptk.HelpMixin):
             ):
                 return img
         try:
-            return bpy.data.images.load(tex_path)
+            return _MatUtilsInternal._open_image(tex_path)
         except RuntimeError:
-            return None
+            return _MatUtilsInternal._named_image(norm)

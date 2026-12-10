@@ -18,7 +18,7 @@ natively in Cycles** — so this is a much thinner adapter over ``bpy.ops.object
   :meth:`_heal_dead_texels` and the atlas assembly fill the rest.
 * ``ptk.SceneRecords.LIGHTMAPS`` -- the export manifest record (a custom prop on the
   ``data_export`` Empty through ``DataNodes``, rides the FBX; no sidecar file). Informational
-  -- the mesh's UV2 samples the map in any engine; the unitytk package's Lightmaps importer
+  -- the mesh's UV2 samples the map in any engine; a lightmaps importer in Unity
   reads it and binds Unity's native slots.
 
 **One bake level, and it is real lightmapping**, non-destructive and exposed in the panel:

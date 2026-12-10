@@ -15,7 +15,7 @@ the parameter bindings.
 Two delivery *modes* ride the one export pipeline (:attr:`spec` / :attr:`run_spec`, dispatched by
 ``HandoffBridge.deliverers``): ``send_to`` launches an interactive Maya on the ``import`` template,
 and ``save_as`` (:meth:`~pythontk.ScriptLaunchBridge.save_as`) runs ``mayapy`` headlessly on
-``templates/_save_scene.py`` and returns a written ``.ma`` -- same FBX, same material sidecar, no
+``templates/_save_scene.py`` and returns a written ``.ma`` -- same FBX, same material manifest, no
 second export path.
 
 Its panel is tentacle's DCC Bridge (the Maya Bridge in Blender, ``slots/tools/dcc_bridge.py``),
@@ -51,17 +51,12 @@ DEFAULTS: Dict[str, Any] = {
     "CARRIER": "fbx",
     "INCLUDE_MATERIALS": True,
     "INCLUDE_SCENE_DATA": True,
-    # The sent lights, each with its statement in the sidecar (mirror of mayatk's).
+    # The sent lights, each with its statement in the manifest (mirror of mayatk's).
     "INCLUDE_LIGHTS": True,
-    # GameShader's own vocabulary (standard_surface / open_pbr / stingray) -- the
-    # Maya side passes it straight to that engine rather than translating.
-    # Stingray by default: it is the game-engine target these hand-offs feed, it
-    # matches GameShader's own default, and it is the only shader family that
-    # DECLARES its texture slots -- so a material sent this way can come back
-    # with its maps intact instead of being re-guessed from filenames. A Maya
-    # without shaderFX degrades to standardSurface with a named warning.
-    "SHADER_TYPE": "stingray",
-    "EMBED_TEXTURES": True,
+    # Which Maya shader the rebuild targets: each material's own (mayatk's
+    # MatManifest.shader_for), so every one reads this scene's own image files. A
+    # Maya without shaderFX degrades to standardSurface with a named warning.
+    "SHADER_TYPE": "auto",
     "APPLY_UNIT_SCALE": True,
     "INCLUDE_ANIMATION": False,
     "TRIANGULATE": False,
@@ -184,8 +179,14 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
     # and the shots cross as manifest data (the ``shots`` section) that mayatk
     # lands in the Shot Sequencer.
     split_takes = False
-    # The sent lights cross, each stated in the sidecar's ``lights`` section.
+    # The sent lights cross, each stated in the manifest's ``lights`` section.
     include_lights = DEFAULTS["INCLUDE_LIGHTS"]
+    # Both scenes are on this machine: Maya's materials name this scene's own
+    # files, and a file node cannot read an image out of an FBX.
+    embed_textures = False
+    #: Blender's ``file_format`` values Maya's file node opens as 0 x 0
+    #: (measured on 2025): an image in one, on disk or stored, is sent as a PNG.
+    MAYA_UNREADABLE_FORMATS = ("WEBP",)
 
     def __init__(self, maya_path: Optional[str] = None):
         super().__init__(app_path=maya_path)
@@ -264,19 +265,30 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         # passed, never Blender's whole sys.path (its 3.13 stdlib must not shadow
         # Maya's 3.11).
         context["EXTRA_SYS_PATH"] = repr(self.import_roots("mayatk", "pythontk"))
+        # What the Maya side names the media after that has no file of its own
+        # (``<sourceimages>/<this scene's name>``).
+        from blendertk.node_utils.data_nodes import DataNodes
+
+        try:
+            scene = DataNodes.scene_path()
+        except ImportError:  # rendered outside Blender: no scene is open
+            scene = ""
+        context["SOURCE_SCENE"] = ptk.ScriptTemplate.child_path(scene or "untitled.blend")
         return context
 
     # ------------------------------------------------------------------ payload
     def _produce(self, objects, request):
-        """Export the FBX (via the mixin), then sidecar the scene manifest.
+        """Export the FBX (via the mixin), then put the manifest in it.
 
         Blender's FBX exporter only carries images wired (almost) directly into
         Principled sockets -- packed ORM/MSAO through SeparateColor, AO multiplies
         and node-group plumbing export as NOTHING, so real production materials
         arrived in Maya gray (live report). The manifest carries each textured
-        material's ORIGINAL image files; the Maya-side ``import`` template replays
+        material's ORIGINAL image files (one stored in the .blend, with none on
+        disk, or in a format Maya cannot open, written out beside the payload
+        for the Maya side to keep: :meth:`_sent_image`); the Maya-side ``import`` template replays
         it through mayatk's existing ``BlenderSceneImport`` applier -- the same
-        sidecar contract the pull direction has always used. It also carries the
+        manifest contract the pull direction has always used. It also carries the
         exported Empties (name + display type), which the Maya side reads to
         restore each one as the CORRECT node type -- group vs locator -- so the
         section is written even for a materials-off send. Best-effort: a
@@ -302,7 +314,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
             )
         except Exception:  # noqa: BLE001
             self.logger.warning(
-                "Manifest sidecar failed; Maya keeps the FBX-carried materials "
+                "No manifest written; Maya keeps the FBX-carried materials "
                 "and falls back to the children-based Empty repair.",
                 exc_info=True,
             )
@@ -316,7 +328,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         include_scene_data: bool = True,
         include_lights: bool = False,
     ) -> None:
-        """Write ``<fbx>.manifest.json`` for *objects* (no-op when there is nothing to say).
+        """Write the payload's manifest for *objects* (no-op when there is nothing to say).
 
         *include_lights* adds the ``lights`` section (:meth:`_manifest_lights`):
         each sent light's statement, keyed to its node as the carrier spells it.
@@ -340,7 +352,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         through its importer (``FBXASC`` off an FBX, the sanitized prim off a
         USD), as it does for every other section.  Written atomically
         (``ptk.HandoffManifest``): a send that died mid-write must not leave a
-        truncated sidecar the consumer would read as "nothing to say".
+        truncated manifest the consumer would read as "nothing to say".
         """
         import bpy
 
@@ -356,6 +368,9 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
             if include_scene_data
             else {}
         )
+        def sent(image):
+            return self._sent_image(image, fbx_path)
+
         entries: List[Dict[str, Any]] = []
         by_material: Dict[str, Dict[str, Any]] = {}
         scene_materials: List[str] = []
@@ -374,8 +389,10 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                     if obj.name not in entry["objects"]:
                         entry["objects"].append(obj.name)
                     continue
-                files, image_nodes = self._material_files(mat)
-                entry = self._material_entry(mat, [obj.name], files, images=image_nodes)
+                files, image_nodes = self._material_files(mat, sent)
+                entry = self._material_entry(
+                    mat, [obj.name], files, images=image_nodes, sent=sent
+                )
                 if image_nodes == 0 and not entry.get("props"):
                     # Nothing to state (no image, and no Principled BSDF to
                     # read a value from): the carrier's material stands. A
@@ -383,8 +400,9 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                     continue
                 by_material[mat.name] = entry
                 # File-less entries are written too: a textured material whose
-                # image paths never resolved (packed-only / broken links) must
-                # surface as a NAMED warning Maya-side, never as gray geometry.
+                # image paths never resolved (a broken link, a generated image)
+                # must surface as a NAMED warning Maya-side, never as gray
+                # geometry.
                 entries.append(entry)
         if not entries and not empties and not instances and not scene_data and not lights:
             return
@@ -419,7 +437,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
             f"{len(lights)} light(s), "
             f"{len(instances)} linked-duplicate set(s)"
             + (f", scene data ({', '.join(carried)})" if carried else "")
-            + " sidecarred."
+            + " carried."
         )
 
     def _manifest_lights(self, objects, payload_path: str) -> List[Dict[str, Any]]:
@@ -428,10 +446,9 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         carrier's exporter spells it: on FBX the object names (Blender's FBX
         writer keeps a name as it is; Maya's importer escapes what Maya cannot
         hold, and the Maya side respells), with the light's aim, since the
-        carrier reconciles a light's axis; on USD the light's prim as Blender's
-        USD writer wrote it into the payload (``UsdUtils.light_prim_path``: an
-        animated send writes it beneath its object's), else the object's
-        (``UsdUtils.export_prim_path``, no root prim). What a light's read
+        carrier reconciles a light's axis; on USD the object's prim
+        (``UsdUtils.export_prim_path``, no root prim), which Maya's importer reads
+        with the light's as one (``ptk.UsdObjects``). What a light's read
         reported is logged by name."""
         import bpy
 
@@ -446,15 +463,9 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         if not found:
             return []
         if self.carrier_of(payload_path) == "usd":
-            from pxr import Usd
-
-            stage = Usd.Stage.Open(payload_path) if os.path.isfile(payload_path) else None
-
-            def prim(o):  # the light's own prim where the payload holds one
-                path = stage and UsdUtils.light_prim_path(o, stage)
-                return (path or UsdUtils.export_prim_path(o)).strip("/").split("/")
-
-            lights, notices = LightStatements.entries(found, path=prim)
+            lights, notices = LightStatements.entries(
+                found, path=lambda o: UsdUtils.export_prim_path(o).strip("/").split("/")
+            )
         else:
             lights, notices = LightStatements.entries(found, aim=True)
         for notice in notices:
@@ -513,7 +524,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         does from the pull's. An object with an active modifier is left out
         (:meth:`_has_active_modifier`). Names as Blender spells them, as in every
         other section; each group sorted, and the groups, so one scene sent
-        twice writes one sidecar.
+        twice writes one manifest.
         """
         import bpy
 
@@ -543,13 +554,16 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         return MatUtils.get_node_tree(mat)
 
     @classmethod
-    def _material_files(cls, mat) -> Tuple[List[str], int]:
-        """``(files, image_node_count)`` -- every image-texture file feeding *mat*.
+    def _material_files(cls, mat, sent=None) -> Tuple[List[str], int]:
+        """``(files, image_node_count)`` -- every image-texture file feeding *mat*,
+        each image's file by *sent* (``image -> path``; default: its own).
 
         Free-form walk of the whole node tree (node groups included): the manifest
         carries EVERYTHING; classification into map types happens Maya-side via the
         shared ``ptk.MapFactory`` filename taxonomy.
         """
+        if sent is None:
+            sent = cls._image_path
         files: List[str] = []
         node_count = 0
 
@@ -562,7 +576,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                 if node.bl_idname == "ShaderNodeTexImage":
                     if node.image is not None:
                         node_count += 1
-                    path = cls._resolved_image_file(node.image)
+                    path = cls._file_on_disk(sent(node.image)) if node.image is not None else None
                     if path and path not in files:
                         files.append(path)
                 elif node.bl_idname == "ShaderNodeGroup":
@@ -572,7 +586,9 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         return files, node_count
 
     @classmethod
-    def _material_entry(cls, mat, objects=(), files=None, images=None) -> Dict[str, Any]:
+    def _material_entry(
+        cls, mat, objects=(), files=None, images=None, sent=False
+    ) -> Dict[str, Any]:
         """*mat*'s manifest entry: its reading (``MatManifest.reading``: one
         walk of the graph, shared with the delivery) and what binds it
         (``ptk.MaterialReading.entry``).
@@ -586,7 +602,8 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         folder that page cannot hold -- Cyrillic on cp1252 -- became a file
         node reading "???" with outSize 0, so it gets the 8.3 form; a name the
         page holds, which the filename classification reads, is kept). A map
-        whose image is not on disk is left out, and said in ``unread``.
+        whose image is not on disk names it as this scene does; *sent*
+        (``image -> path``) states one its own way (:meth:`_sent_image`).
         *files* (every image file of the material; read where not given) no
         map states are the entry's ``files``, placed Maya-side by name; images
         the entry states none of (*images*, the count of its image nodes) are
@@ -603,7 +620,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         if files is None:
             files = cls._material_files(mat)[0]
         return ptk.MaterialReading.entry(
-            MatManifest.reading(mat),
+            MatManifest.reading(mat, stored=sent),
             files=[maya_path(path) for path in files],
             spell=spell,
             objects=objects,
@@ -611,17 +628,28 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
             images=images,
         )
 
-    @classmethod
-    def _resolved_image_file(cls, image) -> Optional[str]:
-        """Absolute on-disk path of *image*, or None (packed-only / missing / generated).
-
-        A stored image is never written out for this hand-off: the Maya scene
-        would keep a path into a temp store that is swept, so it stays a named
-        warning on the Maya side.
-        """
+    @staticmethod
+    def _image_path(image) -> str:
+        """*image*'s own file as a path of this machine, on disk or not."""
         from blendertk.mat_utils._mat_utils import _MatUtilsInternal
 
-        return cls._file_on_disk(_MatUtilsInternal._abspath(image)) if image is not None else None
+        return _MatUtilsInternal._abspath(image)
+
+    @classmethod
+    def _sent_image(cls, image, payload_path: str) -> str:
+        """*image*'s file as the send of *payload_path* names it: its own, or a
+        copy written under ``<payload>.media`` of one stored in the .blend with
+        none on disk, and as a PNG of one in a format Maya cannot open
+        (:attr:`MAYA_UNREADABLE_FORMATS`), on disk or stored. The Maya side
+        copies those into its project and removes them with the payload
+        (``BlenderSceneImport.import_payload``'s ``media_home``)."""
+        from blendertk.mat_utils._mat_utils import _MatUtilsInternal
+
+        return _MatUtilsInternal._stored_image_file(
+            image,
+            store=os.path.splitext(payload_path)[0] + ".media",
+            refuse=cls.MAYA_UNREADABLE_FORMATS,
+        )
 
     @staticmethod
     def _file_on_disk(path: Optional[str]) -> Optional[str]:

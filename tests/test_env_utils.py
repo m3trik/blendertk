@@ -469,13 +469,28 @@ try:
         except ValueError:
             _bad = True
         check("export_scene: an unknown format is a ValueError", _bad)
-        # A delivery GLB states no light, asked or not, and names each it leaves out.
+        # A GLB asked for lights states each as its statement says, where the
+        # FBX-built GLB puts it (ptk.MeshConvert.state_written_glb_lights), and
+        # names each it cannot state; one not asked for carries none.
         import logging as _logging
 
+        from mathutils import Quaternion as _Quat, Vector as _Vec
+
         import pythontk as ptk
+        from blendertk.light_utils.light_statements import LightStatements as _Statements
 
         _lamp = bpy.data.objects.new("GLB_Lamp", bpy.data.lights.new("GLB_Lamp", "SPOT"))
-        bpy.context.scene.collection.objects.link(_lamp)
+        _lamp.data.energy = 250.0
+        _lamp.location = (1.0, 2.0, 3.0)
+        _lamp.rotation_euler = (0.4, 0.3, 0.2)
+        _panel = bpy.data.objects.new("GLB_Panel", bpy.data.lights.new("GLB_Panel", "AREA"))
+        for _light in (_lamp, _panel):
+            bpy.context.scene.collection.objects.link(_light)
+        _lamp.data.keyframe_insert("energy", frame=1)  # the writer keys no light value
+        _lamp.data.energy = 500.0
+        _lamp.data.keyframe_insert("energy", frame=20)
+        bpy.context.scene.frame_set(1)
+        bpy.context.view_layer.update()
         _said = []
 
         class _Said(_logging.Handler):
@@ -491,25 +506,89 @@ try:
             _glb = btk.EnvUtils.export_scene(
                 os.path.join(_export_dir, "scene.glb"), "glb", include_lights=True
             )
+            _dark = btk.EnvUtils.export_scene(
+                os.path.join(_export_dir, "dark.glb"), "glb", include_lights=False
+            )
         finally:
             _web_log.removeHandler(_handler)
         with ptk.MeshConvert.open_glb(_glb) as _edit:
             _gltf = _edit.gltf
+        _nodes = _gltf.get("nodes") or []
+        _by_name = {n.get("name"): n for n in _nodes}
+        _held = {
+            n.get("name"): n["extensions"]["KHR_lights_punctual"]["light"]
+            for n in _nodes
+            if "KHR_lights_punctual" in (n.get("extensions") or {})
+        }
+        _lights = ((_gltf.get("extensions") or {}).get("KHR_lights_punctual") or {}).get(
+            "lights"
+        ) or []
+        _stated = ptk.LightStatement.punctual(_Statements.read([_lamp])[0][0][1])
+        _shone = _lights[_held["GLB_Lamp_light"]] if "GLB_Lamp_light" in _held else {}
+        _child = _by_name.get("GLB_Lamp_light") or {}
+        _parent = _by_name.get("GLB_Lamp") or {}
+
+        def _quat(node):
+            x, y, z, w = node.get("rotation") or (0.0, 0.0, 0.0, 1.0)
+            return _Quat((w, x, y, z))
+
+        _aim = (_quat(_parent) @ _quat(_child)) @ _Vec((0.0, 0.0, -1.0))
+        _blender_aim = _lamp.matrix_world.to_3x3() @ _Vec((0.0, 0.0, -1.0))
+        _want_aim = _Vec((_blender_aim.x, _blender_aim.z, -_blender_aim.y))
         check(
-            "export_scene: a GLB carries no light, even asked to",
-            "KHR_lights_punctual" not in (_gltf.get("extensionsUsed") or [])
-            and not any(
-                "KHR_lights_punctual" in (n.get("extensions") or {})
-                for n in _gltf.get("nodes") or []
-            ),
-            str(_gltf.get("extensionsUsed")),
+            "export_scene: a GLB asked for lights states each as its statement, on <node>_light",
+            set(_held) == {"GLB_Lamp_light"}
+            and _nodes.index(_child) in (_parent.get("children") or [])
+            and _shone.get("type") == "spot"
+            and abs(_shone.get("intensity", 0.0) - _stated["intensity"]) < 1e-6 * _stated["intensity"]
+            and abs(_shone["spot"]["outerConeAngle"] - _stated["spot"]["outerConeAngle"]) < 1e-6
+            and (_aim - _want_aim).length < 1e-5,
+            f"{_held} | {_shone} | {_stated} | {tuple(_aim)} vs {tuple(_want_aim)}",
         )
         check(
-            "export_scene: a GLB names each light it leaves out, once",
-            sum("GLB_Lamp" in line for line in _said) == 1,
+            "export_scene: a GLB names each light it cannot state, once",
+            sum("GLB_Panel" in line and "no light" in line for line in _said) == 1
+            and not any("GLB_Lamp" in line and "no light" in line for line in _said),
             _said,
         )
-        bpy.data.objects.remove(_lamp)
+        check(
+            "export_scene: a GLB names a light whose values the scene animates, once",
+            sum(line.startswith("GLB: ") and "GLB_Lamp" in line and "animated" in line for line in _said) == 1,
+            _said,
+        )
+        with ptk.MeshConvert.open_glb(_dark) as _edit:
+            _dark_gltf = _edit.gltf
+        check(
+            "export_scene: a GLB not asked for lights carries none",
+            "KHR_lights_punctual" not in (_dark_gltf.get("extensionsUsed") or []),
+            str(_dark_gltf.get("extensionsUsed")),
+        )
+        # Its FBX states them by the one rule too (FbxUtils.state_lights): a
+        # point's and a spot's rows by the FBX convention, not Blender's watts
+        # times 100.
+        _bulb = bpy.data.objects.new("FBX_Bulb", bpy.data.lights.new("FBX_Bulb", "POINT"))
+        _bulb.data.energy = 100.0
+        bpy.context.scene.collection.objects.link(_bulb)
+        _lit_fbx = btk.EnvUtils.export_scene(
+            os.path.join(_export_dir, "lit.fbx"), "fbx", include_lights=True, embed_textures=False
+        )
+        _fbx_file = ptk.FbxFile.load(_lit_fbx, raw_payloads=False)
+        _fbx_rows = {light["name"]: light["rows"] for light in _fbx_file.lights()}
+        _fbx_off = []
+        for _obj, _statement in _Statements.read([_lamp, _bulb])[0]:
+            _want = ptk.MeshConvert.fbx_light_values(
+                ptk.LightStatement.punctual(_statement), _fbx_file.meters_per_unit()
+            )
+            _got = _fbx_rows.get(_obj.name, {}).get("Intensity", 0.0)
+            if abs(_got - _want["Intensity"]) > 1e-6 * _want["Intensity"]:
+                _fbx_off.append((_obj.name, _got, _want["Intensity"]))
+        check(
+            "export_scene: an FBX with lights states each by the FBX convention",
+            {"GLB_Lamp", "FBX_Bulb"} <= set(_fbx_rows) and not _fbx_off,
+            (_fbx_off, sorted(_fbx_rows)),
+        )
+        for _light in (_lamp, _panel, _bulb):
+            bpy.data.objects.remove(_light)
         # A stage referencing the file receives its default prim alone, so the
         # scene's objects are written under one root prim named after the file.
         from pxr import Sdf as _Sdf

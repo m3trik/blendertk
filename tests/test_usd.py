@@ -142,6 +142,52 @@ try:
         "unknown usd_export option dropped (export still writes)",
         os.path.isfile(opt_out),
     )
+    # The shared option sets spell an option as every Blender version does: one
+    # this Blender spells otherwise is handed over in its own spelling, one it
+    # does without goes unsaid. Only a name no version knows is warned, once.
+    import logging as _log_mod
+
+    class _Warned(_log_mod.Handler):
+        def __init__(self):
+            super().__init__(_log_mod.WARNING)
+            self.messages = []
+
+        def emit(self, record):
+            self.messages.append(record.getMessage())
+
+    warned = _Warned()
+    usd_logger = _log_mod.getLogger("blendertk.env_utils.usd")
+    usd_logger.addHandler(warned)
+    try:
+        UsdUtils.export(
+            filepath=os.path.join(tmp, "opt_spelled.usda"),
+            objects=[bpy.context.active_object],
+            not_a_real_usd_option=True,
+            **UsdUtils.DELIVERABLE_EXPORT_OPTIONS,
+        )
+    finally:
+        usd_logger.removeHandler(warned)
+    options = [m for m in warned.messages if "option" in m]
+    check(
+        "usd_export options: another version's spelling unsaid, an unknown name warned once",
+        len(options) == 1
+        and "not_a_real_usd_option" in options[0]
+        and "export_textures" not in options[0]
+        and "visible_objects_only" not in options[0],
+        options,
+    )
+    from blendertk.env_utils.usd import _UsdUtilsInternal
+
+    spelled = [
+        _UsdUtilsInternal._filter_op_options(bpy.ops.wm.usd_export, {"export_textures": value})
+        for value in (True, False)
+    ]
+    check(
+        "usd_export options: export_textures reaches 5.x as its texture mode",
+        bpy.app.version < (4, 2, 0)
+        or spelled == [{"export_textures_mode": "NEW"}, {"export_textures_mode": "KEEP"}],
+        spelled,
+    )
 
     # ---- native .usdz export + spec verification via pythontk ---------------
     reset()
@@ -167,6 +213,49 @@ try:
         check("import_usd missing file -> FileNotFoundError", False)
     except FileNotFoundError:
         check("import_usd missing file -> FileNotFoundError", True)
+
+    # ---- an opacity that is coverage is an alpha, whatever states it --------
+    # Blender's importer takes an opacity that is a value, or a map of its own, for
+    # glass (Transmission), though the surface says it is coverage: a delivered
+    # USD's soft shadow arrived as a sheet of black glass (2026-12-07).
+    from blendertk.env_utils.upstream_patches import _opacity_layer
+
+    def opacities(imported):
+        read = {}
+        for obj in (o for o in imported if o.type == "MESH"):
+            nodes = obj.data.materials[0].node_tree.nodes
+            surface = next(n for n in nodes if n.type == "BSDF_PRINCIPLED")
+            read[obj.name] = {}
+            for name in ("Alpha", "Transmission Weight"):
+                socket = surface.inputs[name]
+                source = socket.links[0].from_node.type if socket.links else None
+                read[obj.name][name] = source or round(socket.default_value, 3)
+            read[obj.name]["math"] = sum(n.type == "MATH" for n in nodes)
+        return read
+
+    reset()
+    covered = opacities(UsdUtils.import_usd(_opacity_layer(tmp)))
+    check(
+        "usd: a coverage of one value is the material's alpha",
+        covered["even"] == {"Alpha": 0.3, "Transmission Weight": 0.0, "math": 0},
+        covered["even"],
+    )
+    check(
+        "usd: a coverage map is wired to the alpha",
+        covered["soft"]
+        == {"Alpha": "SEPARATE_COLOR", "Transmission Weight": 0.0, "math": 0},
+        covered["soft"],
+    )
+    check(
+        "usd: a glass stays one",
+        covered["glass"] == {"Alpha": 1.0, "Transmission Weight": 0.7, "math": 0},
+        covered["glass"],
+    )
+    check(
+        "usd: the import leaves no hook of its own registered",
+        not [c for c in bpy.types.USDHook.__subclasses__() if c.is_registered],
+        [c.__name__ for c in bpy.types.USDHook.__subclasses__()],
+    )
 
     # ---- CROSS-VALIDATION: pythontk's zero-dep author vs the real runtime ---
     # Author an OBJ->USDZ with NO pxr/DCC, then make Blender's importer and its
@@ -322,6 +411,21 @@ try:
         == ["ic_eye_hidden", "ic_hidden.001"],
         str([o.name for o in UsdUtils.hidden_objects()]),
     )
+    ic_away = bpy.data.collections.new("ic_away")
+    bpy.context.scene.collection.children.link(ic_away)
+    ic_home = up_cube.users_collection[0]
+    ic_away.objects.link(up_cube)
+    ic_home.objects.unlink(up_cube)
+    ic_away.hide_viewport = True
+    bpy.context.view_layer.update()
+    check(
+        "hidden_objects: one a hidden collection alone hides counts too",
+        "ic_up" in {o.name for o in UsdUtils.hidden_objects()},
+        str([o.name for o in UsdUtils.hidden_objects()]),
+    )
+    ic_home.objects.link(up_cube)
+    bpy.data.collections.remove(ic_away)
+    bpy.context.view_layer.update()
     check(
         "export_prim_path spells the exporter's prim (dots sanitized, parent chain)",
         UsdUtils.export_prim_path(monitor_hidden) == "/ic_grp/ic_hidden_001"
@@ -494,6 +598,16 @@ try:
         filepath=vis_out, selection_only=False, **UsdUtils.INTERCHANGE_EXPORT_OPTIONS
     )
     g.hide_viewport = False
+    # Blender shows a mesh whose parent is hidden; USD hides a prim with all beneath
+    # it, so a hidden parent was taking what the screen shows with it.
+    _vis_layer = Sdf.Layer.FindOrOpen(vis_out)
+    check(
+        "export: a hidden group that holds a shown mesh is not stamped invisible",
+        _vis_layer.GetAttributeAtPath("/vis_grp.visibility") is None
+        or _vis_layer.GetAttributeAtPath("/vis_grp.visibility").default != "invisible",
+        _vis_layer.ExportToString()[:400],
+    )
+    UsdUtils.mark_invisible(vis_out, [g])
     reset()
     created = UsdUtils.import_scene(vis_out)
     by_name = {o.name: o for o in created}
@@ -649,8 +763,8 @@ try:
             str(translate.GetNumTimeSamples() if translate else None),
         )
         check(
-            "fold_single_mesh_xforms is idempotent on a folded layer",
-            UsdUtils.fold_single_mesh_xforms(anim_out) == 0,
+            "animated export: nothing is left to fold",
+            ptk.UsdObjects.fold(anim_out) == 0,
         )
     except ImportError:
         pass
@@ -751,7 +865,7 @@ try:
     )
     check(
         "pinning is idempotent -- a repaired layer reports nothing left to do",
-        UsdUtils.pin_primvar_indices(fixed_path) == 0,
+        ptk.UsdLayers.pin_primvar_indices(fixed_path) == 0,
     )
 
     # ---- container Skeletons are marked for mayaUsd ------------------------
@@ -776,7 +890,7 @@ try:
         }
 
     # The raw operator with the options export() really runs for an animated
-    # armature: UNMERGED (see fold_single_mesh_xforms). Merged, the raw exporter
+    # armature: UNMERGED (then folded). Merged, the raw exporter
     # folds the object into its Skeleton instead -- a prim with a transform.
     bpy.ops.object.select_all(action="SELECT")
     raw_skeleton_path = os.path.join(tmp, "skeleton_raw.usda")
@@ -798,7 +912,7 @@ try:
     )
     check(
         "marking is idempotent -- a marked layer reports nothing left to do",
-        UsdUtils.mark_container_skeletons(fixed_path) == 0,
+        ptk.UsdJoints.mark_containers(fixed_path, UsdUtils.CONTAINER_KEY) == 0,
     )
 
     # A merged export folds a leaf armature's object into its Skeleton, so the
@@ -815,37 +929,6 @@ try:
         bool(leaf_skeletons)
         and all(own and g is None for g, own in leaf_skeletons.values()),
         f"leaf={leaf_skeletons}",
-    )
-
-    # A primvar whose indices GENUINELY vary must be left alone: pinning one
-    # sample would publish that frame's mapping as the answer for every other
-    # frame -- a quieter wrong than the bug being fixed.
-    from pxr import Sdf, Usd, UsdGeom, Vt
-
-    vary_path = os.path.join(tmp, "vary.usda")
-    vary_stage = Usd.Stage.CreateNew(vary_path)
-    vary_pv = UsdGeom.PrimvarsAPI(
-        UsdGeom.Mesh.Define(vary_stage, "/animated").GetPrim()
-    ).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, "faceVarying")
-    vary_pv.Set([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)])
-    vary_pv.SetIndices(Vt.IntArray([0, 1, 2]), 0.0)
-    vary_pv.SetIndices(Vt.IntArray([2, 1, 0]), 10.0)
-    vary_stage.GetRootLayer().Save()
-    pinned_vary = UsdUtils.pin_primvar_indices(vary_path)
-    # Hold the stage: a temporary one is collected and its prims go invalid
-    # ("Accessed schema on invalid prim").
-    vary_reopened = Usd.Stage.Open(vary_path)
-    reopened = UsdGeom.PrimvarsAPI(vary_reopened.GetPrimAtPath("/animated")).GetPrimvar(
-        "st"
-    )
-    check(
-        "a genuinely time-varying primvar is NOT pinned to one frame",
-        pinned_vary == 0 and reopened.GetIndicesAttr().Get() is None,
-        f"pinned={pinned_vary}, default={reopened.GetIndicesAttr().Get()}",
-    )
-    check(
-        "...and its samples survive untouched",
-        reopened.GetIndicesAttr().GetNumTimeSamples() == 2,
     )
 
     # ---- orthographic cameras: Blender's exporter writes only PERSPECTIVE ones ----
@@ -936,96 +1019,8 @@ try:
     # measured on a production round trip, flat +-90/180 deg rotation curves that
     # appeared and vanished pass to pass (+11/-2, then -9/+1) and kept the USD
     # route's fixed point red.
-    from pxr import Gf as _Gf, Usd as _Usd, UsdGeom as _UsdGeom
+    from pxr import Usd as _Usd, UsdGeom as _UsdGeom
 
-    static_path = os.path.join(tmp, "static_xforms.usda")
-    st = _Usd.Stage.CreateNew(static_path)
-    noisy = _UsdGeom.Xform.Define(st, "/noisy")
-    move = noisy.AddTranslateOp()
-    turn = noisy.AddRotateXYZOp()
-    for t, dx, rx in ((1, 0.0, 180.0), (2, 3e-5, -180.0), (3, -3e-5, 179.99999)):
-        move.Set(_Gf.Vec3d(5.0 + dx, 0, 0), t)  # noise under the tolerance
-        turn.Set(_Gf.Vec3f(rx, 0, 90.0), t)  # +-180 is ONE orientation
-    moving = _UsdGeom.Xform.Define(st, "/moving")
-    slide = moving.AddTranslateOp()
-    for t in (1, 2, 3):
-        slide.Set(_Gf.Vec3d(float(t), 0, 0), t)
-    single = _UsdGeom.Xform.Define(st, "/single")
-    single.AddTranslateOp().Set(_Gf.Vec3d(1, 2, 3), 1)
-    st.GetRootLayer().Save()
-    del st
-
-    collapsed = UsdUtils.collapse_static_xforms(static_path)
-    st = _Usd.Stage.Open(static_path)
-
-    def samples(path):
-        return [
-            op.GetAttr().GetNumTimeSamples()
-            for op in _UsdGeom.Xformable(st.GetPrimAtPath(path)).GetOrderedXformOps()
-        ]
-
-    check(
-        "collapse_static_xforms: a static-within-noise prim loses its samples",
-        collapsed == 2 and samples("/noisy") == [0, 0],
-        f"collapsed={collapsed}, samples={samples('/noisy')}",
-    )
-    held = _UsdGeom.Xformable(st.GetPrimAtPath("/noisy")).GetLocalTransformation()
-    check(
-        "...holding the transform it had (the Euler flip is one orientation)",
-        all(abs(held[3][i] - (5.0, 0.0, 0.0)[i]) < 1e-4 for i in range(3)),
-        str(held),
-    )
-    check(
-        "...a moving prim is left alone; a lone sample is held static too",
-        samples("/moving") == [3] and samples("/single") == [0],
-        f"{samples('/moving')} / {samples('/single')}",
-    )
-
-    # The translation test is PHYSICAL: a local delta times the parent's world
-    # scale times metersPerUnit, against ``distance`` meters. A single unitless
-    # threshold failed on production: a static child of a moving parent carried
-    # float noise with a 1.22e-4 spread in its cm-scaled local space -- 1.2 um --
-    # which a 1e-4 bound read as motion and mayaUsd keyed (hop6: +6 curves).
-    def noisy_child(stage_path, mpu, parent_scale, spread):
-        stage = _Usd.Stage.CreateNew(stage_path)
-        _UsdGeom.SetStageMetersPerUnit(stage, mpu)
-        parent = _UsdGeom.Xform.Define(stage, "/parent")
-        parent.AddScaleOp().Set(_Gf.Vec3f(parent_scale, parent_scale, parent_scale))
-        parent_move = parent.AddTranslateOp()
-        child = _UsdGeom.Xform.Define(stage, "/parent/child")
-        child_move = child.AddTranslateOp()
-        for t, sign in ((1, -1.0), (2, 1.0), (3, 0.0)):
-            parent_move.Set(_Gf.Vec3d(float(t), 0, 0), t)  # the parent MOVES
-            child_move.Set(_Gf.Vec3d(0.5 * spread * sign, 0.25, 0), t)
-        stage.GetRootLayer().Save()
-
-    cases = (
-        # (mpu, parent scale, spread in the child's local numbers, expect held)
-        (0.01, 1.0, 1.22e-4, True),  # production: cm layer, 1.2 um of noise
-        (0.01, 1.0, 0.5, False),  # a real 5 mm slide in the same layer
-        (1.0, 1.0, 2e-6, True),  # meter layer: 2 um of noise
-        (1.0, 1.0, 1e-3, False),  # meter layer: a real 1 mm slide
-        (0.01, 100.0, 1.22e-4, False),  # x100 parent: the same numbers are 0.12 mm
-    )
-    for index, (mpu, scale, spread, held) in enumerate(cases):
-        case_path = os.path.join(tmp, f"units_{index}.usda")
-        noisy_child(case_path, mpu, scale, spread)
-        UsdUtils.collapse_static_xforms(case_path)
-        case_stage = _Usd.Stage.Open(case_path)  # held: a prim dies with its stage
-        child_samples = [
-            op.GetAttr().GetNumTimeSamples()
-            for op in _UsdGeom.Xformable(
-                case_stage.GetPrimAtPath("/parent/child")
-            ).GetOrderedXformOps()
-        ]
-        check(
-            f"collapse_static_xforms is physical: mpu={mpu} parent x{scale} "
-            f"spread {spread} -> {'held' if held else 'kept'}",
-            (child_samples == [0]) == held,
-            str(child_samples),
-        )
-
-    # ...and export() runs it: a show/hide-only object ships a static transform.
     reset()
     bpy.ops.mesh.primitive_cube_add(location=(2, 0, 0))
     blinker = bpy.context.active_object
@@ -1210,6 +1205,43 @@ try:
         str([(o.name, o.type) for o in back]),
     )
 
+    # A deliverable's UV sets are named by their place, as USD's readers know them;
+    # the writer names the render-active one alone, and a set left "lightmap" was read
+    # by no reader that counts them (Unity's, 2026-12-07). Three sets, the render-active
+    # not the first.
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    room = bpy.context.active_object
+    for uv_name in ("z late.001", "a_lightmap"):
+        room.data.uv_layers.new(name=uv_name)
+    for uv_index, layer in enumerate(room.data.uv_layers):
+        for loop in layer.data:
+            loop.uv = (uv_index / 4.0, 0.0)
+    room.data.uv_layers["z late.001"].active_render = True
+    uv_out = os.path.join(tmp, "uv_room.usda")
+    UsdUtils.export(filepath=uv_out, objects=[room], single_root=True, **deliverable)
+    uv_stage = Usd.Stage.Open(uv_out)
+    uv_mesh = next(p for p in uv_stage.Traverse() if p.GetTypeName() == "Mesh")
+    uv_found = {
+        v.GetPrimvarName(): round(v.Get()[0][0] * 4)
+        for v in UsdGeom.PrimvarsAPI(uv_mesh).GetPrimvars()
+        if v.GetTypeName().role == "TextureCoordinate"
+    }
+    check(
+        "a deliverable's UV sets are st, st1, st2: the render-active, then the rest in their order",
+        uv_found == {"st": 1, "st1": 0, "st2": 2},
+        str(uv_found),
+    )
+    kept_out = os.path.join(tmp, "uv_kept.usda")
+    UsdUtils.export(filepath=kept_out, objects=[room], **dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS))
+    kept_stage = Usd.Stage.Open(kept_out)
+    kept_mesh = next(p for p in kept_stage.Traverse() if p.GetTypeName() == "Mesh")
+    check(
+        "a hand-off keeps the scene's own names",
+        kept_mesh.HasAttribute("primvars:a_lightmap") and not kept_mesh.HasAttribute("primvars:st1"),
+        str([a.GetName() for a in kept_mesh.GetAttributes() if "primvars" in a.GetName()]),
+    )
+
     # A hidden object's stamp and the root: the passes address prims where the
     # writer put them, so the wrap runs last.
     reset()
@@ -1367,10 +1399,28 @@ try:
         _p = _prims(_out)
         check(f"carrier: a selected carrier is left out ({_ext})", not _carried(_p) and any(p.endswith("/crate") for p in _p), _p)
         check(f"carrier: the selection comes back ({_ext})", [o.name for o in bpy.context.selected_objects] == ["crate"])
+    # An object selected, then its collection hidden: select_all's DESELECT
+    # skips it, so a selection-only write of other objects carried it.
+    # Fixed: 2026-12-09
+    _shelf_layer = bpy.context.view_layer.layer_collection.children["shelf_coll"]
+    _shelf_layer.hide_viewport = False
+    bpy.data.objects["shelf"].select_set(True)
+    _shelf_layer.hide_viewport = True
+    _p = _prims(UsdUtils.export(filepath=os.path.join(tmp, "hidden_sel.usda"), objects=[_crate]))
+    check(
+        "hidden collection: a selected object in one is not in a write of others",
+        not any("shelf" in p for p in _p) and any(p.endswith("/crate") for p in _p),
+        _p,
+    )
+    check("hidden collection: its object's selection comes back", bpy.data.objects["shelf"].select_get())
+    _shelf_layer.hide_viewport = False
+    bpy.data.objects["shelf"].select_set(False)
+    _shelf_layer.hide_viewport = True
     _whole = _prims(UsdUtils.export(filepath=os.path.join(tmp, "carrier_whole.usda"), selection_only=False))
     check("carrier: a whole-scene export leaves it and its subtree out", not _carried(_whole), _whole)
     bpy.ops.object.select_all(action="DESELECT")
     _crate.select_set(True)
+    _carrier.hide_viewport = False  # shown by hand: a hidden one is never selected
     _carrier.select_set(True)
     _p = _prims(UsdUtils.export(filepath=os.path.join(tmp, "carrier_selected.usda"), selection_only=True))
     check("carrier: a carrier in the live selection is left out", not _carried(_p), _p)
@@ -1491,6 +1541,363 @@ try:
             continue
         _errors = _validate(_out)
         check(f"usdchecker: no error in {_name}", not _errors, _errors)
+
+    # ---- an object with children is ONE object through a USD --------------------
+    # USD keeps geometry at its leaves, so an object with children is written as a
+    # transform holding its data beside them, and came back as two: an Empty and a
+    # mesh. Each writer says which prim is whose data (ptk.UsdObjects.mark) and the
+    # import reads the two as one. Added: 2026-12-07.
+    def _part(name, data, parent=None, at=(0.0, 0.0, 0.0)):
+        made = bpy.data.objects.new(name, data)
+        bpy.context.scene.collection.objects.link(made)
+        made.parent = parent
+        made.location = at
+        return made
+
+    def _face(name, size=1.0):
+        data = bpy.data.meshes.new(name)
+        data.from_pydata([(0, 0, 0), (size, 0, 0), (0, size, 0)], [], [(0, 1, 2)])
+        return data
+
+    def _slide(obj):
+        obj.keyframe_insert("location", frame=1)
+        obj.location.x += 3.0
+        obj.keyframe_insert("location", frame=10)
+
+    def _assembly():
+        """Each kind of object with one under it, two of them keyed."""
+        reset()
+        for data in (bpy.data.meshes, bpy.data.cameras, bpy.data.lights, bpy.data.curves):
+            for block in list(data):
+                data.remove(block)
+        bpy.data.batch_remove(ids=list(bpy.data.cache_files))
+        pin = _part("pin", _face("clip"), at=(0.0, 1.0, 0.0))  # its data bears its child's name
+        pin["note"] = "kept"
+        _slide(pin)
+        clip = _part("clip", _face("clip_mesh"), pin, (0.0, 0.0, 2.0))
+        _slide(clip)
+        _part("tip", _face("tip_mesh"), clip, (0.0, 0.0, 1.0))
+        lamp = _part("lamp", bpy.data.lights.new("bulb", "POINT"), pin, (1.0, 0.0, 0.0))
+        _part("shade", _face("shade_mesh"), lamp, (0.0, 0.0, 0.5))
+        eye = _part("eye", bpy.data.cameras.new("lens"), None, (0.0, -5.0, 0.0))
+        eye.data.type = "ORTHO"
+        eye.data.ortho_scale = 4.0
+        _part("hood", _face("hood_mesh"), eye, (0.0, 0.0, 0.1))
+        wire = bpy.data.curves.new("path", "CURVE")
+        wire.dimensions = "3D"
+        wire.splines.new("POLY").points.add(2)
+        _part("bead", _face("bead_mesh"), _part("wire", wire), (0.0, 0.0, 4.0))
+        bend = _part("bend", _face("bend_mesh"), None, (0.0, 0.0, 6.0))  # it deforms: a mesh per frame
+        push = bend.modifiers.new("push", "DISPLACE")
+        push.mid_level = 0.0
+        for frame, value in ((1, 0.0), (10, 5.0)):
+            push.strength = value
+            push.keyframe_insert("strength", frame=frame)
+        _part("flag", _face("flag_mesh"), bend, (0.0, 0.0, 1.0))
+        dark = _part("dark", _face("dark_mesh"))  # hidden alone: Blender shows what it holds
+        dark.hide_viewport = dark.hide_render = True
+        _part("lit", _face("lit_mesh"), dark, (0.0, 0.0, 8.0))
+        bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, 10
+        bpy.context.view_layer.update()
+
+    def _tree(frame=10):
+        bpy.context.scene.frame_set(frame)
+        return {
+            o.name: (
+                o.type,
+                o.parent.name if o.parent else None,
+                tuple(round(v, 3) for v in o.matrix_world.translation),
+                o.hide_viewport,
+            )
+            for o in bpy.data.objects
+        }
+
+    for _moves in (True, False):
+        _label = "animated" if _moves else "still"
+        _assembly()
+        bpy.context.scene.frame_set(10)
+        _was = _tree()
+        _out = UsdUtils.export(
+            filepath=os.path.join(tmp, f"assembly_{_label}.usda"),
+            selection_only=False,
+            frame_range=(1, 10) if _moves else None,
+            **dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, export_animation=_moves),
+        )
+        check(f"{_label}: the export puts a data name back", bpy.data.objects["pin"].data.name == "clip", bpy.data.objects["pin"].data.name)
+        _bad = _validate(_out)
+        check(f"{_label}: usdchecker finds no error in it", not _bad, _bad)
+        reset()
+        _got = UsdUtils.import_scene(_out)
+        _now = _tree()
+        # A curve is USD's own kind of curve here, and everything else what it was.
+        check(
+            f"{_label}: each object comes back one object, where it stood, with what it held",
+            _now == {**_was, "wire": (_now.get("wire", ("",))[0], *_was["wire"][1:])},
+            {n: (_was.get(n), _now.get(n)) for n in {*_was, *_now} if _was.get(n) != _now.get(n)},
+        )
+        check(f"{_label}: import_scene returns them all, each alive", sorted(o.name for o in _got) == sorted(_now), len(_got))
+        _pin, _eye = bpy.data.objects.get("pin"), bpy.data.objects.get("eye")
+        check(
+            f"{_label}: an object's own property stays, and its camera's view",
+            _pin.get("note") == "kept" and _eye.data.type == "ORTHO" and abs(_eye.data.ortho_scale - 4.0) < 1e-4,
+            (dict(_pin.items()), _eye.data.type),
+        )
+        _read = {os.path.normcase(bpy.path.abspath(c.filepath)) for c in bpy.data.cache_files}
+        check(f"{_label}: what plays streams from the file itself", _read <= {os.path.normcase(_out)} and bool(_read) == _moves, _read)
+        if _moves:
+            _evaluated = bpy.data.objects["bend"].evaluated_get(bpy.context.evaluated_depsgraph_get())
+            _z = max(v.co.z for v in _evaluated.to_mesh().vertices)
+            check("animated: a mesh that deforms still does", abs(_z - 5.0) < 1e-3, _z)
+
+    # ---- a mesh with shape keys is ONE object through a USD --------------------
+    # USD states shape keys through UsdSkel alone, so the writer sets the mesh in
+    # a SkelRoot beside a skeleton of one joint, and the import made a group, the
+    # mesh and an armature of it (ptk.UsdJoints.blend_shapes_alone). Fixed: 2026-12-09
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    _shaped = bpy.context.active_object
+    _shaped.name = "shaped"
+    _shaped.shape_key_add(name="Basis")
+    _bulge = _shaped.shape_key_add(name="bulge")
+    for _point in _bulge.data:
+        _point.co = _point.co * 1.5
+    for _frame, _value in ((1, 0.0), (10, 1.0)):
+        _bulge.value = _value
+        _bulge.keyframe_insert("value", frame=_frame)
+    bpy.context.scene.frame_set(5)
+    _weight = _bulge.value
+    _out = UsdUtils.export(
+        filepath=os.path.join(tmp, "shaped.usda"),
+        objects=[_shaped],
+        frame_range=(1, 10),
+        **dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, export_animation=True),
+    )
+    reset()
+    _got = UsdUtils.import_scene(_out)
+    bpy.context.scene.frame_set(5)
+    _keys = _got[0].data.shape_keys if len(_got) == 1 and _got[0].type == "MESH" else None
+    check(
+        "shape keys: a mesh with them comes back one object, its shapes keyed, no armature",
+        _keys is not None
+        and [o.name for o in bpy.data.objects] == ["shaped"]
+        and [k.name for k in _keys.key_blocks] == ["Basis", "bulge"]
+        and bool(_keys.animation_data and _keys.animation_data.action)
+        and abs(_keys.key_blocks["bulge"].value - _weight) < 1e-4
+        and not any(m.type == "ARMATURE" for m in _got[0].modifiers),
+        [(o.name, o.type, o.parent and o.parent.name) for o in bpy.data.objects],
+    )
+    bpy.context.scene.frame_set(1)
+
+    # ---- a cloud-only texture is named by the import, never opened: that
+    # downloads it, and Blender's importer opens each file a material names
+    # (compiled: no wrapper reaches it). Fixed: 2026-12-09 ---------------------
+    import contextlib
+    from unittest import mock as _cl_mock
+
+    @contextlib.contextmanager
+    def _unopenable(path):
+        """*path* refuses every open while held, as a file a download must make first
+        would; a stat still reads it."""
+        if os.name != "nt":
+            mode = os.stat(path).st_mode
+            os.chmod(path, 0)
+            try:
+                yield
+            finally:
+                os.chmod(path, mode)
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateFileW.restype = wintypes.HANDLE
+        kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        handle = kernel.CreateFileW(path, 0x80000000, 0, None, 3, 0, None)  # read, shared with none
+        try:
+            yield
+        finally:
+            kernel.CloseHandle(handle)
+
+    def _cl_clear():
+        reset()
+        for _blocks in (bpy.data.materials, bpy.data.images):
+            for _block in list(_blocks):
+                _blocks.remove(_block)
+
+    _cl_clear()
+    _cl_png = os.path.join(tmp, "cl_maps", "cl_wall.png")
+    os.makedirs(os.path.dirname(_cl_png))
+    _cl_image = bpy.data.images.new("cl_wall", 4, 4)
+    _cl_image.filepath_raw, _cl_image.file_format = _cl_png, "PNG"
+    _cl_image.save()
+    bpy.ops.mesh.primitive_cube_add()
+    _cl_mat = bpy.data.materials.new("cl_mat")
+    _cl_tree = btk.MatUtils.get_node_tree(_cl_mat, create=True)
+    _cl_node = _cl_tree.nodes.new("ShaderNodeTexImage")
+    _cl_node.image = bpy.data.images.load(_cl_png)
+    _cl_tree.links.new(_cl_node.outputs["Color"], _cl_tree.nodes["Principled BSDF"].inputs["Base Color"])
+    bpy.context.active_object.data.materials.append(_cl_mat)
+    _cl_usd = UsdUtils.export(
+        filepath=os.path.join(tmp, "cloud.usda"),
+        objects=[bpy.context.active_object],
+        **UsdUtils.INTERCHANGE_EXPORT_OPTIONS,
+    )
+    _cl_here = os.path.normcase(_cl_png)
+    for _cl_cloud in (False, True):
+        _cl_clear()
+        with _cl_mock.patch.object(
+            ptk.FileUtils, "is_cloud_placeholder", lambda path: _cl_cloud and os.path.normcase(path) == _cl_here
+        ), _unopenable(_cl_png) if _cl_cloud else contextlib.nullcontext():
+            UsdUtils.import_usd(_cl_usd)
+        _cl_named = [
+            (os.path.normcase(os.path.normpath(bpy.path.abspath(n.image.filepath))), n.image.source) if n.image else None
+            for m in bpy.data.materials
+            for n in (m.node_tree.nodes if m.node_tree else ())
+            if n.type == "TEX_IMAGE"
+        ]
+        check(
+            f"import: a texture is named{' and not opened where it is cloud-only' if _cl_cloud else ' where it is here'}",
+            _cl_named == [(_cl_here, "FILE")],
+            _cl_named,
+        )
+
+    # ---- two cloud-only textures of one name, in two folders, name their own
+    # files: a stand-in each, in a folder of its own (``TempArtifacts.dir_path``
+    # mints one a call); one stand-in path for both would leave every image
+    # naming the last. Added: 2026-12-09
+    _cl_clear()
+    _cl_twins = []
+    for _cl_i, _cl_dir in enumerate(("cl_a", "cl_b")):
+        _cl_path = os.path.join(tmp, _cl_dir, "cl_same.png")
+        os.makedirs(os.path.dirname(_cl_path))
+        _cl_img = bpy.data.images.new(f"cl_same{_cl_i}", 4, 4)
+        _cl_img.filepath_raw, _cl_img.file_format = _cl_path, "PNG"
+        _cl_img.save()
+        bpy.ops.mesh.primitive_cube_add(location=(3.0 * _cl_i, 0.0, 0.0))
+        _cl_twin_mat = bpy.data.materials.new(f"cl_twin_mat{_cl_i}")
+        _cl_twin_tree = btk.MatUtils.get_node_tree(_cl_twin_mat, create=True)
+        _cl_twin_node = _cl_twin_tree.nodes.new("ShaderNodeTexImage")
+        _cl_twin_node.image = bpy.data.images.load(_cl_path)
+        _cl_twin_tree.links.new(
+            _cl_twin_node.outputs["Color"], _cl_twin_tree.nodes["Principled BSDF"].inputs["Base Color"]
+        )
+        bpy.context.active_object.data.materials.append(_cl_twin_mat)
+        _cl_twins.append(os.path.normcase(_cl_path))
+    _cl_twin_usd = UsdUtils.export(
+        filepath=os.path.join(tmp, "cloud_twins.usda"),
+        objects=[o for o in bpy.data.objects if o.type == "MESH"],
+        **UsdUtils.INTERCHANGE_EXPORT_OPTIONS,
+    )
+    _cl_clear()
+    with _cl_mock.patch.object(
+        ptk.FileUtils, "is_cloud_placeholder", lambda path: os.path.normcase(path) in _cl_twins
+    ):
+        UsdUtils.import_usd(_cl_twin_usd)
+    _cl_named = sorted(
+        (m.name, os.path.normcase(os.path.normpath(bpy.path.abspath(n.image.filepath))))
+        for m in bpy.data.materials
+        for n in (m.node_tree.nodes if m.node_tree else ())
+        if n.type == "TEX_IMAGE" and n.image
+    )
+    check(
+        "import: two cloud-only textures of one name, in two folders, name their own files",
+        [path for _name, path in _cl_named] == _cl_twins,
+        _cl_named,
+    )
+
+    # ---- a rigid prop's bones are the hierarchy they are, in a deliverable -------
+    # Blender writes an armature as a Skeleton and sets what is parented to its
+    # bones beside it: a reader that makes nodes of a skin's joints alone found no
+    # joint, and each part moved on its own. Added: 2026-12-07.
+    import math
+
+    def _prop(skinned):
+        """Two bones, the first turning, a part on the second with a light on it."""
+        reset()
+        arm = bpy.data.armatures.new("PropData")
+        rig = _part("Prop", arm, None, (2.0, 0.0, 0.0))
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        base, tip = arm.edit_bones.new("base.jnt"), arm.edit_bones.new("tip_jnt")
+        base.head, base.tail = (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)
+        tip.head, tip.tail, tip.parent = (0.0, 0.0, 1.0), (0.0, 0.0, 2.0), base
+        bpy.ops.object.mode_set(mode="OBJECT")
+        arms = {"arm": "base.jnt", "head": "tip_jnt"}
+        for name, bone in arms.items():
+            made = _part(name, _face(name + "_mesh"), rig)
+            made.parent_type, made.parent_bone = "BONE", bone
+            made.location = (0.0, 0.5, 0.25)
+        _part("led", bpy.data.lights.new("led", "POINT"), bpy.data.objects["head"], (0.0, 0.0, 0.1))
+        if skinned:
+            skin = _part("skin", _face("skin_mesh"), rig)
+            skin.vertex_groups.new(name="tip_jnt").add([0, 1, 2], 1.0, "REPLACE")
+            skin.modifiers.new("Armature", "ARMATURE").object = rig
+        pose = rig.pose.bones["base.jnt"]
+        pose.rotation_mode = "XYZ"
+        for frame, angle in ((1, 0.0), (10, 90.0)):
+            pose.rotation_euler.x = math.radians(angle)
+            pose.keyframe_insert("rotation_euler", frame=frame)
+        bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, 10
+
+    def _stands(path, frame):
+        """``{object: where its prim stands}`` at *frame*, by the prim's name."""
+        stage = Usd.Stage.Open(path)
+        found = {}
+        for prim in stage.Traverse():
+            if prim.GetName() in ("arm", "head", "led", "tip_jnt", "base_jnt"):
+                world = UsdGeom.Xformable(prim).ComputeLocalToWorldTransform(frame)
+                found[prim.GetName()] = tuple(round(v, 4) for v in world.ExtractTranslation())
+        return found
+
+    for _moves in (True, False):
+        _label = "animated" if _moves else "still"
+        for _skinned in (False, True):
+            _prop(_skinned)
+            _paths = {}
+            for _as in (True, False):
+                _paths[_as] = UsdUtils.export(
+                    filepath=os.path.join(tmp, f"prop_{_label}_{_skinned}_{_as}.usda"),
+                    selection_only=False,
+                    frame_range=(1, 10) if _moves else None,
+                    **dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, export_animation=_moves, bones_as_transforms=_as),
+                )
+            _stage = Usd.Stage.Open(_paths[True])
+            _types = {str(p.GetPath()): p.GetTypeName() for p in _stage.Traverse()}
+            if _skinned:
+                _other = Usd.Stage.Open(_paths[False])
+                check(
+                    f"{_label}: an armature that skins a mesh stays a skeleton",
+                    "Skeleton" in _types.values() and _types == {str(p.GetPath()): p.GetTypeName() for p in _other.Traverse()},
+                    _types,
+                )
+                continue
+            check(
+                f"{_label}: a rigid prop's bones are transforms with their parts under them",
+                _types.get("/Prop/base_jnt/tip_jnt/head/led") == "SphereLight"
+                and _types.get("/Prop/base_jnt/arm") == "Mesh"
+                and not {"Skeleton", "SkelAnimation", "SkelRoot"} & set(_types.values()),
+                _types,
+            )
+            for _frame in (1, 5, 10):
+                bpy.context.scene.frame_set(_frame)
+                _rig = bpy.data.objects["Prop"]
+                _want = {n: bpy.data.objects[n].matrix_world.translation for n in ("arm", "head", "led")}
+                for _bone in _rig.pose.bones:
+                    _want[_bone.name.replace(".", "_")] = (_rig.matrix_world @ _bone.matrix).translation
+                _got = _stands(_paths[True], _frame) if _moves or _frame == 10 else None
+                check(
+                    f"{_label}: each stands where Blender has it at frame {_frame}",
+                    _got is None
+                    or all(max(abs(a - b) for a, b in zip(_got[n], (v[0], v[2], -v[1]))) < 1e-3 for n, v in _want.items()),  # Y up there
+                    (_got, _want),
+                )
+            _bad = _validate(_paths[True])
+            check(f"{_label}: usdchecker finds no error in it", not _bad, _bad)
+            check(
+                f"{_label}: a hand-off keeps the armature",
+                "def Skeleton" in open(_paths[False], encoding="utf-8").read(),
+            )
+    check("a deliverable asks for it", UsdUtils.DELIVERABLE_EXPORT_OPTIONS["bones_as_transforms"] and "bones_as_transforms" not in UsdUtils.INTERCHANGE_EXPORT_OPTIONS)
 
     import shutil
 

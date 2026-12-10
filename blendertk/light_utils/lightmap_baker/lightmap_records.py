@@ -79,7 +79,7 @@ class LightmapRecords(ptk.LoggingMixin):
 
     # ``data_export`` channel: a scene-wide JSON manifest of every lighting-only
     # lightmap, regenerated from the per-object markers and ridden into the FBX
-    # (informational; the unitytk package's Lightmaps importer reads it and binds
+    # (informational; a lightmaps importer in Unity reads it and binds
     # Unity's native slots): the ``ptk.SceneRecords.LIGHTMAPS`` record, its key
     # and version the declaration's.
 
@@ -1512,8 +1512,10 @@ class LightmapRecords(ptk.LoggingMixin):
         # A refused record (a lightmap layer off the second slot) clears the
         # channel, said with its fix, and the bake or revert goes on.
         record = ptk.LightmapRecord.unless_refused(cls._record, cls.logger)
-        FbxUtils.publish_authored({ptk.SceneRecords.LIGHTMAPS: record})
-        return record.text if record is not None else None
+        # What the commit stored; one it refused is said there, left as stored.
+        return FbxUtils.publish_authored({ptk.SceneRecords.LIGHTMAPS: record}).published(
+            ptk.SceneRecords.LIGHTMAPS
+        )
 
     #: What a refused record's message tells its user to do with a lightmap
     #: layer off the second slot (``ptk.LightmapRecord.check_uv_sets``; mirror
@@ -1569,7 +1571,7 @@ class LightmapRecords(ptk.LoggingMixin):
         the file). *unit_scale* is the meters one Blender unit is in the file
         the record rides (the writer's, ``ExportContext.unit``); ``None``
         reads the scene's: the probe's Blender units times it are the
-        record's meters. camelCase keys match unitytk's ``LightmapRecord``. Each
+        record's meters. camelCase keys, as ``ptk.SceneRecords.LIGHTMAPS`` declares them. Each
         entry carries its object's ``hierarchy`` (:meth:`_hierarchy`), as
         mayatk's carries its DAG path: Blender names are unique in a file, but
         the record has one shape for every host, and a reader whose import

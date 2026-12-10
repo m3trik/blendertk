@@ -2,8 +2,9 @@
 pythontk's model over the Blender half, the mirror of mayatk's
 ``test_emissive_groups.py``. A group is materials: its faces wear a copy of
 their material made for the group (its images shared), its emission strength
-keyed by the group's weight; an export stages each animated copy's weight on
-its ``<material>__emission`` proxy, read back with ``ptk.FbxFile`` and the GLB.
+keyed by the group's weight; an export states each animated copy's weight in
+the ``render_effects`` record's curves, read back from the file's record and
+the GLB.
 
 Run: blender --background --factory-startup --python blendertk/tests/test_emissive_groups.py
 """
@@ -327,21 +328,34 @@ try:
     check("a second run converts nothing", EmissiveGroups.convert_legacy()["converted"] == {})
 
     # --- a real export, read back --------------------------------------------
+    from blendertk.anim_utils.shots._shots import ShotStore as _Shots
     from blendertk.env_utils.fbx_utils import FbxUtils
+
+    def declare_shots(*ranges):
+        """The scene's shots, ``(name, start, end)`` each: the takes a write
+        splits and the record's clips."""
+        _Shots.clear_active()
+        for name, start, end in ranges:
+            _Shots.active().define_shot(name, start, end)
+
+    def staged():
+        """Any node an export staged (the retired curve-proxy transport's)."""
+        return sorted(o.name for o in bpy.data.objects if "__" in o.name)
+
+    def read_record(fbx):
+        record = ptk.FbxMedia.record(fbx, ptk.SceneRecords.VISIBILITY.key) or {}
+        return record, ptk.MeshConvert.record_curves(record)
 
     hull, panel = reset()
     EmissiveGroups.add_group("signal", {"hull": [0, 1], "panel": [0]})
     for _frame, _value in ((1, 0.0), (24, 1.0), (25, 1.0), (48, 0.0)):
         EmissiveGroups.key_weight("signal", _value, frame=_frame)
+    declare_shots(("ShotA", 1, 24), ("ShotB", 25, 48))
     _out = tempfile.mkdtemp(prefix="btk_emissive_groups_")
     _fbx = os.path.join(_out, "groups.fbx")
-    with FbxUtils.export_prepared(FbxUtils.export_context(), stagers=("render_effects",)):
-        check(
-            "the render_effects stager stages each animated copy's proxy",
-            sorted(o.name for o in bpy.data.objects if o.get("emissiveGroupProxy")) == ["hullMat_signal__emission", "panelMat_signal__emission"],
-            sorted(o.name for o in bpy.data.objects if o.get("emissiveGroupProxy")),
-        )
-        FbxUtils.apply_takes([("ShotA", 1, 24), ("ShotB", 25, 48)])
+    with FbxUtils.export_prepared(FbxUtils.export_context()):
+        check("the export bracket stages nothing", not staged(), staged())
+        FbxUtils.apply_takes_from_node()
         FbxUtils.export(
             filepath=_fbx,
             objects=[hull, panel, DataNodes.EXPORT],
@@ -349,29 +363,26 @@ try:
             bake_anim=True,
             object_types={"MESH", "EMPTY"},
         )
-    check("the proxies leave with the write", not [o for o in bpy.data.objects if o.get("emissiveGroupProxy")])
-    _file = ptk.FbxFile.load(_fbx, decode_arrays=ptk.FbxFile.CURVE_ARRAYS)
-    _raw = [v for _o, k, v in _file.user_property_items() if k == ptk.SceneRecords.VISIBILITY.key]
-    _record = json.loads(bytes(_raw[0]).decode("utf-8")) if _raw else {}
+    _Shots.clear_active()
+    _record, _curves = read_record(_fbx)
     check(
         "the FBX record names each animated copy",
         _record.get("materials")
         == [
-            {"material": "hullMat_signal", "channels": ["emission"], "emission_color": [1.0, 1.0, 1.0], "emission_strength": 2.0},
-            {"material": "panelMat_signal", "channels": ["emission"], "emission_color": [0.2, 0.6, 1.0], "emission_strength": 1.0},
+            {"material": "hullMat_signal", "emission_color": [1.0, 1.0, 1.0], "emission_strength": 2.0},
+            {"material": "panelMat_signal", "emission_color": [0.2, 0.6, 1.0], "emission_strength": 1.0},
         ],
         _record,
     )
-    _curves = ptk.MeshConvert.render_effect_curves(_file)
     check(
-        "each copy's weight rides its proxy in each take",
+        "each copy's weight rides the record in each take",
         all({("hullMat_signal", "emission"), ("panelMat_signal", "emission")} <= set(_curves.get(t, {})) for t in ("ShotA", "ShotB")),
         {t: sorted(c) for t, c in _curves.items()},
     )
     _peak = max((v for _t, v, _i in _curves.get("ShotA", {}).get(("hullMat_signal", "emission"), [])), default=None)
-    check("the proxy carries the weight, 0..1", _peak is not None and abs(_peak - 1.0) < 1e-3, _peak)
+    check("the record carries the weight, 0..1", _peak is not None and abs(_peak - 1.0) < 1e-3, _peak)
     _verdict = ptk.ExportVerifier(fbx=_fbx, sidecar=None).run(["check_fbx_render_effects", "check_fbx_records"])
-    check("the record and the proxies agree", _verdict.ok, _verdict.summary())
+    check("the record holds together", _verdict.ok, _verdict.summary())
     _glb = os.path.join(_out, "groups.glb")
     ptk.MeshConvert.fbx_to_glb(_fbx, dst=_glb, overwrite=True, prompt=False, lightmaps=False)
     with ptk.MeshConvert.open_glb(_glb) as _edit:
@@ -399,21 +410,17 @@ try:
 
     # --- a namespaced copy plays (2026-11-07) ---------------------------------
     # A copy whose name carries a namespace (an FBX import of a namespaced Maya
-    # scene names it so): the record names it as the delivery does, its proxy
-    # and curve go by the transport's name (the leaf), and the GLB plays it.
-    # Measured before (mayatk's twin, a real export): no channel was written.
+    # scene names it so): the record names it as the delivery does, its curve
+    # too, and the GLB plays it. Measured before (mayatk's twin, a real
+    # export): no channel was written.
     hull, panel = reset()
     (_copy,) = EmissiveGroups.add_group("signal", {"panel": [0]})
     bpy.data.materials[_copy].name = "ns:panelMat_signal"
     for _frame, _value in ((1, 0.0), (24, 1.0)):
         EmissiveGroups.key_weight("signal", _value, frame=_frame)
+    FbxUtils.reset_takes()  # the takes the export above armed
     _fbx = os.path.join(_out, "namespaced.fbx")
-    with FbxUtils.export_prepared(FbxUtils.export_context(), stagers=("render_effects",)):
-        check(
-            "the namespaced copy's proxy goes by the transport's name",
-            sorted(o.name for o in bpy.data.objects if o.get("emissiveGroupProxy")) == ["panelMat_signal__emission"],
-            sorted(o.name for o in bpy.data.objects if o.get("emissiveGroupProxy")),
-        )
+    with FbxUtils.export_prepared(FbxUtils.export_context()):
         FbxUtils.export(
             filepath=_fbx,
             objects=[panel, DataNodes.EXPORT],
@@ -421,16 +428,15 @@ try:
             bake_anim=True,
             object_types={"MESH", "EMPTY"},
         )
-    _file = ptk.FbxFile.load(_fbx, decode_arrays=ptk.FbxFile.CURVE_ARRAYS)
-    _raw = [v for _o, k, v in _file.user_property_items() if k == ptk.SceneRecords.VISIBILITY.key]
-    _record = json.loads(bytes(_raw[0]).decode("utf-8")) if _raw else {}
+    _record, _curves = read_record(_fbx)
     check(
-        "the record names the copy as the delivery does",
-        [e["material"] for e in _record.get("materials", [])] == ["ns:panelMat_signal"],
+        "the record names the copy as the delivery does, its curve too",
+        [e["material"] for e in _record.get("materials", [])] == ["ns:panelMat_signal"]
+        and {t for by_clip in _curves.values() for t, _c in by_clip} == {"ns:panelMat_signal"},
         _record,
     )
     _verdict = ptk.ExportVerifier(fbx=_fbx, sidecar=None).run(["check_fbx_render_effects"])
-    check("the record and the proxy join", _verdict.ok, _verdict.summary())
+    check("the record holds together", _verdict.ok, _verdict.summary())
     _glb = os.path.join(_out, "namespaced.glb")
     ptk.MeshConvert.fbx_to_glb(_fbx, dst=_glb, overwrite=True, prompt=False, lightmaps=False)
     with ptk.MeshConvert.open_glb(_glb) as _edit:
@@ -447,10 +453,10 @@ try:
     )
 
     # --- a scoped push carries only the copies its faces wear (2026-11-07) ------
-    # Two props, a group on each: a push of one prop names and stages its own
-    # copy and no other, through both shapes a Blender writer takes -- the
-    # hand-off (stages in the bracket, then publishes its scoped records) and
-    # the Scene Exporter (stages in a task, then publishes).
+    # Two props, a group on each: a push of one prop names its own copy and no
+    # other, through both shapes a Blender writer takes -- the hand-off
+    # (publishes its scoped records in the bracket) and the Scene Exporter
+    # (stages in a task, then publishes).
     from blendertk.env_utils.scene_exporter._scene_exporter import SceneExporter
 
     def scoped_scene():
@@ -463,10 +469,7 @@ try:
         return hull, panel
 
     def read_scoped(fbx):
-        file = ptk.FbxFile.load(fbx, decode_arrays=ptk.FbxFile.CURVE_ARRAYS)
-        raw = [v for _o, k, v in file.user_property_items() if k == ptk.SceneRecords.VISIBILITY.key]
-        record = json.loads(bytes(raw[0]).decode("utf-8")) if raw else {}
-        curves = ptk.MeshConvert.render_effect_curves(file)
+        record, curves = read_record(fbx)
         targets = {t for by_take in curves.values() for t, _c in by_take}
         glb = fbx[:-4] + ".glb"
         if not os.path.isfile(glb):
@@ -489,7 +492,7 @@ try:
 
     def only_the_panels_copy(label, found):
         check(
-            f"{label}: only the shipped prop's copy, in the record, the proxies and the GLB",
+            f"{label}: only the shipped prop's copy, in the record and the GLB",
             found["materials"] == ["panelMat_b"]
             and "hullMat_a" not in found["targets"]
             and "panelMat_b" in found["targets"]
@@ -501,12 +504,13 @@ try:
 
     hull, panel = scoped_scene()
     _scoped_fbx = os.path.join(_out, "scoped_handoff.fbx")
-    FbxUtils.begin_export(stagers=("render_effects",))
+    declare_shots(("ShotA", 1, 24), ("ShotB", 25, 48))
+    FbxUtils.begin_export()
     try:
         FbxUtils.publish(
             FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF, scope=("panel",))
         )
-        FbxUtils.apply_takes([("ShotA", 1, 24), ("ShotB", 25, 48)])
+        FbxUtils.apply_takes_from_node()
         FbxUtils.export(
             filepath=_scoped_fbx,
             objects=[panel, DataNodes.EXPORT],
@@ -516,7 +520,8 @@ try:
         )
     finally:
         FbxUtils.end_export()
-    only_the_panels_copy("a hand-off that stages before it publishes", read_scoped(_scoped_fbx))
+        _Shots.clear_active()
+    only_the_panels_copy("a hand-off that publishes in its bracket", read_scoped(_scoped_fbx))
 
     hull, panel = scoped_scene()
     from blendertk.anim_utils.shots._shots import ShotStore as _ScopedShots
@@ -706,9 +711,9 @@ try:
     )
 
     _fbx = os.path.join(_out, "states.fbx")
-    with FbxUtils.export_prepared(FbxUtils.export_context(), stagers=("render_effects",)):
-        _staged = sorted(o.name for o in bpy.data.objects if o.get("emissiveGroupProxy"))
-        FbxUtils.apply_takes([("ShotA", 1, 24)])
+    declare_shots(("ShotA", 1, 24))
+    with FbxUtils.export_prepared(FbxUtils.export_context()):
+        FbxUtils.apply_takes_from_node()
         FbxUtils.export(
             filepath=_fbx,
             objects=[hull, panel, DataNodes.EXPORT],
@@ -716,26 +721,26 @@ try:
             bake_anim=True,
             object_types={"MESH", "EMPTY"},
         )
+    _Shots.clear_active()
+    _record, _all_curves = read_record(_fbx)
+    _entry = next((e for e in _record.get("materials") or () if e["material"] == "panelMat_led"), {})
+    _curves = _all_curves.get("ShotA", {})
     check(
-        "the weight and each tint channel are staged",
-        _staged == [f"panelMat_led__{c}" for c in ("emission", "tint_b", "tint_g", "tint_r")],
-        _staged,
+        "the record states the weight and each tint channel's curve",
+        sorted(c for t, c in _curves if t == "panelMat_led") == ["emission", "tint_b", "tint_g", "tint_r"],
+        sorted(_curves),
     )
-    _file = ptk.FbxFile.load(_fbx, decode_arrays=ptk.FbxFile.CURVE_ARRAYS)
-    _raw = [v for _o, k, v in _file.user_property_items() if k == ptk.SceneRecords.VISIBILITY.key]
-    _entry = next((e for e in json.loads(bytes(_raw[0]).decode("utf-8"))["materials"] if e["material"] == "panelMat_led"), {})
     check(
-        "the record names the tint channels, the states and the tint it shows",
-        _entry.get("channels") == ["emission", "tint_r", "tint_g", "tint_b"]
+        "the record names the states and the tint it shows",
+        "channels" not in _entry
         and [s["name"] for s in _entry.get("states", [])] == ["off", "green", "blue", "amber", "red"]
         and len(_entry.get("tint") or []) == 3,
         _entry,
     )
-    _curves = ptk.MeshConvert.render_effect_curves(_file).get("ShotA", {})
     _g = [round(v, 3) for _t, v, _i in _curves.get(("panelMat_led", "tint_g"), [])]
-    check("the tint rides its proxy, as the tint", 1.0 in _g and 0.5 in _g, _g)
+    check("the tint rides the record, as the tint", 1.0 in _g and 0.5 in _g, _g)
     _verdict = ptk.ExportVerifier(fbx=_fbx, sidecar=None).run(["check_fbx_render_effects", "check_fbx_records"])
-    check("the record and the tint proxies agree", _verdict.ok, _verdict.summary())
+    check("the record holds together", _verdict.ok, _verdict.summary())
     _glb = os.path.join(_out, "states.glb")
     ptk.MeshConvert.fbx_to_glb(_fbx, dst=_glb, overwrite=True, prompt=False, lightmaps=False)
     with ptk.MeshConvert.open_glb(_glb) as _edit:

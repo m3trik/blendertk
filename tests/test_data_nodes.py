@@ -45,6 +45,66 @@ try:
         for key in list(scene.keys()):
             del scene[key]
 
+    # --- the carrier is plumbing: out of the viewport, in every file ---------------
+    # It stayed visible because a selection write ships only what it can select;
+    # every writer has shown it for itself since 2026-10-05 (2026-12-06).
+    import tempfile as _tempfile
+
+    from blendertk.env_utils.fbx_utils import FbxUtils
+    from blendertk.env_utils.usd import UsdUtils
+
+    reset()
+    carrier = DataNodes.ensure_export()
+    check(
+        "the export Empty is kept out of the viewport",
+        carrier.hide_viewport and not carrier.visible_get(),
+    )
+    carrier.hide_viewport = False
+    DataNodes.write(DELIVERABLE, "x", "1")
+    check("a record's write leaves it as it is shown", not carrier.hide_viewport)
+    with _tempfile.TemporaryDirectory() as _dir:
+        bpy.ops.mesh.primitive_cube_add()
+        cube = bpy.context.active_object
+        for how, objects in (("selection", [cube, carrier]), ("whole scene", None)):
+            carrier.hide_viewport = False
+            path = os.path.join(_dir, "carried.fbx")
+            FbxUtils.export(path, objects=objects, selection_only=objects is not None, use_custom_props=True)
+            check(
+                f"a {how} write ships one saved visible, and hides it",
+                DataNodes.EXPORT in ptk.FbxFile.load(path).object_names("Model")
+                and carrier.hide_viewport,
+            )
+        reset()
+        bpy.ops.mesh.primitive_cube_add()
+        DataNodes.ensure_export().hide_viewport = False
+        bpy.ops.export_scene.fbx(filepath=path, use_custom_props=True)
+        reset()
+        created = FbxUtils.import_fbx(path)
+        landed = bpy.data.objects[DataNodes.EXPORT]
+        check(
+            "an imported file's carrier lands hidden",
+            landed in created and landed.hide_viewport,
+        )
+        check(
+            "nothing else an import brings is hidden",
+            [o.name for o in created if o.hide_viewport] == [DataNodes.EXPORT],
+        )
+        from pxr import Usd, UsdGeom
+
+        layer = os.path.join(_dir, "carried.usda")
+        stage = Usd.Stage.CreateNew(layer)
+        for prim in ("/data_export", "/box"):
+            UsdGeom.Xform.Define(stage, prim)
+        stage.GetRootLayer().Save()
+        reset()
+        UsdUtils.import_scene(layer)
+        check(
+            "a USD's carrier too",
+            [(o.name, o.hide_viewport) for o in sorted(bpy.data.objects, key=lambda o: o.name)]
+            == [("box", False), ("data_export", True)],
+            f"{[(o.name, o.hide_viewport) for o in bpy.data.objects]}",
+        )
+
     # --- the store contract: read / write / values per scope ---------------------
     reset()
     check("read on an empty scene -> None", DataNodes.read(PRIVATE, "x") is None)
@@ -690,6 +750,29 @@ try:
         str(_names),
     )
     BlenderShotStore.clear_active()
+
+    # A record this build cannot read went with its carrier once the merge ran
+    # (BACKLOG 2026-12-04): the carrier stays, holding it alone.
+    from blendertk.node_utils.data_nodes import _Carrier
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    _held_name = DataNodes.INTERNAL + ".001"
+    _held = bpy.data.objects.new(_held_name, None)
+    bpy.context.scene.collection.objects.link(_held)
+    _held[_SR.AUDIO_FILE_MAP.key] = _json.dumps({"2": "b.wav"})
+    _held[_SR.LIGHT_RIGS.key] = "{written by a newer build"
+    _ctx = DataNodes.merge_carriers(
+        {PRIVATE: _Carrier(DataNodes._object_values(_held), [_held])}, source="MOD"
+    )
+    _kept = bpy.data.objects.get(_held_name)
+    check(
+        "merge: a record that did not merge stays on its carrier, alone",
+        _SR.AUDIO_FILE_MAP.load(DataNodes) == {"2": "b.wav"}
+        and _kept is not None
+        and list(_kept.keys()) == [_SR.LIGHT_RIGS.key]
+        and any(_SR.LIGHT_RIGS.key in n for n in _ctx.notes),
+        [None if _kept is None else list(_kept.keys()), _ctx.notes],
+    )
 
     # --- crossings: the portable records as a hand-off's sections ---------------------
     bpy.ops.wm.read_factory_settings(use_empty=True)

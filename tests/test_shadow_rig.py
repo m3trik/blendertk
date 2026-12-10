@@ -694,6 +694,103 @@ try:
     )
     check("overhead silhouette is not stale", not ShadowRig.silhouette_is_stale(p))
 
+    # ============================ SOLID MODE ============================
+    # The plane rides ptk.ShadowRecord.GROUND_LIFT (0.1 mm) over its ground,
+    # the lift every reader shares. Solid mode (Workbench) draws a material by
+    # its viewport color, never its map: an opaque quad there hid the floor
+    # and z-fought it, a camera 50 m out at the viewport's default clip range
+    # (0.01 to 1000 m) streaking up to a quarter of the plane (measured
+    # 2026-12-09). Material Preview and a render (EEVEE) still draw the shadow.
+    reset()
+    import bmesh
+
+    _floor_me = bpy.data.meshes.new("SolidFloor_mesh")
+    _bm = bmesh.new()
+    bmesh.ops.create_grid(_bm, x_segments=1, y_segments=1, size=200.0)
+    _bm.to_mesh(_floor_me)
+    _bm.free()
+    _floor = bpy.data.objects.new("SolidFloor", _floor_me)
+    bpy.context.collection.objects.link(_floor)
+    _floor_mat = bpy.data.materials.new("SolidFloor_mat")
+    _floor_mat.diffuse_color = (0.8, 0.05, 0.05, 1.0)
+    _floor_me.materials.append(_floor_mat)
+    _solid_box = cube("SolidBox", loc=(0, 0, 1))
+    bpy.context.view_layer.update()
+    _solid_rig = ShadowRig.create(
+        [_solid_box], light_pos=(6, -4, 12), texture_res=64, ground_height=0.0
+    )
+    _solid_plane = _solid_rig.shadow_plane
+    bpy.context.view_layer.update()
+    _scene = bpy.context.scene
+    _cam = bpy.data.objects.new("SolidCam", bpy.data.cameras.new("SolidCam"))
+    bpy.context.collection.objects.link(_cam)
+    _scene.camera = _cam
+    _center = _solid_plane.matrix_world.translation.copy()
+    _span = max(
+        (_solid_plane.matrix_world @ a.co - _solid_plane.matrix_world @ b.co).length
+        for a in _solid_plane.data.vertices
+        for b in _solid_plane.data.vertices
+    )
+    _el, _az = math.radians(30.0), math.radians(-60.0)
+    _cam.location = _center + type(_center)(
+        (
+            math.cos(_el) * math.cos(_az) * 50.0,
+            math.cos(_el) * math.sin(_az) * 50.0,
+            math.sin(_el) * 50.0,
+        )
+    )
+    _cam.rotation_euler = (_center - _cam.location).to_track_quat("-Z", "Y").to_euler()
+    _cam.data.clip_start, _cam.data.clip_end = 0.01, 1000.0  # the viewport's defaults
+    _cam.data.lens = 36.0 * 50.0 / (1.5 * _span)  # the plane fills two thirds
+    _scene.render.resolution_x, _scene.render.resolution_y = 480, 270
+    _scene.render.resolution_percentage = 100
+    _scene.render.image_settings.file_format = "PNG"
+    _scene.view_settings.view_transform = "Standard"
+    _solid_dir = os.path.join(_workspace_store.dir_path(), "solid_mode")
+    os.makedirs(_solid_dir, exist_ok=True)
+
+    def _render_px(tag):
+        path = os.path.join(_solid_dir, tag + ".png")
+        _scene.render.filepath = path
+        bpy.ops.render.render(write_still=True)
+        img = bpy.data.images.load(path, check_existing=False)
+        px = np.array(img.pixels[:], dtype=np.float32)
+        bpy.data.images.remove(img)
+        return px.reshape(-1, 4)[:, :3]
+
+    def _plane_changes(engine):
+        """Pixels the plane changes, against the same view without it."""
+        _scene.render.engine = engine
+        with_plane = _render_px(engine + "_plane")
+        _solid_plane.hide_render = True
+        try:
+            bare = _render_px(engine + "_bare")
+        finally:
+            _solid_plane.hide_render = False
+        return int((np.abs(with_plane - bare).max(axis=1) > 0.02).sum())
+
+    _solid_changed = _plane_changes("BLENDER_WORKBENCH")
+    check(
+        "Solid mode draws a shadow plane clear: no quad over the ground to z-fight it at 50 m",
+        _solid_changed == 0,
+        f"{_solid_changed} pixels changed",
+    )
+    _scene.eevee.taa_render_samples = 1
+    _eevee_changed = _plane_changes("BLENDER_EEVEE")
+    check(
+        "EEVEE still draws the shadow the plane carries",
+        _eevee_changed > 100,
+        f"{_eevee_changed} pixels changed",
+    )
+    ShadowRig.detach_planes([_solid_plane])
+    _detached_changed = _plane_changes("BLENDER_WORKBENCH")
+    check(
+        "a detached plane, still at the lift, draws clear in Solid mode too",
+        _detached_changed == 0,
+        f"{_detached_changed} pixels changed",
+    )
+    _scene.camera = None
+
     # ============================ SUN ============================
     reset()
     c = cube("Box")
@@ -1099,7 +1196,7 @@ try:
     # ---- a v2 bake's fade keys are retired at export ----
     # Bug: a plane baked under shadows v2 kept its keyed ["opacity"] -- a bake
     # skips a baked plane, and only Set Source and Unbake cleared it -- so its
-    # export still shipped a render_effects track for it, and every v3 reader,
+    # export still shipped its fade in render_effects, and every v3 reader,
     # which evaluates the fade itself, faded it twice. An export strips the
     # keys before any record is produced, holds the fade at the intensity, and
     # says so once. Added: 2026-11-07.
@@ -1110,23 +1207,23 @@ try:
     for f, v in ((1, 0.6), (2, 0.0), (3, 0.4)):
         p[ShadowRig.OPACITY_ATTR] = v
         p.keyframe_insert(f'["{ShadowRig.OPACITY_ATTR}"]', frame=f)
-    _v2_tracked = p.name in [t["node"] for t in RenderEffects.visibility_tracks()]
+    _v2_keyed = p.name in [c["target"] for c in RenderEffects.effect_curves().get("curves", ())]
     with FbxUtils.export_prepared(FbxUtils.export_context()) as _v2_snap:
         _v2_fx = _v2_snap.produced.get("render_effects")
-    _v2_nodes = [t["node"] for t in (_v2_fx.payload.get("tracks", []) if _v2_fx else [])]
+    _v2_nodes = [c["target"] for c in (_v2_fx.payload.get("curves", []) if _v2_fx else [])]
     _v2_left = [
         f for f in action_fcurves(p.animation_data.action) if f.data_path == '["opacity"]'
     ]
     _v2_told = [n for n in _v2_snap.noted.get("shadows", []) if p.name in n]
     check(
-        "an export retires a v2 bake's fade keys: no render_effects track, held, told once",
-        _v2_tracked
+        "an export retires a v2 bake's fade keys: no render_effects curve, held, told once",
+        _v2_keyed
         and p.name not in _v2_nodes
         and not _v2_left
         and approx(float(p[ShadowRig.OPACITY_ATTR]), 1.0, 1e-6)
         and approx(ShadowRig.viewport_fade(p), 0.7, 1e-6)
         and len(_v2_told) == 1,
-        f"tracked {_v2_tracked}, {_v2_nodes}, {len(_v2_left)} curve(s), "
+        f"keyed {_v2_keyed}, {_v2_nodes}, {len(_v2_left)} curve(s), "
         f"{float(p[ShadowRig.OPACITY_ATTR]):.3f}, {ShadowRig.viewport_fade(p):.3f}, "
         f"{_v2_snap.noted}",
     )
