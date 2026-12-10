@@ -67,6 +67,31 @@ try:
 
     check("btk.Units resolves from core_utils.units", btk.Units is Units)
 
+    # ---- the writers' units: this module's rows, registered on import --------
+    # The shared table states no host's rows (mirror of mayatk's). Added:
+    # 2026-12-09 (the rows moved out of pythontk).
+    import pythontk as ptk
+
+    writer_unit = ptk.ExportContext.writer_unit
+    check(
+        "Blender's writers' units are this module's rows, registered on import",
+        bool(Units.WRITER_UNITS)
+        and all(
+            ptk.ExportContext.WRITER_UNITS.get(("blender", writer)) is rule
+            for writer, rule in Units.WRITER_UNITS.items()
+        ),
+        dict(ptk.ExportContext.WRITER_UNITS),
+    )
+    check(
+        "...and read as before: the FBX by scale_length and global_scale, "
+        "the glTF in meters, this library's USD by scale_length",
+        near(writer_unit("blender", "fbx", 0.01, {"global_scale": 2.0}), 0.02)
+        and writer_unit("blender", "fbx", 0.01, {"apply_unit_scale": False}) == 1.0
+        and writer_unit("blender", "gltf", 0.01) == 1.0
+        and writer_unit("blender", "usd", 0.01, {"convert_scene_units": "CENTIMETERS"}) == 0.01
+        and writer_unit("blender", "usd", 0.01, {"apply_unit_scale": False}) == 1.0,
+    )
+
     # ---- the Blender unit: internal == working == scale_length meters --------
     units_reset()
     settings.scale_length = 0.01  # a unit is a centimeter

@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "blendertk"
-__version__ = "0.30.1"
+__version__ = "0.31.0"
 
 """blendertk — the Blender host library: each tool's API half (its operations and record
 rows), as mayatk is Maya's. tentacle holds the panels and their Slots, shared by both
@@ -496,6 +496,11 @@ MOVED_NAMES = {
     ),
     "FbxUtils.stage_curve_proxy": ("blendertk.RenderEffects.export_record (no proxy is staged)", "0.31.0"),
     "FbxUtils.unstage": ("blendertk.FbxUtils.register_export_stager (a stager stages no node)", "0.31.0"),
+    # A GLB is written with its lights (2026-12-08); the pass over it names each it leaves out, by its reason.
+    "LightmapWebExport.lights_left_out": (
+        "blendertk.LightmapWebExport.export_glb (a GLB is written with its lights, each it cannot state named in the log)",
+        "0.31.0",
+    ),
     # A light crosses as its statement in UsdLux's terms (sidecar version 5),
     # built on the node of its path (2026-12-05).
     "LightUtils.lights_from_records": ("blendertk.MayaSceneImport.build_lights (one light: blendertk.LightStatements.build)", "0.30.0"),
@@ -508,6 +513,14 @@ MOVED_NAMES = {
     # Shadows version 4 states meters (2026-12-05): the quad's lift is the
     # record's, which every reader lifts by, in the scene's units.
     "ShadowRig.GROUND_OFFSET": ("pythontk.ShadowRecord.GROUND_LIFT (meters)", "0.30.0"),
+    # Pure pxr, copied in mayatk's pull template: written once in pythontk (2026-12-07).
+    "UsdUtils.fold_single_mesh_xforms": ("pythontk.UsdObjects.fold", "0.31.0"),
+    "UsdUtils.pin_primvar_indices": ("pythontk.UsdLayers.pin_primvar_indices", "0.31.0"),
+    "UsdUtils.collapse_static_xforms": ("pythontk.UsdLayers.collapse_static_xforms", "0.31.0"),
+    "UsdUtils.mark_container_skeletons": (
+        "pythontk.UsdJoints.mark_containers (its key: blendertk.UsdUtils.CONTAINER_KEY)",
+        "0.31.0",
+    ),
     # Pure pxr, identical in mayatk and blendertk: written once in pythontk,
     # over the host's own USD (2026-12-02).
     "UsdUtils.author_lod_variants": ("pythontk.UsdLayers.author_lod_variants", "0.29.0"),

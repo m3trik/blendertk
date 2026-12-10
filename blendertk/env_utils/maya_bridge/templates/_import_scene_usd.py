@@ -40,6 +40,9 @@ import traceback
 
 SRC_PATH = r"__SRC_PATH__"
 OUT_USD = r"__OUT_USD__"
+# What the export writes before it is renamed to OUT_USD, the conversion's last step:
+# a Maya that dies part way through leaves no OUT_USD, so the run fails.
+OUT_PART = r"__OUT_PART__"
 INCLUDE_ANIMATION = __INCLUDE_ANIMATION__
 # "rig" carries the rig logic as a RigGraph planned against the CONSUMER's
 # capability (sent in as RIG_CAPABILITY, a JSON string); only what the plan
@@ -303,7 +306,7 @@ def export_usd(cmds, frame_range=None):
     # against it by
     # ``mayatk/tests/test_blender_bridge.py::TestPullTemplateCopiesMatchTheirSource``.
     kwargs = {
-        "file": OUT_USD,
+        "file": OUT_PART,  # renamed to OUT_USD last (main)
         "shadingMode": "useRegistry",
         "convertMaterialsTo": ["UsdPreviewSurface"],
         # exportInstances is DELIBERATELY off (measured on Maya 2025 / mayaUsd).
@@ -347,6 +350,10 @@ def export_usd(cmds, frame_range=None):
         # and Blender's importer would make IT the active map. ``map1`` by
         # name is what the Blender side activates (the FBX route's spelling).
         "preserveUVSetNames": True,
+        # The sparse writer leaves a value that never changes one time sample
+        # and no default, which Maya's own import cannot read a UV set from
+        # (measured); stated as a default, every reader reads it.
+        "staticSingleSample": True,
     }
     if frame_range:
         kwargs["frameRange"] = frame_range
@@ -371,7 +378,7 @@ def export_usd(cmds, frame_range=None):
         if not log.handlers:
             log.addHandler(logging.StreamHandler(sys.stdout))
         UsdUtils.export(
-            OUT_USD,
+            OUT_PART,
             options={k: v for k, v in kwargs.items() if k != "file"},
             selection_only=False,
             material_names="shading_group",
@@ -536,12 +543,11 @@ def _fold_armature_transforms(cmds):
     holding an armature renamed ``.001``, and the next return lands one level
     deeper: measured +7 levels per round trip on a production module. Folded
     here, every pull sees the shape the first pull saw. The engine is mayatk's
-    (``BlenderSceneImport.collapse_nested_levels`` with ``joints=True``): only an
-    INERT transform whose single child is a ROOT JOINT of the very same name goes,
-    a show/hide track handed down to the joint. Nothing else folds here -- a
-    transform pair is the import's to fold, so on the pull it is authored
-    structure (a ``Door`` group holding ``Door_01`` stays two objects). The user's
-    scene is never touched -- this is the conversion's own copy.
+    (``BlenderSceneImport.collapse_nested_levels``): only an INERT transform whose
+    single child is a ROOT JOINT of the very same name goes, a show/hide track
+    handed down to the joint. Any other pair is authored structure (a ``Door``
+    group holding ``Door_01`` stays two objects). The user's scene is never
+    touched -- this is the conversion's own copy.
     """
     try:
         import mayatk as mtk
@@ -555,7 +561,7 @@ def _fold_armature_transforms(cmds):
         )
         return 0
     try:
-        folded = collapse(cmds.ls(type="transform", long=True) or [], joints=True)
+        folded = collapse(cmds.ls(type="transform", long=True) or [])
     except Exception:
         print("fold: failed; nested levels export as they are.")
         traceback.print_exc()
@@ -592,9 +598,18 @@ def collect_instance_groups(cmds):
     fails the export loudly rather than shipping a sidecar that cannot match.
     """
 
+    try:  # what wrote the layer says where: a part on a skin's joint is beside its skeleton
+        from mayatk.env_utils.usd import UsdUtils
+
+        trees = UsdUtils.joint_trees(None, UsdUtils.INTERCHANGE_EXPORT_OPTIONS)
+    except Exception:  # noqa: BLE001 -- the plain pass wrote it, each prim at its DAG path
+        trees = None
+
     def prim_path(dag_path):
         return "/" + "/".join(
-            _sanitize_prim_name(seg) for seg in dag_path.split("|") if seg
+            _sanitize_prim_name(seg)
+            for seg in (trees.path(dag_path) if trees else dag_path).split("|")
+            if seg
         )
 
     all_paths = {}
@@ -767,6 +782,7 @@ def main():
         machinery=machinery,
         lights=lights,
     )
+    os.replace(OUT_PART, OUT_USD)  # last: OUT_USD exists once everything is written
     _progress(5, 5, "Converted")
 
 

@@ -43,6 +43,7 @@ CylinderLight), another host's ``attrs`` and a node that is neither an empty
 nor a light are reported by name; nothing is built on them.
 """
 
+import logging
 import math
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -134,6 +135,65 @@ class _LightStatementsInternal(object):
             names.append(obj.name)
             obj = obj.parent
         return names[::-1]
+
+    @staticmethod
+    def _animated(obj) -> bool:
+        """Whether *obj*'s light data is animated: an action or a driver."""
+        data = getattr(obj.data, "animation_data", None)
+        return bool(data and (data.action or data.drivers))
+
+    @classmethod
+    def _file_entries(
+        cls, objects=None
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]]]:
+        """The entries a pass over a file Blender's FBX or glTF writer wrote
+        joins its lights by (``ptk.MeshConvert.state_fbx_lights``,
+        ``state_written_glb_lights``): each light of *objects* (default: the
+        scene's) :meth:`read` states, keyed by its object names root to node
+        (the names both writers give its node), none hidden (a file states
+        every light it holds).
+
+        Returns:
+            tuple: ``(entries, refused)``: the entries, and ``{name: the
+            read's notices}`` for each light the read states nothing of.
+        """
+        import bpy
+
+        entries: List[Dict[str, Any]] = []
+        refused: Dict[str, List[str]] = {}
+        for obj in bpy.context.scene.objects if objects is None else objects:
+            if getattr(obj, "type", None) != "LIGHT":
+                continue
+            pairs, notices = cls.read([obj])
+            if pairs:
+                entries.append(ptk.LightTransfer.entry(cls._names(obj), pairs[0][1]))
+            else:
+                refused[obj.name] = notices
+        return entries, refused
+
+    @classmethod
+    def _name_animated(cls, form: str, stated: Iterable[str], logger=None) -> List[str]:
+        """Name, once on *logger* under the file's *form* (``"FBX"``,
+        ``"GLB"``), each light of *stated* (the node paths or names a pass
+        over a written file reports stated) whose data the scene animates:
+        neither Blender's FBX nor its glTF writer keys a light's values
+        (measured 2026-12-08), so the file states it at the scene's frame.
+        Returns the names."""
+        import bpy
+
+        names = []
+        for path in stated:
+            obj = bpy.data.objects.get(str(path).rsplit("|", 1)[-1])
+            if obj is not None and obj.type == "LIGHT" and cls._animated(obj):
+                names.append(obj.name)
+        if names:
+            (logger or logging.getLogger(__name__)).info(
+                "%s: %s animated, stated at frame %s (the writer keys none of a light's values).",
+                form,
+                ", ".join(names),
+                bpy.context.scene.frame_current,
+            )
+        return names
 
     # ------------------------------------------------------------- read
     @classmethod

@@ -444,9 +444,8 @@ try:
         f"{_fbx_opts}",
     )
     # A delivered FBX keeps its native lights and cameras, a GLB run's one FBX
-    # too: the FBX states the lights Unity reads, and the GLB built from it
-    # carries none -- the build strips each (ptk.MeshConvert.
-    # strip_glb_baked_lights) and names it once. Bug: an fbx_glb run's FBX
+    # too, and the GLB built from it carries them as glTF means them
+    # (ptk.MeshConvert.state_glb_lights). Bug: an fbx_glb run's FBX
     # dropped its lights for its GLB's sake. Fixed: 2026-12-05.
     for _glb_run in (True, False):
         _lit_opts = dict(object_types=["CAMERA", "EMPTY", "LIGHT", "MESH"])
@@ -635,6 +634,40 @@ try:
         result is True and os.path.isfile(out_file) and os.path.getsize(out_file) > 0,
         f"result={result} exists={os.path.isfile(out_file)}",
     )
+
+    # ---- a delivered FBX states each light as its statement, by the FBX
+    # convention (2026-12-08): Blender's writer states a point's watts times
+    # 100, which an engine's importer shows about 800 times too dim. ------------
+    from blendertk.light_utils.light_statements import LightStatements as _SlStatements
+
+    _sl_data = bpy.data.lights.new("DeliveredLamp", "POINT")
+    _sl_data.energy = 100.0
+    _sl_lamp = bpy.data.objects.new("DeliveredLamp", _sl_data)
+    bpy.context.scene.collection.objects.link(_sl_lamp)
+    SceneExporter.save_fbx_preset(
+        "with_lights", {"object_types": ["EMPTY", "LIGHT", "MESH"], "bake_anim": False}
+    )
+    SceneExporter().perform_export(
+        export_dir=out_dir,
+        objects=[cube, _sl_lamp],
+        preset_file="with_lights",
+        output_name="lit_test",
+        export_visible=True,
+    )
+    SceneExporter.delete_fbx_preset("with_lights")
+    _sl_file = ptk.FbxFile.load(os.path.join(out_dir, "lit_test.fbx"), raw_payloads=False)
+    _sl_rows = {light["name"]: light["rows"] for light in _sl_file.lights()}
+    _sl_want = ptk.MeshConvert.fbx_light_values(
+        ptk.LightStatement.punctual(_SlStatements.read([_sl_lamp])[0][0][1]),
+        _sl_file.meters_per_unit(),
+    )
+    check(
+        "a delivered FBX states a light as its statement, by the FBX convention",
+        abs(_sl_rows.get("DeliveredLamp", {}).get("Intensity", 0.0) / _sl_want["Intensity"] - 1.0)
+        < 1e-6,
+        (_sl_rows, _sl_want),
+    )
+    bpy.data.objects.remove(_sl_lamp, do_unlink=True)
 
     # ---- the FBX is finished in a LOCAL stage and delivered once (mirror of
     # mayatk, production 2026-10-08): a synced output folder held the
@@ -2023,6 +2056,29 @@ try:
         f"msgs={msgs}",
     )
 
+    # Bug: the pass that names two materials' same-named maps apart runs on every export and
+    # read the maps through the optimizer's door, so "1 packed image(s) skipped — not
+    # optimized" was logged with Optimize Textures off. The note is the optimizer's alone.
+    tm_note = SceneExporter().task_manager
+    tm_note.objects = [pu_cube]
+    _note_said = []
+    tm_note.logger.info = lambda message, *a, **k: _note_said.append(str(message))
+    try:
+        tm_note.name_textures_apart()
+        check(
+            "naming maps apart says nothing of what the optimizer skips",
+            not any("not optimized" in m for m in _note_said),
+            f"said={_note_said}",
+        )
+        tm_note._export_texture_sources()
+        check(
+            "the optimizer's own read still names the packed image it skips",
+            any("packed image(s) skipped" in m and "packed_src" in m for m in _note_said),
+            f"said={_note_said}",
+        )
+    finally:
+        del tm_note.logger.info
+
     # An over-long path fails, and 0 ("OFF") disables the gate entirely.
     long_img = bpy.data.images.new("long_path_img", 4, 4)
     long_img.filepath = os.path.join(tex_dir, *(["d"] * 40), "long.png")
@@ -2543,11 +2599,12 @@ try:
     for _glb in _staged_glbs:
         shutil.rmtree(os.path.dirname(_glb), ignore_errors=True)
 
-    # An fbx_glb run end to end: its FBX keeps the native lights (what Unity
-    # reads) and the cameras; its GLB carries no light, each named once, and
-    # keeps the cameras (the viewer's start view and highlight eye read them;
-    # scene_data_design phase 3). Bug: the FBX dropped its lights for its
-    # GLB's sake. Fixed: 2026-12-05.
+    # An fbx_glb run end to end: its FBX keeps the native lights and the
+    # cameras; its GLB carries each light as its statement's punctual light
+    # (candela, glTF's own), naming none as left out, and keeps the cameras
+    # (the viewer's start view and highlight eye read them; scene_data_design
+    # phase 3). Bug: the FBX dropped its lights for its GLB's sake. Fixed:
+    # 2026-12-05. Changed: 2026-12-08 (the GLB carried no light).
     if ptk.MeshConvert.resolve_binary(required=False, auto_install=False):
         lit_dir = os.path.join(tmp, "fbx_glb_lit")
         os.makedirs(lit_dir, exist_ok=True)
@@ -2596,21 +2653,21 @@ try:
             for n in _lit_gltf.get("nodes") or []
             if "KHR_lights_punctual" in (n.get("extensions") or {})
         ]
+        from blendertk.light_utils.light_statements import LightStatements as _LitStatements
+
+        _lit_want = ptk.LightStatement.punctual(_LitStatements.read([_lamp])[0][0][1])
+        _lit_lights = (
+            (_lit_gltf.get("extensions") or {}).get("KHR_lights_punctual") or {}
+        ).get("lights") or [{}]
         check(
-            "...its GLB carries no light",
-            bool(_lit_gltf)
-            and not _carried
-            and "KHR_lights_punctual" not in (_lit_gltf.get("extensionsUsed") or []),
-            f"carried={_carried} used={_lit_gltf.get('extensionsUsed')}",
+            "...its GLB carries the light as its statement states it, in candela",
+            _carried == ["GLB_Lamp_light"]
+            and _lit_lights[0].get("type") == _lit_want["type"]
+            and abs(_lit_lights[0].get("intensity", 0.0) / _lit_want["intensity"] - 1.0) < 1e-4,
+            f"carried={_carried} light={_lit_lights[0]} want={_lit_want}",
         )
-        _named = [
-            line for line in _lit_text.getvalue().splitlines() if "carries no light" in line
-        ]
-        check(
-            "...names the light it left out, once",
-            len(_named) == 1 and "GLB_Lamp" in _named[0],
-            f"{_named}",
-        )
+        _named = [line for line in _lit_text.getvalue().splitlines() if "GLB: no light for" in line]
+        check("...and names no light as left out", not _named, f"{_named}")
         _cam_nodes = [
             n.get("name") for n in _lit_gltf.get("nodes") or [] if "camera" in n
         ]
@@ -3483,20 +3540,23 @@ try:
     from unittest import mock
 
     # A stale-shot note links the Shots window, whose All Shots group deletes
-    # them; the panel's link handler opens it (tentacle's test_scene_exporter_panel).
+    # them; the panel declares the link (NOTE_PANELS) and its link handler
+    # opens it (tentacle's test_scene_exporter_panel).
+    _note_panels = {ptk.SceneRecords.SHOTS.key: ("Open Shots", "shots")}
+    _linked_tm = SceneExporter().task_manager
+    _linked_tm.NOTE_PANELS = _note_panels
     check(
         "a shots note links the Shots window",
-        "action://show?ui=shots"
-        in SceneExporter().task_manager._note_link(ptk.SceneRecords.SHOTS.key),
+        "action://show?ui=shots" in _linked_tm._note_link(ptk.SceneRecords.SHOTS.key),
     )
     import logging as _plain_logging
     from blendertk.env_utils.scene_exporter.task_manager import (
         TaskManager as _PlainTM,
     )
 
-    _plain_note = _PlainTM(_plain_logging.getLogger("btk_plain_note"))._note_link(
-        ptk.SceneRecords.SHOTS.key
-    )
+    _plain_tm = _PlainTM(_plain_logging.getLogger("btk_plain_note"))
+    _plain_tm.NOTE_PANELS = _note_panels
+    _plain_note = _plain_tm._note_link(ptk.SceneRecords.SHOTS.key)
     check(
         "through a plain logger a note names its panel as text (mirror of mayatk's)",
         _plain_note == "Open Shots",
@@ -3527,6 +3587,7 @@ try:
     _note_store.define_shot("NoteGoneShot", 9000, 9020, objects=["NoteGone"])
     bpy.data.objects.remove(_note_gone, do_unlink=True)
     _note_tm = SceneExporter().task_manager
+    _note_tm.NOTE_PANELS = _note_panels
     _note_tm.objects = [_note_kept]
     _note_log = _NoteLog()
     _note_tm.logger.addHandler(_note_log)
@@ -3771,10 +3832,15 @@ try:
     # web-delivery policy rather than the only thing that turns the pass on.
     # CONTRACT CHANGE (2026-09-21): Optimize Textures OFF resizes nothing -- the
     # policy's container, every pixel kept. Mirrors mayatk's test.
-    _policy = ptk.MeshConvert.web_delivery_texture_params()
+    # CONTRACT CHANGE (2026-12-08): and Original names no container -- each
+    # image keeps the one it has, a file any importer reads (a stock glTF
+    # importer without WebP read no texture of the untouched export).
+    _policy = ptk.MeshConvert.web_delivery_texture_params(
+        image_format=ptk.MeshConvert.ORIGINAL_IMAGE_FORMAT
+    )
     _full = {**_policy, "max_size": 0}
     check(
-        "neither dial set = the web container at full resolution, not a raw GLB",
+        "neither dial set = every image as it is, every pixel kept",
         _glb_params() == _full,
         f"{_glb_params()} vs {_full}",
     )
@@ -3786,7 +3852,7 @@ try:
     )
     _p = _glb_params(optimize=True, max_size=1024)
     check(
-        "optimize alone overrides the ceiling and keeps the policy container",
+        "optimize alone overrides the ceiling and names no container",
         _p == {**_policy, "max_size": 1024},
         f"{_p}",
     )
@@ -3804,7 +3870,7 @@ try:
     )
     _p = _glb_params(file_type="tga", optimize=False)
     check(
-        "a container glTF cannot embed falls back to the web-delivery container",
+        "a container glTF cannot embed leaves each image its own",
         _p == _full,
         f"{_p}",
     )
@@ -4179,10 +4245,12 @@ try:
         "a run with no tasks does not inherit the prior run's texture pass",
         first is True
         and exp_stale.task_manager.run.optimize_textures is False
-        # The untouched rows: the policy's container, every pixel kept (OFF
-        # resizes nothing since 2026-09-21) -- never the prior run's ceiling.
+        # The untouched rows: each image's own container, every pixel kept
+        # (OFF resizes nothing since 2026-09-21) -- never the prior run's ceiling.
         and exp_stale.task_manager.run.glb_texture_params()
-        == ptk.MeshConvert.web_delivery_texture_params(max_size=0),
+        == ptk.MeshConvert.web_delivery_texture_params(
+            image_format=ptk.MeshConvert.ORIGINAL_IMAGE_FORMAT, max_size=0
+        ),
         f"first={first}, second={exp_stale.task_manager.run.optimize_textures}",
     )
 
@@ -5740,11 +5808,11 @@ try:
         _presult is True
         and bool(_events)
         and _currents == sorted(_currents)
-        # Two phases and the two tasks every FBX write runs, both armed by
-        # ExportRun.from_tasks: the take split (since 2026-11-05) and the LOD
-        # read (since 2026-11-10).
-        and {t for _, t, _ in _events} == {4}
-        and _events[-1][:2] == (4, 4)
+        # Two phases and the three tasks every FBX write runs, armed by
+        # ExportRun.from_tasks: the take split (since 2026-11-05), the LOD
+        # read (since 2026-11-10) and the maps' own names (since 2026-12-07).
+        and {t for _, t, _ in _events} == {5}
+        and _events[-1][:2] == (5, 5)
         and any(m.startswith("Writing FBX") for m in _pmsgs)
         and any(m.startswith("Writing scene sidecar") for m in _pmsgs),
         f"result={_presult} events={_events}",

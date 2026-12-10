@@ -211,7 +211,11 @@ try:
     )
     check(
         "save template: renames + saves, and exits hard (artifact is the verdict)",
-        "cmds.file(rename=OUT_FILE)" in save_txt
+        # Saved beside OUT_FILE and renamed to it last: a mayapy that dies part way
+        # through its save leaves no artifact to count as finished (2026-12-09).
+        "cmds.file(rename=OUT_PART)" in save_txt
+        and "os.replace(OUT_PART, OUT_FILE)" in save_txt
+        and save_txt.index("save=True") < save_txt.index("os.replace(OUT_PART, OUT_FILE)")
         and "save=True" in save_txt
         # ProcessExit, never a bare os._exit: on Windows that still runs every DLL's
         # detach, where Maya's destructors fault -- a crash dump plus a [Recovered]
@@ -470,6 +474,8 @@ try:
         check(
             "rendered save script points at the staging sibling + the payload",
             f'OUT_FILE = r"{sa_staged.replace(os.sep, "/")}"' in sa_script
+            and f'OUT_PART = r"{ScriptRunDeliverer._partial_path(sa_staged).replace(os.sep, "/")}"'
+            in sa_script
             and not re.findall(r"__[A-Z][A-Z0-9_]*__", sa_script),
         )
         check(
@@ -718,11 +724,19 @@ try:
         um_cube.parent = um_root
         btk.assign_mat([um_cube], um_mat)
         um_before = {o.name for o in bpy.data.objects}, {m.name for m in bpy.data.meshes}
-        um_fbx = os.path.join(um_dir, "unshaded.fbx")
+        um_fbx = os.path.join(um_dir, "out", "unshaded.fbx")
+        os.makedirs(os.path.dirname(um_fbx))
         MayaBridge(maya_path="C:/fake/maya.exe")._export_fbx(
             [um_root, um_cube], um_fbx, {"INCLUDE_MATERIALS": False, "EMBED_TEXTURES": True}
         )
         um_file = ptk.FbxFile.load(um_fbx)
+        # A texture the send drops is copied nowhere (copying one in the cloud
+        # downloads it): the exporter's COPY wrote it beside the file. Fixed: 2026-12-09
+        check(
+            "no materials: no texture is copied beside the file",
+            os.listdir(os.path.dirname(um_fbx)) == ["unshaded.fbx"],
+            os.listdir(os.path.dirname(um_fbx)),
+        )
         check(
             "no materials: the objects ship under their own names",
             sorted(um_file.object_names("Model")) == ["um_group", "um_kid"],
@@ -1106,6 +1120,45 @@ try:
         "MB_bare" in manifest["scene_materials"],
         f"{manifest['scene_materials']}",
     )
+    os.remove(manifest_path)
+
+    # An image on disk in a format Maya cannot open is sent as a PNG too: the
+    # refusal read only images stored in the .blend. Fixed: 2026-12-09
+    disk_dir = tempfile.mkdtemp(prefix="btk_disk_webp_")
+    disk_made = bpy.data.images.new("MB_disk_Roughness", 4, 4)
+    disk_made.file_format = "WEBP"
+    disk_made.filepath_raw = os.path.join(disk_dir, "MB_disk_Roughness.webp")
+    disk_made.save()
+    disk_image = bpy.data.images.load(disk_made.filepath_raw)
+    bpy.data.images.remove(disk_made)
+    disk_mat = bpy.data.materials.new("MB_disk")
+    btk.MatUtils.get_node_tree(disk_mat, create=True)
+    disk_tex = disk_mat.node_tree.nodes.new("ShaderNodeTexImage")
+    disk_tex.image = disk_image
+    disk_mat.node_tree.links.new(
+        disk_tex.outputs["Color"],
+        next(n for n in disk_mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED").inputs["Roughness"],
+    )
+    bpy.ops.mesh.primitive_cube_add()
+    disk_cube = bpy.context.active_object
+    disk_cube.data.materials.append(disk_mat)
+    MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest([disk_cube], manifest_fbx)
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        disk_entry = next(e for e in json.load(fh)["materials"] if e["name"] == "MB_disk")
+    disk_sent = [m["file"] for m in disk_entry["maps"]]
+    check(
+        "manifest: an image on disk in a format Maya cannot open is sent as a PNG beside the payload, its own file kept",
+        len(disk_sent) == 1
+        and os.path.basename(disk_sent[0]) == "MB_disk_Roughness.png"
+        and os.path.normcase(disk_sent[0]).startswith(os.path.normcase(manifest_media) + os.sep)
+        and open(disk_sent[0], "rb").read(4) == bytes((0x89, 0x50, 0x4E, 0x47))
+        and disk_image.file_format == "WEBP"
+        and disk_image.filepath.endswith(".webp")
+        and os.path.isfile(os.path.join(disk_dir, "MB_disk_Roughness.webp")),
+        f"{disk_entry}",
+    )
+    shutil.rmtree(manifest_media, ignore_errors=True)
+    shutil.rmtree(disk_dir, ignore_errors=True)
     os.remove(manifest_path)
 
     # Maya opens files through the SYSTEM ANSI code page: an image in a project

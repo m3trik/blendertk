@@ -152,7 +152,10 @@ class _EnvUtilsInternal(object):
     @staticmethod
     def _write_scene_fbx(file_path, options, progress):
         """Export Scene's FBX: ``FbxUtils.export``, the toggles mapped to its
-        ``object_types`` / ``use_tspace`` / ``path_mode``."""
+        ``object_types`` / ``use_tspace`` / ``path_mode``; each light it writes
+        then its statement (``FbxUtils.state_lights``), as the Scene
+        Exporter's FBX states it."""
+        from blendertk.core_utils._core_utils import CoreUtils
         from blendertk.env_utils.fbx_utils import FbxUtils
 
         object_types = {"MESH", "EMPTY", "OTHER"}
@@ -162,6 +165,7 @@ class _EnvUtilsInternal(object):
             object_types.add("LIGHT")
         if options["include_skins"]:
             object_types.add("ARMATURE")
+        scope = list(CoreUtils.selected_objects()) if options["selection_only"] else None
         FbxUtils.export(
             filepath=file_path,
             selection_only=options["selection_only"],
@@ -170,6 +174,9 @@ class _EnvUtilsInternal(object):
             path_mode="COPY" if options["embed_textures"] else "AUTO",
             embed_textures=options["embed_textures"],
         )
+        # Every light the write can hold: the included ones, and a shadow
+        # source the type filter lets through (one the file lacks is passed over).
+        FbxUtils.state_lights(file_path, scope)
 
     @staticmethod
     def _write_scene_obj(file_path, options, progress):
@@ -218,7 +225,9 @@ class _EnvUtilsInternal(object):
         The scene's COMMITTED lightmaps ride the GLB (``LightmapWebExport.
         wired_for_export``: the record stamped for the export's lifetime and its
         files carried into the written file, a no-op on an unbaked scene), and the
-        written file is finished as mayatk's FBX2glTF route's is. Under ``window_context_override``: the bundled exporter calls
+        written file is finished as mayatk's FBX2glTF route's is, each light it
+        holds (``include_lights``) its statement, as the FBX route's GLB states it.
+        Under ``window_context_override``: the bundled exporter calls
         ``context.window.cursor_set``, an AttributeError windowless.
         """
         import bpy
@@ -226,21 +235,14 @@ class _EnvUtilsInternal(object):
         from blendertk.core_utils._core_utils import CoreUtils
         from blendertk.light_utils.lightmap_baker.web_export import LightmapWebExport
 
-        # A delivery GLB carries no lights, whatever include_lights says: each one
-        # left out is named once (LightmapWebExport.lights_left_out).
-        web = LightmapWebExport()
-        web.lights_left_out(
-            file_path,
-            list(CoreUtils.selected_objects()) if options["selection_only"] else None,
-        )
-        with web.wired_for_export(glb_path=file_path):
+        with LightmapWebExport().wired_for_export(glb_path=file_path):
             with CoreUtils.window_context_override():
                 bpy.ops.export_scene.gltf(
                     filepath=file_path,
                     export_format="GLB",
                     use_selection=options["selection_only"],
                     export_cameras=options["include_cameras"],
-                    export_lights=False,
+                    export_lights=options["include_lights"],
                     export_extras=True,  # carries the lightmaps record
                 )
 
@@ -1649,8 +1651,9 @@ class EnvUtils(_EnvUtilsInternal):
                 (:attr:`SCENE_WRITERS`).
             selection_only (bool): Write the selection, not the whole scene.
             include_cameras (bool): Cameras ride the FBX / GLB / USD.
-            include_lights (bool): Lights ride the FBX / USD. A GLB carries
-                none (each named in the log): a delivery GLB states no light.
+            include_lights (bool): Lights ride the FBX / GLB / USD. The GLB's
+                and the USD's are each light's statement; one a GLB cannot
+                state (an area light) is named in the log and left out.
             include_skins (bool): Armatures ride the FBX / USD.
             include_tangents (bool): Per-vertex tangent space (FBX).
             embed_textures (bool): Pack the maps into an FBX; an OBJ writes its

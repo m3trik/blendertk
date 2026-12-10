@@ -55,9 +55,12 @@ from blendertk.core_utils._core_utils import CoreUtils
 # each. Import-safe: nothing is applied until a ``with`` block asks for it.
 from blendertk.env_utils.upstream_patches import (
     KEY_INTERPOLATION,
+    LIGHT_SHADOWS,
     NODE_OFFSETS,
     NODE_SETTINGS,
+    PROPERTY_REPRS,
     SIBLING_ARMATURES,
+    TURNED_PARENTS,
 )
 
 # Bridge/export defaults: geometry + hierarchy, modifiers applied, selection-only — the safe
@@ -1423,23 +1426,41 @@ class _FbxUtilsInternal(object):
     @contextlib.contextmanager
     def _cloud_images_named():
         """The importer names a cloud-only texture without opening it: Blender reads a
-        file it loads, which downloads it, and a transfer needs only its path."""
+        file it loads, which downloads it, and a transfer needs only its path.
+
+        While it runs, each such image is of an empty file of its name (a stand-in),
+        so what the importer asks of one opens nothing: a transparency map's channels,
+        read to wire it, and a diffuse map's depth, read to take its alpha (measured
+        on 5.1.2 by access times: both opened their files). It reads no data there, as
+        from a file it cannot read: the map's color is wired and no alpha taken. Then
+        each image of a stand-in, a copy the importer made included, names its file,
+        read when something shows it (the USD pull's way, ``ptk.UsdLayers.redirected``).
+        """
+        import bpy
         from bpy_extras import image_utils
 
-        from blendertk.mat_utils._mat_utils import _MatUtilsInternal
-
         load = image_utils.load_image
+        with ptk.TempArtifacts("btk_fbx_cloud", policy="scoped") as scratch:
+            named = {}
 
-        def named(imagepath, *args, **kwargs):
-            if ptk.FileUtils.is_cloud_placeholder(imagepath):
-                return _MatUtilsInternal._named_image(os.path.normpath(imagepath))
-            return load(imagepath, *args, **kwargs)
+            def stand_in(imagepath, *args, **kwargs):
+                if not ptk.FileUtils.is_cloud_placeholder(imagepath):
+                    return load(imagepath, *args, **kwargs)
+                # A folder each (``dir_path`` mints one a call): two maps may share a name.
+                here = os.path.join(scratch.dir_path(), os.path.basename(imagepath))
+                open(here, "wb").close()
+                named[os.path.normcase(here)] = os.path.normpath(imagepath)
+                return bpy.data.images.load(here)
 
-        image_utils.load_image = named
-        try:
-            yield
-        finally:
-            image_utils.load_image = load
+            image_utils.load_image = stand_in
+            try:
+                yield
+            finally:
+                image_utils.load_image = load
+                for image in bpy.data.images if named else ():
+                    file = named.get(os.path.normcase(os.path.normpath(bpy.path.abspath(image.filepath))))
+                    if file:
+                        image.filepath = file
 
     @staticmethod
     def _take_layout(filepath: str, log: logging.Logger) -> Tuple[Any, Any]:
@@ -2879,7 +2900,11 @@ class FbxUtils(_FbxUtilsInternal):
         ``EMPTY`` -- forced, and said, over options that would drop it); a light the shadow record names as a
         plane's source passes a type filter without ``LIGHT``; and an animated
         write carries each shipped object's keyed ``hide_render`` as its FBX
-        ``Visibility`` curve, which the exporter does not write.
+        ``Visibility`` curve, which the exporter does not write; and what hangs
+        under a light or a camera stands where the scene has it, keys included
+        (``upstream_patches.TURNED_PARENTS``); a custom property FBX cannot hold
+        (a group, an ID pointer) is left out, not written as Python's repr
+        (``upstream_patches.PROPERTY_REPRS``).
 
         Returns:
             str: the written FBX path.
@@ -3015,7 +3040,11 @@ class FbxUtils(_FbxUtilsInternal):
                 ), FbxUtils._raw_write_scoped(
                     CoreUtils.selected_objects() if selection_only else ()
                 ):
-                    bpy.ops.export_scene.fbx(filepath=filepath, **opts)
+                    # What hangs under a light or a camera is written where the
+                    # scene has it (upstream_patches.TURNED_PARENTS), and no
+                    # custom property as Python's repr (PROPERTY_REPRS).
+                    with TURNED_PARENTS.applied(), PROPERTY_REPRS.applied():
+                        bpy.ops.export_scene.fbx(filepath=filepath, **opts)
                     # One rewrite of the file for what the exporter cannot
                     # write: the keyed visibility (_add_visibility_curves), and
                     # the armed takes, consumed by every write until
@@ -3192,10 +3221,12 @@ class FbxUtils(_FbxUtilsInternal):
             # Same contract as export above: io_scene_fbx reads context internally
             # (it selects the imported objects), so a window must be in context —
             # driven bare from tentacle's Qt event-pump timer, context.window is
-            # None and the op raises.
+            # None and the op raises. A light in the file no longer aborts the
+            # whole import (upstream_patches.LIGHT_SHADOWS).
             with CoreUtils.window_context_override(), SIBLING_ARMATURES.applied(), NODE_OFFSETS.applied():
-                with NODE_SETTINGS.applied(), KEY_INTERPOLATION.applied(), _FbxUtilsInternal._cloud_images_named():
-                    bpy.ops.import_scene.fbx(filepath=source, **fbx_opts)
+                with NODE_SETTINGS.applied(), KEY_INTERPOLATION.applied(), LIGHT_SHADOWS.applied():
+                    with _FbxUtilsInternal._cloud_images_named():
+                        bpy.ops.import_scene.fbx(filepath=source, **fbx_opts)
             created = [o for o in bpy.data.objects if o not in before]
         for image in bpy.data.images:
             # The importer spells a texture through the FBX's own folder
@@ -3434,6 +3465,58 @@ class FbxUtils(_FbxUtilsInternal):
             log.warning(f"FBX dependencies: not embedded -- the pass failed: {error}")
             log.debug("Dependency pass failed.", exc_info=True)
             return None
+
+    @staticmethod
+    def state_lights(
+        file_path: str,
+        objects: Optional[Iterable[Any]] = None,
+        logger: Optional[logging.Logger] = None,
+    ) -> Dict[str, List[str]]:
+        """Set each light of the FBX just written from its statement, so the
+        file, the GLB converted from it and the USD of the same scene state
+        one light (``ptk.MeshConvert.state_fbx_lights``; the FBX twin of
+        ``UsdUtils.state_lights``). Mirror of mayatk's
+        ``FbxUtils.state_lights``, by name, signature and behavior: the same
+        pass, each host's read; what each writer gets wrong differs.
+
+        Blender's FBX writer states a light as its energy times 100, a
+        point's watts like a sun's strength (measured 2026-12-08), which no
+        reader takes for the light Blender draws. Each light is read by
+        ``LightStatements.read`` and its FBX light set from the statement,
+        joined by its path, else by its name. Run right after the write,
+        before the GLB conversion or a reader opens the file; the scene is
+        not touched. The writer keys none of a light's values, so a light
+        whose data the scene animates is stated at the scene's frame, and
+        named. A light the file holds that the read states nothing of keeps
+        the writer's numbers, and is named once with the read's reason.
+
+        Parameters:
+            file_path: The FBX just written.
+            objects: The lights to state; ``None`` every light of the scene.
+                One the file does not hold is passed over.
+            logger: Where a light left as written or animated is named;
+                pythontk's otherwise.
+
+        Returns:
+            ``ptk.MeshConvert.state_fbx_lights``' report: the lights
+            ``"stated"``, and those left as written (``"unstated"``,
+            ``"ambiguous"``, ``"animated"``).
+        """
+        from blendertk.light_utils.light_statements import LightStatements
+
+        entries, refused = LightStatements._file_entries(objects)
+        report = ptk.MeshConvert.state_fbx_lights(file_path, entries, logger=logger)
+        LightStatements._name_animated("FBX", report["stated"], logger)
+        if refused and ptk.FbxFile.is_fbx(file_path):
+            held = {light["name"] for light in ptk.FbxFile.load(file_path, raw_payloads=False).lights()}
+            for name, said in refused.items():
+                if name in held:
+                    (logger or logging.getLogger(__name__)).info(
+                        "FBX: %s left as written, in Blender's numbers (%s)",
+                        name,
+                        " ".join(said) or "no statement",
+                    )
+        return report
 
     @staticmethod
     def finish_deliverable(

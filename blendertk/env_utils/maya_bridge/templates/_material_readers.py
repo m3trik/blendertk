@@ -409,6 +409,38 @@ _NODE_TABLE = {
         },
         "plain": {},
     },
+    # mayaUsd's node: what Maya's USD import builds.
+    "usdPreviewSurface": {
+        "kind": "shader",
+        "inputs": {
+            "diffuseColor": "baseColor",
+            "emissiveColor": "emission",
+            "roughness": "roughness",
+            "metallic": "metallic",
+            "opacity": "opacity",
+            "normal": "normal",
+            "occlusion": "ambientOcclusion",
+            "clearcoat": "coat",
+            "clearcoatRoughness": "coatRoughness",
+        },
+        "plain": {
+            "roughness": "r",
+            "metallic": "r",
+            "ambientOcclusion": "r",
+            "coat": "r",
+            "coatRoughness": "r",
+        },
+        "values": {
+            "diffuseColor": "base_color",
+            "metallic": "metallic",
+            "roughness": "roughness",
+            "emissiveColor": "emission_color",
+            "opacity": "opacity",
+            "clearcoat": "coat_weight",
+            "clearcoatRoughness": "coat_roughness",
+            "ior": "specular_ior",
+        },
+    },
 }
 
 # The plug types whose three children are one color's, or one vector's, components.

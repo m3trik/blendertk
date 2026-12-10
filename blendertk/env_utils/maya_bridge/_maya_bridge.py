@@ -185,7 +185,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
     # files, and a file node cannot read an image out of an FBX.
     embed_textures = False
     #: Blender's ``file_format`` values Maya's file node opens as 0 x 0
-    #: (measured on 2025): a stored image in one is sent as a PNG.
+    #: (measured on 2025): an image in one, on disk or stored, is sent as a PNG.
     MAYA_UNREADABLE_FORMATS = ("WEBP",)
 
     def __init__(self, maya_path: Optional[str] = None):
@@ -285,8 +285,8 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         and node-group plumbing export as NOTHING, so real production materials
         arrived in Maya gray (live report). The manifest carries each textured
         material's ORIGINAL image files (one stored in the .blend, with none on
-        disk, written out beside the payload for the Maya side to keep:
-        :meth:`_sent_image`); the Maya-side ``import`` template replays
+        disk, or in a format Maya cannot open, written out beside the payload
+        for the Maya side to keep: :meth:`_sent_image`); the Maya-side ``import`` template replays
         it through mayatk's existing ``BlenderSceneImport`` applier -- the same
         manifest contract the pull direction has always used. It also carries the
         exported Empties (name + display type), which the Maya side reads to
@@ -446,10 +446,9 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         carrier's exporter spells it: on FBX the object names (Blender's FBX
         writer keeps a name as it is; Maya's importer escapes what Maya cannot
         hold, and the Maya side respells), with the light's aim, since the
-        carrier reconciles a light's axis; on USD the light's prim as Blender's
-        USD writer wrote it into the payload (``UsdUtils.light_prim_path``: an
-        animated send writes it beneath its object's), else the object's
-        (``UsdUtils.export_prim_path``, no root prim). What a light's read
+        carrier reconciles a light's axis; on USD the object's prim
+        (``UsdUtils.export_prim_path``, no root prim), which Maya's importer reads
+        with the light's as one (``ptk.UsdObjects``). What a light's read
         reported is logged by name."""
         import bpy
 
@@ -464,15 +463,9 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         if not found:
             return []
         if self.carrier_of(payload_path) == "usd":
-            from pxr import Usd
-
-            stage = Usd.Stage.Open(payload_path) if os.path.isfile(payload_path) else None
-
-            def prim(o):  # the light's own prim where the payload holds one
-                path = stage and UsdUtils.light_prim_path(o, stage)
-                return (path or UsdUtils.export_prim_path(o)).strip("/").split("/")
-
-            lights, notices = LightStatements.entries(found, path=prim)
+            lights, notices = LightStatements.entries(
+                found, path=lambda o: UsdUtils.export_prim_path(o).strip("/").split("/")
+            )
         else:
             lights, notices = LightStatements.entries(found, aim=True)
         for notice in notices:
@@ -644,9 +637,10 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
 
     @classmethod
     def _sent_image(cls, image, payload_path: str) -> str:
-        """*image*'s file as the send of *payload_path* names it: its own, or,
-        for one stored in the .blend with none on disk, a copy written under
-        ``<payload>.media`` (one Maya cannot open as a PNG). The Maya side
+        """*image*'s file as the send of *payload_path* names it: its own, or a
+        copy written under ``<payload>.media`` of one stored in the .blend with
+        none on disk, and as a PNG of one in a format Maya cannot open
+        (:attr:`MAYA_UNREADABLE_FORMATS`), on disk or stored. The Maya side
         copies those into its project and removes them with the payload
         (``BlenderSceneImport.import_payload``'s ``media_home``)."""
         from blendertk.mat_utils._mat_utils import _MatUtilsInternal

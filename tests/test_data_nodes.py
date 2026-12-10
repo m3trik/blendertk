@@ -751,6 +751,29 @@ try:
     )
     BlenderShotStore.clear_active()
 
+    # A record this build cannot read went with its carrier once the merge ran
+    # (BACKLOG 2026-12-04): the carrier stays, holding it alone.
+    from blendertk.node_utils.data_nodes import _Carrier
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    _held_name = DataNodes.INTERNAL + ".001"
+    _held = bpy.data.objects.new(_held_name, None)
+    bpy.context.scene.collection.objects.link(_held)
+    _held[_SR.AUDIO_FILE_MAP.key] = _json.dumps({"2": "b.wav"})
+    _held[_SR.LIGHT_RIGS.key] = "{written by a newer build"
+    _ctx = DataNodes.merge_carriers(
+        {PRIVATE: _Carrier(DataNodes._object_values(_held), [_held])}, source="MOD"
+    )
+    _kept = bpy.data.objects.get(_held_name)
+    check(
+        "merge: a record that did not merge stays on its carrier, alone",
+        _SR.AUDIO_FILE_MAP.load(DataNodes) == {"2": "b.wav"}
+        and _kept is not None
+        and list(_kept.keys()) == [_SR.LIGHT_RIGS.key]
+        and any(_SR.LIGHT_RIGS.key in n for n in _ctx.notes),
+        [None if _kept is None else list(_kept.keys()), _ctx.notes],
+    )
+
     # --- crossings: the portable records as a hand-off's sections ---------------------
     bpy.ops.wm.read_factory_settings(use_empty=True)
     from blendertk.mat_utils.emissive_groups import EmissiveGroups

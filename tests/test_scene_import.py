@@ -65,10 +65,12 @@ try:
     txt = _template_text(_IMPORT_TEMPLATE)
 
     # ---- the template weighs a surface as its shader does -------------------
-    # openPBR's emissionLuminance is a GATE (nits, mayatk's ShaderAttributeMap)
-    # and its opacity is the scalar geometryOpacity: read as a clamped
-    # multiplier and through "opacity", a dim openPBR glowed at full and its
-    # fade shipped opaque. Run on the template's own functions against a
+    # openPBR's emissionLuminance is in nits, which Arnold renders 1000 of as a
+    # weight of 1 (mayatk's ShaderAttributeMap.VALUE_SCALES), and its opacity
+    # is the scalar geometryOpacity: read as a clamped multiplier and through
+    # "opacity", a dim openPBR glowed at full and its fade shipped opaque; read
+    # as a gate (on at any luminance), one dimmed to 200 nits still did
+    # (fixed 2026-12-09). Run on the template's own functions against a
     # stand-in cmds (the live conversion needs Maya). Added: 2026-10-31
     import ast as _ast
 
@@ -78,6 +80,7 @@ try:
         "_emission_weight",
         "_opacity",
         "EMISSION_WEIGHT_ATTRS",
+        "EMISSION_WEIGHT_SCALES",
         "OPACITY_ATTRS",
     }
     _nodes = [
@@ -105,9 +108,10 @@ try:
     _weight = _ns.get("_emission_weight")
     _opacity = _ns.get("_opacity")
     check(
-        "template: openPBR emission is a gate, not a multiplier",
+        "template: openPBR emission is its luminance as a weight (nits x 0.001)",
         _weight is not None
-        and _weight(_Cmds("openPBRSurface", emissionLuminance=0.25), "m") == 1.0
+        and abs(_weight(_Cmds("openPBRSurface", emissionLuminance=200.0), "m") - 0.2) < 1e-9
+        and abs(_weight(_Cmds("openPBRSurface", emissionLuminance=2000.0), "m") - 2.0) < 1e-9
         and _weight(_Cmds("openPBRSurface", emissionLuminance=0.0), "m") == 0.0,
     )
     check(
@@ -818,7 +822,6 @@ try:
         "usd template: armature transforms fold right after the open, before any reader",
         "def _fold_armature_transforms(cmds)" in usd_txt
         and "mtk.BlenderSceneImport.collapse_nested_levels" in usd_txt
-        and "joints=True" in usd_txt
         and usd_txt.find("_open_scene(cmds, SRC_PATH)")
         < _fold_at
         < usd_txt.find("scene_data = scene_data_sections("),
@@ -4356,7 +4359,7 @@ try:
         def mayaUSDExport(self, **kwargs):
             _calls.append(("export", kwargs.get("file")))
 
-    _ns = {"OUT_USD": "out.usd", "sys": sys, "re": __import__("re")}
+    _ns = {"OUT_PART": "out.part.usd", "sys": sys, "re": __import__("re")}
     exec(compile(_ast.Module(body=_usd_fns, type_ignores=[]), "<tmpl>", "exec"), _ns)
     _blocked = {"mayatk": None, "mayatk.env_utils": None, "mayatk.env_utils.usd": None}
     _saved = {k: sys.modules.get(k) for k in _blocked}

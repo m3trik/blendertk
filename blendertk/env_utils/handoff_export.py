@@ -460,7 +460,8 @@ class BlenderExportMixin:
         (``ptk.FbxMedia.drop_materials``; Blender's FBX exporter has no flag for it),
         so the objects ship as themselves, under the names the scene's records join
         them by. The ``data_export`` carrier (when :attr:`include_data_export`) joins
-        the export set.
+        the export set. Each light the set sends is then its statement in the file
+        (``FbxUtils.state_lights``), as in the Scene Exporter's FBX.
         """
         # Inside the export bracket, like the Scene Exporter: the stagers run
         # on entry, and their finish on exit AFTER the file exists (mirror of
@@ -515,12 +516,20 @@ class BlenderExportMixin:
             try:
                 shaded = bool(params.get("INCLUDE_MATERIALS", True))
                 if not shaded:
-                    fbx_opts["embed_textures"] = False  # none to embed
+                    # None to embed, and none to copy: the exporter's COPY copies
+                    # each texture beside the file, which downloads a cloud-only one.
+                    fbx_opts.update(embed_textures=False, path_mode="STRIP")
                 btk.FbxUtils.export_selection_fbx(
                     filepath=fbx_path, objects=list(objects) + carrier, **fbx_opts
                 )
                 if not shaded:
                     ptk.FbxMedia.drop_materials(fbx_path)
+                # Each light it writes as its statement, as the Scene Exporter's
+                # FBX states it: what a GLB converted from it reads (the web
+                # preview), and a carrier opened without its sidecar.
+                lights = [o for o in objects if getattr(o, "type", None) == "LIGHT"]
+                if lights:
+                    btk.FbxUtils.state_lights(fbx_path, lights, logger=self.logger)
             finally:
                 if wants_animation:
                     # Armed takes are sticky until cleared (``apply_takes``' own

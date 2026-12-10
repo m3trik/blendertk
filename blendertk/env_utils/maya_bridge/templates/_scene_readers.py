@@ -340,10 +340,9 @@ def scene_lights(cmds, carrier="fbx"):
     Each route passes its own: the FBX ships a light's transform as a null
     (lights never ride inside it: Blender 5.1's importer aborts on the first
     one), keyed by the transform's path, namespace kept, and loses its
-    rotation, so its entries carry the aim; on USD each is keyed by the light
-    prim mayaUsd writes (the shape's own beneath its transform's where the
-    transform holds another child) and carries no aim, a prim keeping the
-    rotation. The Blender side makes each node the light its entry states.
+    rotation, so its entries carry the aim; on USD each is keyed by its
+    transform's prim, which Blender's import reads with the shape's as one, and
+    carries no aim, a prim keeping the rotation. The Blender side makes each node the light its entry states.
     The entries come from mayatk's ``BlenderBridge._manifest_lights`` -- the
     send direction's writer, not a copy of it -- so without mayatk importable
     the scene arrives without them rather than not at all, and a printed line

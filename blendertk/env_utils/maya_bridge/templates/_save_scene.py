@@ -48,6 +48,10 @@ FBX_PATH = r"__PAYLOAD_PATH__"
 USD_EXTENSIONS = (".usd", ".usda", ".usdc", ".usdz")
 CARRIER = "usd" if FBX_PATH.lower().endswith(USD_EXTENSIONS) else "fbx"
 OUT_FILE = r"__OUT_FILE__"
+# What the save writes before it renames to OUT_FILE, its last step: a mayapy that
+# dies part way through its save leaves no OUT_FILE, so the run fails and the user's
+# file stands (the exit code cannot say it: standalone teardown crashes after good saves).
+OUT_PART = r"__OUT_PART__"
 # The file the user gets: OUT_FILE is its hidden staging sibling until the run
 # succeeds, so what is named after the scene is named after this.
 ARTIFACT_FILE = r"__ARTIFACT_FILE__"
@@ -291,8 +295,9 @@ def main():
     # The extension the caller asked for decides the writer: .mb only when explicitly
     # requested, since a .ma is diffable, greppable, and survives a version bump.
     file_type = "mayaBinary" if OUT_FILE.lower().endswith(".mb") else "mayaAscii"
-    cmds.file(rename=OUT_FILE)
+    cmds.file(rename=OUT_PART)
     cmds.file(save=True, type=file_type, force=True)
+    os.replace(OUT_PART, OUT_FILE)  # last: OUT_FILE exists once the save finished
     print("Saved {} object(s) into {}".format(len(imported), OUT_FILE))
 
 

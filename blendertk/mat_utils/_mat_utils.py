@@ -512,7 +512,8 @@ class _MatUtilsInternal:
         delivery, which embeds them; a send, whose reader copies them): its own
         (:meth:`_abspath`; a tile set keeps its token), or, for an image stored
         in the .blend whose file is not on disk, its stored bytes written out
-        under its own file name.
+        under its own file name; one in a format the reader cannot open, on
+        disk or stored, is written as a PNG.
 
         The copy is written once, in a folder of its content's own, never
         beside the scene, and the datablock is left as it is. It is scratch, so
@@ -523,8 +524,8 @@ class _MatUtilsInternal:
             image: A Blender image.
             store: The folder the copies go in, their reader's to remove.
                 Default: a ``ptk.TempArtifacts`` store, swept by age.
-            refuse: The ``file_format`` values the reader cannot open; one
-                stored so is written as a PNG.
+            refuse: The ``file_format`` values the reader cannot open; an
+                image in one, on disk or stored, is written as a PNG.
         """
         import hashlib
 
@@ -532,11 +533,16 @@ class _MatUtilsInternal:
 
         path = _MatUtilsInternal._abspath(image)
         stored = getattr(image, "packed_file", None)
-        if stored is None or image.source == "TILED" or (path and os.path.isfile(path)):
-            return path
-        data = bytes(stored.data)
-        name = os.path.basename(path) if path else CoreUtils.strip_dup_suffix(image.name)
+        on_disk = bool(path) and os.path.isfile(path)
         refused = image.file_format in refuse
+        if image.source == "TILED" or (on_disk and not refused) or (stored is None and not on_disk):
+            return path
+        if on_disk:  # refused: its own file is what the image reads
+            with open(path, "rb") as handle:
+                data = handle.read()
+        else:
+            data = bytes(stored.data)
+        name = os.path.basename(path) if path else CoreUtils.strip_dup_suffix(image.name)
         if refused:
             name = os.path.splitext(name)[0] + ".png"
         elif not os.path.splitext(name)[1]:
@@ -1912,15 +1918,24 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
             )
             return {}
 
-        # 4. Batch reprocess via the shared pythontk factory (the SSoT — same as Maya).
+        # 4. Batch reprocess via the shared pythontk factory (the SSoT — same as Maya): each
+        #    material's own files, one set per base name (a blend holds several). Two materials may
+        #    read different maps under one name, from two folders, beside maps they share. No file
+        #    the scene reads is written over.
+        mat_sets = {}
+        for mat, recs in mat_images.items():
+            files = sorted(path for _image, path in recs)
+            own = ptk.MapFactory.group_textures_by_set(files).values()
+            mat_sets[mat] = [tuple(each) for each in own]
+        read = (_MatUtilsInternal._abspath(image) for image in bpy.data.images)
         batch = dict(cfg)
         for k in ("max_workers", "move_to_folder", "dry_run"):
             batch.pop(k, None)
         try:
             processed = ptk.MapFactory.prepare_maps(
-                sorted(all_files),
+                {files: list(files) for sets in mat_sets.values() for files in sets},
                 output_dir=move_to,
-                group_by_set=True,
+                held=ptk.FileDependencies.holding(filter(None, read)),
                 max_workers=cfg.get("max_workers", 1) or 1,
                 **batch,
             )
@@ -1928,52 +1943,28 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
             cls.logger.error(f"Texture reprocessing failed: {error}")
             return {}
 
-        # 5. Normalize the factory result to ``{set_name: [files]}`` keyed the same way
-        #    ``group_textures_by_set`` keys the originals (a bare list == one set).
-        #    Each batch reads its files against each other (a set named for a lobe, ``Hero_Coat``,
-        #    keeps its base maps): the originals as one batch, each output set as one.
-        orig_sets = ptk.MapFactory.group_textures_by_set(sorted(all_files))
-        orig_types = ptk.MapFactory.resolve_map_types(sorted(all_files))
-        if isinstance(processed, list):
-            set_name = next(iter(orig_sets), "__single__")
-            processed = {set_name: processed}
-        file_to_set = {
-            _MatUtilsInternal._norm(f): set_name
-            for set_name, files in orig_sets.items()
-            for f in files
-        }
-        out_by_set_type, out_by_type, out_types = {}, {}, {}
-        for set_name, files in processed.items():
-            set_types = ptk.MapFactory.resolve_map_types(files)
-            out_types.update(set_types)
-            for f in files:
-                mt = set_types[f]
-                if mt is None:
-                    continue
-                out_by_set_type[(set_name, mt)] = f
-                out_by_type.setdefault(mt, f)
-        single_set = len(processed) == 1
-
-        # An input map can be *renamed* on output via the registry's input fallbacks (e.g. a
-        # ``Diffuse`` input becomes a ``Base_Color`` output). Invert the fallback table so each
-        # original node can find the output map it turned into — matched by exact type first, then
-        # by any output type the input is a recognized source for.
+        # 5. An input map can be *renamed* on output via the registry's input fallbacks (e.g. a
+        #    ``Diffuse`` input becomes a ``Base_Color`` output). Invert the fallback table so each
+        #    original node can find the output map it turned into — matched by exact type first,
+        #    then by any output type the input is a recognized source for. Each side is read as one
+        #    batch (a set named for a lobe, ``Hero_Coat``, keeps its base maps).
         in_to_outs = {}
         for out_type, sources in ptk.MapRegistry().get_fallbacks().items():
             for src in sources:
                 in_to_outs.setdefault(src, []).append(out_type)
 
-        def _matched_output(orig, set_name):
-            it = orig_types.get(orig) or ptk.MapFactory.resolve_map_type(orig, key=True)
-            for ot in [it] + in_to_outs.get(it, []):
-                hit = out_by_set_type.get((set_name, ot))
-                if (
-                    hit is None and single_set
-                ):  # fall back to map-type when the set name drifts
-                    hit = out_by_type.get(ot)
-                if hit and os.path.isfile(hit):
-                    return hit
-            return None
+        def _matched_outputs(files):
+            """``{original: (the file it became, its map type)}`` for one set."""
+            made = ptk.MapFactory.resolve_map_types(processed.get(files) or ())
+            by_type = {map_type: path for path, map_type in made.items() if map_type}
+            matched = {}
+            for orig, map_type in ptk.MapFactory.resolve_map_types(files).items():
+                for out_type in [map_type] + in_to_outs.get(map_type, []):
+                    hit = by_type.get(out_type)
+                    if hit and os.path.isfile(hit):
+                        matched[orig] = (hit, out_type)
+                        break
+            return matched
 
         # 6. Repath each material's image nodes to the matched processed output.
         results = {}
@@ -1988,21 +1979,17 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
             # grouped record — line-by-line logging puts a paragraph break
             # between every texture.
             mat_log = []
+            matched = {}
+            for files in mat_sets[mat]:
+                matched.update(_matched_outputs(files))
             for image, orig in recs:
-                new = _matched_output(
-                    orig, file_to_set.get(_MatUtilsInternal._norm(orig))
-                )
+                new, map_type = matched.get(orig, (None, None))
                 if new:
                     MatUtils.repath_image(image, new)
                     out_files.append(new)
                     updated += 1
                     if report:
-                        mt = (
-                            out_types.get(new)
-                            or ptk.MapFactory.resolve_map_type(new, key=True)
-                            or "?"
-                        )
-                        mat_log.append(f"{mt:<24} {os.path.basename(new)}")
+                        mat_log.append(f"{map_type:<24} {os.path.basename(new)}")
                 else:
                     skipped += 1
                     if report:

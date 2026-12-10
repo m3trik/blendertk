@@ -22,9 +22,13 @@ import pythontk as ptk
 
 __all__ = [
     "KEY_INTERPOLATION",
+    "LIGHT_SHADOWS",
     "NODE_OFFSETS",
     "NODE_SETTINGS",
+    "PROPERTY_REPRS",
+    "PUNCTUAL_SPEC",
     "SIBLING_ARMATURES",
+    "TURNED_PARENTS",
     "USD_COVERAGE",
 ]
 
@@ -619,3 +623,346 @@ def _coverage_still_glass() -> bool:
         [d for held in (bpy.data.objects, bpy.data.meshes, bpy.data.materials, bpy.data.images) for d in held if d not in kept]
     )
     return still
+
+
+TURNED_PARENTS = ptk.UpstreamPatch(
+    name="io_scene_fbx: what hangs under a light or a camera is turned with it",
+    target="io_scene_fbx.fbx_utils:ObjectWrapper.fbx_object_matrix",
+    reason=(
+        "FBX shines a light along its node's -Y and points a camera along its +X, "
+        "so fbx_object_matrix turns a LIGHT's local matrix by MAT_CONVERT_LIGHT and "
+        "a CAMERA's by MAT_CONVERT_CAMERA, and hands what hangs under it none of "
+        "the inverse: each child is written in its parent's Blender frame under a "
+        "parent the file turns 90 degrees. Blender's own importer takes the turn "
+        "back off a light's or a camera's children (find_correction_matrix's "
+        "parent_correction_inv). Measured: a mesh under a spot stood 0.9 m off, "
+        "turned about the light's X axis, its keys too; the GLB Blender writes "
+        "itself is right."
+    ),
+    tracker="https://projects.blender.org/blender/blender/issues (io_scene_fbx)",
+)
+
+
+@TURNED_PARENTS.replaces
+def _fbx_object_matrix(original, self, scene_data, rest=False, local_space=False, global_space=False):
+    """Take a light's or a camera's turn back off what hangs under it, so the
+    child stands in the file where the scene has it.
+
+    Only an object written in its parent's frame is turned back: one written in
+    world space (its parent not shipped, a mesh skinned to an armature, a
+    world-space ask) or in its own (``local_space``, the writer's step back out
+    of a parent's frame) is upstream's alone. Every frame the writer keys reads
+    its matrix here, so the keys are turned back too.
+    """
+    from io_scene_fbx.fbx_utils import MAT_CONVERT_CAMERA, MAT_CONVERT_LIGHT
+
+    matrix = original(self, scene_data, rest, local_space, global_space)
+    parent = self.parent
+    if (
+        local_space
+        or global_space
+        or self.parented_to_armature
+        or not parent
+        or self._tag not in {"OB", "DP"}
+        or parent._tag not in {"OB", "DP"}
+        or parent not in scene_data.objects
+        or (self._tag == "OB" and self.bdata.parent_type != "OBJECT")
+    ):
+        return matrix
+    turn = {"LIGHT": MAT_CONVERT_LIGHT, "CAMERA": MAT_CONVERT_CAMERA}.get(parent.bdata.type)
+    return turn.inverted() @ matrix if turn else matrix
+
+
+def _beam_child() -> tuple:
+    """Where the FBX writer states an empty 1 m down a spot's beam: its ``Lcl
+    Translation``, in the spot's FBX frame. FBX's spot shines along its node's
+    -Y, so the file is right when this is ``(0, -1, 0)``.
+
+    Written by ``export_scene.fbx`` as it stands (the stock writer, or the
+    replacement inside :meth:`~pythontk.UpstreamPatch.applied`) from a scene of
+    its own, removed after. Shared by the probe below and by ``test_fbx_utils``
+    (internal: a fixture, not surface), so both measure one file.
+    """
+    import os
+    import tempfile
+
+    import bpy
+
+    scene = bpy.data.scenes.new("beam_child")
+    light = bpy.data.lights.new("beam", "SPOT")
+    spot = bpy.data.objects.new("beam", light)
+    child = bpy.data.objects.new("beam_child", None)
+    try:
+        for obj in (spot, child):
+            scene.collection.objects.link(obj)
+        spot.location, spot.rotation_euler = (1.0, 2.0, 3.0), (0.3, 0.2, 0.5)
+        child.parent, child.location = spot, (0.0, 0.0, -1.0)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "beam.fbx")
+            with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+                bpy.ops.export_scene.fbx(filepath=path, bake_anim=False)
+            fbx = ptk.FbxFile.load(path, raw_payloads=False)
+            model = next(r for r in fbx.iter_objects() if r["name"] == "Model" and fbx.object_name(r) == child.name)
+            return next(
+                tuple(row["props"][4:7])
+                for block in model["children"]
+                if block["name"] == "Properties70"
+                for row in block["children"]
+                if row["props"][0] == b"Lcl Translation"
+            )
+    finally:
+        bpy.data.objects.remove(child)
+        bpy.data.objects.remove(spot)
+        bpy.data.lights.remove(light)
+        bpy.data.scenes.remove(scene)
+
+
+@TURNED_PARENTS.detects
+def _children_still_turned() -> bool:
+    """Whether the STOCK writer still states a spot's child in the spot's
+    Blender frame: 1 m down its beam written as (0, 0, -1), not (0, -1, 0)."""
+    return max(abs(a - b) for a, b in zip(_beam_child(), (0.0, -1.0, 0.0))) > 1e-4
+
+
+PROPERTY_REPRS = ptk.UpstreamPatch(
+    name="io_scene_fbx: a custom property FBX cannot hold is written as Python's repr",
+    target="io_scene_fbx.export_fbx_bin:fbx_data_element_custom_properties",
+    reason=(
+        "Its last branch writes str(value) for a value that is no string, number "
+        "or array: a group or an ID pointer goes out as text like '<bpy id prop: "
+        "owner=\"OBrig\", name=\"parts\", address=0x...>', a memory address that "
+        "changes every run and that no reader can use. Blender's importer reads it "
+        "back as a string where the scene held a group: an articulated rig's "
+        "delivery carried its part pointers so, and its re-import's rebuild raised "
+        "AttributeError on the text (measured on 5.1.2)."
+    ),
+    tracker="https://projects.blender.org/blender/blender/issues (io_scene_fbx)",
+)
+
+
+@PROPERTY_REPRS.replaces
+def _custom_properties(original, props, bid) -> None:
+    """Write *bid*'s custom properties as upstream does, less those it would write
+    as a repr: a group, an ID pointer, an empty array."""
+    held = [
+        (key, value)
+        for key, value in bid.items()
+        if isinstance(value, (str, int, float))
+        or getattr(value, "to_list", lambda: None)()
+    ]
+    return original(props, SimpleNamespace(items=lambda: held, bl_rna=bid.bl_rna))
+
+
+def _written_properties() -> list:
+    """The names of the custom properties the FBX writer states for an object
+    holding a string, a group and an ID pointer, as it stands (the stock writer,
+    or the replacement inside :meth:`~pythontk.UpstreamPatch.applied`).
+
+    Shared by the probe below and by ``test_fbx_utils`` (internal: a fixture, not
+    surface), so both measure one object.
+    """
+    import bpy
+    from io_scene_fbx import export_fbx_bin as writer
+    from io_scene_fbx.fbx_utils import elem_properties
+
+    obj = bpy.data.objects.new("written_properties", None)
+    try:
+        obj["text"] = "kept"
+        obj["group"] = {"count": 1}
+        obj["pointer"] = obj
+        props = elem_properties(None)
+        writer.fbx_data_element_custom_properties(props, obj)
+        return [bytes(p.props[0][4:]).decode() for p in props.elems]  # after its length
+    finally:
+        bpy.data.objects.remove(obj)
+
+
+@PROPERTY_REPRS.detects
+def _reprs_still_written() -> bool:
+    """Whether the STOCK writer still writes a group or an ID pointer as text."""
+    written = _written_properties()
+    return "group" in written or "pointer" in written
+
+
+LIGHT_SHADOWS = ptk.UpstreamPatch(
+    name="io_scene_fbx: a file holding a light imports nothing, its shadow read from no property",
+    target="io_scene_fbx.import_fbx:blen_read_light",
+    reason=(
+        "blen_read_light ends by copying the light's shadow setting to Cycles' "
+        "(lamp.cycles.cast_shadow = lamp.use_shadow). Cycles keeps it on the light "
+        "itself now, use_shadow, which its panel shows as Cast Shadow, and its "
+        "CyclesLightSettings has no cast_shadow: the AttributeError aborts the whole "
+        "import, so a file stating one light, as every delivered FBX states its "
+        "lights, left nothing in the scene (measured on 5.1.2). And it reads the "
+        "setting from CastShadow, a property no writer states: the FBX SDK's, "
+        "Blender's own writer's and pythontk's is CastShadows, so a light with its "
+        "shadow off came in casting one."
+    ),
+    tracker="https://projects.blender.org/blender/blender/issues (io_scene_fbx)",
+)
+
+
+@LIGHT_SHADOWS.replaces
+def _read_light(original, fbx_tmpl, fbx_obj, settings):
+    """Read the light as upstream does, its shadow setting read from the
+    property the FBX states it in (``CastShadows``) and landing where Cycles
+    keeps it: the light's own ``use_shadow``.
+
+    For the call alone, Cycles' light settings answer ``cast_shadow`` with
+    their light's ``use_shadow``, so every line of the reader stays upstream's.
+    Without Cycles, or with one that states the setting, it is read as it is.
+    """
+    import bpy
+    from io_scene_fbx import import_fbx as reader
+
+    # The type Cycles registered its ``Light.cycles`` pointer with.
+    held = getattr(vars(bpy.types.Light).get("cycles"), "keywords", {}).get("type")
+    if held is None or "cast_shadow" in held.bl_rna.properties:
+        lamp = original(fbx_tmpl, fbx_obj, settings)
+    else:
+        held.cast_shadow = property(
+            lambda self: self.id_data.use_shadow,
+            lambda self, value: setattr(self.id_data, "use_shadow", value),
+        )
+        try:
+            lamp = original(fbx_tmpl, fbx_obj, settings)
+        finally:
+            del held.cast_shadow
+    props = (
+        reader.elem_find_first(fbx_obj, b"Properties70"),
+        reader.elem_find_first(fbx_tmpl, b"Properties70", reader.fbx_elem_nil),
+    )
+    lamp.use_shadow = reader.elem_props_get_bool(props, b"CastShadows", lamp.use_shadow)
+    return lamp
+
+
+def _read_spot():
+    """``(stated, read)``: a spot set apart from every default, as set and as
+    the FBX reader reads it back from what the FBX writer wrote of it, each as
+    it stands (stock, or the replacement inside
+    :meth:`~pythontk.UpstreamPatch.applied`); *read* is None where the reader
+    aborted on it.
+
+    Written and read in a scene of its own, removed after. Shared by the probe
+    below and by ``test_fbx_utils`` (internal: a fixture, not surface), so both
+    measure one file.
+    """
+    import math
+    import os
+    import tempfile
+
+    import bpy
+
+    stated = {
+        "energy": 250.0,
+        "color": (1.0, 0.5, 0.25),
+        "spot_size": math.radians(60.0),
+        "spot_blend": 0.25,
+        "use_shadow": False,
+    }
+    scene = bpy.data.scenes.new("read_spot")
+    light = bpy.data.lights.new("read_spot", "SPOT")
+    spot = bpy.data.objects.new("read_spot", light)
+    kept = set(bpy.data.objects) | set(bpy.data.lights)
+    try:
+        scene.collection.objects.link(spot)
+        for setting, value in stated.items():
+            setattr(light, setting, value)
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "spot.fbx")
+            with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+                bpy.ops.export_scene.fbx(filepath=path, bake_anim=False)
+                try:
+                    bpy.ops.import_scene.fbx(filepath=path)
+                except RuntimeError as error:
+                    if "cast_shadow" not in str(error):
+                        raise
+                    return stated, None
+        read = next(o.data for o in scene.objects if o not in kept and o.type == "LIGHT")
+        return stated, {
+            setting: tuple(read.color) if setting == "color" else getattr(read, setting)
+            for setting in stated
+        }
+    finally:
+        made = [d for held in (bpy.data.objects, bpy.data.lights) for d in held if d not in kept]
+        bpy.data.batch_remove([*made, spot, light])
+        bpy.data.scenes.remove(scene)
+
+
+@LIGHT_SHADOWS.detects
+def _lights_still_abort() -> bool:
+    """Whether the STOCK reader still aborts on a light the STOCK writer wrote,
+    or reads it with another shadow setting than the one written."""
+    stated, read = _read_spot()
+    return read is None or read["use_shadow"] != stated["use_shadow"]
+
+
+PUNCTUAL_SPEC = ptk.UpstreamPatch(
+    name="io_scene_gltf2: a light is written against KHR_lights_punctual",
+    target="io_scene_gltf2.blender.exp.lights:gather_lights_punctual",
+    reason=(
+        "KHR_lights_punctual holds a spot's innerConeAngle below its "
+        "outerConeAngle and a color within 0 to 1. light_spots' "
+        "__gather_inner_cone_angle writes spot_size / 2 * (1 - spot_blend), the "
+        "outer angle itself for a spot with no soft edge, and lights' "
+        "__gather_color multiplies the color by temperature_color, a blackbody "
+        "color kept at its luminance, past 1 for a warm light. Nothing is "
+        "replaced: pythontk restates each light the writer wrote "
+        "(ptk.MeshConvert.state_written_glb_lights, which "
+        "LightmapWebExport._state_lights runs: the cone's limits are "
+        "LightStatement.punctual's, the color the statement's). Delete this entry, "
+        "and the _lights module's account of the two, when the writer keeps both "
+        "within the spec."
+    ),
+    tracker="https://github.com/KhronosGroup/glTF-Blender-IO/issues",
+)
+
+
+def _written_spot(restated: bool = False) -> dict:
+    """The ``KHR_lights_punctual`` light the glTF writer states for one spot
+    with no soft edge (``spot_blend`` 0) and a warm color temperature (2000 K),
+    from a scene of its own, removed after; with *restated*, as the file holds
+    it once ``ptk.MeshConvert.state_written_glb_lights`` has stated it.
+
+    Shared by the probe below and by ``test_fbx_utils`` (internal: a fixture,
+    not surface), so the defect and its correction are measured on one file.
+    """
+    import os
+    import tempfile
+
+    import bpy
+
+    scene = bpy.data.scenes.new("written_spot")
+    light = bpy.data.lights.new("written_spot", "SPOT")
+    spot = bpy.data.objects.new("written_spot", light)
+    try:
+        scene.collection.objects.link(spot)
+        light.spot_size, light.spot_blend = 1.0, 0.0
+        light.use_temperature, light.temperature = True, 2000.0
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "spot.glb")
+            with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+                bpy.ops.export_scene.gltf(
+                    filepath=path, export_format="GLB", export_lights=True, use_active_scene=True
+                )
+            if restated:
+                from blendertk.light_utils.light_statements import LightStatements
+
+                ptk.MeshConvert.state_written_glb_lights(path, LightStatements._file_entries([spot])[0])
+            with ptk.MeshConvert.open_glb(path) as edit:
+                return dict(edit.gltf["extensions"]["KHR_lights_punctual"]["lights"][0])
+    finally:
+        bpy.data.objects.remove(spot)
+        bpy.data.lights.remove(light)
+        bpy.data.scenes.remove(scene)
+
+
+@PUNCTUAL_SPEC.detects
+def _spot_still_off_spec() -> bool:
+    """Whether the STOCK glTF writer still states that spot's inner angle at its
+    outer one, or a color component past 1."""
+    written = _written_spot()
+    cone = written.get("spot") or {}
+    return cone.get("innerConeAngle", 0.0) >= cone.get("outerConeAngle", 0.0) or max(
+        written.get("color", (1.0, 1.0, 1.0))
+    ) > 1.0

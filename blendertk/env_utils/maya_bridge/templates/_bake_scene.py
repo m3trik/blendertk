@@ -41,6 +41,9 @@ import traceback
 
 SRC_FILE = r"__SRC_FILE__"
 OUT_BLEND = r"__OUT_BLEND__"
+# What the save writes before it is renamed to OUT_BLEND, the bake's last step: a
+# Blender that dies part way through its save leaves no OUT_BLEND, so the run fails.
+OUT_PART = r"__OUT_PART__"
 EXTRA_SYS_PATH = __EXTRA_SYS_PATH__
 # How the dense per-frame keys a conversion carries are reduced before the save: an
 # ``AnimUtils.OPTIMIZE_LEVELS`` key, or None to keep every key.
@@ -102,8 +105,9 @@ def main():
     # would be unresolvable for whoever links it (the absolute-path rule the FBX export
     # already follows).
     bpy.ops.wm.save_as_mainfile(
-        filepath=OUT_BLEND, check_existing=False, relative_remap=False, compress=True
+        filepath=OUT_PART, check_existing=False, relative_remap=False, compress=True
     )
+    os.replace(OUT_PART, OUT_BLEND)  # last: OUT_BLEND exists once the save finished
     print("Baked {} object(s) into {}".format(len(imported), OUT_BLEND), flush=True)
 
 

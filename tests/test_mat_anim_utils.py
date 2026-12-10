@@ -1047,6 +1047,77 @@ try:
             and os.path.isfile(new),
             f"{res} -> {new}",
         )
+
+        # Two materials may read different maps under one file name, from two folders, beside a
+        # map they share: each is converted from its own (production, 2026-12-07).
+        from PIL import Image as _Image
+
+        mu_looks = {}
+        mu_shared = os.path.join(mu_tmp, "rock_Base_Color.png")
+        _Image.new("RGB", (8, 8), (90, 80, 70)).save(mu_shared)
+        for mu_look, mu_folder, mu_grays in (
+            ("clean", mu_tmp, {"Metallic": 10, "Roughness": 60}),
+            ("worn", os.path.join(mu_tmp, "worn"), {"Metallic": 200, "Roughness": 140}),
+        ):
+            os.makedirs(mu_folder, exist_ok=True)
+            mu_mat = btk.create_mat("standard", name=f"MU_{mu_look}")
+            mu_images = {"Base_Color": bpy.data.images.load(mu_shared, check_existing=True)}
+            for mu_type, mu_gray in mu_grays.items():
+                mu_path = os.path.join(mu_folder, f"rock_{mu_type}.png")
+                _Image.new("L", (8, 8), mu_gray).save(mu_path)
+                mu_images[mu_type] = bpy.data.images.load(mu_path)
+            for mu_image in mu_images.values():
+                mu_mat.node_tree.nodes.new("ShaderNodeTexImage").image = mu_image
+            mu_looks[mu_look] = (mu_mat, mu_images)
+        btk.update_materials(
+            materials=[m for m, _images in mu_looks.values()],
+            config={
+                "output_extension": "tga",
+                "move_to_folder": os.path.join(mu_tmp, "names"),
+                "max_workers": 4,
+            },
+        )
+        mu_read = {}
+        for mu_look, (_mu_mat, mu_images) in mu_looks.items():
+            for mu_type, mu_image in mu_images.items():
+                with _Image.open(absp(mu_image)) as mu_open:
+                    mu_read[mu_look, mu_type] = (
+                        os.path.basename(absp(mu_image)),
+                        mu_open.convert("RGB").getpixel((4, 4)),
+                    )
+        check(
+            "update_materials: two materials' maps of one name stay apart, a shared map one file",
+            mu_read
+            == {
+                ("clean", "Base_Color"): ("rock_Base_Color.tga", (90, 80, 70)),
+                ("clean", "Metallic"): ("rock_Metallic.tga", (10, 10, 10)),
+                ("clean", "Roughness"): ("rock_Roughness.tga", (60, 60, 60)),
+                ("worn", "Base_Color"): ("rock_Base_Color.tga", (90, 80, 70)),
+                ("worn", "Metallic"): ("worn_rock_Metallic.tga", (200, 200, 200)),
+                ("worn", "Roughness"): ("worn_rock_Roughness.tga", (140, 140, 140)),
+            },
+            f"{mu_read}",
+        )
+
+        # A material that blends two sets keeps both: read as one, its two base colors were one
+        # (the review of the check above, 2026-12-07).
+        mu_mat = btk.create_mat("standard", name="MU_blend")
+        mu_blend = {}
+        for mu_stem, mu_gray in (("stone", 20), ("moss", 220)):
+            mu_path = os.path.join(mu_tmp, f"{mu_stem}_Base_Color.png")
+            _Image.new("RGB", (8, 8), (mu_gray,) * 3).save(mu_path)
+            mu_blend[mu_stem] = bpy.data.images.load(mu_path)
+            mu_mat.node_tree.nodes.new("ShaderNodeTexImage").image = mu_blend[mu_stem]
+        btk.update_materials(
+            materials=[mu_mat],
+            config={"output_extension": "tga", "move_to_folder": os.path.join(mu_tmp, "blend")},
+        )
+        check(
+            "update_materials: a material that blends two sets keeps both",
+            {k: os.path.basename(absp(i)) for k, i in mu_blend.items()}
+            == {"stone": "stone_Base_Color.tga", "moss": "moss_Base_Color.tga"},
+            f"{[absp(i) for i in mu_blend.values()]}",
+        )
     else:
         lines.append(
             "OK   update_materials full reprocess SKIPPED (no PIL in this Blender)"

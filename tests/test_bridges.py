@@ -787,6 +787,7 @@ try:
                 "_save_scene.py",
                 FBX_PATH=_sent,
                 OUT_FILE=os.path.join(_sent, "lost.blend"),  # under a file: no such folder
+                OUT_PART=os.path.join(_sent, "lost.part.blend"),
                 ARTIFACT_FILE=_lost,
             )
             try:
@@ -800,9 +801,42 @@ try:
                 f"{_failed} {sorted(os.listdir(os.path.dirname(_lost)))}",
             )
 
-            # The save: the stream goes beside the .blend, named relative to it.
+            # A save that dies before its rename leaves no .blend: it saved straight to
+            # __OUT_FILE__, so an app that died part way through left a non-empty file
+            # the run counted as finished, which replaced the user's (2026-12-09).
             _out = os.path.join(_store.dir_path(), "cloth.blend")
-            _ns = _send_template("_save_scene.py", FBX_PATH=_sent, OUT_FILE=_out, ARTIFACT_FILE=_out)
+            _part = os.path.join(_store.dir_path(), "cloth.part.blend")
+            _replace = os.replace
+
+            def _died(src, dst, *args, **kwargs):
+                if os.path.normcase(os.path.abspath(src)) == os.path.normcase(_part):
+                    raise SystemExit(3)
+                return _replace(src, dst, *args, **kwargs)
+
+            _ns = _send_template(
+                "_save_scene.py", FBX_PATH=_sent, OUT_FILE=_out, OUT_PART=_part, ARTIFACT_FILE=_out
+            )
+            os.replace = _died
+            try:
+                _ns["main"]()
+                _died_mid_save = False
+            except SystemExit:
+                _died_mid_save = True
+            finally:
+                os.replace = _replace
+            check(
+                "mayatk/_save_scene.py: a save that dies before its rename leaves no .blend",
+                _died_mid_save and not os.path.exists(_out) and os.path.isfile(_part),
+                f"{_died_mid_save} {sorted(os.listdir(os.path.dirname(_out)))}",
+            )
+            for _left in (_part, os.path.join(_store.dir_path(), "cloth.points.usd")):
+                if os.path.exists(_left):
+                    os.remove(_left)
+
+            # The save: the stream goes beside the .blend, named relative to it.
+            _ns = _send_template(
+                "_save_scene.py", FBX_PATH=_sent, OUT_FILE=_out, OUT_PART=_part, ARTIFACT_FILE=_out
+            )
             _ns["main"]()
             os.remove(_sent)
             _bpy.ops.wm.open_mainfile(filepath=_out)
@@ -821,6 +855,152 @@ try:
                 f"{[c.filepath for c in _caches]} {_heights}",
             )
             _bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    # ---- the conversions: a death before the rename leaves no artifact --------
+    # Each wrote its artifact in place: an app that died part way through its
+    # export or save left a non-empty file the run counted as finished (the exit
+    # code is advisory), which the pull imported or cached. Each writes its part
+    # (ScriptRunner.part_path, __OUT_PART__) and renames it last (2026-12-09):
+    # mayatk's two Blender-side conversions, blendertk's own bake and its re-save
+    # of a bake into the project, run here.
+    from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport as _MSI
+
+    def _run_dying(main, part):
+        """Run *main* with the rename of *part* dying (the app's death at the
+        write's last step; every other rename runs); whether it died there."""
+        real = os.replace
+
+        def _replace_or_die(src, dst, *args, **kwargs):
+            if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(part)):
+                raise SystemExit(3)
+            return real(src, dst, *args, **kwargs)
+
+        os.replace = _replace_or_die
+        try:
+            main()
+        except SystemExit:
+            return True
+        finally:
+            os.replace = real
+        return False
+
+    def _conversion(path, rendered):
+        """The ``main`` of template *path* rendered with *rendered* (a
+        renderer's ``__KEY__`` context), its module's last lines -- the child's
+        exit -- left out."""
+        module = _ast.parse(_ptk.StrUtils.replace_delimited(_mtk_source(path), rendered))
+        body = [n for n in module.body if not isinstance(n, (_ast.Try, _ast.Expr))]
+        ns = {}
+        exec(compile(_ast.Module(body=body, type_ignores=[]), path, "exec"), ns)
+        return ns["main"]
+
+    def _slashed(path):
+        return path.replace("\\", "/")
+
+    with _ptk.TempArtifacts("btk_conversion_dies", policy="scoped") as _store:
+        _folder = _store.dir_path()
+        _bpy.ops.wm.read_factory_settings(use_empty=True)
+        _bpy.ops.mesh.primitive_cube_add()
+        _bpy.context.active_object.name = "crate"
+        _blend = os.path.join(_folder, "room.blend")
+        _bpy.ops.wm.save_as_mainfile(filepath=_blend, copy=True)
+        _payload = os.path.join(_folder, "room.fbx")
+        _bpy.ops.export_scene.fbx(filepath=_payload)
+        for _name, _token, _file in (
+            ("_import_scene.py", "OUT_FBX", "conv.fbx"),
+            ("_import_scene_usd.py", "OUT_USD", "conv.usd"),
+        ):
+            _path = os.path.join(_mtk_templates, _name)
+            if not os.path.isfile(_path):
+                lines.append(f"SKIP mayatk/{_name}: sibling checkout absent | {_path}")
+                continue
+            _out = os.path.join(_folder, _file)
+            _part = _ptk.ScriptRunner.part_path(_out)
+            _main = _conversion(
+                _path,
+                {
+                    "SRC_PATH": _slashed(_blend),
+                    _token: _slashed(_out),
+                    "OUT_PART": _slashed(_part),
+                    "EMBED_TEXTURES": "False",
+                    "INCLUDE_ANIMATION": "False",
+                    "TEX_DIR": "",
+                    "EXTRA_SYS_PATH": "[]",
+                    "RIG_MODE": repr("auto"),
+                    "RIG_CAPABILITY": repr(""),
+                    "MANIFEST_VERSION": repr(_ptk.HandoffManifest.VERSION),
+                },
+            )
+            _died = _run_dying(_main, _part)
+            check(
+                f"mayatk/{_name}: a conversion that dies before its rename leaves no artifact",
+                _died and not os.path.exists(_out) and os.path.isfile(_part),
+                f"{_died} {sorted(os.listdir(_folder))}",
+            )
+
+        # blendertk's bake, rendered by its own renderer.
+        _out = os.path.join(_folder, "bake.blend")
+        _part = _ptk.ScriptRunner.part_path(_out)
+        _source = _MSI().render_bake_script(_payload, _out)
+        _module = _ast.parse(_source)
+        _ns = {}
+        exec(
+            compile(
+                _ast.Module(
+                    body=[n for n in _module.body if not isinstance(n, (_ast.Try, _ast.Expr))],
+                    type_ignores=[],
+                ),
+                "_bake_scene.py",
+                "exec",
+            ),
+            _ns,
+        )
+        _died = _run_dying(_ns["main"], _part)
+        check(
+            "_bake_scene.py: a bake that dies before its rename leaves no .blend",
+            _died and not os.path.exists(_out) and os.path.isfile(_part),
+            f"{_died} {sorted(os.listdir(_folder))}",
+        )
+
+        # Its re-save of a bake from temp into the project's slot, the same way.
+        _slot = os.path.join(_folder, "slot.blend")
+        _part = _ptk.ScriptRunner.part_path(_slot)
+        _rehomed = {}
+
+        class _Bakes:
+            def rehome(self, baked_path, project, produce):
+                produce(baked_path, _slot, {"source": "C:/elsewhere/room.ma"})
+                return _slot
+
+        def _run_here(app, script_text, *, artifact, launch_args=None, **_kwargs):
+            """The runner, in this Blender: the bake opened, the script run, the
+            run judged by its artifact."""
+            _bpy.ops.wm.open_mainfile(filepath=launch_args("script.py")[2])
+            _rehomed["died"] = _run_dying(lambda: exec(script_text, {}), _part)
+            if not os.path.isfile(artifact):
+                raise RuntimeError(f"no artifact {artifact}")
+
+        _saved = (
+            _MSI.__dict__["bake_source"],
+            _MSI.__dict__["_bakes"],
+            _ptk.ScriptRunner.__dict__["run_script_to_artifact"],
+        )
+        _MSI.bake_source = classmethod(lambda cls, path: "C:/elsewhere/room.ma")
+        _MSI._bakes = classmethod(lambda cls: _Bakes())
+        _ptk.ScriptRunner.run_script_to_artifact = staticmethod(_run_here)
+        try:
+            _MSI().rehome_bake(_blend, project=_folder)
+            _refused = False
+        except RuntimeError:
+            _refused = True
+        finally:
+            _MSI.bake_source, _MSI._bakes, _ptk.ScriptRunner.run_script_to_artifact = _saved
+        check(
+            "rehome_bake: a re-save that dies before its rename leaves no bake",
+            _refused and _rehomed.get("died") and not os.path.exists(_slot) and os.path.isfile(_part),
+            f"{_refused} {_rehomed} {sorted(os.listdir(_folder))}",
+        )
+        _bpy.ops.wm.read_factory_settings(use_empty=True)
     _scene = _bpy.context.scene
 
     # ---- mayatk's pull template: what the FBX exporter drops ships as an Empty -----

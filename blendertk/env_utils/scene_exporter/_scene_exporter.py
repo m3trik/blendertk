@@ -99,8 +99,8 @@ from blendertk.env_utils.usd import UsdUtils
 #
 # skips the scene-range take entirely. So the shipped FBX had NO take covering
 # the scene range: ``set_bake_animation_range`` could not affect the file at all,
-# and independently-authored curves (a mesh's action and EmissiveGroups' staged
-# weight-curve proxies) landed in SEPARATE takes, each rebased to frame 1 —
+# and independently-authored curves (two objects' own actions) landed in
+# SEPARATE takes, each rebased to frame 1 —
 # i.e. silently time-misaligned with each other in the engine. One scene-range
 # take is also what mayatk's FBX path produces (FBXExportBakeComplexStart/End),
 # so this is the parity-correct setting; per-shot takes, replacing it, are the
@@ -368,7 +368,7 @@ class SceneExporter(ptk.SceneExporterBase):
             self._setup_file_logging()
 
         # Everything from here on can stage export-transient state (scene units,
-        # the bake frame range, EmissiveGroups' keyed-weight curve proxies) that
+        # the bake frame range, the bake's, snap's and tie's keys) that
         # must survive the FBX write and be undone right after it. The outer
         # ``finally`` is what guarantees "right after it" on EVERY exit —
         # a failed check, an aborted task, an empty export set, or a raising
@@ -605,6 +605,9 @@ class SceneExporter(ptk.SceneExporterBase):
                 # Each LOD group's switch heights, which Blender's writer
                 # leaves out of its LodGroup -- before the GLB reads them.
                 self.task_manager._state_lod_thresholds(fbx_write_path)
+                # Each light as its statement, before the GLB reads the file:
+                # the FBX, its GLB and a USD state one light (mirror of mayatk).
+                FbxUtils.state_lights(fbx_write_path, logger=self.logger)
             export_succeeded = True
 
             deliverable_path = self.export_path
@@ -895,72 +898,6 @@ class SceneExporter(ptk.SceneExporterBase):
             scene=scene,
             folder=os.path.basename(os.path.dirname(scene_path)),
         )
-
-    def resolve_export_path(
-        self,
-        pattern: Optional[str] = None,
-        export_dir: Optional[str] = None,
-        output_format: str = "fbx",
-        *,
-        report: bool = True,
-    ) -> Dict[str, Any]:
-        """Resolve the Output Filename field into the file(s) an export writes.
-
-        ONE call behind the write and the panel's "writes" preview, so the two
-        cannot disagree (mirror of mayatk): this file's tokens
-        (:meth:`name_context`) through ``ptk.ExportProfile.resolve_output_path``,
-        the rule both DCC panels share (wildcard, ``{n}`` counter, the files the
-        format ships).
-
-        Parameters:
-            pattern: The Output Filename text.
-            export_dir: The folder written to; the counter scans it.
-            output_format: An :attr:`OUTPUT_EXTENSIONS` key.
-            report: Log what the pattern hit. The tooltip passes False: it
-                resolves on every hover and shows the diagnostics itself.
-
-        Returns:
-            ``ExportProfile.resolve_output_path``'s dict (``path``, ``paths``,
-            ``n``, ``expanded``, ...) plus ``"context"``, the token values it
-            resolved against.
-        """
-        context = self.name_context()
-        resolved = ptk.ExportProfile.resolve_output_path(
-            pattern,
-            context,
-            export_dir or "",
-            output_format=output_format,
-        )
-        if report:
-            for level, message in ptk.ExportProfile.naming_report(
-                resolved, self.NAME_TOKENS
-            ):
-                getattr(self.logger, level)(message)
-        return dict(resolved, context=context)
-
-    def generate_export_path(
-        self,
-        *,
-        extension: str = ".fbx",
-        output_format: Optional[str] = None,
-    ) -> str:
-        """The full export path, from the fields :meth:`perform_export` stamps.
-
-        A view of :meth:`resolve_export_path`, which the panel's preview calls
-        too.
-
-        Parameters:
-            extension: ``.usdz`` (or ``.usd``) selects the USD format when
-                *output_format* is not given; anything else FBX.
-            output_format: An :attr:`OUTPUT_EXTENSIONS` key.
-        """
-        if output_format is None:
-            output_format = "usd" if extension.lower() in (".usdz", ".usd") else "fbx"
-        return self.resolve_export_path(
-            self.output_name,
-            self.export_dir,
-            output_format=output_format,
-        )["path"]
 
     # ------------------------------------------------------------------ FBX export presets
     # (pythontk.PresetStore-backed named dicts of export_scene.fbx kwargs -- see module
@@ -1348,9 +1285,8 @@ class SceneExporter(ptk.SceneExporterBase):
         preset keeps its content choices: an ``fbx_glb`` run's FBX carries a light
         or a camera only where they include ``LIGHT`` or ``CAMERA`` (Blender's
         ``default`` preset does; the built-in defaults and ``game_asset`` leave
-        both out). A light the FBX carries, which Unity reads, the GLB built from
-        it does not (the build strips each and names it once:
-        ``ptk.MeshConvert.strip_glb_baked_lights``); a camera it carries rides
+        both out). A light the FBX carries the GLB built from it carries too,
+        as glTF means it (``ptk.MeshConvert.state_glb_lights``); a camera it carries rides
         both, the viewer starting from one and aiming the highlight pass's eye
         with it. Mutates *fbx_options* in place and logs any repair."""
         if not getattr(run, "create_glb", False):
@@ -1376,8 +1312,8 @@ class SceneExporter(ptk.SceneExporterBase):
         Blender's own default (both ``True``), ``export_fbx_bin.fbx_animations``
         writes one take *per action*, each start-zeroed, and **skips the
         scene-range take entirely** — so ``set_bake_animation_range`` cannot affect
-        the file and independently-authored curves (a mesh's action vs.
-        EmissiveGroups' staged weight proxies) land in separate takes, silently
+        the file and independently-authored curves (two objects' own actions)
+        land in separate takes, silently
         time-misaligned in the engine. One scene-range take is also what mayatk's
         FBX path produces, so it is the parity-correct shape; per-shot takes,
         replacing it, are the job of ``apply_declared_takes``, never an accident

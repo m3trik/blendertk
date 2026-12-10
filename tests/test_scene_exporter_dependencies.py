@@ -411,7 +411,7 @@ try:
     check(
         "data node off: each file's note names no record and says they were left out",
         all(
-            note["records"] == {} and [l for l in note["left_out"] if l.startswith("records (")]
+            note["records"] == {} and [line for line in note["left_out"] if line.startswith("records (")]
             for note in plain_notes
         ),
         f"{[note and (note['records'], note['left_out']) for note in plain_notes]}",
@@ -446,6 +446,61 @@ try:
     extracted = ptk.UsdDelivery.extract(os.path.join(own_out, "own.usdz"), own_out, ["Crate_Lightmap.exr"])
     with open(extracted["Crate_Lightmap.exr"], "rb") as inside, open(lightmap, "rb") as source:
         check("a USD ships the exported object's own map", inside.read() == source.read())
+
+    # A delivered file knows a map by its file name, so two folders' maps of one
+    # name were one map in it: each has its own for the write, and the scene
+    # keeps its paths (mirror of mayatk's
+    # test_two_maps_of_one_name_ship_under_two). 2026-12-07
+    woods, wood_paths = [], {}
+    for look, color in (("Oak", (0.8, 0.2, 0.1, 1.0)), ("Pine", (0.1, 0.3, 0.6, 1.0))):
+        wood = bpy.data.images.new(f"{look}_wood", 4, 4)
+        wood.pixels.foreach_set(color * 16)
+        wood.filepath_raw = os.path.join(root, look.lower(), "Wood_Base_color.png")
+        wood.file_format = "PNG"
+        os.makedirs(os.path.dirname(wood.filepath_raw), exist_ok=True)
+        wood.save()
+        wood_paths[wood.name] = wood.filepath
+        wood_mat = bpy.data.materials.new(f"{look}_mat")
+        tree = MatUtils.get_node_tree(wood_mat, create=True)
+        tex_node = tree.nodes.new("ShaderNodeTexImage")
+        tex_node.image = wood
+        tree.links.new(tex_node.outputs["Color"], tree.nodes["Principled BSDF"].inputs["Base Color"])
+        bpy.ops.mesh.primitive_cube_add(size=2)
+        woods.append(bpy.context.active_object)
+        woods[-1].name = look
+        woods[-1].data.materials.append(wood_mat)
+    for wood_format in ("fbx", "usd"):
+        wood_out = os.path.join(root, f"woods_{wood_format}")
+        os.makedirs(wood_out, exist_ok=True)
+        SceneExporter().perform_export(
+            export_dir=wood_out,
+            objects=woods,
+            output_name="woods",
+            export_visible=True,
+            tasks={"export_data_node": True, "output_format": wood_format},
+        )
+        reader = ptk.UsdDelivery if wood_format == "usd" else ptk.FbxMedia
+        wood_file = os.path.join(wood_out, "woods.usdz" if wood_format == "usd" else "woods.fbx")
+        wood_record = reader.records(wood_file)["materials"]
+        worn = {}
+        for each in wood_record["materials"]:
+            index = each["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+            uri = wood_record["images"][wood_record["textures"][index]["source"]]["uri"]
+            with open(reader.extract(wood_file, wood_out, [uri])[uri], "rb") as inside:
+                worn[each["name"]] = (uri, inside.read())
+        wanted = {}
+        for look, uri in (("Oak", "Wood_Base_color.png"), ("Pine", "pine_Wood_Base_color.png")):
+            with open(os.path.join(root, look.lower(), "Wood_Base_color.png"), "rb") as source:
+                wanted[f"{look}_mat"] = (uri, source.read())
+        check(
+            f"{wood_format}: two maps of one name ship under two, each material wearing its own",
+            worn == wanted,
+            f"{ {name: (uri, len(data)) for name, (uri, data) in worn.items()} }",
+        )
+    check(
+        "the scene's images keep their paths",
+        {name: bpy.data.images[name].filepath for name in wood_paths} == wood_paths,
+    )
 
     # Exporting again embeds nothing twice.
     again = ptk.FbxMedia.embed_dependencies(fbx, search_dirs=[images])

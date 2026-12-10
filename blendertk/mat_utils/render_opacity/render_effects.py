@@ -1328,14 +1328,17 @@ class RenderEffects(ptk.LoggingMixin):
         from blendertk.env_utils.fbx_utils import FbxUtils
 
         record = cls.export_record(ptk.ExportContext(mode=ptk.ExportContext.AUTHORING))
-        FbxUtils.publish_authored({ptk.SceneRecords.VISIBILITY: record})
-        if record is None:
+        # What the commit stored; one it refused is said there, left as stored.
+        text = FbxUtils.publish_authored({ptk.SceneRecords.VISIBILITY: record}).published(
+            ptk.SceneRecords.VISIBILITY
+        )
+        if text is None:
             return None
         cls.logger.info(
             "Render effects: published %d curve(s).",
             len(record.payload.get("curves") or []),
         )
-        return record.text
+        return text
 
     @staticmethod
     def _scene_fps() -> float:

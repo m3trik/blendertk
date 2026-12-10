@@ -6,7 +6,7 @@
 Every material an export ships, read from the file as staged for the write
 into the host-free model that states it (``ptk.MaterialFamilies``): the
 record the FBX carries (``ptk.SceneRecords.MATERIALS``, literal glTF 2.0),
-which the GLB built from that FBX copies as its own materials and unitytk
+which the GLB built from that FBX copies as its own materials and a Unity import
 shades from. Its one write is glTF's own cost: each material's metal and
 roughness maps packed into one image, a delivery file written into the pack
 store and never into a source folder

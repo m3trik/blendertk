@@ -199,7 +199,7 @@ try:
     out = export("anim.usda", selection_only=False, frame_range=(1, 5), opts={"export_animation": True})
     stage = Usd.Stage.Open(out)
     path = UsdUtils.light_prim_path(fill, stage, "")
-    check("[animated] the light is written beneath its object (unmerged)", path == "/fill/fill_lamp", path)
+    check("[animated] the light is one prim, its object's, as a still one is", path == "/fill", path)
     attr = stage.GetPrimAtPath(path or "/none").GetAttribute("inputs:intensity")
     check("[animated] its energy is sampled at each frame", attr and attr.GetTimeSamples() == [1.0, 2.0, 3.0, 4.0, 5.0],
           attr and attr.GetTimeSamples())
@@ -214,11 +214,11 @@ try:
     check("[animated] nothing animated is written still", not [s for s in said if "animated" in s], said)
     del stage
 
-    # The Maya send keys its sidecar to the light prim the writer wrote.
+    # The Maya send keys its sidecar to the light's object: one prim (ptk.UsdObjects).
     from blendertk.env_utils.maya_bridge._maya_bridge import MayaBridge
 
     entries = MayaBridge(maya_path="C:/fake/maya.exe")._manifest_lights([fill], out)
-    check("[animated send] the sidecar names the light's prim", [e["path"] for e in entries] == [["fill", "fill_lamp"]],
+    check("[animated send] the sidecar names the light by its object", [e["path"] for e in entries] == [["fill"]],
           [e["path"] for e in entries])
 
     # ------------------------------------------------------------- a plate whose world scale animates

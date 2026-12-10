@@ -1,7 +1,8 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Scene-level export tasks (mirror of mayatk's): the working unit and the
-export-set filters.
+"""Scene-level export tasks (mirror of mayatk's): the export-set filters, and
+the working unit, Blender's alone (its FBX scales by it and its USD states it;
+Maya's delivery is the same size in any).
 """
 
 from typing import Any, Dict, List, Optional

@@ -472,13 +472,12 @@ class _TaskDefinitionsMixin:
                         "container, which still supplies bit depth and budget.",
                         "Each destination clamps what it cannot carry: a "
                         "scene file node and an FBX cannot read KTX2, so the "
-                        "scene keeps its own container there, and a GLB falls "
-                        "back to the web default (WebP) for anything glTF "
-                        "cannot embed (PNG/JPEG/WebP/KTX2 are the ones it "
-                        "can).",
+                        "scene keeps its own container there, and a GLB's "
+                        "images keep theirs for anything glTF cannot embed "
+                        "(PNG/JPEG/WebP/KTX2 are the ones it can).",
                         "Applied by <b>Optimize Textures</b> for scene maps; "
-                        "a GLB deliverable is re-encoded whether or not that "
-                        "pass runs.",
+                        "a GLB's images take a type named here whether or not "
+                        "that pass runs.",
                     ],
                 ),
                 # Registry-derived: the item list comes from pythontk's
@@ -1031,8 +1030,3 @@ class _TaskDefinitionsMixin:
                 "add": self._frame_rate_options,
             },
         }
-
-    @property
-    def definitions(self) -> Dict[str, Dict[str, Any]]:
-        """Return all definitions combined for backward compatibility."""
-        return {**self.task_definitions, **self.check_definitions}

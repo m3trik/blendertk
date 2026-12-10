@@ -2,11 +2,11 @@
 # coding=utf-8
 """Animation-phase export tasks (mirror of mayatk's): the smart bake and its
 restore, key optimization / snap / tie, the bake range, the data_export
-carrier with its staged curve proxies, and the declared takes.
+carrier, and the declared takes.
 """
 
 import math
-from typing import Optional, Tuple, Union
+from typing import Optional, Tuple
 
 import pythontk as ptk
 
@@ -15,7 +15,7 @@ from blendertk.env_utils.scene_exporter._task_data import _TaskDataMixin
 
 class _AnimationTasksMixin(_TaskDataMixin):
     """Animation-phase export tasks (mirror of mayatk's): the smart bake and its
-    restore, key optimization / snap / tie, the bake range, the data_export carrier with its staged curve proxies, and the declared takes."""
+    restore, key optimization / snap / tie, the bake range, the data_export carrier, and the declared takes."""
 
     def smart_bake(self):
         """Pre-bake constrained/driven objects before export.
@@ -118,35 +118,6 @@ class _AnimationTasksMixin(_TaskDataMixin):
         snapped = AnimUtils.snap_keys(self.objects)
         self.logger.info(f"Snapped {snapped} keyframe(s).")
 
-    #: Bake Range sources, in the order the combo offers them. Mirrors mayatk's
-    #: tokens exactly, so one export template means the same thing in both DCCs.
-    BAKE_RANGE_MODES = ("auto", "keys", "scene")
-
-    def _require_range_coverage(self, start, end) -> None:
-        """Claim a frame span the export's bake range MUST cover.
-
-        The seam every claimant uses instead of writing the range itself.
-        ``set_bake_animation_range`` runs last and widens to the union of every
-        claim, so a task that stages animation the write has to carry cannot
-        have its span silently clipped by whichever range source the user
-        picked -- and a future claimant registers here rather than editing the
-        range task.
-
-        Two claimants today: the declared takes (a shot can outrun the last
-        keyframe, and shipping metadata for a clip the file truncates is wrong
-        in every deliverable at once) and, in blendertk, the staged
-        keyed-weight curve proxies (whose keys sit outside the exported
-        objects' own extent by construction).
-        """
-        current = self._required_range_coverage
-        if current is None:
-            self._required_range_coverage = (start, end)
-        else:
-            self._required_range_coverage = (
-                min(current[0], start),
-                max(current[1], end),
-            )
-
     def _bake_range_from_shots(self):
         """The union of the scene's declared shots, or None when there are none.
 
@@ -220,20 +191,9 @@ class _AnimationTasksMixin(_TaskDataMixin):
         if mode is None:  # OFF — as optimize_keys: the panel filters its own OFF
             return None  # row out, so this is a headless caller's falsy value
 
-        resolved, source = self._bake_range_for_mode(mode)
-
-        # Never clip a span another task claimed (:meth:`_require_range_coverage`),
-        # whatever the selected source measured.
-        required = self._required_range_coverage
-        if required:
-            if resolved is None:
-                resolved, source = required, "required coverage"
-            else:
-                widened = (min(resolved[0], required[0]), max(resolved[1], required[1]))
-                if widened != resolved:
-                    resolved = widened
-                    source += ", widened to cover the required span"
-
+        # Never clip a span another task claimed, whatever the selected source
+        # measured.
+        resolved, source = self._covering_range(*self._bake_range_for_mode(mode))
         if resolved is None:
             self.logger.debug(
                 f"Nothing to measure for bake range mode {mode!r}. Skipping."
@@ -244,24 +204,6 @@ class _AnimationTasksMixin(_TaskDataMixin):
         self._set_frame_range(start, end)
         self.logger.info(f"Set bake range to {start}-{end} ({source}).")
         return None
-
-    def _bake_range_token(self, mode: Union[bool, str, None]) -> Optional[str]:
-        """The Bake Range row's *mode* as a :attr:`BAKE_RANGE_MODES` token, or
-        ``None`` for OFF; a legacy ``True`` reads as ``"keys"`` (mirror of
-        mayatk's).
-
-        Raises:
-            ValueError: An unknown mode.
-        """
-        if not mode:
-            return None
-        mode = "keys" if mode is True else str(mode).strip().lower()
-        if mode not in self.BAKE_RANGE_MODES:
-            raise ValueError(
-                f"Unknown bake range mode {mode!r}; expected one of "
-                f"{', '.join(self.BAKE_RANGE_MODES)}."
-            )
-        return mode
 
     def _bake_range_for_mode(self, mode: str) -> Tuple[Optional[Tuple], str]:
         """What Bake Range *mode* (a token) measures, and what it measured --
@@ -342,16 +284,6 @@ class _AnimationTasksMixin(_TaskDataMixin):
             self.objects = list(self.objects or []) + [carrier]
             self.logger.info("data_export carrier added to the export set.")
 
-    def ensure_scene_records_published(self):
-        """Publish once if no task did (mirror of mayatk's): the write's
-        fallback for a run with the carrier tasks off.  What its producers
-        noted is logged as the carrier task's publish logs it
-        (:meth:`_log_snapshot_notes`): with that task off, this is the run's
-        only publish, and the only place a stale shot is named."""
-        if self._scene_snapshot is None:
-            self._scene_snapshot = self._publish_scene_records()
-            self._log_snapshot_notes()
-
     def _publish_scene_records(self, only=None):
         """``FbxUtils.publish`` with THIS run's context (mirror of mayatk's).
 
@@ -392,6 +324,9 @@ class _AnimationTasksMixin(_TaskDataMixin):
                 ),
                 # Exclude Audio: the deliverable carries no audio record.
                 excluded=self.run.excluded_records,
+                # Its notes are this run's report (``_log_snapshot_notes``):
+                # the assembly logs none of them too.
+                reported=True,
             )
             if not FbxUtils._export_depth:
                 staged = dict(FbxUtils._session_stagers)
@@ -612,54 +547,6 @@ class _AnimationTasksMixin(_TaskDataMixin):
             self.logger.warning("The declared takes could not be read.", exc_info=True)
             return None
         return ptk.FbxMedia.keep_takes(fbx_path, declared, logger=self.logger)
-
-    #: The panel that acts on a record's export notes (mirror of mayatk's):
-    #: record key -> (link label, panel name), opened by ``action://show``.
-    NOTE_PANELS = {ptk.SceneRecords.SHOTS.key: ("Open Shots", "shots")}
-
-    def _log_data_node_summary(self):
-        """Log what this run published on ``data_export`` -- the snapshot's
-        own summary (mirror of mayatk's), so a silently-empty export is
-        distinguishable from a populated one -- and what a producer left out
-        of it (:meth:`_log_snapshot_notes`).  Best-effort: never aborts the
-        export it describes."""
-        snapshot = self._scene_snapshot
-        if snapshot is None:
-            return
-        try:
-            summary = "" if self.run.plain else snapshot.summary()
-            if summary:
-                self.logger.info(f"Embedded on data_export: {summary}.")
-        except Exception:  # a summary must never break the export it describes
-            self.logger.debug("data_export summary skipped.", exc_info=True)
-        self._log_snapshot_notes()
-
-    def _log_snapshot_notes(self):
-        """Log, as warnings, what a producer noted of this run's publish
-        (``ExportSnapshot.noted``), each with a link to the panel that acts on
-        it (:attr:`NOTE_PANELS`).  Every publish path calls it -- the carrier
-        task's summary and the fallback publish of a run with that task off
-        (mirror of mayatk's).  Best-effort: never aborts the export."""
-        snapshot = self._scene_snapshot
-        if snapshot is None:
-            return
-        try:
-            for key, notes in snapshot.noted.items():
-                link = self._note_link(key)
-                for note in notes:
-                    self.logger.warning(f"{note} {link}" if link else note)
-        except Exception:  # a note must never break the export it describes
-            self.logger.debug("data_export notes skipped.", exc_info=True)
-
-    def _note_link(self, key: str) -> str:
-        """The link to the panel that acts on *key*'s notes, ``""`` when none
-        is declared -- the panel's name as plain text through a logger that
-        builds no links (:meth:`_log_link`)."""
-        entry = self.NOTE_PANELS.get(key)
-        if entry is None:
-            return ""
-        label, panel = entry
-        return self._log_link(label, "show", ui=panel)
 
     def _restore_bake_session(self) -> None:
         """Undo :meth:`smart_bake`'s session -- the restore that task stages.

@@ -65,7 +65,7 @@ left to export.
 **Engine hand-off.** ``refresh_export_metadata`` publishes a ``shadows`` JSON channel
 onto the shared ``data_export`` carrier (``btk.DataNodes``) at authoring time
 (create/bake/delete), and is registered in ``FbxUtils.PRODUCERS`` so the Scene Exporter
-re-refreshes it at export time. unitytk's ``ShadowPlaneImporter`` joins records to the
+re-refreshes it at export time. A Unity importer of the record joins records to the
 imported planes by GameObject name and finishes the Unity setup automatically. Every plane
 carries its horizon map (baked at export where it has none) and its fade's terms; no plane's
 fade is keyed, so the planes take no part in the ``render_effects`` record.
@@ -1177,14 +1177,7 @@ class ShadowRig(ptk.LoggingMixin):
         nt.links.new(emis.outputs[0], mix.inputs[2])
         nt.links.new(mix.outputs[0], out.inputs["Surface"])
         self._add_export_output(nt, tex, out)
-
-        # Legacy-EEVEE transparency knobs; EEVEE-Next (Blender 4.2+) dropped them (alpha is
-        # socket-driven via the Transparent/Mix graph), so guard rather than require.
-        for attr, val in (("blend_method", "BLEND"), ("shadow_method", "NONE")):
-            try:
-                setattr(mat, attr, val)
-            except (AttributeError, TypeError):
-                pass
+        self._overlay_display(mat)
 
         self.shadow_plane.data.materials.clear()
         self.shadow_plane.data.materials.append(mat)
@@ -1219,6 +1212,31 @@ class ShadowRig(ptk.LoggingMixin):
         active.is_active_output = True
         export.is_active_output = False
         return bsdf
+
+    @staticmethod
+    def _overlay_display(mat):
+        """Draw a shadow material over its ground: blended, casting nothing,
+        and clear in Solid mode.
+
+        Solid mode (Workbench) draws a material by its viewport color, never
+        its map, so the plane, lifted ``ptk.ShadowRecord.GROUND_LIFT`` over its
+        ground, was an opaque quad there that hid the floor and z-fought it: a
+        camera 50 m out at the viewport's default clip range (0.01 to 1000 m)
+        streaked up to a quarter of the plane (measured 2026-12-09). A clear
+        viewport color draws nothing there. Material Preview and a render read
+        the node graph, and the exporters, as this package runs them, the
+        Principled BSDF (:meth:`_add_export_output`), not this color. Shared by
+        the live rig (:meth:`create_material`) and a detached plane
+        (:meth:`_assign_unlit_texture`).
+        """
+        # Legacy-EEVEE transparency knobs; EEVEE-Next (Blender 4.2+) dropped them (alpha is
+        # socket-driven via the Transparent/Mix graph), so guard rather than require.
+        for attr, val in (("blend_method", "BLEND"), ("shadow_method", "NONE")):
+            try:
+                setattr(mat, attr, val)
+            except (AttributeError, TypeError):
+                pass
+        mat.diffuse_color = (0.0, 0.0, 0.0, 0.0)
 
     # ------------------------------------------------------------------ drivers
     def setup_drivers(self):
@@ -2470,13 +2488,7 @@ class ShadowRig(ptk.LoggingMixin):
         nt.links.new(emis.outputs[0], mix.inputs[2])
         nt.links.new(mix.outputs[0], out.inputs["Surface"])
         cls._add_export_output(nt, tex, out)
-        # Legacy-EEVEE transparency knobs (as create_material's); EEVEE-Next
-        # reads the Transparent/Mix graph, so guard rather than require.
-        for attr, val in (("blend_method", "BLEND"), ("shadow_method", "NONE")):
-            try:
-                setattr(mat, attr, val)
-            except (AttributeError, TypeError):
-                pass
+        cls._overlay_display(mat)
         plane.data.materials.clear()
         plane.data.materials.append(mat)
         return mat
@@ -2999,7 +3011,7 @@ class ShadowRig(ptk.LoggingMixin):
         preview fade is moved off its ``opacity`` and a version 2 bake's fade
         keys are stripped first, each said once in the report
         (:meth:`retire_preview_fade`, :meth:`retire_v2_fade`).  The payload
-        joins Unity-side by GameObject name (unitytk's ``ShadowPlaneImporter``):
+        joins Unity-side by GameObject name:
 
         ``{"version": 4, "planes": [...]}``
 
@@ -3106,8 +3118,10 @@ class ShadowRig(ptk.LoggingMixin):
         record = cls.export_record(ctx)
         for note in ctx.notes:  # an authoring publish's report is the log
             cls.logger.warning(note)
-        FbxUtils.publish_authored({ptk.SceneRecords.SHADOWS: record})
-        return record.text if record is not None else None
+        # What the commit stored; one it refused is said there, left as stored.
+        return FbxUtils.publish_authored({ptk.SceneRecords.SHADOWS: record}).published(
+            ptk.SceneRecords.SHADOWS
+        )
 
     @staticmethod
     def unit_scale():

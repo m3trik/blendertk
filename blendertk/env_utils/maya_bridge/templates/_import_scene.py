@@ -44,11 +44,14 @@ mayapy without mayatk degrades to the plain FBX bake.
 # -> no channel is stated; the texture files still cross).
 import json
 import os
-import sys
+import sys  # noqa: F401 - the readers' text placed below uses it
 import traceback
 
 SRC_PATH = r"__SRC_PATH__"
 OUT_FBX = r"__OUT_FBX__"
+# What the export writes before it is renamed to OUT_FBX, the conversion's last step:
+# a Maya that dies part way through leaves no OUT_FBX, so the run fails.
+OUT_PART = r"__OUT_PART__"
 EMBED_TEXTURES = __EMBED_TEXTURES__
 INCLUDE_ANIMATION = __INCLUDE_ANIMATION__
 # "auto" = bake only if the cheap probe finds driven animation; True = always try;
@@ -79,20 +82,22 @@ _CONSTRAINT_TYPES = (
 
 # Modern surface shaders whose textures FBX cannot carry (classic model only).
 MODERN_SHADER_TYPES = ("standardSurface", "aiStandardSurface", "openPBRSurface")
-# Each modern surface's emission weight, ``{node type: (attribute, mode)}``:
-# a ``multiply`` weight scales the color as it is (above 1 a strength), a
-# ``gate`` switches it on or off -- openPBR's emissionLuminance is in nits, so
-# read as a multiplier it blew the color out. mayatk's ShaderAttributeMap
-# table (EMISSION_WEIGHT_ATTRS, the SSoT), spelled out: this template is
-# dependency-free by contract. Its rows for the modern surfaces only:
-# StingrayPBS's weight (emissive_intensity) is read in _translate_stingray,
-# where an unreadable one lets the map ride. Both tables are held to the SSoT
-# by m3trik/tests/test_check_dcc_twins.py (MayaBridgeTemplateTablesTest).
+# Each modern surface's emission weight, ``{node type: attribute}``, and the
+# scale of one kept in another unit (EMISSION_WEIGHT_SCALES): the weight
+# scales the color (above 1 a strength). openPBR's emissionLuminance is in
+# nits, which Arnold renders 1000 of as a weight of 1. mayatk's
+# ShaderAttributeMap tables (EMISSION_WEIGHT_ATTRS and VALUE_SCALES, the
+# SSoT), spelled out: this template is dependency-free by contract. Its rows
+# for the modern surfaces only: StingrayPBS's weight (emissive_intensity) is
+# read in _translate_stingray, where an unreadable one lets the map ride. The
+# tables are held to the SSoT by m3trik/tests/test_check_dcc_twins.py
+# (MayaBridgeTemplateTablesTest).
 EMISSION_WEIGHT_ATTRS = {
-    "aiStandardSurface": ("emission", "multiply"),
-    "standardSurface": ("emission", "multiply"),
-    "openPBRSurface": ("emissionLuminance", "gate"),
+    "aiStandardSurface": "emission",
+    "standardSurface": "emission",
+    "openPBRSurface": "emissionLuminance",
 }
+EMISSION_WEIGHT_SCALES = {"openPBRSurface": 0.001}
 # Each modern surface's opacity: a color, except openPBR's geometryOpacity, a
 # scalar (mayatk's ShaderAttributeMap ``opacity`` slot).
 OPACITY_ATTRS = {"openPBRSurface": "geometryOpacity"}
@@ -103,16 +108,16 @@ __SCENE_READERS__
 
 def _emission_weight(cmds, mat):
     """*mat*'s emission weight as the shader applies it (EMISSION_WEIGHT_ATTRS):
-    a multiply weight as it is, a gate 1 or 0; 0 when the weight is unreadable
-    (standardSurface's DEFAULTS to 0, so a stray emissionColor map that emits
-    nothing in Maya must not glow in Blender)."""
+    the attribute times its EMISSION_WEIGHT_SCALES scale (openPBR's nits x
+    0.001); 0 when the weight is unreadable (standardSurface's DEFAULTS to 0,
+    so a stray emissionColor map that emits nothing in Maya must not glow in
+    Blender)."""
     try:
-        attr, mode = EMISSION_WEIGHT_ATTRS.get(cmds.nodeType(mat), ("emission", "multiply"))
+        node_type = cmds.nodeType(mat)
     except Exception:
-        attr, mode = "emission", "multiply"
-    weight = _get_first(cmds, mat, (attr,), 0.0)
-    if mode == "gate":
-        return 1.0 if weight > 0.0 else 0.0
+        node_type = None
+    attr = EMISSION_WEIGHT_ATTRS.get(node_type, "emission")
+    weight = _get_first(cmds, mat, (attr,), 0.0) * EMISSION_WEIGHT_SCALES.get(node_type, 1.0)
     return max(0.0, weight)
 
 
@@ -899,10 +904,11 @@ def main():
         "FBXExportShapes -v true",
         "FBXExportSkeletonDefinitions -v true",
         "FBXExportCameras -v true",
-        # Off: ONE light in the FBX aborts Blender 5.1's importer outright
-        # (lamp.cycles.cast_shadow, removed in Cycles 5.x -- measured on a
-        # production pull: 4 area lights, nothing imported). Lights travel in the
-        # manifest instead (scene_lights); their transforms still ship as nulls.
+        # Off: lights travel in the manifest (scene_lights), each built on
+        # arrival from its statement; their transforms still ship as nulls.
+        # One light in the FBX once aborted Blender 5.1's importer
+        # (lamp.cycles.cast_shadow, gone in Cycles 5.x); FbxUtils.import_fbx,
+        # which the pull reads with, now patches that (LIGHT_SHADOWS).
         "FBXExportLights -v false",
         "FBXExportInputConnections -v true",
         "FBXExportEmbeddedTextures -v " + ("true" if EMBED_TEXTURES else "false"),
@@ -915,7 +921,7 @@ def main():
             print("FBX flag skipped (unsupported by this plugin): " + flag)
     _progress(4, 6, "Writing the FBX")
     with nodes_where_drawn(cmds):
-        mel.eval('FBXExport -f "{}"'.format(OUT_FBX))
+        mel.eval('FBXExport -f "{}"'.format(OUT_PART))  # renamed to OUT_FBX last
     # Written only after a successful export (a manifest implies its FBX).
     _progress(5, 6, "Writing the manifest")
     write_manifest(
@@ -932,6 +938,7 @@ def main():
         machinery=machinery,
         stepped=stepped,
     )
+    os.replace(OUT_PART, OUT_FBX)  # last: OUT_FBX exists once everything is written
     _progress(6, 6, "Converted")
 
 

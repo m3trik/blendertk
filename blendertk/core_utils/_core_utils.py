@@ -896,8 +896,7 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         (install into Blender's per-version *user-modules* dir, which is already
         on ``sys.path``, driven against Blender's **bundled** interpreter), with
         no assumption about what is being installed. Used for any optional
-        distribution a panel needs in-session, e.g. ``unitytk`` behind the Unity
-        Bridge.
+        distribution a panel needs in-session.
 
         Args:
             packages: ``{pip_spec: import_name}`` to ensure.

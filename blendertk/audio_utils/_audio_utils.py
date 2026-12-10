@@ -508,7 +508,7 @@ class AudioUtils(ptk.LoggingMixin):
 
         Mirror of mayatk's: the file name is the TRACK ID -- here the strip's
         name -- with the file's extension. An ``audio`` event names
-        its track and a consumer matches the clip by that name (unitytk's
+        its track and a consumer matches the clip by that name (a Unity
         importer, by stem), so an FBX deliverable embeds each strip's audio
         under it (``FbxUtils.embed_dependencies``). A strip whose sound has no
         file on disk -- a moved file, or a sound packed into the .blend with

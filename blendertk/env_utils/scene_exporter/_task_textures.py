@@ -6,10 +6,8 @@ lightmap hints the GLB build reads.
 """
 
 import contextlib
-import os
 from typing import Any, Dict, List
 
-import pythontk as ptk
 
 from blendertk.env_utils.scene_exporter._task_data import _TaskDataMixin
 
@@ -121,12 +119,7 @@ class _TextureTasksMixin(_TaskDataMixin):
         return LightmapRecords.lightmap_dependencies(objects)
 
     def _heal_lightmap_hints(self) -> None:
-        """Rewrite stale lightmap marker hints to where the maps were found.
-
-        Logged at WARNING like a texture rebind -- a hint moved by name is a
-        guess the user should be able to audit -- and what stays missing is
-        named, since the exporter's path check is about to fail on it.
-        """
+        """Rewrite stale lightmap marker hints to where the maps were found."""
         from blendertk.light_utils.lightmap_baker.lightmap_records import (
             LightmapRecords,
         )
@@ -134,32 +127,32 @@ class _TextureTasksMixin(_TaskDataMixin):
         objects = list(self.objects or [])
         if not objects:
             return
-        report = LightmapRecords.heal_lightmap_paths(objects)
-        if report["healed"]:
-            self.record_kept_edit("re-pointed lightmap folders")
-        for basename, old_dir, new_dir in report["healed"]:
-            self.logger.warning(
-                f"Rebound lightmap by unique name match: {basename}: "
-                f"{old_dir or '<no folder recorded>'} -> {new_dir}"
-            )
-        for dep in report["missing"]:
-            note = f" ({dep['note']})" if dep.get("note") else ""
-            self.logger.warning(
-                f"Lightmap could not be resolved: {dep['map']} "
-                f"(recorded in {dep['dir'] or '<no folder recorded>'}){note}"
-            )
+        self._log_healed_lightmaps(LightmapRecords.heal_lightmap_paths(objects))
 
-    def _texture_staging_dir(self, tag: str) -> str:
-        """Where staged (non-write-back) texture processing lands for this run:
-        a scratch folder of its own (mirror of mayatk's).
+    def _material_entries(self) -> List[Dict[str, Any]]:
+        """The export's materials record entries (:class:`MaterialRecords`, the
+        one reader of the file's materials)."""
+        from blendertk.env_utils.material_records import MaterialRecords
 
-        Shared by :meth:`convert_textures` and :meth:`optimize_textures`. Every
-        deliverable carries its own copies of the staged files -- an FBX and a
-        GLB embed their media (the exporter forces ``embed_textures``), a USD
-        package holds its maps -- so a ``textures/`` folder never lands beside
-        one.
-        """
-        return ptk.TempArtifacts(f"scene_exporter_{tag}").dir_path()
+        return MaterialRecords.entries(self.objects or [])
+
+    @staticmethod
+    def _texture_user_names(images) -> str:
+        """*images* as a report line names them."""
+        return ", ".join(sorted(img.name for img in images))
+
+    @staticmethod
+    def _point_texture(img, path: str, scope) -> bool:
+        """Point image *img* at *path* until *scope* (a ``contextlib.ExitStack``)
+        closes, for good when ``None``; whether it took (a datablock the export
+        reads always does: a library's is not among them)."""
+        from blendertk.mat_utils._mat_utils import MatUtils
+
+        if scope is None:
+            img.filepath = path
+        else:
+            scope.enter_context(MatUtils.image_paths_scope([img], new_path=path))
+        return True
 
     def convert_textures(self, template) -> None:
         """Convert the export materials' textures to *template* (mirror of mayatk's).
@@ -252,161 +245,3 @@ class _TextureTasksMixin(_TaskDataMixin):
             if images:
                 MatUtils.normalize_texture_paths(mode="relative", images=images)
         return None
-
-    def optimize_textures(self, template):
-        """Optimize the maps shipping with this export, by map type (mirror
-        of mayatk's).
-
-        The export-time twin of the Map Converter's Optimize pass: each
-        shipping texture is run through ``ptk.MapOptimizer.optimize_map``,
-        whose per-map-type rules (mode coercion, bit depth, palette handling)
-        do the work. *template* selects the tier, exactly as the converter's
-        Target combo does: ``True`` = generic per-map-type optimization (each
-        map keeps its container); a workflow template name (folded from
-        cmb005 by ``b000``) additionally drives container and bit depth from
-        the template's per-map-type :class:`~pythontk.OutputSpec`, clamped to
-        scene-readable containers (:meth:`_scene_safe_output_type`). The
-        template's ``DeliveryBudget`` stays ADVISORY unless the size dial
-        asks for it: reported by the paired check, not resampled.
-
-        The size ceiling (``run.texture_max_size``, a per-run mode stamped by
-        ``perform_export`` like the write-back flag) is the pass's one size
-        dial — unset by default (never resamples), a fixed longest-edge
-        ceiling, or the template-budget sentinel (enforce the selected
-        template's own budget's size ceiling). In the panel it rides the same
-        **Optimize Textures** combo as the pass switch ("Optimize + Max …" —
-        b000 decomposes the choice back into these two inputs); headless
-        callers still pass ``texture_max_size`` separately. Resolved by
-        :meth:`_texture_size_clamp`; a ceiling only ever shrinks and keeps
-        aspect.
-
-        The check half is :meth:`check_texture_optimization`; both judge
-        through :meth:`_assess_optimization`, so the task and its gate cannot
-        drift. Already-optimal maps ship as-is, untouched — except, where the
-        scene's own maps ship (staged, not GLB-only), a map in a container a
-        plain re-encode can shrink (``ptk.MapOptimizer.RECOMPRESSIBLE_FORMATS``),
-        which is re-encoded because "optimal" never judges compression; the
-        copy ships only when it saves ``ptk.MapOptimizer.RECOMPRESS_MIN_SAVING``.
-        The file half -- judge, claim every output name, encode in parallel,
-        verify each write -- is ``ptk.MapOptimizer.stage_maps``, shared with
-        mayatk; only the repoint below knows Blender.
-
-        **Non-destructive by default** (``run.texture_write_back`` unset — the
-        Texture Output combo at "Export Copies"): sources are never touched.
-        Optimized copies are staged, the export images are repointed at them
-        for the write, and ONE deferred restore (post-write, so the FBX write
-        and any GLB conversion both read the staged paths) puts every
-        original ``filepath`` back. The staged files are scratch
-        (:meth:`_texture_staging_dir`, shared with ``convert_textures``): a
-        ``TempArtifacts`` dir deleted by that restore, since every deliverable
-        carries its own copies (an FBX and a GLB embed their media, a USD
-        package holds its maps). A repeat export encodes nothing it encoded
-        before: ``stage_maps`` caches each encode on the source file and the
-        settings.
-
-        **Write-back mode** (Texture Output at "Scene Files (In Place)"): the
-        optimization is written over the scene's own texture files (originals
-        archived beside them in ``original_textures/``) and persists — same
-        philosophy as ``convert_textures`` in that mode.
-
-        Runs LAST in the material phase, after ``convert_to_relative_paths``
-        (staged absolute paths must not be copied into the project's textures
-        folder). Per-texture failures fall back to the original file with a
-        warning — the paired check then names anything left unoptimized.
-        """
-        import shutil
-
-        from blendertk.mat_utils._mat_utils import MatUtils
-
-        if not template:
-            return
-        tpl = template if isinstance(template, str) else None
-
-        sources = self._export_texture_sources()
-        if not sources:
-            self.logger.debug("No export texture images — nothing to optimize.")
-            return
-
-        pass_desc = f"the {tpl!r} template" if tpl else "map type (generic)"
-        clamp = self._texture_size_clamp(tpl)
-        clamp_desc = self._texture_size_clamp_desc(tpl)
-        if clamp_desc:
-            pass_desc += f", {clamp_desc}"
-        if clamp.get("enforce_budget") and not ptk.OutputTemplates.budget(tpl).max_size:
-            self.logger.warning(
-                f"Optimize Textures is at 'Optimize + Template Budget' but "
-                f"the {tpl!r} template is unbudgeted (an authoring target) — "
-                "no size clamp applied. Choose an explicit 'Optimize + Max …' "
-                "ceiling to resize."
-            )
-
-        write_back = self.run.texture_write_back
-        # The file half -- judge, claim, encode in parallel, verify -- is the
-        # shared pass; the staging dir is resolved only once something is
-        # pending, so a run with every map already optimal creates none.
-        # Re-encode candidates only where the scene's own maps ship: a GLB-only
-        # run's GLB pass re-encodes every map itself, and in write-back a
-        # re-run would archive the re-encode over the true original.
-        report = ptk.MapOptimizer.stage_maps(
-            sources,
-            lambda path: self._assess_optimization(path, tpl),
-            output_profile=tpl,
-            clamp=clamp,
-            staging_dir=lambda: (self._texture_staging_dir("texopt"), True),
-            write_back=write_back,
-            recompress=not (write_back or self.run.glb_only),
-            pass_desc=pass_desc,
-            logger=self.logger,
-        )
-        if not report["pending"]:
-            return
-        staging_dir = report["staging_dir"]
-
-        # Staged repoints are image_paths_scope entries under ONE ExitStack (the
-        # staging dir's removal rides the same stack), handed to
-        # stage_deferred_context so the write still sees the staged paths.
-        scope = contextlib.ExitStack()
-        if not write_back:
-            scope.callback(shutil.rmtree, staging_dir, ignore_errors=True)
-        repathed: set = set()  # images already scoped (LIFO restores the original)
-        for record in report["results"]:
-            if record["status"] != "optimized":
-                continue  # the source ships (kept / failed / name collision)
-            src, written = record["path"], record["written"]
-            # Repoint the consuming images wherever the written file is not
-            # the current target (always, when staging; on a normalized
-            # filename, when writing back).
-            if os.path.normcase(os.path.normpath(written)) == os.path.normcase(
-                os.path.normpath(src)
-            ):
-                continue
-            new_path = written.replace("\\", "/")
-            for img in record["entry"]["images"]:
-                if write_back or img in repathed:
-                    img.filepath = new_path
-                else:
-                    repathed.add(img)
-                    scope.enter_context(
-                        MatUtils.image_paths_scope([img], new_path=new_path)
-                    )
-
-        if not write_back and repathed:
-            self.stage_deferred_context("optimize_textures", scope)
-        else:
-            scope.close()  # nothing repathed: drop the staging dir right away
-
-        if report["optimized"]:
-            if write_back:
-                self.record_kept_edit("texture files optimized in place")
-            sizes = ptk.FileUtils.format_bytes_delta(
-                report["bytes_before"], report["bytes_after"]
-            )
-            destination = (
-                "written back to the scene's texture files (originals archived "
-                "in 'original_textures')"
-                if write_back
-                else "staged for the write only — image paths restored after export"
-            )
-            self.logger.info(
-                f"Optimized {report['optimized']} texture(s): {sizes}; {destination}."
-            )

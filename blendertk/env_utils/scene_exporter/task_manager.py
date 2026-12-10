@@ -2,22 +2,24 @@
 # coding=utf-8
 """The Scene Exporter's task/check manager -- mirror of mayatk's ``TaskManager``.
 
-:class:`TaskManager` composes the phase mixins (scene, textures, animation,
-checks) and the panel's definitions over :class:`pythontk.TaskFactory`, which
-dispatches the ``task_*`` / ``check_*`` methods by name in the shared order
+:class:`TaskManager` adds Blender's phase mixins (scene, textures, animation,
+checks) and the panel's definitions to :class:`pythontk.SceneTasksBase`, the
+host-free half both hosts' managers share: the run's modes
+(:class:`pythontk.ExportRun`), the texture passes, the destinations' check, the
+GLB build (``create_glb``) and the report lines. Its ``TaskFactory`` dispatches
+the ``task_*`` / ``check_*`` methods by name in the shared order
 (``ptk.ExportProfile.TASK_ORDER``, checks hoisted by its
 ``CHECK_DEPENDENCIES``, both scoped to the names this class implements --
-what it does not, :attr:`TaskManager.PARITY_GAPS` declares). The class itself
-holds what spans a run: the :class:`pythontk.ExportRun` modes it is begun
-with, the export set, and the post-write API (``create_glb``,
-``write_scene_data_sidecar``) the exporter calls once the file is on disk.
+what it does not, :attr:`TaskManager.PARITY_GAPS` declares). This class holds
+what is Blender's: the export set, the reads the shared half asks for, and the
+post-write API (``write_scene_data_sidecar``) the exporter calls once the file
+is on disk.
 """
 
 import os
 from typing import Optional, Dict, Any, List
 
 import pythontk as ptk
-from pythontk import TaskFactory
 
 # From this package:
 from blendertk.env_utils.hierarchy_sync.hierarchy_baseline import HierarchyBaseline
@@ -32,7 +34,7 @@ from blendertk.env_utils.scene_exporter.task_definitions import _TaskDefinitions
 
 @ptk.ExportProfile.scoped_tables
 class TaskManager(
-    TaskFactory,
+    ptk.SceneTasksBase,
     _SceneTasksMixin,
     _TextureTasksMixin,
     _AnimationTasksMixin,
@@ -40,6 +42,9 @@ class TaskManager(
     _TaskDefinitionsMixin,
 ):
     """The export pipeline's tasks and checks, run in the shared order.
+
+    ``ptk.SceneTasksBase`` holds what names no Blender; the phase mixins add
+    the tasks and reads that do.
 
     ``TASK_ORDER`` and ``CHECK_DEPENDENCIES`` are ``ptk.ExportProfile``'s
     tables scoped to this class by the decorator, so the two DCC pipelines
@@ -87,25 +92,12 @@ class TaskManager(
         "check_hierarchy_vs_existing_fbx": _NEEDS_HIERARCHY_MANAGER,
     }
 
-    def __init__(self, logger):
-        super().__init__(logger)
-        self._objects = None
-        self._cached_materials = None
-        #: The FBX writer options this run writes with, set by the exporter
-        #: once its preset is loaded: what the records' context states of the
-        #: write (``FbxUtils.export_context``'s ``writer_options``).
-        self.write_options = None
-
-    def run_tasks(self, tasks: Dict[str, Any]) -> bool:
-        """Run *tasks*, first adopting the two modes derived from them.
-
-        Read off the FULL dict here rather than in
-        ``_execute_tasks_and_checks``, which a caller may hand a subset: from
-        one without it, ``optimize_keys_level`` would come back False (see
-        ``ptk.ExportRun.with_tasks``). Mirror of mayatk's.
-        """
-        self.run = self.run.with_tasks(tasks)
-        return super().run_tasks(tasks)
+    #: The export set (:attr:`objects`).
+    _objects: Optional[List] = None
+    #: The FBX writer options this run writes with, set by the exporter once
+    #: its preset is loaded: what the records' context states of the write
+    #: (``FbxUtils.export_context``'s ``writer_options``).
+    write_options: Optional[Dict[str, Any]] = None
 
     @property
     def objects(self):
@@ -116,7 +108,7 @@ class TaskManager(
         """Drop the cache derived from the export set.
 
         Nothing else: tasks assign this mid-run (a filter, the carrier
-        fold-in, the staged curve proxies), and the per-run markers are
+        fold-in), and the per-run markers are
         :meth:`begin_run`'s to reset.
         """
         self._objects = value
@@ -127,12 +119,6 @@ class TaskManager(
     # (mirror of mayatk's; the exporter sets ``objects`` to the shipped set
     # first, so every read here describes what actually shipped)
     # ------------------------------------------------------------------
-
-    def _sidecar_kwargs(self) -> dict:
-        """Sidecar path-derivation kwargs: a versioned Output Filename routes
-        through the base stem so every version of a series shares one
-        manifest."""
-        return {"base_stem": bool(self.run.versioned)}
 
     def _data_export_snapshot(self) -> dict:
         """Decoded copy of every ``data_export`` channel, as shipped in the FBX.
@@ -234,6 +220,24 @@ class TaskManager(
         except Exception:
             self.logger.debug("scene-data sidecar write skipped.", exc_info=True)
 
+    def _glb_options(self) -> Dict[str, Any]:
+        """What Blender hands the GLB build (``SceneTasksBase.create_glb``)."""
+        from blendertk.audio_utils._audio_utils import AudioUtils
+        from blendertk.light_utils.lightmap_baker.web_export import LightmapWebExport
+
+        return {
+            # Where the maps are NOW: the manifest's recorded authoring folder
+            # goes stale the moment the project is reorganized.
+            "lightmap_dirs": self._lightmap_search_dirs(),
+            # Blender's own image I/O encodes the lightmaps and the probe: its
+            # Python ships no cv2, and without a codec the GLB shipped unlit
+            # (every map warned "not encoded").
+            "hdr_codec": LightmapWebExport,
+            # The sounds the cues play, where the FBX does not embed them yet
+            # (its dependency pass runs after the GLB).
+            "track_files": AudioUtils.track_files,
+        }
+
     def _lightmap_search_dirs(self) -> List[str]:
         """Folders the GLB applier joins the manifest's basenames against
         (:meth:`LightmapRecords.search_dirs`, scoped to the export set; mirror of
@@ -243,86 +247,6 @@ class TaskManager(
         )
 
         return LightmapRecords.search_dirs(self._live_objects() or None)
-
-    def create_glb(
-        self, fbx_path: Optional[str] = None, announce: bool = True
-    ) -> Optional[str]:
-        """Convert an exported FBX to a GLB through the shared build.
-
-        Runs after the FBX has been written; ``perform_export`` invokes this
-        explicitly rather than as part of the pre-export task pipeline
-        (mirror of mayatk's ``TaskManager.create_glb``).
-
-        The build is :class:`pythontk.GlbPipeline` -- the SAME chain the WebXR
-        preview publishes through -- handed this run's dials: where the maps
-        live NOW (:meth:`_lightmap_search_dirs`), the GLB's half of the panel's
-        texture rows (:meth:`pythontk.ExportRun.glb_texture_params`, the method
-        the preview resolves the same rows with). Its clips are the FBX's
-        takes, the ones the shots hold (``apply_declared_takes``). Everything else the GLB states --
-        every material, the handoff, the lighting choices -- it reads off the
-        FBX's own records, so it says what its FBX says. A failed conversion or
-        texture pass fails it (the deliverable must not lie).
-
-        Parameters:
-            fbx_path: FBX to convert. Defaults to :attr:`export_path` (the
-                FBX-alongside case). The GLB-only path passes the temp FBX so
-                the ``.glb`` lands beside it (then gets moved into the output
-                dir).
-            announce: When True, log the resulting path. The GLB-only path
-                sets this False and logs the final (moved) path itself.
-
-        Returns:
-            The created ``.glb`` path, or ``None`` if the build failed.
-        """
-        from blendertk.light_utils.lightmap_baker.web_export import LightmapWebExport
-
-        from blendertk.audio_utils._audio_utils import AudioUtils
-
-        _track_files = AudioUtils.track_files
-        src = fbx_path or self.export_path
-        self._glb_lightmap_manifest = None
-        try:
-            built = ptk.GlbPipeline.build(
-                src,
-                # Where the maps are NOW: the manifest's recorded authoring
-                # folder goes stale the moment the project is reorganized.
-                lightmap_dirs=self._lightmap_search_dirs(),
-                # Blender's own image I/O encodes the lightmaps and the probe:
-                # its Python ships no cv2, and without a codec the GLB shipped
-                # unlit (every map warned "not encoded").
-                hdr_codec=LightmapWebExport,
-                # The DELIVERABLE's folders: the FBX converted here is a local
-                # staged copy, and "beside the FBX" is the stage.
-                shadow_dirs=ptk.MeshConvert.fbx_media_dirs(self.export_path),
-                texture_params=self.run.glb_texture_params(logger=self.logger),
-                # GLB Key Tolerance: the deviation bound, or None for the
-                # converter's per-frame keys.
-                key_tolerance=self.run.glb_key_tolerance,
-                # The sounds the cues play, where the FBX does not embed them
-                # yet (its dependency pass runs after the GLB).
-                track_files=_track_files,
-                progress=lambda message: self._report_progress(None, None, message),
-                logger=self.logger,
-            )
-        except (OSError, RuntimeError, ValueError) as e:
-            # A destination held open is the likeliest failure (the build
-            # REPLACES the .glb): say which process rather than read a locked
-            # file as a broken conversion.
-            reason = ptk.FileUtils.describe_lock(os.path.splitext(src)[0] + ".glb")
-            if reason:
-                self.logger.error(f"GLB build could not write its output: {reason}")
-            else:
-                self.logger.error(f"GLB build failed: {e}")
-            return None
-
-        glb_path = built["glb"]
-        self._glb_lightmap_manifest = built.get("lightmap_manifest")
-        if announce:
-            self.logger.success(f"GLB created: {glb_path}")
-        # The FBX keeps its lights; the build strips each from the GLB and
-        # names it once, in this run's log (its ``logger``).
-        return glb_path
-
 
 # -----------------------------------------------------------------------------
 

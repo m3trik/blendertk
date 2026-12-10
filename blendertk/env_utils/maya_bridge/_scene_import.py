@@ -404,6 +404,11 @@ class MayaSceneImport(ptk.LoggingMixin):
             context["OUT_FBX"] = ptk.ScriptTemplate.child_path(out_path)
             context["EMBED_TEXTURES"] = repr(bool(embed_textures))
             context["SMART_BAKE"] = repr(_RIG_MODE_TO_SMART_BAKE[rig_mode])
+        # Where the export is written before it is renamed to its artifact, last:
+        # a mayapy that dies part way leaves no artifact (ScriptRunner.part_path).
+        context["OUT_PART"] = ptk.ScriptTemplate.child_path(
+            ptk.ScriptRunner.part_path(str(out_path))
+        )
         return ptk.ScriptTemplate.render_template(self._template(via), context)
 
     def convert(
@@ -1614,6 +1619,10 @@ class MayaSceneImport(ptk.LoggingMixin):
             from blendertk.env_utils.usd import UsdUtils
 
             methods = ptk.UsdLayers.skinning_methods(payload_path)
+            # A mesh whose object has children states its own a prim below it.
+            for path, data in ptk.UsdObjects.pairs(payload_path, hidden=True).items():
+                if data in methods:
+                    methods[path] = methods.pop(data)
             key = UsdUtils.prim_path
         else:
             methods = manifest.get(self.SKINS_SECTION) or {}
@@ -3129,6 +3138,8 @@ class MayaSceneImport(ptk.LoggingMixin):
             {
                 "SRC_FILE": str(src_path).replace("\\", "/"),
                 "OUT_BLEND": str(out_path).replace("\\", "/"),
+                # The save's part, renamed to OUT_BLEND last (ScriptRunner.part_path).
+                "OUT_PART": ptk.ScriptRunner.part_path(str(out_path)).replace("\\", "/"),
                 "BAKE_INFO": repr(dict(info or {})),
                 "STREAM_HOME": str(stream_home or "").replace("\\", "/"),
                 # The child is the same Blender build, so the parent's importable set
@@ -3562,21 +3573,25 @@ class MayaSceneImport(ptk.LoggingMixin):
         if not self.bake_source(baked_path) or not os.path.isfile(baked_path):
             return None
         # Self-contained (the child imports no blendertk): the record written
-        # as _write_bake_record writes it.
+        # as _write_bake_record writes it. Saved to its part and renamed last
+        # (ScriptRunner.part_path): a Blender that dies part way leaves no bake.
         script = (
-            "import bpy, json\n"
+            "import bpy, json, os\n"
             "t = bpy.data.texts.get({text!r}) or bpy.data.texts.new({text!r})\n"
             "t.clear()\n"
             "t.write(json.dumps({{info}}, sort_keys=True))\n"
             "t.use_fake_user = True\n"
-            "bpy.ops.wm.save_as_mainfile(filepath=r'''{{out}}''', check_existing=False,"
+            "bpy.ops.wm.save_as_mainfile(filepath=r'''{{part}}''', check_existing=False,"
             " relative_remap=False, compress=True)\n"
+            "os.replace(r'''{{part}}''', r'''{{out}}''')\n"
         ).format(text=BAKE_INFO_TEXT)
 
         def _resave(baked: str, out: str, info: Dict[str, str]) -> None:
             ptk.ScriptRunner.run_script_to_artifact(
                 self.require_blender(),
-                script.format(info=repr(dict(info)), out=out),
+                script.format(
+                    info=repr(dict(info)), out=out, part=ptk.ScriptRunner.part_path(out)
+                ),
                 artifact=out,
                 launch_args=lambda path: [
                     "--background",

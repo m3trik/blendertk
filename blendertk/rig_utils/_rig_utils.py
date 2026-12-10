@@ -106,7 +106,7 @@ class RigUtils:
     #: a rig's own group from any other group. (What Maya node each Empty stands for is
     #: :attr:`NodeUtils.MAYA_NODE_TYPE_PROP`, which the bridge reads.) The Scene
     #: Exporter exports custom properties, so both ride along as FBX user properties,
-    #: which unitytk's importers skip (they look up the keys they own).
+    #: which a records importer skips (it looks up the keys it owns).
     LOCATOR_RIG_PROP = "btk_locator_rig"
 
     #: A ring-drawn rig group's radius, in multiples of its locator's display size

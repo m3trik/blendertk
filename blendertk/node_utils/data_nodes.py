@@ -21,8 +21,8 @@ the primitive that makes its guarantee structural:
   (:meth:`DataNodes.get_export_nodes`) but never written.
 - :attr:`ptk.Scope.DELIVERABLE` records are custom properties on the
   ``data_export`` Empty, which Blender's FBX exporter writes as user
-  properties (``use_custom_props`` on) -- the same in-band surface unitytk
-  reads via ``OnPostprocessGameObjectWithUserProperties``.  The Empty stays
+  properties (``use_custom_props`` on) -- the same in-band surface Unity
+  hands an importer through ``OnPostprocessGameObjectWithUserProperties``.  The Empty stays
   visible and selectable: a ``use_selection`` export can only ship what it
   can select.  Only a ROOT-level ``data_export`` is the scene's
   (``ptk.SceneStoreBase.is_scene_carrier``, mayatk's ``DataNodes._resolve``):
@@ -791,6 +791,21 @@ class DataNodes(ptk.SceneStoreBase):
                 bpy.data.objects.remove(obj, do_unlink=True)
             except ReferenceError:
                 continue
+
+    @classmethod
+    def _drop_carrier_channels(cls, carrier: "_Carrier", keys) -> None:
+        """Remove the custom properties *keys* from the objects that hold
+        another file's records -- what a merge brought in -- so they hold only
+        the records that did not merge; a scene group's stay its library's
+        (mirror of mayatk's)."""
+        for key in keys:
+            carrier.values.pop(key, None)
+            for obj in carrier.objects:
+                try:
+                    if key in obj.keys():
+                        del obj[key]
+                except ReferenceError:
+                    continue
 
     # ------------------------------------------------------------------
     # Project-relative paths (mirror of mayatk's)

@@ -550,6 +550,11 @@ try:
         "the retired EXTRAS_KEY, MANIFEST_VERSION and build_manifest are gone",
         not any(hasattr(LightmapWebExport, n) for n in ("EXTRAS_KEY", "MANIFEST_VERSION", "build_manifest")),
     )
+    check(
+        "lights_left_out is gone, its row in MOVED_NAMES (a GLB is written with its lights)",
+        not hasattr(LightmapWebExport, "lights_left_out")
+        and "LightmapWebExport.lights_left_out" in btk.MOVED_NAMES,
+    )
 
     # The GLB states its lightmaps once, in its ``lightmaps`` record: each
     # object's marker (and the data_export record) leave the nodes
@@ -575,9 +580,9 @@ try:
             if RECORD_KEYS & set(n.get("extras") or {})
         ]
 
-    # A native export with include_lights writes the scene's lights as
-    # KHR_lights_punctual; over a bake they leave the file, as they leave an
-    # FBX-built one (strip_glb_baked_lights): a reader would light it twice.
+    # A baked file keeps its lights: a reader lighting it by its lightmaps
+    # leaves them off over the bake (the web viewer does), so the media pass
+    # leaves them as they are.
     lit_path = os.path.join(tmp_dir, "scene_with_lights.glb")
     shutil.copyfile(glb_path, lit_path)
     with ptk.MeshConvert.open_glb(lit_path) as edit:
@@ -592,15 +597,182 @@ try:
     web.embed_media(lit_path, [floor])
     lit_gltf = glb_json(lit_path)
     check(
-        "a baked native GLB ships no KHR_lights_punctual over its bake (2026-11-07)",
-        "KHR_lights_punctual" not in (lit_gltf.get("extensions") or {})
-        and "KHR_lights_punctual" not in (lit_gltf.get("extensionsUsed") or [])
-        and not any(
-            "KHR_lights_punctual" in (n.get("extensions") or {})
+        "embed_media leaves a baked GLB's lights as they are",
+        "KHR_lights_punctual" in (lit_gltf.get("extensionsUsed") or [])
+        and [
+            n.get("name")
             for n in lit_gltf.get("nodes", [])
-        ),
+            if "KHR_lights_punctual" in (n.get("extensions") or {})
+        ]
+        == ["plate_light"]
+        and lit_gltf["extensions"]["KHR_lights_punctual"]["lights"][0]["intensity"] == 300.0,
         lit_gltf.get("extensionsUsed"),
     )
+    # export_glb writes the lights among its objects, each as its statement
+    # states it (ptk.MeshConvert.state_written_glb_lights), and names each it
+    # cannot state: an area light has a surface, which glTF states no light with.
+    import logging
+
+    from blendertk.light_utils.light_statements import LightStatements
+
+    bulb = bpy.data.objects.new("web_bulb", bpy.data.lights.new("web_bulb", "POINT"))
+    bulb.data.energy = 100.0
+    bulb.location = (0.0, 0.0, 2.0)
+    bpy.context.scene.collection.objects.link(bulb)
+    panels = [o for o in bpy.data.objects if o.type == "LIGHT" and o.data.type == "AREA"]
+    bpy.context.view_layer.update()
+    web_said = []
+
+    class _WebSaid(logging.Handler):
+        def emit(self, record):
+            web_said.append(record.getMessage())
+
+    web_handler = _WebSaid()
+    web.logger.addHandler(web_handler)
+    lit_glb = os.path.join(tmp_dir, "lit_export.glb")
+    try:
+        web.export_glb(lit_glb, objects=[floor, bulb] + panels, texture_max_size=None)
+    finally:
+        web.logger.removeHandler(web_handler)
+    lit_export = glb_json(lit_glb)
+    lit_nodes = lit_export.get("nodes", [])
+    lit_held = {
+        n.get("name"): n["extensions"]["KHR_lights_punctual"]["light"]
+        for n in lit_nodes
+        if "KHR_lights_punctual" in (n.get("extensions") or {})
+    }
+    lit_lights = (lit_export.get("extensions") or {}).get("KHR_lights_punctual", {}).get(
+        "lights", []
+    )
+    bulb_stated = ptk.LightStatement.punctual(LightStatements.read([bulb])[0][0][1])
+    bulb_shone = lit_lights[lit_held["web_bulb_light"]] if "web_bulb_light" in lit_held else {}
+    check(
+        "export_glb states each light as its statement, on <node>_light",
+        set(lit_held) == {"web_bulb_light"}
+        and abs(bulb_shone.get("intensity", 0.0) - bulb_stated["intensity"])
+        < 1e-6 * bulb_stated["intensity"]
+        and bulb_shone.get("color") == bulb_stated["color"],
+        (lit_held, bulb_shone, bulb_stated),
+    )
+    panel_lines = [[line for line in web_said if p.name in line] for p in panels]
+    check(
+        "...and names each it cannot state, once, by its own reason (a surface)",
+        bool(panels)
+        and all(
+            len(lines) == 1 and "no light" in lines[0] and "surface" in lines[0] and "statement" not in lines[0]
+            for lines in panel_lines
+        ),
+        (web_said, [p.name for p in panels]),
+    )
+    # A caller's own export inside wired_for_export (tentacle's GLB slot) states
+    # each light its file holds, whatever objects the record is scoped to.
+    own_glb = os.path.join(tmp_dir, "own_lit.glb")
+    with web.wired_for_export(objects=[floor], glb_path=own_glb):
+        bpy.ops.export_scene.gltf(
+            filepath=own_glb, export_format="GLB", export_extras=True, export_lights=True
+        )
+    own = glb_json(own_glb)
+    own_held = {
+        n.get("name"): n["extensions"]["KHR_lights_punctual"]["light"]
+        for n in own.get("nodes", [])
+        if "KHR_lights_punctual" in (n.get("extensions") or {})
+    }
+    own_lights = (own.get("extensions") or {}).get("KHR_lights_punctual", {}).get("lights", [])
+    own_shone = own_lights[own_held["web_bulb_light"]] if "web_bulb_light" in own_held else {}
+    check(
+        "a caller's own export inside wired_for_export(objects=, glb_path=) states "
+        "each light its file holds",
+        "web_bulb" not in own_held
+        and abs(own_shone.get("intensity", 0.0) - bulb_stated["intensity"])
+        < 1e-6 * bulb_stated["intensity"],
+        (own_held, own_shone),
+    )
+
+    def raw_lit(name):
+        """A GLB Blender's writer wrote with the bulb, in its own numbers."""
+        raw = os.path.join(tmp_dir, name)
+        with btk.CoreUtils.window_context_override(), btk.CoreUtils.preserved_selection():
+            bpy.ops.object.select_all(action="DESELECT")
+            bulb.select_set(True)
+            bpy.ops.export_scene.gltf(
+                filepath=raw, export_format="GLB", use_selection=True, export_lights=True
+            )
+        return raw
+
+    # A scene whose unit is a centimeter: Blender's glTF writer writes a Blender
+    # unit as a meter (glTF-Blender-IO issue 365; measured on 5.1: a 2 cm cube
+    # wrote 2), so the finished file's roots carry the unit, as the FBX route's
+    # root does: the bulb 2 BU up stands 0.02 m up, each key of its channel
+    # with it, and its candela is its statement's, in glTF's meters.
+    import struct
+
+    units = bpy.context.scene.unit_settings
+    was_scale = units.scale_length
+    units.scale_length = 0.01
+    bulb.keyframe_insert("location", frame=1)
+    bulb.location.z = 4.0
+    bulb.keyframe_insert("location", frame=2)
+    bpy.context.scene.frame_set(1)
+    try:
+        cm_glb = raw_lit("cm_lit.glb")
+        cm_stated = ptk.LightStatement.punctual(LightStatements.read([bulb])[0][0][1])
+        web._finish_file(cm_glb, media=False)
+        web._finish_file(cm_glb, media=False)  # a second finish changes nothing
+    finally:
+        units.scale_length = was_scale
+        bulb.animation_data_clear()
+        bulb.location = (0.0, 0.0, 2.0)
+    with ptk.MeshConvert.open_glb(cm_glb) as cm_edit:
+        cm = cm_edit.gltf
+        cm_at = next(i for i, n in enumerate(cm["nodes"]) if n.get("name") == "web_bulb")
+        cm_keys = [
+            struct.unpack("<3f", key)[1]
+            for clip in cm.get("animations") or ()
+            for channel in clip["channels"]
+            if channel["target"].get("node") == cm_at and channel["target"].get("path") == "translation"
+            for key in cm_edit.accessor_elements(cm_edit, clip["samplers"][channel["sampler"]]["output"])
+        ]
+    cm_lights = (cm.get("extensions") or {}).get("KHR_lights_punctual", {}).get("lights", [])
+    cm_want = cm_stated["intensity"]
+    cm_moved = cm["nodes"][cm_at].get("translation")
+    check(
+        "a centimeter scene's GLB is in meters: its root 2 BU up stands 0.02 m up, "
+        "each key with it (0.02 and 0.04), and a point's candela is its statement's, "
+        "finished twice as once",
+        len(cm_lights) == 1
+        and abs(cm_lights[0].get("intensity", 0.0) - cm_want) < 1e-6 * cm_want
+        and cm_moved is not None
+        and abs(cm_moved[1] - 0.02) < 1e-6
+        and bool(cm_keys)
+        and abs(min(cm_keys) - 0.02) < 1e-6
+        and abs(max(cm_keys) - 0.04) < 1e-6,
+        (cm_lights, cm_want, cm_moved, cm_keys),
+    )
+    # A file whose lights the pass cannot rewrite (an external buffer) ships
+    # none of the writer's numbers: every light leaves it, named with why.
+    stuck_glb = raw_lit("stuck_lit.glb")
+    real_pass = ptk.MeshConvert.__dict__["state_written_glb_lights"]
+
+    def refused(cls, *args, **kwargs):
+        raise ValueError("the file's buffer is external")
+
+    web_said.clear()
+    web.logger.addHandler(web_handler)
+    ptk.MeshConvert.state_written_glb_lights = classmethod(refused)
+    try:
+        stuck_report = web._state_lights(stuck_glb)
+    finally:
+        ptk.MeshConvert.state_written_glb_lights = real_pass
+        web.logger.removeHandler(web_handler)
+    stuck = glb_json(stuck_glb)
+    check(
+        "a GLB whose lights cannot be stated ships none of them, each named with why",
+        "KHR_lights_punctual" not in (stuck.get("extensions") or {})
+        and stuck_report["left_out"] == ["web_bulb"]
+        and sum("web_bulb" in line and "buffer is external" in line for line in web_said) == 1,
+        (stuck_report, web_said, stuck.get("extensions")),
+    )
+    bpy.data.objects.remove(bulb)
 
     floor_entry, floor_view = floor_map(gltf)
     check(
@@ -1308,8 +1480,8 @@ try:
     # scale_length (a 1 BU = 1 cm scene's node at 100 BU converts to 1.0 m);
     # Blender's glTF exporter does NOT (measured 2026-10-17: the same node
     # writes 100), so a native GLB of a centimeter scene put its probe 100x
-    # too near the origin. A native embed states the record at the native
-    # exporter's unit, 1 BU = 1 m.
+    # too near the origin. The finished native GLB is in meters at the
+    # scene's unit (its roots scaled), its record with it.
     bpy.ops.wm.read_factory_settings(use_empty=True)
     bpy.context.scene.unit_settings.scale_length = 0.01
     us_dir = os.path.join(tmp_dir, "unit_scale")
