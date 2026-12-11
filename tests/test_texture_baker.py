@@ -4,6 +4,7 @@ that composes this is covered by ``test_lightmap_baker.py``.
 
 Run: blender --background --factory-startup --python blendertk/tests/test_texture_baker.py
 """
+import contextlib
 import sys
 import os
 import tempfile
@@ -56,6 +57,44 @@ try:
     check("COMBINED bake wrote a non-empty EXR with the prefix",
           bool(p) and os.path.isfile(p) and os.path.getsize(p) > 0 and os.path.basename(p) == "C_BakeCube.exr",
           f"{p}")
+
+    # ---- its lines reach whoever reads the class's log (a panel's) ----------
+    import logging
+    import unittest.mock as _mock
+
+    class _Lines(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.lines = []
+
+        def emit(self, record):
+            self.lines.append(f"{record.levelname} {record.getMessage()}")
+
+    @contextlib.contextmanager
+    def logged():
+        """The lines TextureBaker's logger takes, as a panel's log does."""
+        logger, handler = TextureBaker.logger, _Lines()
+        level = logger.level
+        logger.addHandler(handler)
+        logger.setLevel("INFO")
+        try:
+            yield handler.lines
+        finally:
+            logger.setLevel(level)
+            logger.removeHandler(handler)
+
+    with logged() as said:
+        told = baker.bake([cube], output_dir=tmp, prefix="Told_")
+    check("a bake says what it starts on and each map as it lands, as mayatk's does",
+          f"INFO Baking 1 object(s) -> {tmp} (32x32)" in said
+          and "INFO Baked BakeCube -> Told_BakeCube.exr" in said, f"{said}")
+    with logged() as said, _mock.patch.object(
+        TextureBaker, "_denoise_session", side_effect=RuntimeError("no compositor")
+    ):
+        TextureBaker.denoise_images([told["BakeCube"]])
+    check("a denoise that could not run is said there too",
+          said == ["WARNING Denoise unavailable (no compositor); keeping the raw bake(s)."],
+          f"{said}")
 
     # ---- DIFFUSE lighting-only bake (no albedo) -----------------------------
     out2 = baker.bake([cube], output_dir=tmp, bake_type="DIFFUSE",
@@ -384,11 +423,16 @@ try:
     pano_light = bpy.context.active_object
     pano_light.visible_camera = False
     scene = bpy.context.scene
+    # A PNG's 8 bits, a depth an EXR does not offer: read once the format is
+    # an EXR's, it was lost (32 in its place, which a PNG refuses).
+    scene.render.image_settings.file_format = "PNG"
+    scene.render.image_settings.color_depth = "8"
     before = {
         "camera": scene.camera,
         "engine": scene.render.engine,
         "res": (scene.render.resolution_x, scene.render.resolution_y),
         "format": scene.render.image_settings.file_format,
+        "depth": scene.render.image_settings.color_depth,
         "filepath": scene.render.filepath,
         "film_transparent": scene.render.film_transparent,
         "cameras": len(bpy.data.cameras),
@@ -413,6 +457,7 @@ try:
         "engine": scene.render.engine,
         "res": (scene.render.resolution_x, scene.render.resolution_y),
         "format": scene.render.image_settings.file_format,
+        "depth": scene.render.image_settings.color_depth,
         "filepath": scene.render.filepath,
         "film_transparent": scene.render.film_transparent,
         "cameras": len(bpy.data.cameras),

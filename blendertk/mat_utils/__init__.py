@@ -1,7 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""``GameShader``, texture path editor, shader templates, render opacity, image to plane, emissive groups, the
-Marmoset and Substance bridges.
+"""Game Shader, material updater, texture path editor, shader templates, render effects, image to plane, emissive
+groups, the Marmoset Bridge and the Substance Bridge.
 
 - ``GameShader``: a Principled BSDF material built from a set of PBR textures.
 - ``MatUpdater``, ``TexturePathEditor``, ``MatManifest``: materials updated with new textures, texture paths

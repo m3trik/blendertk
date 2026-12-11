@@ -1,6 +1,6 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Constraints, drivers, armatures; tube, wheel, telescope and shadow rigs, the Articulated Rig.
+"""Constraints, drivers, armatures; the Tube Rig, Wheel Rig, Telescope Rig, Shadow Rig and Articulated Rig.
 
 Maya's joints and skin clusters have no faithful Blender analog (armatures and vertex groups, which the rigging
 slots handle), so only the procedural rigs are here.
