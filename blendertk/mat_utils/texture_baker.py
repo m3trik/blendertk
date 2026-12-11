@@ -21,16 +21,12 @@ bake natively in Cycles**, so this is a thin adapter over ``bpy.ops.object.bake`
 The engine surface is Qt-free and defers ``import bpy`` (headless-importable).
 """
 
-import logging
 import math
 import os
 import contextlib
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pythontk as ptk
-
-# Module logger for the classmethod paths, where there is no instance to log through.
-_logger = logging.getLogger(__name__)
 
 # The Cycles fields a bake pins for :attr:`TextureBaker.adaptive` and puts back after.
 _ADAPTIVE_ATTRS = (
@@ -213,6 +209,14 @@ class TextureBaker(ptk.LoggingMixin):
             return {}
 
         output_dir = output_dir or self.default_output_dir()
+        self.logger.info(
+            "Baking %d object(s) -> %s (%s)",
+            len(meshes),
+            output_dir,
+            "sized per object"
+            if size is not None
+            else f"{self.resolution}x{self.resolution}",
+        )
 
         prev_state = self._configure_bake_scene(use_pass_color)
         # ``_bake_one`` makes each target the sole selected+active object, so
@@ -253,6 +257,9 @@ class TextureBaker(ptk.LoggingMixin):
                         )
                         if path:
                             result[obj.name] = path
+                            self.logger.info(
+                                "Baked %s -> %s", obj.name, os.path.basename(path)
+                            )
                     except Exception as e:  # one bad mesh must not abort the batch
                         self.logger.warning("Bake skipped for %s: %s", obj.name, e)
                 if on_progress:
@@ -490,12 +497,13 @@ class TextureBaker(ptk.LoggingMixin):
 
             def pin(owner, **values: Any) -> None:
                 """Set *values* on *owner* for the render; put them back after,
-                in the order set (an image format before its depth). The
-                restore is armed before the first write: a value the build
+                in the order set (an image format before its depth). Every one
+                is read, and the restore armed, before the first write: setting
+                a format changes the depth it offers, and a value the build
                 refuses still hands back the ones set before it."""
                 if owner is None:
                     return
-                prior: Dict[str, Any] = {}
+                prior = {a: getattr(owner, a) for a in values if hasattr(owner, a)}
 
                 def restore() -> None:
                     for attr, value in prior.items():
@@ -507,11 +515,8 @@ class TextureBaker(ptk.LoggingMixin):
                             )
 
                 stack.callback(restore)
-                for attr, value in values.items():
-                    if not hasattr(owner, attr):
-                        continue
-                    prior[attr] = getattr(owner, attr)
-                    setattr(owner, attr, value)
+                for attr in prior:
+                    setattr(owner, attr, values[attr])
 
             # Every object made here is removed after, and the selection and
             # the active object come back as found.
@@ -832,10 +837,7 @@ class TextureBaker(ptk.LoggingMixin):
                     if written:
                         done[path] = written
         except Exception as error:  # noqa: BLE001 -- a denoise failure must not lose a bake
-            # Module logger, not ``cls().logger``: constructing an instance inside the
-            # handler would raise for any subclass with required __init__ args, replacing
-            # the real failure with a confusing one.
-            _logger.warning("Denoise unavailable (%s); keeping the raw bake(s).", error)
+            cls.logger.warning("Denoise unavailable (%s); keeping the raw bake(s).", error)
         return done
 
     #: Compositor surfaces, newest first. Blender 5.x moved the scene compositor to
@@ -1031,7 +1033,7 @@ class TextureBaker(ptk.LoggingMixin):
             scene.render.filepath = os.path.abspath(output)
             bpy.ops.render.render(write_still=True)
         except Exception as error:  # noqa: BLE001 -- one bad map must not lose the rest
-            _logger.warning("Denoise skipped for %s: %s", os.path.basename(path), error)
+            cls.logger.warning("Denoise skipped for %s: %s", os.path.basename(path), error)
             return None
         finally:
             image_node.image = None
