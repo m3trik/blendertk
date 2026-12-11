@@ -1,13 +1,11 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Curve / NURBS-adjacent utilities — Blender mirror of mayatk's ``nurbs_utils`` subpackage.
+"""Curves, ``ImageTracer``, curve to tube.
 
-Blender's curve object model + native **bevel** (round profile sweep) and **2D fill** (planar
-surface with even-odd holes) replace most of Maya's NURBS command layer (``loft`` / ``planarSrf`` /
-``nurbsToPoly`` / ``extrude``). So this package holds a small shared engine
-(:class:`~blendertk.nurbs_utils._nurbs_utils.NurbsUtils` — build a curve from points, bake a curve
-to mesh) plus the co-located curve tools (``image_tracer``, …), exactly like mayatk's split.
+Blender's curve bevel (a round profile swept) and 2D fill (a planar surface, holes included) do most of what
+Maya's NURBS commands do, so the engine is small.
 
-Per the no-import-side-effects rule this module is docstring-only; the public surface is registered
-from the root ``DEFAULT_INCLUDE``.
+- ``NurbsUtils``: a curve built from points, a curve baked to a mesh.
+- ``CurveToTube``: a tube swept along a curve.
+- ``ImageTracer``: an image traced into curves and meshes.
 """

@@ -1,14 +1,13 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Rigging utilities — Blender port of mayatk's ``rig_utils``.
+"""Constraints, drivers, armatures; tube, wheel, telescope and shadow rigs, the Articulated Rig.
 
-Mirrors mayatk's procedural-rig tools (telescope / wheel / tube / shadow /
-articulated). Each rig is an engine module (or subpackage) here; its panel is tentacle's
-shared ``slots/tools/<rig>.py``, opened from the tentacle rigging menu via
-``marking_menu.show("<rig>")`` — the same split as mayatk's. Maya's joint/skinCluster
-machinery has no faithful Blender analog (Armature + vertex groups, handled in the rigging slot),
-so only the DCC-agnostic procedural rigs live here.
+Maya's joints and skin clusters have no faithful Blender analog (armatures and vertex groups, which the rigging
+slots handle), so only the procedural rigs are here.
 
-Public engines are registered via the root ``DEFAULT_INCLUDE``; this file is a docstring-only
-package marker (no import side effects).
+- ``RigUtils``, ``Controls``: what the rigs share, and control shapes.
+- ``TelescopeRig``, ``WheelRig``: segments that telescope, wheels that roll as their control moves.
+- ``RigGraphExtractor``, ``RigGraphBuilder``: a rig read into a ``RigGraph``, and one built from it, for rig transfer.
+- :mod:`.articulated_rig`, :mod:`.shadow_rig`, :mod:`.tube_rig`: a prop of rigid parts on joints, a projected shadow
+  for engine export, a tube-shaped mesh.
 """

@@ -9,7 +9,7 @@ each tool's Blender API half, as mayatk is Maya's; tentacle's shared panels call
 `self.tk`.
 
 **Nav**: [← root](../AGENTS.md) · [docs](docs/README.md) · **Deps**: [pythontk](../pythontk/AGENTS.md) · [uitk](../uitk/AGENTS.md) · **Mirrors**: [mayatk](../mayatk/AGENTS.md) · **Used by**: [tentacle](../tentacle/AGENTS.md) (`self.tk` in Blender)
-**Parity**: [tentacle/docs/PARITY_AUDIT.md](../tentacle/docs/PARITY_AUDIT.md) (measured gap, auto-gen) · [tentacle/docs/PARITY_PORTING_PLAN.md](../tentacle/docs/PARITY_PORTING_PLAN.md) (port-this-next recipes) — read these before adding scope.
+**Parity**: [tentacle/docs/PARITY_AUDIT.md](../tentacle/docs/PARITY_AUDIT.md) (measured gap, auto-gen) · [tentacle/docs/design/parity.md](../tentacle/docs/design/parity.md) (how parity is kept, how a tool is ported) — read these before adding scope.
 
 > **Parity gate — do NOT eyeball.** tentacle's shared Slots classes call this library through `self.tk`, so every chain they call must resolve here as it does in mayatk (same name, a signature that takes the call), or be hidden (`requires`, `slots.tools.HOSTS`) or guarded (`hasattr` / `getattr`) where it does not. [tentacle/docs/PARITY_SURFACE.md](../tentacle/docs/PARITY_SURFACE.md) lists every gap and every one-host operation (regenerate: `python m3trik/scripts/compare_panel_surface.py --all --write`; one slots module: `--panel <name>`); **a gap fails the gate (exit 1)**. A rename or a signature change here is checked against every caller the same way.
 
@@ -25,7 +25,7 @@ run via `blender --background --factory-startup --python <script>`, a new proces
 
 ## Design — mirror mayatk, don't reinvent the wheel
 
-> **Structure map (SSoT):** [`docs/STRUCTURE.md`](docs/STRUCTURE.md) — the subpackage/class/module
+> **Structure map (SSoT):** [`docs/design/structure.md`](docs/design/structure.md) — the subpackage/class/module
 > map to mayatk, deliberate absences included; update it with every add, move or rename.
 
 - **Mirror mayatk's public names** (`btk.X` ↔ `mtk.X`) at the *name + behavior* level, and the

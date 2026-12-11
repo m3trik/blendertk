@@ -12,7 +12,7 @@ Maya's "``divisions+1`` rows of faces". **Smoothing Angle** is a small addition 
 the new spanning edges get ``edge.smooth`` set from their dihedral face angle — the same idiom
 already used by ``crease_edges`` / ``set_edge_hardness`` in ``_edit_utils``.
 
-Divergence (documented for parity bookkeeping — see ``tentacle/docs/PARITY_PORTING_PLAN.md``):
+Divergence (documented for parity bookkeeping — see ``tentacle/docs/design/parity.md``):
 ``bmesh.ops.bridge_loops`` is a *linear* bridge with two knobs — vertex-pairing **offset**
 (``twist_offset``) and **merge**. Maya's "Blend" / "Curve" curve types (the latter building a NURBS
 handle you can shape), **Taper**, and **Twist** have no ``bmesh`` analog, so ``Bridge`` names them

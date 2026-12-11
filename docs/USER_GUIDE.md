@@ -24,7 +24,7 @@ def tidy(objects):
     btk.freeze_transforms(objects)   # stored, so btk.restore_transforms puts them back
 ```
 
-Every class is at the package root, and so are the `*_utils` classes' methods: `btk.freeze_transforms` is `btk.XformUtils.freeze_transforms`, and the class-qualified form never collides. The names are mayatk's (`mtk.freeze_transforms`). Find any public name with `python -m pythontk ops run api.search "query=<words>"`, or `api_search` over MCP (the [agent setup](https://github.com/m3trik/m3trik/blob/main/docs/AGENT_INSTRUCTIONS.md#elsewhere)).
+Every class is at the package root, and so are the `*_utils` classes' methods: `btk.freeze_transforms` is `btk.XformUtils.freeze_transforms`, and the class-qualified form never collides. The names are mayatk's (`mtk.freeze_transforms`). Find any public name with `python -m pythontk ops run api.search "query=<words>"`, or `api_search` over MCP (the [agent setup](https://github.com/m3trik/m3trik/blob/main/docs/design/AGENT_INSTRUCTIONS.md#elsewhere)).
 
 ## Smart Bake
 
@@ -95,5 +95,5 @@ else:
 ## Links
 
 - **[Front page](README.md)**: what blendertk is, its packages, and each tool's guide.
-- **[Structure map](STRUCTURE.md)**: each part of this package beside its mayatk twin, and what is absent on either side.
+- **[Structure map](design/structure.md)**: each part of this package beside its mayatk twin, and what is absent on either side.
 - **[Test suite](../tests/README.md)**: how the tests run, in a Blender of their own.

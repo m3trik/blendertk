@@ -1,10 +1,10 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Subpackage — see root ``blendertk.__init__`` for the public API.
+"""The Lightmap Baker's Blender half: the bake for game engines (``LightmapBaker``), the record it leaves in the scene
+(``LightmapRecords``), where its reflection probe stands (``ProbePlacement``), and a committed bake shipped in a GLB
+(``LightmapWebExport``).
 
-The lightmap baker lives in its own subpackage because it ships bundled data (the read-only
-``presets/`` JSON tier loaded by :meth:`LightmapBaker.preset_store`); keeping the engine and
-that data co-located keeps the feature self-contained. Mirrors mayatk's
-``light_utils/lightmap_baker/`` layout; its panel is tentacle's Lightmap Baker
-(``slots/tools/lightmap_baker.py``).
+It has a subpackage of its own because it ships bundled data: the read-only ``presets/`` JSON that
+:meth:`LightmapBaker.preset_store` loads. It mirrors mayatk's ``light_utils/lightmap_baker/``; its panel is
+tentacle's Lightmap Baker (``slots/tools/lightmap_baker.py``).
 """

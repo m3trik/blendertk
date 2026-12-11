@@ -8,7 +8,7 @@ operation applies its plan through :class:`pythontk.RenamePlan` exactly as mayat
 ``dry_run`` and the ``old → new`` report (one ``log_group`` record per operation, through
 ``cls.logger``) behave identically; only the node access differs (``cmds.rename`` → ``obj.name``).
 
-Divergences (documented for parity — see ``tentacle/docs/PARITY_PORTING_PLAN.md``): Blender object
+Divergences (documented for parity — see ``tentacle/docs/design/parity.md``): Blender object
 names are the leaf already (no ``|`` DAG path / ``:`` namespace to strip) and Blender auto-uniquifies
 on collision (``.001``); ``suffix_by_type`` maps Blender object **types** (MESH→_GEO, CURVE→_CRV,
 SURFACE→_SRF, CAMERA→_CAM, LIGHT→_LGT, ARMATURE→_JNT, LATTICE→_LAT, EMPTY→_GRP when it has children

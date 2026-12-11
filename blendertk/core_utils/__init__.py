@@ -1,6 +1,12 @@
 # !/usr/bin/python
 # coding=utf-8
-"""
-Direct import is not necessary or wanted.
-Modules are lazy loaded and their exposure is defined in the package's root level main __init__.
+"""Undo steps, units, edit mode, ``AutoInstancer``, live preview, script jobs over Blender's handlers,
+diagnostics.
+
+- ``CoreUtils``: the cross-cutting decorators and context helpers.
+- ``Units``: Blender's lengths and angles, converted by the kind of value that holds them.
+- ``ScriptJobManager``: Blender's events, subscribed in one place.
+- ``Preview``: the tool panels' live preview.
+- ``MeshRays``: rays through the scene's meshes.
+- :mod:`.auto_instancer`, :mod:`.diagnostics`: identical meshes instanced, and the scene's checks and repairs.
 """

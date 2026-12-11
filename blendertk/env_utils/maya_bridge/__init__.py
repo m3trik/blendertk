@@ -1,3 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Subpackage — see root ``blendertk.__init__`` for public API."""
+"""The Maya bridge: the Blender selection exported, and an import template run on it in Maya (``MayaBridge``).
+
+- ``MayaSceneImport``: a ``.ma`` or ``.mb`` brought into Blender through a headless Maya.
+- ``Parameters``: what its panel exposes; :mod:`.templates`: the Maya-side import recipes.
+"""

@@ -1429,7 +1429,7 @@ try:
         approx(recs.get(p.name, {}).get("intensity", -1), 1.0),
     )
     # v4: the engine's runtime inputs ride the record (the contract in
-    # mayatk/docs/shadow_rig_morphing.md), every length in meters -- the same
+    # pythontk/docs/reference/formats/shadow_planes.md), every length in meters -- the same
     # keys and rounding mayatk writes.
     check(
         "payload states its lengths in meters: no unit_scale",

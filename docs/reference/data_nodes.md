@@ -1,9 +1,7 @@
-# Scene data nodes (`DataNodes`) — Blender
+# Scene data nodes (`DataNodes`)
 
-> The model (declaration, store, producers), every record's table and what an
-> export carries are owned by
-> **[mayatk's data_nodes.md](https://github.com/m3trik/mayatk/blob/main/docs/data_nodes.md)**.
-> This page covers Blender's carriers and what diverges.
+How blendertk's scene records differ from mayatk's: its carriers, what diverges, and its producers. The model, every
+record and what an export carries are on mayatk's page (linked below).
 
 `blendertk.node_utils.data_nodes.DataNodes` is the Blender `ptk.SceneStoreBase`:
 the same class name and the same `read` / `write` / `remove` / `values`
@@ -37,7 +35,7 @@ state.
 | Carrier visibility | stays hidden; Maya exports hidden nodes in a selection | out of the viewport, listed in the Outliner (`DataNodes.conceal`): the write shows it for its `use_selection` funnel (linking it to the scene root while its collection is hidden or excluded) and hides it again after |
 | Duplicate carrier | the scene's is the root-level `data_export`; one under a group is its module's, never adopted | names are unique per library; an FBX re-import lands as `data_export.001`, which the store ignores. Only the file's own `data_export` is written; a library-linked one is listed by `get_export_nodes` (Maya's `NS:data_export`). An unlinked carrier is relinked on the next write |
 | Carrier lifetime | a `keepAlive` input stops Maya deleting the node | a property group has no inputs |
-| Legacy layout | -- | a file saved before 2026-09-18 kept private records on a `data_internal` **Empty** and the shot store / key stash as top-level `scene["shot_store"]` / `scene["key_stash"]`. Reads find them without migrating; the first private write **folds** them: each scene's top-level pair into its own group, the Empty's properties into every local scene's group, then the Empty goes (a legacy value found beside the group wins: an older blendertk wrote it). Until then the export sets drop the Empty by name. A library-linked `data_internal` is never read or folded |
+| Legacy layout | -- | an older file keeps private records on a `data_internal` **Empty** and the shot store / key stash as top-level `scene["shot_store"]` / `scene["key_stash"]`. Reads find them without migrating; the first private write **folds** them: each scene's top-level pair into its own group, the Empty's properties into every local scene's group, then the Empty goes (a legacy value found beside the group wins: an older blendertk wrote it). Until then the export sets drop the Empty by name. A library-linked `data_internal` is never read or folded |
 | Record migration (`migrate`) | in every commit, and when a scene opens (`kAfterOpen`) | in every commit, and when a file loads (`load_post`: an open, a revert, File ▸ New); the move leaves the file unmodified |
 | Writer stamp | the scene file spelled from its own project | the same, except a UNC path keeps its leading `\\`: a forward-slash `//` reads as Blender's file-relative prefix |
 | Files written since the last save (`ptk.PendingFiles`: a bake's lightmaps wait in a session folder until the save) | committed at `kBeforeSave` of the open scene; an autosave or a `.ma` export is a copy and commits nothing; dropped at `kAfterOpen` / `kAfterNew` | committed in `save_pre`, after the records are re-spelled (the target does not exist yet, so a stamp naming it would read as a gone file's). `save_pre` cannot tell a Save As from a Save Copy (both hand it the new path while `bpy.data.filepath` is still the old one), so both commit as a fork: nothing over a file the open one reads, a taken name moved to the next free one. After a copy, the open file keeps the records the commit wrote (its maps are home, no longer in the session): a copy can cost the open file a name, never a map. Dropped at `load_post`: an open, a revert, or File ▸ New |
@@ -69,7 +67,7 @@ and what an export with no preset uses):
 **No preset can defeat either**: the write repairs both, with a warning,
 whenever the carrier is in the export set, and the settings report is emitted
 after the repair. `FbxUtils.export_selection_fbx` (the Substance and Marmoset
-writes) repairs them the same way. Pinned by `tests/test_scene_exporter.py`.
+writes) repairs them the same way.
 
 The Scene Exporter's default-on *Export Scene Data Node* task
 (`export_data_node`) is the one publish of an export -- `FbxUtils.publish` with
@@ -83,21 +81,22 @@ records state in the format's own terms stays.
 `derived` records under a HANDOFF context and **forces** both options where
 the carrier is appended, rather than in the overridable `_fbx_options`, so a
 subclass overriding that method cannot ship a carrier holding nothing. Never
-*creates* a carrier just to ship. Pinned by `tests/test_fbx_utils.py`.
+*creates* a carrier just to ship.
 
 ## Producers (Blender side)
 
-`btk.FbxUtils.PRODUCERS` names the same eight records as mayatk's, with the
+`btk.FbxUtils.PRODUCERS` names the same records as mayatk's, with the
 same payload schemas -- one Unity reader and one GLB build serve both DCCs:
 
 | Record | Producer | Blender notes |
 |---|---|---|
 | `animation` | `ShotStore.produce_export_records` | per shot its clip, description and metadata, and the scene's `fps` (a shotless animated scene's record states the rate alone); the write replaces its baked scene-range AnimStack with one windowed stack per shot, named after it (`ShotStore.declared_takes`; `fbx_utils.py`'s module docstring), and a scene with no shots keeps its one scene-range take |
-| `audio` | `AudioUtils.export_record` | each playing sound strip cut into cues per clip by `ptk.AudioUtils.clip_cues` (mayatk's rule): per shot take, in seconds from its start, the strip's visible span, its head trim the offset into its file; with no shots the one take holds exactly the range the write bakes (the Scene Exporter's predicted Bake Range, `FbxUtils._planning`) |
+| `audio` | `AudioUtils.export_record` | each playing sound strip cut into cues per clip by `ptk.AudioUtils.clip_cues` (mayatk's rule): per shot take, in seconds from its start, the strip's visible span, its head trim the offset into its file; with no shots the one take holds exactly the range the write bakes (the Scene Exporter's predicted Bake Range) |
 | `render_effects` | `RenderEffects.export_record` | -- |
 | `shadows` | `ShadowRig.export_record` | -- |
 | `articulation` | `ArticulatedRig.export_record` | -- |
 | `lightmaps` | `LightmapRecords.export_record` | map file names, no folder; a GLB build is handed `LightmapRecords.search_dirs()` |
+| `lods` | `LodUtils.export_record` | -- |
 | `materials` | `MaterialRecords.export_record` | a Principled BSDF read into a literal glTF 2.0 material (metal and roughness packed into one delivery image, never beside the maps; emission strength, unlit, a Mapping node's UV transform) |
 
 The Scene Exporter and the Unity bridge finish the written FBX through
@@ -131,3 +130,8 @@ through Blender's own routes:
 nothing beside its record. An emissive group's faces wear its copies, plain
 materials a make-local carries with the mesh; its hand-off payload (per copy
 its group, base material, strength and emission keys) crosses a bridge.
+
+## Links
+
+- [mayatk's data nodes](https://github.com/m3trik/mayatk/blob/main/docs/reference/data_nodes.md): the model,
+  every record, and what an export carries.

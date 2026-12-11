@@ -1,7 +1,8 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Node / datablock utilities (instancing, datablock relationships).
+"""Nodes, the Channels engine, scene data nodes.
 
-Public surface is registered via the root ``DEFAULT_INCLUDE`` + ``bootstrap_package`` — this
-module file is a docstring-only marker (mirrors the mayatk subpackage convention).
+- ``NodeUtils``: objects that share data (instances), and the datablocks behind them.
+- ``DataNodes``: the scene store, behind pythontk's ``SceneStoreBase``.
+- :mod:`.attributes`: an object's channels.
 """

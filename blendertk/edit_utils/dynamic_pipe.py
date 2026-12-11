@@ -8,7 +8,7 @@ whose control points are driven by **Hook modifiers** (one per handle object) pl
 for thickness. Moving a handle in the viewport updates its hooked control point and the bevel
 re-sweeps — exactly like Maya's history-driven loft following the locators.
 
-Divergences (documented for parity — see ``tentacle/docs/PARITY_PORTING_PLAN.md``):
+Divergences (documented for parity — see ``tentacle/docs/design/parity.md``):
   * No per-locator NURBS circle + loft → one beveled curve. ``bevel_depth`` = radius gives the round
     cross-section (folding in Maya's per-locator ``circle``); ``bevel_resolution`` = profile
     smoothness. Maya's two-phase build (``__init__`` then ``create_pipe_geometry`` to loft segments)

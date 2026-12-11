@@ -19,7 +19,7 @@ this class as ``btk.CurveToTube`` and :class:`~blendertk.core_utils.preview.Prev
 ``btk.Preview``. The engine accepts any ``bpy`` ``CURVE`` object, and "Keep History" bevels the
 source curve in place rather than keeping Maya-only construction-history nodes.
 
-Divergences (documented for parity — see ``tentacle/docs/PARITY_PORTING_PLAN.md``):
+Divergences (documented for parity — see ``tentacle/docs/design/parity.md``):
   * **``output_type`` decides the result type** (Blender unifies curve+surface): ``nurbs`` → a live
     beveled curve, ``polygon`` → a baked mesh. The **source curve is always preserved** (Maya does
     too). **``live`` (Keep History)** is honored for ``nurbs`` (in-place on the source = the curve

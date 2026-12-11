@@ -1,6 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""
-Direct import is not necessary or wanted.
-Modules are lazy loaded and their exposure is defined in the package's root level main __init__.
+"""Transforms and matrices.
+
+Transforms: object-level operations (``XformUtils``: world bounding box, freeze, drop to grid and the rest) and matrix
+math (``Matrices``), mirroring mayatk's.
 """
