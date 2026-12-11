@@ -77,7 +77,8 @@ carrier and of the files only a record names; its note says so, and what the
 records state in the format's own terms stays.
 
 **Hand-off bridges**: `BlenderExportMixin.include_data_export` (on for
-`WebXrPreview` and `UnityBridge`, off by default) refreshes the carrier's
+`WebXrPreview`, off by default; the Unity bridge runs the Scene Exporter)
+refreshes the carrier's
 `derived` records under a HANDOFF context and **forces** both options where
 the carrier is appended, rather than in the overridable `_fbx_options`, so a
 subclass overriding that method cannot ship a carrier holding nothing. Never
