@@ -1441,6 +1441,23 @@ try:
             fill(planned) > fixed_fill and after_fill >= fixed_fill - 1e-6,
             f"fixed {fixed_fill:.3f} planned {fill(planned):.3f} after {after_fill:.3f}",
         )
+        said = []
+        for result in (
+            _mock.Mock(succeeded=[names[0]], failed=[]),
+            _mock.Mock(succeeded=[], failed=[(names[0], "no room")]),
+        ):
+            with (
+                _mock.patch.object(_UvUtils, "pack_uvs", return_value=result),
+                _mock.patch.object(refit_baker.logger, "info") as info,
+                _mock.patch.object(refit_baker.logger, "warning") as warning,
+            ):
+                refit_baker._fit_layouts(refit_baker.atlas_plan(names[:1], refit=True))
+            said.append((info.call_count, warning.call_count))
+        check(
+            "refit: a layer already dense enough is kept with no warning; a pack that failed is one",
+            said == [(1, 0), (0, 1)],
+            said,
+        )
         refit_baker.refit_layouts = False
         check(
             "refit: off when asked",

@@ -1,7 +1,6 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Keys and curves, the shots system (Shot Sequencer, Shot Manifest), Smart Bake, blendshape animation,
-playblast.
+"""Keys and curves, shots (Shot Sequencer, Shot Manifest), Smart Bake, Key Stash, Blendshape Animator, playblast.
 
 - ``AnimUtils``: key-timing math over ``fcurve.keyframe_points``.
 - ``ScaleKeys``, ``StaggerKeys``, ``SegmentKeys``: keys scaled, staggered, and read as segments.

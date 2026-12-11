@@ -1,7 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""``EditUtils``, naming, snap, bevel, bridge, mirror, cut on axis, duplicate (linear, radial, grid), curtain
-rig, target weld.
+"""``EditUtils``, naming, snap, bevel, bridge, mirror, cut on axis, duplicate linear, duplicate radial, duplicate
+grid, dynamic pipe, curtain, target weld.
 
 - ``EditUtils``: a mesh reduced, dissolved, triangulated, subdivided.
 - ``Bevel``, ``Bridge``, ``CutOnAxis``, ``TargetWeld``, ``Snap``: edges beveled and bridged, a mesh cut on an axis,

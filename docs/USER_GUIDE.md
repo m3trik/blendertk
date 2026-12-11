@@ -26,15 +26,6 @@ def tidy(objects):
 
 Every class is at the package root, and so are the `*_utils` classes' methods: `btk.freeze_transforms` is `btk.XformUtils.freeze_transforms`, and the class-qualified form never collides. The names are mayatk's (`mtk.freeze_transforms`). Find any public name with `python -m pythontk ops run api.search "query=<words>"`, or `api_search` over MCP (the [agent setup](https://github.com/m3trik/m3trik/blob/main/docs/design/AGENT_INSTRUCTIONS.md#elsewhere)).
 
-## Smart Bake
-
-`SmartBake` finds what drives each object (constraints, IK, drivers, driven shape keys) and bakes only those, over a range taken from the drivers' own animation. Blender has no animation layers, so a bake swaps in a baked action and mutes its sources. The scene keeps a record of the bake, so it can be taken back even after the file is saved and reopened.
-
-```python
-result = btk.SmartBake(optimize_keys=True).execute()   # every mesh, empty and armature; objects=[...] narrows it
-btk.SmartBake.restore()                                # the original action back, the sources live again
-```
-
 ## The Maya bridge
 
 `MayaBridge` sends the selection to a fresh Maya, or writes Maya's own scene format with no Maya window; `MayaSceneImport` brings a Maya scene in the other way. Both find the Maya install on their own (`maya_path` sets it).

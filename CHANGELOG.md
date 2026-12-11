@@ -1,6 +1,8 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-10 -- Changed: a lightmap bake no longer warns of a layer it keeps because a fresh pack would be no denser (`light_utils/lightmap_baker/lightmap_baker.py` `_fit_layouts`).** The log's line says so as information; one the pack refused is still a warning. Tests: `tests/test_lightmap_baker.py`.
+- **2026-12-10 -- Docs: the front page's table links each tool to its page, and the user guide's Smart Bake section moved to tentacle's Smart Bake page.** Each subpackage's docstring names its tools by their titles, so the links are generated.
 - **2026-12-10 -- Changed: a bake says what it starts on and each map as it lands (`mat_utils/texture_baker.py` `TextureBaker.bake`), as mayatk's does, and a denoise that could not run is warned on the class's logger, so a panel's log shows both.** The warning went to a module logger no panel listens to. Tests: `tests/test_texture_baker.py` "a bake says what it starts on ...", "a denoise that could not run ..." (red first).
 - **2026-12-10 -- Fixed: a lightmap bake's reflection probe hands the scene's output bit depth back (`TextureBaker.render_panorama`).** The depth was read once the format had been set to EXR's, so a PNG scene's 8 bits came back as 16 and each first bake logged `Could not restore .color_depth`. Tests: `tests/test_texture_baker.py` "render_panorama leaves the scene as found" (red first).
 - **2026-12-10 -- Docs: the front page's What's in it is generated from the packages' docstrings, each opening with its row.** Edit a docstring, then run `m3trik/scripts/sync_doc_blocks.py`.

@@ -1,7 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Scene Exporter, FBX and USD, ``BlenderConnection``, scene files, workspaces shared with Maya, references,
-hierarchy sync, the Maya and Unity bridges, the live WebXR preview, a docked script console.
+"""Scene Exporter, FBX and USD, ``BlenderConnection``, scene files, workspaces (shared with Maya), reference
+manager, hierarchy sync, the DCC Bridge to Maya, the Unity bridge, the live WebXR preview, a docked script console.
 
 - ``EnvUtils``, ``ReferenceManager``: scene files, linked libraries, and the workspace they are browsed in.
 - ``FbxUtils``, ``UsdUtils``: FBX and USD in and out, with ``upstream_patches`` (defects in Blender's own Python

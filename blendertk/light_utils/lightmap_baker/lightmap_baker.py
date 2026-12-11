@@ -3160,10 +3160,10 @@ class LightmapBaker(ptk.LoggingMixin):
         cell's shape, the rest of the shape the layer's stretch (its u scaled first,
         rotation then off), the box's gutter between islands -- one density from
         world areas. One the pack refuses, or that it would not make denser by
-        ``ptk.UvPack.CELL_GAIN``, keeps its layer, warned. Returns the objects
-        re-laid. *held*: each re-laid layer's snapshot (its name and loop UVs) goes
-        in it by object, for :meth:`_settle_layouts` once the caller knows which
-        maps landed.
+        ``ptk.UvPack.CELL_GAIN``, keeps its layer and is named in the log, a refusal as
+        a warning. Returns the objects re-laid. *held*: each re-laid layer's snapshot
+        (its name and loop UVs) goes in it by object, for :meth:`_settle_layouts`
+        once the caller knows which maps landed.
         """
         import bpy
         import numpy as np
@@ -3189,7 +3189,7 @@ class LightmapBaker(ptk.LoggingMixin):
                 before = float(np.prod(self._atlas_extent(obj)))
                 mesh.uv_layers.active = layer
                 original = UvUtils._loop_uvs(obj).copy()
-                why = "no result"
+                why, log = "no result", self.logger.warning
                 kept = False
                 try:
                     if stretched:
@@ -3208,7 +3208,7 @@ class LightmapBaker(ptk.LoggingMixin):
                     if not result.succeeded:
                         why = "; ".join(r for _n, r in result.failed) or why
                     elif float(np.prod(self._atlas_extent(obj))) > before * ptk.UvPack.CELL_GAIN:
-                        why = "no denser than the layer it has"
+                        why, log = "no denser than the layer it has", self.logger.info
                     else:
                         kept = True
                 except Exception as error:  # noqa: BLE001 - keeps its layer
@@ -3223,8 +3223,8 @@ class LightmapBaker(ptk.LoggingMixin):
                 if kept:
                     fitted.append(name)
                     continue
-                self.logger.warning(
-                    "%s: its lightmap layer could not be re-laid to its cell (%s); it "
+                log(
+                    "%s: its lightmap layer was not re-laid to its cell (%s); it "
                     "keeps the one it has.",
                     name,
                     why,
