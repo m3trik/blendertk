@@ -1,6 +1,7 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-11 -- Tests: every code example in the docs is held to the live API (`tests/test_doc_examples.py`, new).** `ptk.DocAudit` reads each fenced Python block of every page under `docs/`: it parses, each name rooted in `btk` or `ptk` resolves, each keyword binds, each import exposes its names. It runs in Blender and in the workspace `.venv` alike.
 - **2026-12-11 -- Docs: every page tightened and checked against the code (`docs/`).** The data-node page says that only the WebXR preview turns on data export.
 - **2026-12-10 -- Changed: a lightmap bake no longer warns of a layer it keeps because a fresh pack would be no denser (`light_utils/lightmap_baker/lightmap_baker.py` `_fit_layouts`).** The log's line says so as information; one the pack refused is still a warning. Tests: `tests/test_lightmap_baker.py`.
 - **2026-12-10 -- Docs: the front page's table links each tool to its page, and the user guide's Smart Bake section moved to tentacle's Smart Bake page.** Each subpackage's docstring names its tools by their titles, so the links are generated.
