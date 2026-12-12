@@ -3098,11 +3098,12 @@ def _run_sequencer_checks():
         f"A={times_of(obs['roA'])} B={times_of(obs['roB'])} {(b.start, b.end)}",
     )
 
-    # -- one clip's scale holds a look's keys (mirror of mayatk's
-    # TestAClipScaleHoldsALooksKeys) ----------------------------------------
-    # The scale carried a behavior's keys with the motion and the next build
-    # put them back over their take, which keeps its frames through an
-    # object's retime: the clip split in two there, unsaid.
+    # -- one object's edit holds a look's keys (mirror of mayatk's
+    # TestAnObjectsEditHoldsALooksKeys) -------------------------------------
+    # A clip's scale or move, an attribute row's, a point key's: each carried
+    # a behavior's keys with the motion and the next build put them back over
+    # their take, which keeps its frames through an object's edit: the clip
+    # split in two there, unsaid.
     def channel(ob, index):
         return next(
             fc
@@ -3206,6 +3207,144 @@ def _run_sequencer_checks():
         channel_times(obs["SCREW"], 1) == [170.0, 200.0]
         and sq.ledger.authored() == [(key, 170.0), (key, 200.0)],
         f"{channel_times(obs['SCREW'], 1)} {sq.ledger.authored()}",
+    )
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}})
+    sq.move_shot(shot.shot_id, 140)
+    check(
+        "held look: a whole shot's move still carries the look",
+        channel_times(obs["SCREW"], 1) == [175.0, 190.0]
+        and sq.ledger.authored() == [(key, 175.0), (key, 190.0)],
+        f"{channel_times(obs['SCREW'], 1)} {sq.ledger.authored()}",
+    )
+
+    def left_alone(sq, obs, key):
+        return (
+            channel_times(obs["SCREW"], 1) == [135.0, 150.0]
+            and sq.ledger.authored() == claims(key)
+        )
+
+    def said(sq, obs):
+        return f"{times_of(obs['SCREW'])} {channel_times(obs['SCREW'], 1)} {sq.ledger.authored()}"
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}})
+    kept = sq.move_object_in_shot(shot.shot_id, "SCREW", 100, 150, 120)
+    check(
+        "held look: a moved clip leaves the look on its frames",
+        times_of(obs["SCREW"]) == [120.0, 160.0]
+        and left_alone(sq, obs, key)
+        and kept == ["hide"],
+        f"{said(sq, obs)} {kept}",
+    )
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}})
+    kept = sq.move_object_keys("SCREW", 100, 150, 80)
+    check(
+        "held look: a clip moved free of its shot leaves the look",
+        times_of(obs["SCREW"]) == [80.0, 120.0]
+        and left_alone(sq, obs, key)
+        and kept == ["hide"],
+        f"{said(sq, obs)} {kept}",
+    )
+
+    sq, shot, obs, key = looked(
+        {"SCREW": {100: 0, 140: 5}}, look_keys=((110, 1.0), (135, 1.0), (150, 0.0))
+    )
+    sq.move_object_in_shot(shot.shot_id, "SCREW", 100, 150, 120)
+    check(
+        "held look: the animator's key on the look's curve still moves",
+        channel_times(obs["SCREW"], 1) == [130.0, 135.0, 150.0]
+        and sq.ledger.authored() == claims(key),
+        said(sq, obs),
+    )
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}, "LID": {}})
+    theirs = key_channel(obs["LID"], 1, ((120, 0.0), (130, 1.0)))
+    lid_key = _SSI._fc_key("LID", theirs)
+    for t in (120.0, 130.0):
+        sq.ledger.record_authored(lid_key, t, shot.shot_id, "show", "LID")
+    moved = sq.move_object_in_shot(shot.shot_id, "LID", 120, 130, 295)
+    scaled = sq.resize_object(shot.shot_id, "LID", 120, 130, 120, 320)
+    check(
+        "held look: a clip of a look alone moves nothing and grows no shot",
+        moved == scaled == ["show"]
+        and channel_times(obs["LID"], 1) == [120.0, 130.0]
+        and (shot.start, shot.end) == (100, 300),
+        f"{moved} {scaled} {channel_times(obs['LID'], 1)} {(shot.start, shot.end)}",
+    )
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}})
+    moved = sq.move_attribute_keys("SCREW", "translateY", 20, window=(135, 150))
+    check(
+        "held look: the look's own row moved moves nothing",
+        moved == 0
+        and left_alone(sq, obs, key)
+        and sq.only_looks_on("SCREW", 135, 150, attr="translateY"),
+        f"{moved} {said(sq, obs)}",
+    )
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}})
+    scaled = SequencerHost.scale_attribute_keys(
+        "SCREW", "translateY", 135, 150, 135, 180, ledger=sq.ledger
+    )
+    check(
+        "held look: the look's own row scaled scales nothing",
+        scaled is False and left_alone(sq, obs, key),
+        f"{scaled} {said(sq, obs)}",
+    )
+
+    sq, shot, obs, key = looked(
+        {"SCREW": {100: 0, 140: 5}}, look_keys=((135, 1.0), (138, 1.0), (150, 0.0))
+    )
+    scaled = SequencerHost.scale_attribute_keys(
+        "SCREW", "translateY", 135, 150, 135, 180, ledger=sq.ledger
+    )
+    check(
+        "held look: the animator's key on the look's row still scales",
+        scaled is True
+        and channel_times(obs["SCREW"], 1) == [135.0, 144.0, 150.0]
+        and sq.ledger.authored() == claims(key)
+        and not sq.only_looks_on("SCREW", 135, 150, attr="translateY"),
+        f"{scaled} {said(sq, obs)}",
+    )
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}})
+    SequencerHost.scale_attribute_keys("SCREW", "translateY", 135, 150, 135, 180)
+    check(
+        "held look: a row scaled with no ledger scales every key",
+        channel_times(obs["SCREW"], 1) == [135.0, 180.0],
+        f"{channel_times(obs['SCREW'], 1)}",
+    )
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}})
+    sq.move_stepped_keys("SCREW", 135, 160, attr_name="translateY")
+    check(
+        "held look: a look's point key dragged stays",
+        left_alone(sq, obs, key),
+        said(sq, obs),
+    )
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}})
+    sq.store.update_shot(shot.shot_id, end=200)
+    dest = sq.define_shot("B02", 300, 400)
+    left = sq.move_sequences_to_shot(sq.collect_shot_sequences(shot.shot_id), dest.shot_id)
+    check(
+        "held look: Move to Shot sends the motion and leaves the look",
+        left == ["hide"]
+        and times_of(obs["SCREW"]) == [300.0, 340.0]
+        and left_alone(sq, obs, key)
+        and "SCREW" in shot.objects,
+        f"{left} {said(sq, obs)} {shot.objects}",
+    )
+
+    sq, shot, obs, key = looked({"SCREW": {}})
+    sq.store.update_shot(shot.shot_id, end=200)
+    dest = sq.define_shot("B02", 300, 400)
+    left = sq.move_sequences_to_shot(sq.collect_shot_sequences(shot.shot_id), dest.shot_id)
+    check(
+        "held look: Move to Shot sends no clip of a look alone",
+        left == ["hide"] and left_alone(sq, obs, key) and list(dest.objects) == [],
+        f"{left} {channel_times(obs['SCREW'], 1)} {sq.ledger.authored()} {dest.objects}",
     )
 
     # -- a SHRINKING retime scales first, then ripples (mirror of mayatk's

@@ -60,6 +60,8 @@ class GraphSync:
       ``curve_moves`` -- ``{fcurve pointer: {"curve": FCurve, "obj": name,
       "pairs": [(old, new, shot_id), ...]}}`` -- ``register_key_targets(name,
       source)`` and ``_add_selection_key_actions(menu, targets, suffix)``;
+    * a look's keys left where their build put them: ``_looks_note(looks)``
+      and ``_say_nothing_moved(looks)``;
     * the key-menu writers: ``_set_key_tangents(targets, handle_type)``,
       ``_set_key_interpolation(targets, mode)`` and
       ``_lock_key_tangents(targets, lock)``;
@@ -467,6 +469,10 @@ class GraphSync:
 
     def on_keys_edited(self, edits) -> None:
         """Commit a move / scale / typed stat: ``[(curve, [(t, dt, dv), ...])]``."""
+        from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            _ShotSequencerInternal,
+        )
+
         ctl = self.controller
         seq = ctl.sequencer
         if seq is None or not edits:
@@ -477,10 +483,13 @@ class GraphSync:
         curve_moves: Dict[int, dict] = {}
         shot_extents: Dict[int, tuple] = {}
         shots = seq.sorted_shots()
+        n = sum(len(rows) for _c, rows in edits)
+        left: set = set()  # the looks whose keys a time move left
         for cid, rows in edits:
             fc = self._fcurve(cid)
             if fc is None:
                 continue
+            key = _ShotSequencerInternal._fc_key(self._ids[cid][0], fc)
             shifted = [(t, dv) for t, _dt, dv in rows if abs(dv) > 1e-9]
             if shifted:
                 values[fc] = shifted  # an fcurve hashes by its pointer
@@ -488,8 +497,14 @@ class GraphSync:
                 fc.as_pointer(), {"curve": fc, "obj": self._ids[cid][0], "pairs": []}
             )
             known = {round(t, 6) for t, _n, _s in entry["pairs"]}
-            for t, dt, _dv in rows:
+            for t, dt, dv in rows:
                 if abs(dt) <= 1e-6 or round(t, 6) in known:
+                    continue
+                look = seq.ledger.behavior_at(key, t)
+                if look:
+                    # Its build places it (``ShotSequencer.looks_on``).
+                    left.add(look)
+                    n -= abs(dv) <= 1e-9
                     continue
                 sid = self._shot_at(t, dt, shots)
                 entry["pairs"].append((t, t + dt, sid))
@@ -499,8 +514,8 @@ class GraphSync:
         curve_moves = {ptr: e for ptr, e in curve_moves.items() if e["pairs"]}
         if not values and not curve_moves:
             self._reevaluate_live()  # nothing to commit: hand live writes back
+            ctl._say_nothing_moved(left)
             return
-        n = sum(len(rows) for _c, rows in edits)
         bounds = self._bounds()
         with self._edit("Graph Keys"):
             # Values first, at the keys' old times: the time commit's
@@ -520,7 +535,8 @@ class GraphSync:
                 # value-only edit leaves both alone (they are about times).
                 seq.reconcile_system_edits()
         self._after(
-            f"Moved {n} key{'s' if n != 1 else ''} in the graph",
+            f"Moved {n} key{'s' if n != 1 else ''} in the graph"
+            + (f" · {ctl._looks_note(left)}" if left else ""),
             bounds=self._bounds() != bounds,
             curves=[c for c, _rows in edits],
         )

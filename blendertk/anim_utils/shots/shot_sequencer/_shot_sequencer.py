@@ -317,6 +317,13 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         curves = self._fcurves_of(obj, None)
         return lambda frame: _ShotSequencerInternal._any_key_at(curves, frame)
 
+    def _ledger_curves(self, obj: str, attr: Optional[str] = None) -> List[str]:
+        """The ledger's keys for *obj*'s curves: the fcurves driving *attr*,
+        or every one on *obj* (:meth:`_ShotSequencerInternal._fc_key`)."""
+        return [
+            _ShotSequencerInternal._fc_key(obj, fc) for fc in self._fcurves_of(obj, attr)
+        ]
+
     def _animator_times_in(self, obj: str, attr: Optional[str], window) -> List[float]:
         """The animator's key times on *obj*'s (*attr*'s) fcurves inside *window*."""
         found: List[float] = []
@@ -2456,7 +2463,9 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         Shot sends.  *attr* narrows the fcurves to the channel labeled so
         (``curves_for_attr``); ``None`` takes every fcurve on the object.
         *times* names the keys outright (matched within a frame tolerance);
-        otherwise every key inside *window* moves.  Every fcurve goes through
+        otherwise every key inside *window* moves.  A key a behavior wrote
+        is none of them, named or not: its build places it
+        (``ShotSequencer.looks_on``).  Every fcurve goes through
         :meth:`move_curve_keys`, so handles travel, the landing zone is
         cleared, and the ledger's claims ride along.
 
@@ -2468,7 +2477,9 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         eps = 1e-3
         moved = 0
         for fc in self._fcurves_of(obj, attr):
+            key = _ShotSequencerInternal._fc_key(obj, fc)
             present, correction = self._named_keys(fc, times, window, eps)
+            present = [t for t in present if not self.ledger.owns_authored(key, t)]
             if not present:
                 continue
             self.move_curve_keys(
@@ -2477,7 +2488,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 delta + correction,
                 eps=eps,
                 ledger=self.ledger,
-                ledger_key=_ShotSequencerInternal._fc_key(obj, fc),
+                ledger_key=key,
             )
             moved += len(present)
         return moved
@@ -2636,44 +2647,43 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         """Move *curve*'s key at *old_time* to *new_time* -- the pythontk hook
         behind ``move_stepped_keys``.  A keyframe's interpolation travels with
         its point (:meth:`move_curve_keys`), so a CONSTANT key stays one, and
-        the ledger's claims ride along."""
+        the ledger's claims ride along.  A key a behavior wrote stays: its
+        build places it (``ShotSequencer.looks_on``)."""
+        key = _ShotSequencerInternal._fc_key(obj, curve)
+        if self.ledger.owns_authored(key, old_time):
+            return
         self.move_curve_keys(
             curve,
             [old_time],
             new_time - old_time,
             eps=eps,
             ledger=self.ledger,
-            ledger_key=_ShotSequencerInternal._fc_key(obj, curve),
+            ledger_key=key,
         )
 
     def _scale_keys(
-        self, objects, old_start, old_end, new_start, new_end, hold=None
-    ) -> List[str]:
+        self, objects, old_start, old_end, new_start, new_end, hold_looks=False
+    ) -> None:
         """Linearly remap each object's keys in ``[old_start, old_end]`` onto ``[new_start, new_end]``.
 
         The Blender analog of Maya's ``scaleKey``; bezier handles are remapped
-        the same way so tangents scale with the clip.  *hold* is
-        :meth:`scale_object_keys`'s, and so is the return.
+        the same way so tangents scale with the clip.  *hold_looks* leaves
+        the keys a behavior wrote on their frames, with their claims
+        (:meth:`scale_object_keys`).
         """
         span = old_end - old_start
         if abs(span) < _EPS:
-            return []
+            return
         scale = (new_end - new_start) / span
         if abs(scale - 1.0) < _EPS and abs(new_start - old_start) < _EPS:
-            return []
+            return
 
         lo, hi = old_start - _SLOP, old_end + _SLOP
-        kept = []
+        looks = self.ledger.authored_in(old_start, old_end) if hold_looks else {}
         # Each curve once (_named_fcurves): a linked duplicate's shared one
         # was scaled once per sharer.
         for name, fc in self._named_fcurves(objects):
             key = _ShotSequencerInternal._fc_key(name, fc)
-            held = (hold or {}).get(key, ())
-            if held and any(
-                lo <= t <= hi and any(abs(t - h) <= _SLOP for h in held)
-                for t in AnimUtils.key_times(fc)
-            ):
-                kept.append(key)
             # The claims ride with the keys (_retime_fcurve): mirror of
             # mayatk's scale_object_keys.
             _ShotSequencerInternal._retime_fcurve(
@@ -2686,9 +2696,8 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 new_end,
                 ledger=self.ledger,
                 key=key,
-                hold=held,
+                hold=[t for t, _ in looks.get(key, ())],
             )
-        return sorted(kept)
 
     def scale_object_keys(
         self,
@@ -2697,20 +2706,16 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         old_end: float,
         new_start: float,
         new_end: float,
-        hold: Optional[Dict[str, List[float]]] = None,
-    ) -> List[str]:
+    ) -> None:
         """Scale one object's keys from ``[old_start, old_end]`` into ``[new_start, new_end]``.
 
-        Parameters:
-            hold: ``{curve key: [time, ...]}`` of keys to leave on their
-                frames, with their claims: the looks a behavior keyed, when
-                one object's clip is scaled (``resize_object``).
-
-        Returns:
-            The curve keys of *hold* that are *obj*'s, whose keys stayed.
+        A key a behavior wrote stays on its frame: one object's retime leaves
+        the takes where they are, and its build places it over one
+        (``ShotSequencer.looks_on``).  A shot's pass (:meth:`scale_shot_keys`)
+        carries it, its takes scaling with it.
         """
-        return self._scale_keys(
-            [obj], old_start, old_end, new_start, new_end, hold=hold
+        self._scale_keys(
+            [obj], old_start, old_end, new_start, new_end, hold_looks=True
         )
 
     # ---- system-authored edits (ledger-backed) ---------------------------
