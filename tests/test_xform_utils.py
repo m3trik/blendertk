@@ -1037,6 +1037,35 @@ try:
     found = btk.XformUtils.moving([keyed_keys, still_keys, bent, latticed, still_latticed])
     check("moving: keyed shape keys, a keyed modifier, a moving lattice; not still ones",
           sorted(found) == ["mv_bent", "mv_latticed", "mv_shape_keys"], f"{found}")
+
+    # freeze_transforms names its channels as mayatk's twin does (makeIdentity's rule;
+    # mayatk/tests/test_xform_utils.py TestFreezeNamesItsChannels holds the same cases):
+    # none named freezes all three, and a named one excludes the others. Measured
+    # 2026-11-29: a bare call froze location and scale only, and a lone rotate froze
+    # location and scale too.
+    def posed(name):
+        reset()
+        bpy.ops.mesh.primitive_cube_add(location=(5, 0, 0)); o = bpy.context.active_object
+        o.name = name
+        o.rotation_euler = (0.0, 0.5, 0.0); o.scale = (2, 2, 2)
+        bpy.context.view_layer.update()
+        return o
+
+    def frozen(o):
+        """(location, rotation, scale) frozen?"""
+        return (approx(o.location.x, 0.0), approx(o.rotation_euler.y, 0.0), approx(o.scale.x, 1.0))
+
+    for label, kwargs, want in (
+        ("bare -> location, rotation and scale", {}, (True, True, True)),
+        ("rotate alone -> rotation only", {"rotate": True}, (False, True, False)),
+        ("rotation alone (Blender's name) -> rotation only", {"rotation": True}, (False, True, False)),
+        ("translate and scale -> those two", {"translate": True, "scale": True}, (True, False, True)),
+        ("a lone False names a channel: nothing", {"translate": False}, (False, False, False)),
+        ("all three named -> all three", {"translate": True, "rotate": True, "scale": True}, (True, True, True)),
+    ):
+        o = posed("fz_named")
+        btk.freeze_transforms(o, **kwargs)
+        check(f"freeze_transforms {label}", frozen(o) == want, f"{frozen(o)}")
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")
     lines.append(traceback.format_exc())
