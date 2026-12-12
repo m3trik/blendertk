@@ -203,7 +203,16 @@ class _ShotSequencerInternal(object):
 
     @staticmethod
     def _retime_fcurve(
-        fc, lo, hi, old_start, old_end, new_start, new_end, ledger=None, key=None
+        fc,
+        lo,
+        hi,
+        old_start,
+        old_end,
+        new_start,
+        new_end,
+        ledger=None,
+        key=None,
+        hold=(),
     ) -> int:
         """``AnimUtils.remap_keys_in_window`` that carries the edit ledger along.
 
@@ -215,15 +224,20 @@ class _ShotSequencerInternal(object):
         read BEFORE the remap and their claims remapped after it: claims
         travel by the keys moved -- the movers' rule, ``ledger.remap`` --
         never by the window.  An unclaimed curve, or no *ledger*, costs
-        nothing.
+        nothing.  A key on a time of *hold* is not moved, so neither is its
+        claim.
 
         Returns the number of keys remapped.
         """
         moved = []
         if ledger is not None and key is not None and key in ledger.curves:
-            moved = [t for t in AnimUtils.key_times(fc) if lo <= t <= hi]
+            moved = [
+                t
+                for t in AnimUtils.key_times(fc)
+                if lo <= t <= hi and not any(abs(t - h) <= _SLOP for h in hold)
+            ]
         n = AnimUtils.remap_keys_in_window(
-            fc, lo, hi, old_start, old_end, new_start, new_end
+            fc, lo, hi, old_start, old_end, new_start, new_end, hold=hold
         )
         if n and moved:
             scale = (new_end - new_start) / (old_end - old_start)
@@ -2632,23 +2646,34 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
             ledger_key=_ShotSequencerInternal._fc_key(obj, curve),
         )
 
-    def _scale_keys(self, objects, old_start, old_end, new_start, new_end) -> None:
+    def _scale_keys(
+        self, objects, old_start, old_end, new_start, new_end, hold=None
+    ) -> List[str]:
         """Linearly remap each object's keys in ``[old_start, old_end]`` onto ``[new_start, new_end]``.
 
         The Blender analog of Maya's ``scaleKey``; bezier handles are remapped
-        the same way so tangents scale with the clip.
+        the same way so tangents scale with the clip.  *hold* is
+        :meth:`scale_object_keys`'s, and so is the return.
         """
         span = old_end - old_start
         if abs(span) < _EPS:
-            return
+            return []
         scale = (new_end - new_start) / span
         if abs(scale - 1.0) < _EPS and abs(new_start - old_start) < _EPS:
-            return
+            return []
 
         lo, hi = old_start - _SLOP, old_end + _SLOP
+        kept = []
         # Each curve once (_named_fcurves): a linked duplicate's shared one
         # was scaled once per sharer.
         for name, fc in self._named_fcurves(objects):
+            key = _ShotSequencerInternal._fc_key(name, fc)
+            held = (hold or {}).get(key, ())
+            if held and any(
+                lo <= t <= hi and any(abs(t - h) <= _SLOP for h in held)
+                for t in AnimUtils.key_times(fc)
+            ):
+                kept.append(key)
             # The claims ride with the keys (_retime_fcurve): mirror of
             # mayatk's scale_object_keys.
             _ShotSequencerInternal._retime_fcurve(
@@ -2660,8 +2685,10 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 new_start,
                 new_end,
                 ledger=self.ledger,
-                key=_ShotSequencerInternal._fc_key(name, fc),
+                key=key,
+                hold=held,
             )
+        return sorted(kept)
 
     def scale_object_keys(
         self,
@@ -2670,9 +2697,21 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         old_end: float,
         new_start: float,
         new_end: float,
-    ) -> None:
-        """Scale one object's keys from ``[old_start, old_end]`` into ``[new_start, new_end]``."""
-        self._scale_keys([obj], old_start, old_end, new_start, new_end)
+        hold: Optional[Dict[str, List[float]]] = None,
+    ) -> List[str]:
+        """Scale one object's keys from ``[old_start, old_end]`` into ``[new_start, new_end]``.
+
+        Parameters:
+            hold: ``{curve key: [time, ...]}`` of keys to leave on their
+                frames, with their claims: the looks a behavior keyed, when
+                one object's clip is scaled (``resize_object``).
+
+        Returns:
+            The curve keys of *hold* that are *obj*'s, whose keys stayed.
+        """
+        return self._scale_keys(
+            [obj], old_start, old_end, new_start, new_end, hold=hold
+        )
 
     # ---- system-authored edits (ledger-backed) ---------------------------
     #

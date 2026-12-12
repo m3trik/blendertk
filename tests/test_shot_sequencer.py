@@ -3098,6 +3098,116 @@ def _run_sequencer_checks():
         f"A={times_of(obs['roA'])} B={times_of(obs['roB'])} {(b.start, b.end)}",
     )
 
+    # -- one clip's scale holds a look's keys (mirror of mayatk's
+    # TestAClipScaleHoldsALooksKeys) ----------------------------------------
+    # The scale carried a behavior's keys with the motion and the next build
+    # put them back over their take, which keeps its frames through an
+    # object's retime: the clip split in two there, unsaid.
+    def channel(ob, index):
+        return next(
+            fc
+            for fc in AnimUtils.get_fcurves(ob)
+            if fc.data_path == "location" and fc.array_index == index
+        )
+
+    def channel_times(ob, index):
+        return sorted(round(kp.co[0], 3) for kp in channel(ob, index).keyframe_points)
+
+    def key_channel(ob, index, keys):
+        for f, v in keys:
+            ob.location[index] = v
+            ob.keyframe_insert(data_path="location", index=index, frame=f)
+        return channel(ob, index)
+
+    def looked(name_keys, look_keys=((135, 1.0), (150, 0.0))):
+        """``fresh`` plus a `hide` claimed on SCREW's own Y channel."""
+        st, sq, obs = fresh(name_keys)
+        look = key_channel(obs["SCREW"], 1, look_keys)
+        next(kp for kp in look.keyframe_points if kp.co[0] == 135).interpolation = (
+            "CONSTANT"
+        )
+        shot = sq.define_shot("B01", 100, 300, objects=list(name_keys))
+        key = _SSI._fc_key("SCREW", look)
+        for t in (135.0, 150.0):
+            sq.ledger.record_authored(key, t, shot.shot_id, "hide", "SCREW")
+        return sq, shot, obs, key
+
+    claims = lambda key: [(key, 135.0), (key, 150.0)]  # noqa: E731
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}})
+    kept = sq.resize_object(shot.shot_id, "SCREW", 100, 150, 100, 200)
+    check(
+        "held look: a grown clip leaves the look on its frames",
+        times_of(obs["SCREW"]) == [100.0, 180.0]
+        and channel_times(obs["SCREW"], 1) == [135.0, 150.0]
+        and sq.ledger.authored() == claims(key)
+        and kept == ["hide"],
+        f"{times_of(obs['SCREW'])} {channel_times(obs['SCREW'], 1)} "
+        f"{sq.ledger.authored()} {kept}",
+    )
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}})
+    sq.resize_object(shot.shot_id, "SCREW", 100, 150, 100, 130)
+    check(
+        "held look: a shrunk clip leaves the look on its frames",
+        times_of(obs["SCREW"]) == [100.0, 124.0]
+        and channel_times(obs["SCREW"], 1) == [135.0, 150.0]
+        and sq.ledger.authored() == claims(key),
+        f"{times_of(obs['SCREW'])} {channel_times(obs['SCREW'], 1)} "
+        f"{sq.ledger.authored()}",
+    )
+
+    sq, shot, obs, key = looked(
+        {"SCREW": {100: 0, 140: 5}}, look_keys=((110, 1.0), (135, 1.0), (150, 0.0))
+    )
+    held_kp = next(
+        kp for kp in channel(obs["SCREW"], 1).keyframe_points if kp.co[0] == 135
+    )
+    # FREE: an auto handle is re-derived from its neighbors, which do move.
+    held_kp.handle_left_type = held_kp.handle_right_type = "FREE"
+    handles = (round(held_kp.handle_left[0], 3), round(held_kp.handle_right[0], 3))
+    sq.resize_object(shot.shot_id, "SCREW", 100, 150, 100, 200)
+    held_kp = next(
+        kp for kp in channel(obs["SCREW"], 1).keyframe_points if kp.co[0] == 135
+    )
+    check(
+        "held look: the animator's key on the look's curve still scales",
+        channel_times(obs["SCREW"], 1) == [120.0, 135.0, 150.0]
+        and sq.ledger.authored() == claims(key),
+        f"{channel_times(obs['SCREW'], 1)} {sq.ledger.authored()}",
+    )
+    check(
+        "held look: the held key is the key it was",
+        held_kp.interpolation == "CONSTANT"
+        and round(held_kp.co[1], 3) == 1.0
+        and (round(held_kp.handle_left[0], 3), round(held_kp.handle_right[0], 3))
+        == handles,
+        f"{held_kp.interpolation} {held_kp.co[1]} "
+        f"{(held_kp.handle_left[0], held_kp.handle_right[0])} was {handles}",
+    )
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}, "LID": {100: 0, 140: 2}})
+    theirs = key_channel(obs["LID"], 1, ((120, 0.0), (130, 1.0)))
+    for t in (120.0, 130.0):
+        sq.ledger.record_authored(
+            _SSI._fc_key("LID", theirs), t, shot.shot_id, "show", "LID"
+        )
+    kept = sq.resize_object(shot.shot_id, "SCREW", 100, 150, 100, 200)
+    check(
+        "held look: another object's look in the span is not this clip's",
+        kept == ["hide"] and channel_times(obs["LID"], 1) == [120.0, 130.0],
+        f"{kept} {channel_times(obs['LID'], 1)}",
+    )
+
+    sq, shot, obs, key = looked({"SCREW": {100: 0, 140: 5}})
+    sq.resize_shot(shot.shot_id, 100, 500)
+    check(
+        "held look: a whole shot's retime still carries the look",
+        channel_times(obs["SCREW"], 1) == [170.0, 200.0]
+        and sq.ledger.authored() == [(key, 170.0), (key, 200.0)],
+        f"{channel_times(obs['SCREW'], 1)} {sq.ledger.authored()}",
+    )
+
     # -- a SHRINKING retime scales first, then ripples (mirror of mayatk's
     # TestAShrinkingRetimeNeverScalesItsNeighbour, 2026-09-19).  Rippled first,
     # a shrink wider than the gap landed the neighbor inside the pivot's span
