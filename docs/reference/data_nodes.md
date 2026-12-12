@@ -55,8 +55,7 @@ staged in the scene for it.
 ### Getting the carrier into the FBX
 
 Two exporter options make the carrier readable, both in the Scene Exporter's
-engine baseline `_DEFAULT_FBX_OPTIONS` (shipped as the `game_asset` preset,
-and what an export with no preset uses):
+shipped `game_asset` preset (what an export with no preset chosen loads):
 
 - `use_custom_props=True` -- Blender's FBX exporter drops custom properties
   unless asked. The shipped `default` preset (Blender's own operator defaults)
