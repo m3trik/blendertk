@@ -467,6 +467,145 @@ try:
     except Exception as exc:
         check("standoff: measures the evaluated mesh, not the base data", False, repr(exc))
 
+    # ---- get_surface_points / get_surface_distances: what a measure between two
+    # surfaces is built from (a LOD level against its LOD0) -- mirror of mayatk's.
+    import math
+
+    reset()
+    bpy.ops.mesh.primitive_plane_add(size=20)
+    floor = bpy.context.active_object
+    try:
+        got = btk.Components.get_surface_distances(
+            [(0, 0, 5), (3, 3, -2), (15, 0, 0), (13, 10, 4), (0, 0, 0)], [floor]
+        )
+        # Over it, under it, off an edge, off an edge and up, on it.
+        check("surface distances: each point to the closest point of the surface",
+              [round(d, 4) for d in got] == [5.0, 2.0, 5.0, 5.0, 0.0], got)
+        bpy.ops.object.empty_add()
+        nothing = bpy.context.active_object
+        check("surface distances: none when the target holds no mesh, or for no point",
+              btk.Components.get_surface_distances([(0, 0, 0)], [nothing]) == []
+              and btk.Components.get_surface_distances([], [floor]) == []
+              and btk.Components.get_surface_points([nothing], 10) == [])
+    except Exception as exc:
+        check("surface distances: each point to the closest point of the surface", False, repr(exc))
+
+    # The closest point in a mesh's own space is not the closest in the world
+    # once its transform scales one axis more than another.
+    reset()
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=160, ring_count=160, radius=1)
+    ball = bpy.context.active_object
+    ball.scale = (1, 1, 3)
+    bpy.ops.mesh.primitive_cube_add(size=0.001, location=(2, 0, 3))
+    probe = bpy.context.active_object
+    expected = min(
+        math.hypot(2 - math.cos(step * math.pi / 20000), 3 - 3 * math.sin(step * math.pi / 20000))
+        for step in range(10001)
+    )
+    try:
+        got = btk.Components.get_surface_distances([(2, 0, 3)], [ball])
+        check("surface distances: true in the world under a scale that is not uniform",
+              len(got) == 1 and abs(got[0] - expected) < 0.003, (got, expected))
+        d = btk.Components.get_standoff_distances([probe], [ball], sample_limit=0)
+        check("standoff: true under a scale that is not uniform",
+              abs(next(iter(d.values())) - expected) < 0.003, (d, expected))
+    except Exception as exc:
+        check("surface distances: true in the world under a scale that is not uniform", False, repr(exc))
+
+    # A big plain face holds its share of the points; a small part cut fine holds
+    # only its own, however many vertices it has.
+    reset()
+    bpy.ops.object.empty_add(location=(0, 0, 3))
+    holder = bpy.context.active_object
+    holder.scale = (2, 2, 2)
+    bpy.ops.mesh.primitive_plane_add(size=10)
+    big = bpy.context.active_object
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=20, y_subdivisions=20, size=1, location=(50, 0, 0))
+    fine = bpy.context.active_object
+    big.parent = fine.parent = holder
+    try:
+        points = btk.Components.get_surface_points([big, fine], 4000)
+        on_fine = sum(1 for x, _, _ in points if x > 50)
+        check("surface points: spread by area, in the world",
+              len(points) == 4000 and all(abs(z - 3.0) < 1e-4 for _, _, z in points)
+              and abs(on_fine / 4000.0 - 1.0 / 101.0) < 0.006
+              and all(-10.001 <= x <= 10.001 or 98.999 <= x <= 101.001 for x, _, _ in points),
+              (len(points), on_fine, points[:2]))
+        check("surface points: the same draw each time",
+              points == btk.Components.get_surface_points([big, fine], 4000))
+    except Exception as exc:
+        check("surface points: spread by area, in the world", False, repr(exc))
+
+    # ---- get_world_triangles, and the triangle get_surface_distances names: a
+    # mesh as plain arrays in the world, and which triangle of it a point stands
+    # nearest (what a per-part measure is built from) -- mirror of mayatk's.
+    import pythontk as ptk
+
+    reset()
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(10, 0, 0))
+    box = bpy.context.active_object
+    box.scale = (1, 3, 1)
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(5, 0, 0))
+    other = bpy.context.active_object
+    bpy.ops.object.empty_add()
+    nothing = bpy.context.active_object
+    try:
+        points, triangles, faces = btk.Components.get_world_triangles([box])
+        check("world triangles: a mesh as its triangles in the world",
+              points.shape == (8, 3) and triangles.shape == (12, 3)
+              and faces.tolist() == [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+              and abs(points[:, 0].min() - 9.0) < 1e-4 and abs(points[:, 1].max() - 3.0) < 1e-4,
+              (points.shape, triangles.shape, faces.tolist()))
+        points, triangles, faces = btk.Components.get_world_triangles([box, other])
+        check("world triangles: several meshes read as one, numbered on",
+              (len(points), len(triangles)) == (16, 24)
+              and (int(triangles[:12].max()), int(triangles[12:].min())) == (7, 8)
+              and (int(faces[:12].max()), int(faces[12:].min())) == (5, 6),
+              (len(points), len(triangles)))
+        points, triangles, faces = btk.Components.get_world_triangles([nothing])
+        check("world triangles: none for no mesh",
+              (points.shape, triangles.shape, faces.shape) == ((0, 3), (0, 3), (0,)),
+              (points.shape, triangles.shape, faces.shape))
+    except Exception as exc:
+        check("world triangles: a mesh as its triangles in the world", False, repr(exc))
+
+    # Quads and pole fans, under a scale that is not uniform: the triangle named
+    # is the one the point lies on.
+    reset()
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=12, ring_count=8, radius=2, location=(3, 1, 0))
+    ball = bpy.context.active_object
+    ball.scale = (1, 2, 1)
+    try:
+        points, triangles, faces = btk.Components.get_world_triangles([ball])
+        spread, drawn = ptk.MathUtils.sample_triangles(points, triangles, 300, faces=True)
+        distances, hits = btk.Components.get_surface_distances(spread, [ball], triangles=True)
+        on_it = max(
+            float(ptk.MathUtils.nearest_triangles(spread[row : row + 1], points, triangles[hit : hit + 1])[0][0])
+            for row, hit in enumerate(hits)
+        )
+        check("surface distances: the triangle each point is nearest comes with it when asked",
+              max(distances) < 1e-4 and on_it < 1e-4 and faces[list(hits)].tolist() == faces[drawn].tolist(),
+              (max(distances), on_it))
+    except Exception as exc:
+        check("surface distances: the triangle each point is nearest comes with it when asked", False, repr(exc))
+
+    reset()
+    bpy.ops.mesh.primitive_plane_add(size=20)
+    low = bpy.context.active_object
+    bpy.ops.mesh.primitive_plane_add(size=20, location=(0, 0, 10))
+    high = bpy.context.active_object
+    bpy.ops.object.empty_add()
+    nothing = bpy.context.active_object
+    try:
+        distances, hits = btk.Components.get_surface_distances([(1, 1, 3), (1, 1, 8)], [low, high], triangles=True)
+        check("surface distances: the triangle named counts on through several targets",
+              [round(d, 4) for d in distances] == [3.0, 2.0] and int(hits[0]) in (0, 1) and int(hits[1]) in (2, 3),
+              (list(distances), list(hits)))
+        distances, hits = btk.Components.get_surface_distances([(0, 0, 0)], [nothing], triangles=True)
+        check("surface distances: no target names no triangle", (list(distances), list(hits)) == ([], []))
+    except Exception as exc:
+        check("surface distances: the triangle named counts on through several targets", False, repr(exc))
+
 except Exception:
     traceback.print_exc()
     lines.append("FAIL unhandled exception")

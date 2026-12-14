@@ -105,6 +105,23 @@ try:
         len(reduced.data.polygons) < base_faces * 0.75,
         f"{base_faces} -> {len(reduced.data.polygons)}",
     )
+    # Bug: reduce=100 asked decimate to keep 0 percent, which it refuses, so the
+    # build raised; it removes 99 percent, as reduce=99 does (2026-12-13).
+    counts = {}
+    for amount in (99.0, 100.0):
+        reset()
+        try:
+            built = CurtainMesh.create(
+                rail, height=1.0, gravity=0.0, irregularity=0.0, reduce=amount
+            )
+            counts[amount] = len(built.data.polygons)
+        except ValueError as error:
+            counts[amount] = f"raised: {error}"
+    check(
+        "reduce=100 removes what reduce=99 does",
+        counts[100.0] == counts[99.0] and isinstance(counts[100.0], int),
+        f"{counts}",
+    )
     reset()
     normal_obj = CurtainMesh.create(rail, height=1.0, gravity=0.0, irregularity=0.0)
     n0 = normal_obj.data.polygons[0].normal.copy()

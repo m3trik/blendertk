@@ -648,8 +648,10 @@ def _run_sequencer_checks():
         ]
         check(f"slide: {tag} leaves no overlap", not bad, f"{bad}")
 
-    seq.slide_shot(sb_id, 70, direction="downstream")
+    landed = seq.slide_shot(sb_id, 70, direction="downstream")
     _no_overlap("SB earlier, rippling downstream")
+    # What a gap drag's release reads to say how far the slide got (pythontk's contract).
+    check("slide: a slide with no room returns the shot's own start", landed == 100, f"{landed}")
     seq.slide_shot(sa_id, 30, direction="upstream")
     _no_overlap("SA later, rippling upstream")
     seq.move_shot(sb_id, 70)
@@ -665,12 +667,13 @@ def _run_sequencer_checks():
     )
     # Open room still absorbs a slide — the clamp only holds at a neighbor.
     store.update_shot(sb_id, start=140, end=240)
-    seq.slide_shot(sb_id, 120, direction="downstream")
+    landed = seq.slide_shot(sb_id, 120, direction="downstream")
     check(
         "slide: a slide into real room still moves",
         store.shot_by_name("SB").start == 120,
         f"{store.shot_by_name('SB').start}",
     )
+    check("slide: a slide returns the start it landed on", landed == 120, f"{landed}")
 
     # A lock is a statement about a gap's WIDTH: both edge handles refuse,
     # while a shot resize (which ripples, so the width survives) is free to

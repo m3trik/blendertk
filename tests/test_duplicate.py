@@ -237,6 +237,28 @@ try:
         f"f={len(res[0].data.polygons) if res else 0}",
     )
 
+    # ---- grid "copy" mode: the source is the first cell here too
+    reset()
+    o = cube_at(size=2.0)
+    out = btk.DuplicateGrid.duplicate_grid(o, dimensions=(2, 1, 1), mode="copy")
+    xs = [round(c.matrix_world.translation.x, 3) for c in out[o]]
+    check(
+        "grid copy mode leaves the source's cell to the source",
+        xs == [2.0] and out[o][0].data is not o.data,
+        f"{xs}",
+    )
+
+    # ---- grid 1x1x1 is the source alone: nothing is made
+    reset()
+    o = cube_at()
+    before = len(bpy.data.objects)
+    out = btk.DuplicateGrid.duplicate_grid(o, dimensions=(1, 1, 1), mode="combine")
+    check(
+        "grid 1x1x1 makes nothing",
+        out[o] == [] and len(bpy.data.objects) == before,
+        f"{out[o]} {len(bpy.data.objects)}",
+    )
+
     # ---- grid cap guards runaway counts
     reset()
     o = cube_at()

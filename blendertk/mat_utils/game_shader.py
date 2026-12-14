@@ -21,7 +21,7 @@ this builds the *texture* network. The panel is tentacle's ``slots/tools/game_sh
 Slots class for both hosts, over this class as ``btk.GameShader``.
 
 **Map pipeline needs an image library.** Blender bundles numpy but not Pillow, so
-``btk.ensure_image_deps()`` provisions it on demand (the same call the Material Updater makes).
+``btk.ensure_image_deps()`` provisions it on demand (the same call the Material Converter makes).
 Without it the profile/format steps are skipped with a warning and the existing textures are wired
 as-is — degraded, never a hard failure.
 

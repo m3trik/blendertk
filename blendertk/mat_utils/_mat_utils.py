@@ -26,7 +26,7 @@ from blendertk.core_utils._core_utils import CoreUtils
 
 
 class _MatUtilsInternal:
-    """DCC-agnostic private helpers for MatUpdater + MatUtils (mirror of mayatk's
+    """DCC-agnostic private helpers for MatConverter + MatUtils (mirror of mayatk's
     ``_MatUtilsInternal``). Staticmethods; call as ``_MatUtilsInternal._x(...)``."""
 
     @staticmethod
@@ -1695,8 +1695,8 @@ _PBR_HANDLED = frozenset(
 )
 
 
-class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
-    """Batch texture reprocessor for scene materials — Blender mirror of mayatk's ``MatUpdater``.
+class MatConverter(ptk.LoggingMixin, _MatUtilsInternal):
+    """Converts scene materials to a target workflow — Blender mirror of mayatk's ``MatConverter``.
 
     The reprocessing engine is the SHARED pythontk factory (``ptk.MapRegistry.resolve_config`` +
     ``ptk.MapFactory.prepare_maps``), so format-conversion / max-size / optimize behavior matches
@@ -1706,7 +1706,7 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
 
     **Blender divergence (intentional).** This repaths each material's existing per-channel image
     nodes to their processed equivalents (matched by texture-set + map-type). It does NOT pack or
-    rewire ORM / MSAO into the shader graph the way the Maya/StingrayPBS updater does — Blender's
+    rewire ORM / MSAO into the shader graph the way the Maya/StingrayPBS converter does — Blender's
     Principled BSDF consumes *separate* Roughness / Metallic / AO inputs (there is no single packed
     slot), so packing into the live shader would be wrong. Any packed maps the factory writes still
     land on disk (via the Output Folder) for downstream game-engine export.
@@ -1721,7 +1721,7 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
     @staticmethod
     def shader_type_choices():
         """No retype targets: Blender has one surface shader (Principled BSDF), so there is
-        nothing to retype a material to and :meth:`update_materials` refuses a
+        nothing to retype a material to and :meth:`convert_materials` refuses a
         ``shader_type``. Mirror of mayatk's (its converter's targets)."""
         return []
 
@@ -1746,7 +1746,7 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
     @classmethod
     def selected_materials(cls, shader_type=None):
         """The materials a run over the selection acts on: those on the selected objects
-        (the Material Updater panel's *Selected Objects* scope). Mirror of mayatk's;
+        (the Material Converter panel's *Selected Objects* scope). Mirror of mayatk's;
         ``shader_type`` is its signature and filters nothing here (every material is one the
         run can repath).
 
@@ -1767,12 +1767,12 @@ class MatUpdater(ptk.LoggingMixin, _MatUtilsInternal):
     @staticmethod
     def materials_using_textures(paths, shader_type=None):
         """The scene materials whose shader graph reads an image at one of *paths* (the
-        Material Updater panel's *Browse...* scope): :meth:`MatUtils.materials_for_textures`.
+        Material Converter panel's *Browse...* scope): :meth:`MatUtils.materials_for_textures`.
         Mirror of mayatk's; ``shader_type`` is its signature and filters nothing here."""
         return MatUtils.materials_for_textures(paths)
 
     @classmethod
-    def update_materials(
+    def convert_materials(
         cls,
         materials=None,
         config=None,
@@ -2999,9 +2999,9 @@ class MatUtils(_MatUtilsInternal):
 
         The Blender ``snapshot -> mutate -> restore`` scope for texture paths — the analog of
         mayatk's ``Attributes.pinned(file_node, fileTextureName=...)`` and, because Blender's
-        Map Updater only repaths datablocks (never rewires the graph), of its
+        Material Converter only repaths datablocks (never rewires the graph), of its
         ``MatSnapshot.network_scope`` too. With *new_path* every image is repathed to it on
-        entry (:meth:`repath_image`); without it the body does the repathing (a MatUpdater
+        entry (:meth:`repath_image`); without it the body does the repathing (a MatConverter
         run). On exit each image is put back — a datablock freed since is skipped, and a
         failing restore is logged, never raised. Composable under a ``contextlib.ExitStack``
         (LIFO), which the Scene Exporter hands to ``TaskFactory.stage_deferred_context`` when
@@ -3324,7 +3324,7 @@ class MatUtils(_MatUtilsInternal):
     @staticmethod
     def materials_for_textures(paths):
         """Scene materials whose shader graph references an image at one of ``paths`` (matched by
-        normalized absolute path) — backs the Material Updater's *Browse…* scope (Maya's
+        normalized absolute path) — backs the Material Converter's *Browse…* scope (Maya's
         ``_materials_from_texture_paths``). Qt-free / bpy-only, so it is unit-testable headless.
 
         Returns a list of material datablocks (de-duplicated, scene order)."""
@@ -3742,7 +3742,7 @@ class MatUtils(_MatUtilsInternal):
         Shader Templates *parameter* presets).
 
         Each texture is classified by map type via the SHARED ``ptk.MapFactory.resolve_map_types`` (the
-        same SSoT the Material Updater uses; the set read as one batch, so a set named for a lobe keeps
+        same SSoT the Material Converter uses; the set read as one batch, so a set named for a lobe keeps
         its base maps), loaded with the correct color space (sRGB for color maps,
         Non-Color for data), and wired into the right Principled input with the needed conversion nodes:
         Normal Map (with a green-flip for DirectX normals), glossiness/smoothness → invert → roughness,

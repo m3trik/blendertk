@@ -40,7 +40,7 @@ try:
     bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3)
     o = bpy.context.active_object
     n0 = faces(o)
-    btk.decimate(o, percentage=50.0)
+    btk.decimate(o, target=50.0)
     check("decimate ~50% reduces faces", faces(o) < n0, f"{n0}->{faces(o)}")
     check(
         "decimate applied (no modifier left)",
@@ -52,7 +52,7 @@ try:
     reset()
     bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2)
     o = bpy.context.active_object
-    btk.decimate(o, percentage=30.0, apply=False)
+    btk.decimate(o, target=70.0, apply=False)
     check(
         "decimate apply=False keeps modifier",
         any(m.type == "DECIMATE" for m in o.modifiers),
@@ -394,7 +394,7 @@ try:
     a.select_set(True)
     bpy.context.view_layer.objects.active = a
     bpy.ops.object.mode_set(mode="EDIT")  # caller edits A...
-    btk.decimate(b, percentage=50.0)  # ...helper activates/selects B internally
+    btk.decimate(b, target=50.0)  # ...helper activates/selects B internally
     check(
         "_object_mode restores caller's active",
         bpy.context.view_layer.objects.active is a,
@@ -582,7 +582,7 @@ try:
     n_sel = sum(p.select for p in o.data.polygons)
     left_before = _positions(o, lambda co: co.x < -1e-6)
     bpy.ops.object.mode_set(mode="EDIT")
-    result = btk.decimate(o, percentage=50.0)
+    result = btk.decimate(o, target=50.0)
     check("decimate (edit) restores Edit Mode", o.mode == "EDIT", f"mode={o.mode}")
     bpy.ops.object.mode_set(mode="OBJECT")
     n_after = len(o.data.polygons)
@@ -610,7 +610,7 @@ try:
     o = bpy.context.active_object
     _select_where(o, lambda co: co.x > 0.0)
     bpy.ops.object.mode_set(mode="EDIT")
-    btk.decimate(o, percentage=50.0, preserve_quads=False)
+    btk.decimate(o, target=50.0, preserve_quads=False)
     bpy.ops.object.mode_set(mode="OBJECT")
     left_faces = [
         f for f in o.data.polygons if all(o.data.vertices[i].co.x < -1e-6 for i in f.vertices)
@@ -629,7 +629,7 @@ try:
     _select_where(o, lambda co: False)
     n_tot = len(o.data.polygons)
     bpy.ops.object.mode_set(mode="EDIT")
-    result = btk.decimate(o, percentage=50.0)
+    result = btk.decimate(o, target=50.0)
     bpy.ops.object.mode_set(mode="OBJECT")
     check(
         "decimate (edit, empty selection) is a no-op",
@@ -644,7 +644,7 @@ try:
     _select_where(o, lambda co: co.x > 0.0)
     n_tot = len(o.data.polygons)
     left_before = _positions(o, lambda co: co.x < -1e-6)
-    result = btk.decimate(o, percentage=50.0)
+    result = btk.decimate(o, target=50.0)
     check(
         "decimate (object) reduces the WHOLE mesh despite selection flags",
         len(o.data.polygons) < 0.6 * n_tot
@@ -1991,8 +1991,114 @@ try:
           btk.EditUtils.apply_subdivision(None) == [sub_cube]
           and not sub_cube.modifiers and faces(sub_cube) == 24)
     check("decimate takes Maya's delete_history (ignored)",
-          btk.EditUtils.decimate([sub_cube], percentage=10.0, delete_history=False)
+          btk.EditUtils.decimate([sub_cube], target=90.0, delete_history=False)
           == [sub_cube])
+    # ---- decimate: a target and a max deviation (``ptk.MeshReduction``), mayatk's twin ----
+    import warnings as _warnings
+
+    def _triangles(o):
+        return btk.LodUtils.triangles(o)
+
+    def _ball(subdivisions=4):
+        reset()
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=subdivisions)
+        return bpy.context.active_object
+
+    def _twin(o):
+        twin = o.copy()
+        twin.data = o.data.copy()
+        bpy.context.scene.collection.objects.link(twin)
+        return twin
+
+    ball = _ball()
+    n0 = _triangles(ball)
+    btk.EditUtils.decimate([ball], target=25.0)
+    check("decimate target is the percent of triangles kept",
+          abs(_triangles(ball) - n0 * 0.25) <= n0 * 0.03, f"{n0}->{_triangles(ball)}")
+    ball = _ball()
+    btk.EditUtils.decimate([ball], target=400, unit="triangles", preserve_quads=False)
+    check("decimate target as a triangle count", abs(_triangles(ball) - 400) <= 40, f"{_triangles(ball)}")
+    ball = _ball()
+    with _warnings.catch_warnings(record=True) as _caught:
+        _warnings.simplefilter("always")
+        btk.EditUtils.decimate([ball], percentage=75.0)
+    check("decimate percentage still names the share removed",
+          abs(_triangles(ball) - n0 * 0.25) <= n0 * 0.03
+          and any("percentage" in str(w.message) for w in _caught), f"{_triangles(ball)}")
+    ball = _ball()
+    btk.EditUtils.decimate([ball], target=100.0)
+    check("decimate target 100 leaves the mesh as it is",
+          _triangles(ball) == n0 and not ball.modifiers)
+
+    # held: 5% of a sphere strays far past 0.2% of its size -> the lightest that holds, and said
+    ball = _ball()
+    pristine = _twin(ball)
+    said = []
+    result = btk.EditUtils.decimate([ball], target=5.0, deviation=0.2, preserve_quads=False, note=said.append)
+    held = _triangles(ball)
+    strays = btk.Components.get_surface_deviation(ball, pristine)
+    check("decimate held to a deviation stops where the shape would break",
+          result == [ball] and n0 * 0.05 * 1.5 < held < n0 and strays <= 0.2 + 0.02,
+          f"{n0}->{held}, strays {strays}")
+    check("decimate held says the count it kept",
+          len(said) == 1 and "fewer strays past 0.2% of its size" in said[0], said)
+    check("decimate held leaves no trial and no modifier",
+          {o.name for o in bpy.data.objects} == {ball.name, pristine.name} and not ball.modifiers,
+          sorted(o.name for o in bpy.data.objects))
+
+    # no target: the lightest within the deviation; a tighter one keeps more
+    ball = _ball()
+    pristine = _twin(ball)
+    tight = _twin(ball)
+    said = []
+    btk.EditUtils.decimate([ball], target=None, deviation=1.0, preserve_quads=False, note=said.append)
+    loose_count = _triangles(ball)
+    strays = btk.Components.get_surface_deviation(ball, pristine)
+    check("decimate to the lightest within a deviation",
+          loose_count < n0 * 0.5 and strays <= 1.0 + 0.05 and said == [], f"{n0}->{loose_count}, strays {strays}, {said}")
+    btk.EditUtils.decimate([tight], target=None, deviation=0.1, preserve_quads=False, note=said.append)
+    check("a tighter deviation keeps more", _triangles(tight) > loose_count, f"{_triangles(tight)} vs {loose_count}")
+
+    # held, the modifier kept live: the count that holds is the modifier's ratio
+    ball = _ball()
+    btk.EditUtils.decimate([ball], target=None, deviation=1.0, preserve_quads=False, apply=False,
+                           note=lambda sentence: None)
+    check("decimate held with apply=False keeps one live modifier at the count that holds",
+          [m.type for m in ball.modifiers] == ["DECIMATE"] and len(ball.data.polygons) == n0
+          and _triangles(ball) < n0 * 0.5, f"{[m.type for m in ball.modifiers]}, {_triangles(ball)}")
+
+    # refused before anything changes
+    ball = _ball(2)
+    n_small = _triangles(ball)
+    for wrong in ({"target": None}, {"target": 0}, {"target": 50, "unit": "vertices"},
+                  {"target": 2, "unit": "triangles"}, {"deviation": 0}):
+        try:
+            btk.EditUtils.decimate([ball], **wrong)
+            refused = False
+        except ValueError:
+            refused = True
+        check(f"decimate refuses {wrong}", refused and _triangles(ball) == n_small)
+    bpy.context.view_layer.objects.active = ball
+    ball.select_set(True)
+    bpy.ops.object.mode_set(mode="EDIT")
+    bpy.ops.mesh.select_all(action="SELECT")
+    for wrong in ({"deviation": 1.0}, {"target": 40, "unit": "triangles"}):
+        try:
+            btk.EditUtils.decimate([ball], **wrong)
+            refused = ""
+        except ValueError as error:
+            refused = str(error)
+        check(f"decimate (edit) refuses {wrong}: asked of a whole mesh", "whole mesh" in refused, refused)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    check("decimate (edit) refusals changed nothing", _triangles(ball) == n_small)
+    said = []
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    box = bpy.context.active_object
+    btk.EditUtils.decimate([box], target=500, unit="triangles", note=said.append)
+    check("decimate says when a mesh is as light as asked",
+          len(said) == 1 and "its 12 triangles are no more than the 500 asked" in said[0], said)
+
     import inspect as _inspect
 
     for algorithm, op in (("reduce", btk.EditUtils.decimate),

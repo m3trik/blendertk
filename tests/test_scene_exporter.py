@@ -1850,13 +1850,13 @@ try:
     # template: a residual MSAO fails a glTF template but is native to (and
     # passes) an HDRP one. The verdict is asked of the maps the materials record
     # names (MaterialRecords.entries, the one reader of the file's materials);
-    # patched at that read / MatUpdater so this pins the keying, the
+    # patched at that read / MatConverter so this pins the keying, the
     # pass-through default, and the delegation.
     from blendertk.env_utils import material_records as _material_records
     from blendertk.mat_utils import _mat_utils as _mu
 
     _real_entries = _material_records.MaterialRecords.__dict__["entries"]
-    _real_update = _mu.MatUpdater.update_materials
+    _real_update = _mu.MatConverter.convert_materials
     try:
         tm_mc = SceneExporter().task_manager
 
@@ -1928,12 +1928,12 @@ try:
             f"passed={passed} msgs={msgs}",
         )
 
-        # convert_textures: delegates to MatUpdater with the template as its
+        # convert_textures: delegates to MatConverter with the template as its
         # config, scoped to the export materials; no-template is a no-op. In
         # write-back mode (Texture Output = Scene Files) the config IS the
         # template — the plain in-place migration.
         calls = []
-        _mu.MatUpdater.update_materials = classmethod(
+        _mu.MatConverter.convert_materials = classmethod(
             lambda cls, materials=None, config=None, **k: calls.append(
                 (list(materials or []), config)
             )
@@ -1949,7 +1949,7 @@ try:
         )
         tm_ct.convert_textures("glTF 2.0")
         check(
-            "convert_textures delegates to MatUpdater with the template config",
+            "convert_textures delegates to MatConverter with the template config",
             len(calls) == 1 and calls[0][1] == "glTF 2.0" and calls[0][0],
             f"calls={calls}",
         )
@@ -1964,7 +1964,7 @@ try:
             f"restores={list(tm_ct._deferred_restores)}",
         )
 
-        # Texture Output = Export Copies (the default): the updater writes into
+        # Texture Output = Export Copies (the default): the converter writes into
         # this run's staging dir, the images are repathed for the write, and
         # the deferred restore puts every original filepath back and removes
         # a temp staging dir. Added: 2026-08-16
@@ -1979,7 +1979,7 @@ try:
             )
             return {}
 
-        _mu.MatUpdater.update_materials = classmethod(_fake_repath)
+        _mu.MatConverter.convert_materials = classmethod(_fake_repath)
         tm_st = SceneExporter().task_manager
         tm_st.objects = [tex_cube]
         tm_st.run = tm_st.run.replace(output_format="glb")  # temp staging
@@ -1988,7 +1988,7 @@ try:
         cfg = seen.get("config") or {}
         staging = cfg.get("move_to_folder")
         check(
-            "convert_textures (Export Copies) runs the updater into a staging dir",
+            "convert_textures (Export Copies) runs the converter into a staging dir",
             isinstance(cfg, dict)
             and cfg.get("preset") == "glTF 2.0"
             and bool(staging)
@@ -2008,13 +2008,13 @@ try:
             f"filepath={tex_node.image.filepath} staging_exists={os.path.exists(staging)}",
         )
 
-        # A MatUpdater exception must not abort the pipeline (TaskFactory
+        # A MatConverter exception must not abort the pipeline (TaskFactory
         # re-raises task exceptions): the guard defers to the paired check,
         # which gates cleanly on the actual post-task state.
         def _boom_update(cls, materials=None, config=None, **k):
             raise RuntimeError("unreadable texture")
 
-        _mu.MatUpdater.update_materials = classmethod(_boom_update)
+        _mu.MatConverter.convert_materials = classmethod(_boom_update)
         tm_ct._cached_materials = ["primed"]
         try:
             tm_ct.convert_textures("glTF 2.0")
@@ -2028,7 +2028,7 @@ try:
         )
     finally:
         _material_records.MaterialRecords.entries = _real_entries
-        _mu.MatUpdater.update_materials = _real_update
+        _mu.MatConverter.convert_materials = _real_update
 
     tm_paths = SceneExporter().task_manager
     tm_paths.objects = [tex_cube]

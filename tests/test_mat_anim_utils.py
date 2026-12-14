@@ -925,7 +925,7 @@ try:
 
     shutil.rmtree(st_tmp, ignore_errors=True)
 
-    # ---- material updater (MatUpdater engine) -------------------------------
+    # ---- material converter (MatConverter engine) -------------------------------
     import tempfile as _tf
 
     # ensure_image_deps: empty request is a clean no-op (never triggers a pip install).
@@ -952,8 +952,8 @@ try:
     # A material with NO file texture -> nothing to do, returns {} (no PIL needed).
     bare = btk.create_mat("standard", name="MU_Bare")
     check(
-        "update_materials: no textures -> {}",
-        btk.update_materials(materials=[bare]) == {},
+        "convert_materials: no textures -> {}",
+        btk.convert_materials(materials=[bare]) == {},
     )
 
     # materials_for_textures: the "Browse…" scope — find materials referencing picked files.
@@ -972,12 +972,12 @@ try:
         and btk.materials_for_textures([]) == [],
     )
 
-    # MatUpdater's scope + choices: what the shared tentacle panel calls (mayatk's names).
-    from blendertk.mat_utils._mat_utils import MatUpdater as _MU
+    # MatConverter's scope + choices: what the shared tentacle panel calls (mayatk's names).
+    from blendertk.mat_utils._mat_utils import MatConverter as _MU
 
     hit = _MU.materials_using_textures([os.path.join(mu_tmp, "MUBrowse_Diffuse.png")])
     check(
-        "MatUpdater.materials_using_textures: the panel's Browse scope",
+        "MatConverter.materials_using_textures: the panel's Browse scope",
         [m.name for m in hit] == ["MU_Browse"],
         f"{[m.name for m in hit]}",
     )
@@ -985,33 +985,33 @@ try:
     bpy.context.scene.collection.objects.link(mu_obj)
     mu_obj.data.materials.append(mat_b)
     bpy.ops.object.select_all(action="DESELECT")
-    check("MatUpdater.selected_materials: nothing selected -> []", _MU.selected_materials() == [])
+    check("MatConverter.selected_materials: nothing selected -> []", _MU.selected_materials() == [])
     mu_obj.select_set(True)
     picked = _MU.selected_materials(shader_type=None)
     check(
-        "MatUpdater.selected_materials: the selected object's materials",
+        "MatConverter.selected_materials: the selected object's materials",
         picked == [mat_b],
         f"{[m.name for m in picked]}",
     )
     bpy.ops.object.select_all(action="DESELECT")
     check(
-        "MatUpdater: nothing to retype to, no source-file transfer",
+        "MatConverter: nothing to retype to, no source-file transfer",
         _MU.shader_type_choices() == [] and _MU.TRANSFER_MODES == (),
     )
     check(
-        "MatUpdater.texture_root is the workspace",
+        "MatConverter.texture_root is the workspace",
         _MU.texture_root() == (btk.get_env_info("workspace") or ""),
         _MU.texture_root(),
     )
     refused = ""
     try:
-        _MU.update_materials(materials=[bare], shader_type="stingray")
+        _MU.convert_materials(materials=[bare], shader_type="stingray")
     except ValueError as exc:
         refused = str(exc)
-    check("update_materials refuses a shader_type", "Principled" in refused, refused)
+    check("convert_materials refuses a shader_type", "Principled" in refused, refused)
     check(
-        "update_materials(shader_type=None) runs (mayatk's signature)",
-        _MU.update_materials(materials=[bare], shader_type=None) == {},
+        "convert_materials(shader_type=None) runs (mayatk's signature)",
+        _MU.convert_materials(materials=[bare], shader_type=None) == {},
     )
 
     # Dry run reports a plan and does NOT touch the image path (no PIL / no install needed).
@@ -1019,9 +1019,9 @@ try:
         "MU_Dry", os.path.join(mu_tmp, "MUDry_Diffuse.png")
     )
     before = absp(img_dry)
-    res_dry = btk.update_materials(materials=[mat_dry], config={"dry_run": True})
+    res_dry = btk.convert_materials(materials=[mat_dry], config={"dry_run": True})
     check(
-        "update_materials dry_run: plan only, path unchanged",
+        "convert_materials dry_run: plan only, path unchanged",
         res_dry.get("MU_Dry", {}).get("updated") == 0 and absp(img_dry) == before,
         f"{res_dry}",
     )
@@ -1035,13 +1035,13 @@ try:
             "MU_Run", os.path.join(mu_tmp, "MURun_Diffuse.png")
         )
         orig = absp(img_run)
-        res = btk.update_materials(
+        res = btk.convert_materials(
             materials=[mat_run],
             config={"output_extension": "tga", "move_to_folder": out_dir},
         )
         new = absp(img_run)
         check(
-            "update_materials reprocess: image repathed to a real new file",
+            "convert_materials reprocess: image repathed to a real new file",
             res.get("MU_Run", {}).get("updated", 0) >= 1
             and new != orig
             and os.path.isfile(new),
@@ -1069,7 +1069,7 @@ try:
             for mu_image in mu_images.values():
                 mu_mat.node_tree.nodes.new("ShaderNodeTexImage").image = mu_image
             mu_looks[mu_look] = (mu_mat, mu_images)
-        btk.update_materials(
+        btk.convert_materials(
             materials=[m for m, _images in mu_looks.values()],
             config={
                 "output_extension": "tga",
@@ -1086,7 +1086,7 @@ try:
                         mu_open.convert("RGB").getpixel((4, 4)),
                     )
         check(
-            "update_materials: two materials' maps of one name stay apart, a shared map one file",
+            "convert_materials: two materials' maps of one name stay apart, a shared map one file",
             mu_read
             == {
                 ("clean", "Base_Color"): ("rock_Base_Color.tga", (90, 80, 70)),
@@ -1108,19 +1108,19 @@ try:
             _Image.new("RGB", (8, 8), (mu_gray,) * 3).save(mu_path)
             mu_blend[mu_stem] = bpy.data.images.load(mu_path)
             mu_mat.node_tree.nodes.new("ShaderNodeTexImage").image = mu_blend[mu_stem]
-        btk.update_materials(
+        btk.convert_materials(
             materials=[mu_mat],
             config={"output_extension": "tga", "move_to_folder": os.path.join(mu_tmp, "blend")},
         )
         check(
-            "update_materials: a material that blends two sets keeps both",
+            "convert_materials: a material that blends two sets keeps both",
             {k: os.path.basename(absp(i)) for k, i in mu_blend.items()}
             == {"stone": "stone_Base_Color.tga", "moss": "moss_Base_Color.tga"},
             f"{[absp(i) for i in mu_blend.values()]}",
         )
     else:
         lines.append(
-            "OK   update_materials full reprocess SKIPPED (no PIL in this Blender)"
+            "OK   convert_materials full reprocess SKIPPED (no PIL in this Blender)"
         )
 
     # The run report goes out through log_box/log_group, which write via log_raw
@@ -1129,7 +1129,7 @@ try:
     # gets the whole banner + settings dump unless the engine gates it itself.
     import logging as _logging
 
-    from blendertk.mat_utils._mat_utils import MatUpdater as _MatUpdater
+    from blendertk.mat_utils._mat_utils import MatConverter as _MatConverter
 
     class _Collector(_logging.Handler):  # no .stream -> log_raw uses emit()
         def __init__(self):
@@ -1144,16 +1144,16 @@ try:
     )
     for verbose, want_banner in ((False, False), (True, True)):
         collector = _Collector()
-        _MatUpdater.logger.addHandler(collector)
+        _MatConverter.logger.addHandler(collector)
         try:
-            _MatUpdater.update_materials(
+            _MatConverter.convert_materials(
                 materials=[mat_q], config={"dry_run": True}, verbose=verbose
             )
         finally:
-            _MatUpdater.logger.removeHandler(collector)
+            _MatConverter.logger.removeHandler(collector)
         emitted = "\n".join(str(r.msg) for r in collector.records)
         check(
-            f"update_materials verbose={verbose}: run banner "
+            f"convert_materials verbose={verbose}: run banner "
             f"{'present' if want_banner else 'suppressed'}",
             ("MATERIAL UPDATE" in emitted) == want_banner,
             # ASCII-folded: the report is full of box-drawing glyphs, and a

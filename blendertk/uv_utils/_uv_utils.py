@@ -797,7 +797,7 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
         return tuple(box) if box else None
 
     @staticmethod
-    def get_uv_triangles(obj, uv_set=None):
+    def get_uv_triangles(obj, uv_set=None, faces=None):
         """``(N, 3, 2)`` array of *obj*'s UV-space triangles for *uv_set* —
         mirror of mayatk's ``get_uv_triangles``.
 
@@ -808,19 +808,39 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
         Parameters:
             obj: A mesh object.
             uv_set: UV layer name. The active layer when omitted.
+            faces: Polygon indices: only their triangles (part of a layout).
+                Every polygon when omitted.
 
         Returns:
             ``(N, 3, 2)`` float array of ``(u, v)`` corners; ``(0, 3, 2)`` when
             the layer is missing or the mesh has no faces.
         """
+        me = getattr(obj, "data", None)
+        if getattr(me, "is_editmode", False):
+            # A mesh being edited holds no UV data in its layers (measured, Blender 5.1: a layer's data has
+            # length 0 in Edit Mode): the edit is written back, and a copy, which is not being edited, is read.
+            import bpy
+
+            obj.update_from_editmode()
+            active = me.uv_layers.active.name if me.uv_layers.active else None
+            scratch = me.copy()
+            try:
+                return UvUtils._uv_triangles(scratch, uv_set, faces, active)
+            finally:
+                bpy.data.meshes.remove(scratch)
+        return UvUtils._uv_triangles(me, uv_set, faces)
+
+    @staticmethod
+    def _uv_triangles(me, uv_set=None, faces=None, active=None):
+        """Body of :meth:`get_uv_triangles` over mesh data *me* (*active*: the layer read when *uv_set* names
+        none, for a copy whose own active layer is not its source's)."""
         import numpy as np
 
         empty = np.zeros((0, 3, 2), dtype=np.float64)
-        me = getattr(obj, "data", None)
         layers = getattr(me, "uv_layers", None)
         if not layers:
             return empty
-        layer = layers.get(uv_set) if uv_set else layers.active
+        layer = layers.get(uv_set or active) if (uv_set or active) else layers.active
         if layer is None:
             return empty
         me.calc_loop_triangles()
@@ -834,7 +854,120 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
         # indices measured the same in every int buffer (int32, intc, int64).
         uv = np.empty(len(me.loops) * 2, dtype=np.float32)
         layer.data.foreach_get("uv", uv)
-        return uv.astype(np.float64).reshape(-1, 2)[loops].reshape(count, 3, 2)
+        triangles = uv.astype(np.float64).reshape(-1, 2)[loops].reshape(count, 3, 2)
+        if faces is None:
+            return triangles
+        of_face = np.empty(count, dtype=np.int32)
+        me.loop_triangles.foreach_get("polygon_index", of_face)
+        return triangles[np.isin(of_face, np.asarray(list(faces), dtype=np.int64))]
+
+    @classmethod
+    def get_texture_footprint(cls, path: str, faces: Optional[dict] = None) -> tuple:
+        """The part of the map at *path* that *faces* read, as UV triangles: what a change to the map limited
+        to a mesh, or to some of its faces, may touch (the Color Swap's *Limit to Selection*;
+        ``ptk.ImgUtils.uv_region_mask`` makes its mask). Mirror of mayatk's.
+
+        Each face is read in the UV map its Image Texture node is given (a UV Map node's; the mesh's render UV
+        map where it is given none): in each of them, where several nodes of its material read the map.
+
+        Parameters:
+            path: The texture file, an absolute path (matched as ``TexturePathEditor.readers`` matches).
+            faces: ``{mesh object, or its name: polygon indices, or None for all of it}``. The selection when
+                omitted: the selected faces of the meshes in Edit Mode, else the selected meshes whole.
+
+        Returns:
+            ``(part, rest)``: ``(N, 3, 2)`` float arrays of ``(u, v)`` corners (:meth:`get_uv_triangles`):
+            the triangles of the faces among *faces* that read the map, and of every other face that reads it.
+            Both empty where no image reads it.
+
+        Raises:
+            ValueError: a node reads the map through a mapping that repeats or offsets it, through coordinates
+                that are no UV map, or as a tiled (UDIM) set: the faces' UVs then do not say which texels are
+                theirs.
+        """
+        import bpy
+        import numpy as np
+        from blendertk.mat_utils._mat_utils import MatUtils
+        from blendertk.mat_utils.texture_path_editor import TexturePathEditor
+
+        named = (bpy.data.images.get(name) for name in TexturePathEditor().readers(path))
+        images = [image for image in named if image is not None]
+        if any(image.source == "TILED" for image in images):
+            raise ValueError("The map is a tiled (UDIM) set: no one part to limit to.")
+        reading = {}  # material -> the UV maps its nodes read the image through (None: the mesh's render UV map)
+
+        def uv_maps(material) -> set:
+            """Asked only of a material a face wears: a node that does not read the map one to one raises."""
+            if material not in reading:
+                nodes = MatUtils._iter_image_nodes(material.node_tree) if material.node_tree else ()
+                reading[material] = {cls._node_uv_map(node) for _chain, node in nodes if node.image in images}
+            return reading[material]
+
+        if faces is None:
+            picked = {}
+            for obj in CoreUtils.selected_objects():
+                if obj.type != "MESH":
+                    continue
+                picked[obj] = None
+                if obj.mode == "EDIT":
+                    obj.update_from_editmode()
+                    chosen = np.zeros(len(obj.data.polygons), dtype=bool)
+                    obj.data.polygons.foreach_get("select", chosen)
+                    picked[obj] = np.flatnonzero(chosen)
+        else:
+            picked = {bpy.data.objects.get(o) if isinstance(o, str) else o: ids for o, ids in dict(faces).items()}
+        part, rest = [np.zeros((0, 3, 2))], [np.zeros((0, 3, 2))]
+        for obj in bpy.data.objects if images else ():
+            if obj.type != "MESH" or not len(obj.material_slots):
+                continue
+            worn = np.zeros(len(obj.data.polygons), dtype=np.int32)
+            obj.data.polygons.foreach_get("material_index", worn)
+            worn = np.minimum(worn, len(obj.material_slots) - 1)  # past the slots: Blender shows the last one
+            for slot, held in enumerate(obj.material_slots):
+                ids = np.flatnonzero(worn == slot)
+                if held.material is None or not len(ids) or not uv_maps(held.material):
+                    continue
+                if obj not in picked:
+                    mine = ids[:0]
+                elif picked[obj] is None:
+                    mine = ids
+                else:
+                    mine = np.intersect1d(ids, np.asarray(list(picked[obj]), dtype=ids.dtype))
+                others = np.setdiff1d(ids, mine)
+                render = next((layer.name for layer in obj.data.uv_layers if layer.active_render), None)
+                for uv_map in sorted({name or render or "" for name in uv_maps(held.material)}):
+                    if len(mine):
+                        part.append(cls.get_uv_triangles(obj, uv_map or None, faces=mine))
+                    if len(others):
+                        rest.append(cls.get_uv_triangles(obj, uv_map or None, faces=others))
+        return np.concatenate(part), np.concatenate(rest)
+
+    @classmethod
+    def _node_uv_map(cls, node, _socket: str = "Vector"):
+        """The UV map an Image Texture *node* reads its image through (None: the mesh's render UV map), followed
+        back through a Mapping node that changes nothing. Raises ``ValueError`` where it is no plain UV map
+        (:meth:`get_texture_footprint`)."""
+        if node.type == "TEX_IMAGE" and node.projection != "FLAT":
+            raise ValueError("The map is not read through a UV map.")
+        socket = node.inputs.get(_socket)
+        if socket is None or not socket.is_linked:
+            if node.type == "TEX_IMAGE":
+                return None
+            raise ValueError("The map is not read through a UV map.")
+        link = socket.links[0]
+        source = link.from_node
+        if source.type == "UVMAP":
+            return source.uv_map or None
+        if source.type == "TEX_COORD" and link.from_socket.name == "UV":
+            return None
+        if source.type == "MAPPING":
+            plain = {"Location": 0.0, "Rotation": 0.0, "Scale": 1.0}
+            for name, value in plain.items():
+                held = source.inputs[name]
+                if held.is_linked or any(abs(float(v) - value) > 1e-6 for v in held.default_value):
+                    raise ValueError("The map is placed with a repeat or an offset.")
+            return cls._node_uv_map(source)
+        raise ValueError("The map is not read through a UV map.")
 
     @staticmethod
     def get_uv_world_triangles(obj, uv_set=None):

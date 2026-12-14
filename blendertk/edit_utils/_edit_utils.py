@@ -11,8 +11,9 @@ modifier helpers bake via ``modifier_apply`` (guarded into OBJECT mode). All **h
 ``import bpy`` / ``bmesh`` are deferred into the call bodies (no import side effects).
 """
 
+import logging
 import math
-from typing import List, Optional
+from typing import Any, Callable, List, Optional
 
 import pythontk as ptk
 
@@ -20,6 +21,8 @@ from blendertk.core_utils._core_utils import (
     CoreUtils,
 )  # shared OBJECT-mode guard + window-independent selection read
 from blendertk.node_utils._node_utils import NodeUtils  # keep-transform reparent
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------- normals / shading
@@ -176,22 +179,44 @@ class _EditUtilsInternal(object):
         bpy.ops.object.modifier_apply(modifier=mod_name)
 
     @staticmethod
+    def _collapse(obj, ratio, triangulate, symmetry, vgroup=None):
+        """A Decimate (COLLAPSE) modifier last on *obj*'s stack, keeping
+        *ratio* of its faces; *vgroup* limits it to that group's vertices."""
+        mod = obj.modifiers.new(name="Decimate", type="DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+        mod.ratio = max(0.0, min(1.0, ratio))
+        mod.use_collapse_triangulate = triangulate
+        if vgroup is not None:
+            mod.vertex_group = vgroup.name
+            mod.vertex_group_factor = 1.0  # 0 disables the weighting entirely
+        if symmetry:
+            mod.use_symmetry = True
+            mod.symmetry_axis = "X"
+        return mod
+
+    @staticmethod
+    def _triangles(obj) -> int:
+        """The triangles *obj* writes: its evaluated mesh's (the modifier
+        stack applied)."""
+        return CoreUtils._mesh_face_counts(obj.evaluated_get(CoreUtils._evaluated_depsgraph()).data)[0]
+
+    @staticmethod
     @CoreUtils._object_mode
-    def _decimate_meshes(meshes, scoped, percentage, preserve_quads, symmetry, apply):
+    def _decimate_meshes(meshes, scoped, target, unit, limit, preserve_quads, symmetry, apply, say):
         """Worker for :meth:`EditUtils.decimate` — ``scoped`` are the meshes (a subset of ``meshes``)
         that were in Edit Mode at call time and so decimate only across their selected components.
         Runs in Object Mode (``modifier_apply`` needs it); the Edit-Mode selection is flushed onto
         ``Mesh.vertices[].select`` on the way out, so it is still readable here. Returns the
         processed objects."""
         import bmesh
+        import bpy
 
-        pct = max(0.0, min(99.0, float(percentage)))
+        internal = _EditUtilsInternal
         done = []
         for o in meshes:
             me = o.data
-            vgroup = None
-            ratio = 1.0 - pct / 100.0
             if o in scoped:
+                pct = max(0.0, min(99.0, 100.0 - float(target)))
                 selected = [v.index for v in me.vertices if v.select]
                 if not selected:
                     continue  # empty selection: Blender's own edit-mode Decimate is a no-op
@@ -202,7 +227,7 @@ class _EditUtilsInternal(object):
                 for i in selected:
                     is_sel[i] = True
                 if not preserve_quads:  # scope the pre-triangulation to that region too
-                    _EditUtilsInternal._bmesh_edit(
+                    internal._bmesh_edit(
                         o,
                         lambda bm: bmesh.ops.triangulate(
                             bm,
@@ -220,28 +245,75 @@ class _EditUtilsInternal(object):
                     continue  # verts/edges only — nothing the collapse could remove
                 # The modifier's ratio is against the WHOLE mesh's face count, so an unadjusted
                 # ratio would collapse the region as far as it can go. Fold the region's share in
-                # so ``percentage`` reads as "of the SELECTED faces" (what edit-mode Decimate does).
+                # so the percent reads as "of the SELECTED faces" (what edit-mode Decimate does).
                 ratio = 1.0 - (pct / 100.0) * (n_region / len(me.polygons))
                 vgroup = o.vertex_groups.new(name="Decimate")
                 vgroup.add(selected, 1.0, "REPLACE")
-            mod = o.modifiers.new(name="Decimate", type="DECIMATE")
-            mod.decimate_type = "COLLAPSE"
-            mod.ratio = max(0.0, min(1.0, ratio))
-            # (a whole-mesh pre-triangulate would reach outside the selection — done above instead)
-            mod.use_collapse_triangulate = not preserve_quads and vgroup is None
-            if vgroup is not None:
-                mod.vertex_group = vgroup.name
-                mod.vertex_group_factor = 1.0  # 0 disables the weighting entirely
-            if symmetry:
-                mod.use_symmetry = True
-                mod.symmetry_axis = "X"
-            if apply:
-                vg_name = vgroup.name if vgroup is not None else None
-                _EditUtilsInternal._apply_modifier(o, mod.name)
-                if (
-                    vg_name is not None
-                ):  # (re-fetch: the apply invalidates the RNA handle)
+                # (a whole-mesh pre-triangulate would reach outside the selection — done above instead)
+                mod = internal._collapse(o, ratio, False, symmetry, vgroup)
+                if apply:
+                    vg_name = vgroup.name
+                    internal._apply_modifier(o, mod.name)
+                    # (re-fetch: the apply invalidates the RNA handle)
                     o.vertex_groups.remove(o.vertex_groups[vg_name])
+                done.append(o)
+                continue
+
+            total = internal._triangles(o)
+            count = ptk.MeshReduction.count(total, target, unit) if target is not None else None
+
+            def reduce_to(asked, o=o, total=total):
+                mod = internal._collapse(o, float(asked) / max(total, 1), not preserve_quads, symmetry)
+                if apply:
+                    internal._apply_modifier(o, mod.name)
+                return o
+
+            if limit is None:  # made in place: nothing to measure, nothing to discard
+                ptk.MeshReduction.reduce(
+                    o.name,
+                    total,
+                    make=reduce_to,
+                    measure=lambda _made, o=o: (internal._triangles(o), None),
+                    discard=lambda _made: None,
+                    count=count,
+                    note=say,
+                )
+                done.append(o)
+                continue
+            # Held: trials on copies that share the mesh, each with the modifier
+            # live, measured as written against the mesh as it stands; the count
+            # that holds is then made in place.
+            from blendertk.edit_utils.components import Components
+
+            spread = Components.get_surface_points([o], ptk.MeshReduction.DEVIATION_SAMPLES)
+            home = o.users_collection[0] if o.users_collection else bpy.context.scene.collection
+            asked, trials = {}, []
+
+            def make(wanted, o=o, total=total, home=home):
+                trial = o.copy()
+                home.objects.link(trial)
+                internal._collapse(trial, float(wanted) / max(total, 1), not preserve_quads, symmetry)
+                asked[trial.name] = wanted
+                trials.append(trial.name)
+                return trial
+
+            def measure(trial, o=o, spread=spread):
+                return internal._triangles(trial), Components.get_surface_deviation(trial, o, reference_points=spread)
+
+            def discard(trial):
+                bpy.data.objects.remove(trial, do_unlink=True)
+
+            try:
+                fit = ptk.MeshReduction.reduce(
+                    o.name, total, make=make, measure=measure, discard=discard, count=count, limit=limit, note=say
+                )
+                kept = asked[fit.made.name] if fit.made is not None else None
+            finally:  # the one that held, and any a failure left standing
+                for name in trials:
+                    if name in bpy.data.objects:
+                        discard(bpy.data.objects[name])
+            if kept is not None:
+                reduce_to(kept)
             done.append(o)
         if apply:  # ``_apply_modifier`` narrows the selection to its last target; re-select what
             for o in (
@@ -853,7 +925,7 @@ class EditUtils(_EditUtilsInternal):
     #: collapse cannot hold borders, hard edges or UV borders; the planar
     #: dissolve can (``use_dissolve_boundaries``, delimit SHARP / UV).
     DECIMATE_OPTIONS = {
-        "reduce": ("percentage", "preserve_quads", "symmetry"),
+        "reduce": ("target", "deviation", "preserve_quads", "symmetry"),
         "planar": (
             "angle_tolerance",
             "preserve_borders",
@@ -865,39 +937,78 @@ class EditUtils(_EditUtilsInternal):
     @staticmethod
     @CoreUtils.selected
     @CoreUtils.undoable
+    @ptk.Deprecation.parameter(
+        "percentage",
+        new="target",
+        transform=lambda removed: 100.0 - max(0.0, min(99.0, float(removed))),
+        remove_in="0.34.0",
+        since="2026-12-13",
+        reason="A target states what is kept, as a LOD level's does: 100 less the percent removed.",
+    )
     def decimate(
         objects=None,
-        percentage=50.0,
-        preserve_quads=True,
-        symmetry=False,
-        apply=True,
-        delete_history=True,
+        *,
+        target: Optional[float] = 50.0,
+        unit: str = "percent",
+        deviation: Optional[float] = None,
+        preserve_quads: bool = True,
+        symmetry: bool = False,
+        apply: bool = True,
+        delete_history: bool = True,
+        note: Optional[Callable[[str], Any]] = None,
     ):
-        """Reduce mesh density via a Decimate (COLLAPSE) modifier — mirror of ``mtk.EditUtils.decimate``.
+        """Reduce meshes to a target, held to a max deviation from their shape, via a Decimate
+        (COLLAPSE) modifier — mirror of ``mtk.EditUtils.decimate``.
 
-        ``percentage`` is the percent of detail to REMOVE (Maya polyReduce semantics) → modifier
-        ``ratio = 1 - percentage/100``. ``preserve_quads`` keeps quads (skips collapse-triangulate);
-        ``symmetry`` reduces symmetrically about X. ``apply`` bakes the modifier (destructive, matching
-        Maya's ``replaceOriginal``); pass ``False`` to keep it live.
+        Stated as every reduction here is (``ptk.MeshReduction``): how light (``target``: in
+        ``unit``, a percent of each mesh's triangles kept, 100 leaving it as it is, or a triangle
+        count) and how true (``deviation``: how far the reduced surface may stray from the mesh's,
+        as a percent of the mesh's size, ``Components.get_surface_deviation``; ``None`` is not
+        held). A mesh whose target would stray past the deviation is reduced to the lightest count
+        that holds instead; with ``target`` ``None``, to the lightest within the deviation. Each
+        mesh that came out other than as asked is said in one sentence (``note``; the log when
+        ``None``).
+
+        ``preserve_quads`` keeps quads (skips collapse-triangulate); ``symmetry`` reduces
+        symmetrically about X. ``apply`` bakes the modifier (destructive, matching Maya's
+        ``replaceOriginal``); pass ``False`` to keep it live, at the count found.
 
         **Mode-aware** (like :meth:`crease_edges`): a mesh that is in **Edit Mode** is decimated only
         across its **selected components** — the mayatk twin's "handed faces, reduce those" — with
-        Blender's own edit-mode Decimate semantics: ``percentage`` is of the SELECTED faces, unselected
+        Blender's own edit-mode Decimate semantics: the percent is of the SELECTED faces, unselected
         geometry (and so the region's outline) is held fixed, and an empty selection is a no-op. That
         path drives the modifier through a temporary vertex group (removed again on ``apply``; with
-        ``apply=False`` the live modifier keeps a ``Decimate`` group). In Object Mode the whole mesh
-        reduces. Returns the processed objects.
+        ``apply=False`` the live modifier keeps a ``Decimate`` group). A triangle count and a max
+        deviation are asked of whole meshes (Object Mode). Returns the processed objects.
 
         ``objects`` None takes the selection (``[]``, nothing runs, when it is empty). One undo
         step. ``delete_history`` is Maya's (construction history): Blender keeps none, so it is
-        accepted for the shared call and ignored.
+        accepted for the shared call and ignored. Raises ``ValueError`` before anything changes,
+        saying what was asked wrong.
         """
         meshes = _EditUtilsInternal._meshes(objects)
+        if not meshes:
+            return []
         scoped = [
             o for o in meshes if o.mode == "EDIT"
         ]  # read BEFORE the worker leaves Edit Mode
+        limit = ptk.MeshReduction.check_limit(deviation)
+        whole = target is not None and unit == "percent" and isinstance(target, (int, float)) and target >= 100.0
+        if target is None and limit is None:
+            raise ValueError("State a target or a max deviation; none given.")
+        if target is not None and not whole:
+            ptk.MeshReduction.check_target(target, unit)
+        else:
+            ptk.MeshReduction.check_unit(unit)
+        if scoped and (target is None or unit != "percent" or limit is not None):
+            raise ValueError(
+                "Selected faces are reduced by a percent of themselves: "
+                "a triangle count or a max deviation is asked of a whole mesh."
+            )
+        if whole:  # all of it kept: nothing to remove
+            return meshes
         return _EditUtilsInternal._decimate_meshes(
-            meshes, scoped, percentage, preserve_quads, symmetry, apply
+            meshes, scoped, target, unit, limit, preserve_quads, symmetry, apply, note or logger.warning
         )
 
     @staticmethod

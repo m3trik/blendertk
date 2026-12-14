@@ -390,7 +390,7 @@ class _CoreUtilsInternal(object):
         * **absent** — the guard imported the name but never bound it (a pre-2026-08-21 pythontk
           assigns only ``Image = None`` for a six-name import). An undefined name is a ``NameError``
           at its call site that the ``None`` pass can never reach — it is what stopped the Material
-          Updater packing Metallic/Smoothness *with Pillow installed*. pythontk binds them all now;
+          Converter packing Metallic/Smoothness *with Pillow installed*. pythontk binds them all now;
           blendertk runs against whatever pythontk the user has, so repair it here too, for the
           modules known to have carried that shape.
         """
@@ -916,7 +916,7 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
 
         Blender bundles numpy but **not** Pillow/cv2, which the shared pythontk texture factory
         (:class:`pythontk.ImgUtils` / :class:`pythontk.MapFactory`) needs for the material/texture
-        tools (Material Updater, Map Converter/Packer, bridge map-staging). This pip-installs the
+        tools (Material Converter, Map Converter/Packer, bridge map-staging). This pip-installs the
         missing wheels into Blender's per-version *user-modules* dir (already on ``sys.path``) via
         :class:`pythontk.PackageManager`, driven against Blender's **bundled** interpreter — the same
         on-demand model ``QtBootstrap`` uses for Qt, owned here so the provisioning *policy* lives in

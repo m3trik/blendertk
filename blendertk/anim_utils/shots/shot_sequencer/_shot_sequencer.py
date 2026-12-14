@@ -339,13 +339,17 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         new_start: float,
         direction: str = "downstream",
         _enforce: bool = True,
-    ) -> None:
+    ) -> float:
         """Slide a shot intact to *new_start*, rippling only in *direction*.
 
         The shared orchestration (:meth:`pythontk.ShotSequencer.slide_shot`)
         with one Blender difference: *new_start* is snapped BEFORE the clamp
         and the no-op test, so a sub-frame request that rounds back onto the
         shot's own start moves nothing (mayatk ripples the unsnapped delta).
+
+        Returns:
+            The start the shot landed on, as pythontk's: the asked start,
+            short of it where a neighbor held it, the shot's own with no room.
         """
         shot = self.shot_by_id(shot_id)
         if shot is None:
@@ -357,8 +361,9 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         new_start = self._closing_slide_start(shot, new_start, direction)
         delta = new_start - old_start
         if abs(delta) < _EPS:
-            return
+            return old_start
         self._slide(shot, old_start, old_end, new_start, delta, direction, _enforce)
+        return self.shot_by_id(shot_id).start
 
     def split_shot(
         self,

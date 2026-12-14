@@ -1,10 +1,10 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Game Shader, material updater, texture path editor, shader templates, render effects, image to plane, emissive
+"""Game Shader, material converter, texture path editor, shader templates, render effects, image to plane, emissive
 groups, the Marmoset Bridge and the Substance Bridge.
 
 - ``GameShader``: a Principled BSDF material built from a set of PBR textures.
-- ``MatUpdater``, ``TexturePathEditor``, ``MatManifest``: materials updated with new textures, texture paths
+- ``MatConverter``, ``TexturePathEditor``, ``MatManifest``: materials converted to a target workflow, texture paths
   repaired, the material-to-texture manifest.
 - ``TextureBaker``, ``EmissiveGroups``, ``BakeSet``: a shaded surface baked to a texture, emissive groups, the bake sets.
 - ``ArnoldBridge``: Arnold's render bridge.

@@ -40,8 +40,9 @@ mayapy without mayatk degrades to the plain FBX bake.
 # Dependency-free Maya Python by default: the core conversion imports only Maya's
 # own modules. Two imports add to it, each behind a guard, so this template still
 # runs on a bare mayapy: the OPTIONAL smart-bake pre-pass imports mayatk (missing ->
-# plain FBX bake), and the material readers import the parent's pythontk (missing
-# -> no channel is stated; the texture files still cross).
+# plain FBX bake), and the material readers and the skins section import the
+# parent's pythontk (missing -> no channel and no skinning method is stated; the
+# texture files still cross).
 import json
 import os
 import sys  # noqa: F401 - the readers' text placed below uses it
@@ -363,20 +364,22 @@ def fbx_safe_materials(cmds):
     ]
 
 
-# skinCluster.skinningMethod -> the UsdSkel token the Blender side maps onto an
-# Armature modifier's Preserve Volume (Blender's own dual-quaternion skinning).
-_SKINNING_METHODS = {0: "classicLinear", 1: "dualQuaternion", 2: "weightBlended"}
-
-
 def skinning_methods(cmds):
     """``{mesh transform name: skinning method}`` for the manifest's ``skins``
     section. FBX carries a skin's method but Blender's importer never reads it,
     so every skin arrives linear; the USD route needs no record (mayaUsd authors
     ``primvars:skel:skinningMethod`` on the prim). Keyed by the transform's leaf
-    name, the FBX sections' convention (meshes arrive under their Maya names)."""
+    name, the FBX sections' convention (meshes arrive under their Maya names).
+    A method is named as the parent's ``pythontk.HandoffManifest.SKINNING_METHODS``
+    names it (the UsdSkel token the Blender side maps onto an Armature
+    modifier's Preserve Volume); without that pythontk no section is written."""
+    ptk = _parent_pythontk()
+    if ptk is None:
+        return {}
+    table = ptk.HandoffManifest.SKINNING_METHODS
     out = {}
     for sc in cmds.ls(type="skinCluster") or []:
-        method = _SKINNING_METHODS.get(cmds.getAttr(sc + ".skinningMethod"))
+        method = table.get(cmds.getAttr(sc + ".skinningMethod"))
         if not method:
             continue
         for shape in cmds.skinCluster(sc, query=True, geometry=True) or []:

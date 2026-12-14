@@ -675,12 +675,168 @@ class Components(_ComponentsInternal):
     #: into a minutes-long closest-point loop.
     STANDOFF_SAMPLES = 300
 
+    @staticmethod
+    def _world_meshes(objects):
+        """``[(object, points, triangles, faces)]`` for each mesh in *objects*
+        as it is written: the depsgraph-evaluated geometry in world space, as
+        numpy arrays (``(n, 3)`` floats, ``(m, 3)`` vertex indices, ``(m,)``
+        the polygon each triangle is of).
+
+        Modifiers are the norm here and the FBX export bakes them, so
+        ``obj.data`` would be a mesh that is not the one written (a Subsurf
+        or Solidify source would come out short)."""
+        import numpy as np
+        import pythontk as ptk
+
+        depsgraph = CoreUtils._evaluated_depsgraph()  # the window layer's
+        meshes = []
+        for obj in ptk.make_iterable(objects):
+            if getattr(obj, "type", None) != "MESH":
+                continue
+            evaluated = obj.evaluated_get(depsgraph)
+            mesh = evaluated.data
+            if not len(mesh.vertices):
+                continue
+            local = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+            mesh.vertices.foreach_get("co", local)
+            matrix = np.array(evaluated.matrix_world, dtype=float)  # a row each
+            points = local.reshape(-1, 3).astype(float) @ matrix[:3, :3].T + matrix[:3, 3]
+            mesh.calc_loop_triangles()
+            triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+            mesh.loop_triangles.foreach_get("vertices", triangles)
+            faces = np.empty(len(mesh.loop_triangles), dtype=np.int32)
+            mesh.loop_triangles.foreach_get("polygon_index", faces)
+            meshes.append((obj, points, triangles.reshape(-1, 3), faces))
+        return meshes
+
+    @classmethod
+    def get_surface_points(cls, objects, count: int, seed: int = 0):
+        """World-space points spread evenly over the surface of the meshes in
+        *objects*, by area (``ptk.MathUtils.sample_triangles``) -- mirror of
+        ``mtk.Components.get_surface_points``. A measure of a surface is
+        taken from these: its vertices would weigh a region by how finely it
+        is cut, and say nothing of the middle of a large face.
+
+        *count* points over all the meshes together; the same meshes and
+        *seed* give the same points. Returns ``(x, y, z)`` tuples: none when
+        there is no mesh, no area, or a vertex that is no finite number.
+        Read off the evaluated geometry (:meth:`_world_meshes`).
+        """
+        import pythontk as ptk
+
+        points, triangles, _faces = cls.get_world_triangles(objects)
+        if not len(points):
+            return []
+        spread = ptk.MathUtils.sample_triangles(points, triangles, count, seed)
+        return [tuple(point) for point in spread.tolist()]
+
+    @classmethod
+    def get_world_triangles(cls, objects):
+        """The meshes in *objects* as triangles in the world, joined as one:
+        plain arrays for a measure numpy makes (a mesh's parts,
+        ``ptk.MeshReduction.broken_parts``) -- mirror of
+        ``mtk.Components.get_world_triangles``.
+
+        Returns ``(points, triangles, faces)`` as numpy arrays: every vertex
+        in world space ``(n, 3)``, each triangle's three vertices ``(m, 3)``
+        (in loop-triangle order, the one :meth:`get_surface_distances` names
+        a triangle by) and the polygon each triangle is of ``(m,)``. A later
+        mesh's vertices and polygons are numbered on from the one before.
+        Empty arrays for no mesh. Read off the evaluated geometry
+        (:meth:`_world_meshes`).
+        """
+        import numpy as np
+
+        points, triangles, faces, vertex_offset, face_offset = [], [], [], 0, 0
+        for obj, world, corners, polygons in cls._world_meshes(objects):
+            points.append(world)
+            triangles.append(corners.astype(np.int64) + vertex_offset)
+            faces.append(polygons.astype(np.int64) + face_offset)
+            vertex_offset += len(world)
+            face_offset += int(polygons.max()) + 1 if len(polygons) else 0
+        if not points:
+            return np.zeros((0, 3)), np.zeros((0, 3), dtype=np.int64), np.zeros(0, dtype=np.int64)
+        return np.concatenate(points), np.concatenate(triangles), np.concatenate(faces)
+
+    @classmethod
+    def get_surface_deviation(cls, mesh, reference, *, reference_points=None, samples=None):
+        """How far *mesh*'s surface strays from *reference*'s, as a percent
+        of *reference*'s size (``ptk.MeshReduction.deviation``: the "max
+        deviation" a reduction is held to) -- mirror of
+        ``mtk.Components.get_surface_deviation``. Points spread over each
+        surface, measured to the other, in the world, on the meshes as
+        written (:meth:`_world_meshes`). None when *reference* has no size.
+
+        *reference_points* is *reference*'s spread of points
+        (:meth:`get_surface_points` of *samples*), from a caller that
+        measures many meshes against it; spread here when ``None``.
+        *samples* is the points spread over each surface
+        (``ptk.MeshReduction.DEVIATION_SAMPLES`` where ``None``).
+        """
+        import pythontk as ptk
+        from mathutils import Vector
+
+        count = samples or ptk.MeshReduction.DEVIATION_SAMPLES
+        spread = cls.get_surface_points([mesh], count)
+        # A mesh with no surface to spread points over holds no shape.
+        outward = cls.get_surface_distances(spread, [reference]) if spread else []
+        if spread and reference_points is None:
+            reference_points = cls.get_surface_points([reference], count)
+        inward = cls.get_surface_distances(reference_points, [mesh]) if spread else []
+        evaluated = reference.evaluated_get(CoreUtils._evaluated_depsgraph())
+        corners = [evaluated.matrix_world @ Vector(corner) for corner in evaluated.bound_box]
+        box = tuple(min(c[i] for c in corners) for i in range(3)), tuple(max(c[i] for c in corners) for i in range(3))
+        return ptk.MeshReduction.deviation(outward, inward, box)
+
+    @classmethod
+    def get_surface_distances(cls, points, target, triangles: bool = False):
+        """How far each of *points* (world space) is from the closest point
+        of *target*'s surface -- mirror of ``mtk.Components.get_surface_distances``.
+
+        Exact in the world under any transform: the search tree is built from
+        the meshes where they stand (``BVHTree.FromPolygons``), where
+        ``Object.closest_point_on_mesh`` searches the mesh's own space, and
+        the closest point there is not the closest in the world once a scale
+        is not uniform.
+
+        The nearest of several *target* meshes wins, so they behave as one
+        shell. Returns one distance a point, in order; with *triangles*,
+        ``(distances, triangles)``: the triangle each point is nearest too,
+        as its row in :meth:`get_world_triangles` of *target* (-1 for a point
+        that is no number). Empty when *target* holds no mesh with a face.
+        Read off the evaluated geometry (:meth:`_world_meshes`).
+        """
+        import math
+
+        from mathutils.bvhtree import BVHTree
+
+        trees, first = [], 0
+        for _, world, corners, _polygons in cls._world_meshes(target):
+            if len(corners):  # no face: no surface to be near
+                trees.append((BVHTree.FromPolygons(world.tolist(), corners.tolist(), all_triangles=True), first))
+            first += len(corners)
+        if not trees or not len(points):
+            return ([], []) if triangles else []
+        if len(trees) == 1 and not triangles:  # the usual case, one mesh: no inner loop a point
+            find = trees[0][0].find_nearest
+            # None: a point that is no number
+            return [math.inf if distance is None else distance for distance in [find(point)[3] for point in points]]
+        distances, named = [], []
+        for point in points:
+            nearest, triangle = math.inf, -1
+            for tree, start in trees:
+                _spot, _normal, index, distance = tree.find_nearest(point)
+                if distance is not None and distance < nearest:  # None: a point that is no number
+                    nearest, triangle = distance, start + index
+            distances.append(nearest)
+            named.append(triangle)
+        return (distances, named) if triangles else distances
+
     @classmethod
     def get_standoff_distances(cls, objects, target, sample_limit=None):
         """Measure how far each mesh in *objects* stands off *target*'s surface —
-        mirror of ``mtk.Components.get_standoff_distances`` (uses
-        ``Object.closest_point_on_mesh`` in place of Maya's
-        ``MFnMesh.getClosestPoint``).
+        mirror of ``mtk.Components.get_standoff_distances``
+        (:meth:`get_surface_distances`, the furthest).
 
         For every mesh in *objects*, returns the GREATEST world-space distance
         from any of its sampled points to the closest point on the nearest
@@ -694,57 +850,24 @@ class Components(_ComponentsInternal):
         order (``None`` -> :attr:`STANDOFF_SAMPLES`; ``0`` -> every point).
         Returns ``{object name: distance}``, empty when either side has no mesh.
 
-        Measured on the DEPSGRAPH-EVALUATED geometry, both sides. Modifiers are
-        the norm here and the FBX export bakes them, so measuring ``obj.data``
-        would size the cage for a mesh that is not the one being baked -- a
-        Subsurf or Solidify source would come out short.
+        Measured on the DEPSGRAPH-EVALUATED geometry, both sides
+        (:meth:`_world_meshes`): measuring ``obj.data`` would size the cage for
+        a mesh that is not the one being baked.
         """
-
-        import pythontk as ptk
-
-        depsgraph = CoreUtils._evaluated_depsgraph()  # the window layer's
-
-        def _evaluated(nodes):
-            return [
-                o.evaluated_get(depsgraph)
-                for o in ptk.make_iterable(nodes)
-                if getattr(o, "type", None) == "MESH"
-            ]
-
-        sources = _evaluated(objects)
-        # A target with no faces has no surface to be near; closest_point_on_mesh
-        # just answers False for one, but skipping it keeps the probe loop honest.
-        targets = [t for t in _evaluated(target) if len(t.data.polygons)]
-        if not (sources and targets):
-            return {}
-
         limit = cls.STANDOFF_SAMPLES if sample_limit is None else int(sample_limit)
-        # Pre-resolve each target's world/inverse matrices: closest_point_on_mesh
-        # takes and returns LOCAL coordinates, so every query needs both.
-        probes = [(t, t.matrix_world, t.matrix_world.inverted()) for t in targets]
-
-        distances = {}
-        for src in sources:
-            smw = src.matrix_world
-            verts = src.data.vertices
-            count = len(verts)
-            if not count:
-                continue
+        sampled = {}
+        for obj, world, _corners, _polygons in cls._world_meshes(objects):
+            count = len(world)
             step = 1 if limit <= 0 or count <= limit else -(-count // limit)
-            worst = 0.0
-            for i in range(0, count, step):
-                world = smw @ verts[i].co
-                nearest = None
-                for tgt, tmw, tinv in probes:
-                    ok, loc, _nrm, _idx = tgt.closest_point_on_mesh(tinv @ world)
-                    if not ok:
-                        continue
-                    dist = (world - (tmw @ loc)).length
-                    if nearest is None or dist < nearest:
-                        nearest = dist
-                if nearest is not None and nearest > worst:
-                    worst = nearest
-            distances[src.name] = worst
+            sampled[obj.name] = world[::step].tolist()
+        # One pass over every source's points: the target is prepared once.
+        reach = cls.get_surface_distances([p for points in sampled.values() for p in points], target)
+        if not reach:  # no source point, or no target mesh
+            return {}
+        distances, start = {}, 0
+        for name, points in sampled.items():
+            distances[name] = max(reach[start : start + len(points)])
+            start += len(points)
         return distances
 
     #: The Transfer menu (:meth:`get_transfer_types` / :meth:`transfer`): label ->

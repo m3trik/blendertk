@@ -1569,6 +1569,253 @@ try:
         refused = True
     check("export_uv_image without an active mesh refuses (ValueError)", refused)
 
+    import tempfile
+
+    _footprint_tmp = tempfile.mkdtemp(prefix="uv_footprint_test_")
+
+    def _write(folder, name, data=b"DATA"):
+        path = os.path.join(folder, name)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return path
+
+    def _image(name, folder, file_name):
+        img = bpy.data.images.new(name, 4, 4)
+        img.source = "FILE"
+        img.filepath_raw = os.path.join(folder, file_name)
+        return img
+
+    # ---- get_texture_footprint: the part of a map the selected mesh, or faces, read (the Color Swap's Limit to Selection)
+    def _grid(name, u0, u1, material):
+        """A 2 x 2 grid of quads whose UVs fill ``[u0, u1] x [0, 1]``, wearing *material*."""
+        verts = [(x / 2.0, y / 2.0, 0.0) for y in range(3) for x in range(3)]
+        quads = [(r * 3 + c, r * 3 + c + 1, r * 3 + c + 4, r * 3 + c + 3) for r in range(2) for c in range(2)]
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata(verts, [], quads)
+        layer = mesh.uv_layers.new(name="UVMap")
+        for loop in mesh.loops:
+            x, y, _z = verts[loop.vertex_index]
+            layer.data[loop.index].uv = (u0 + x * (u1 - u0), y)
+        mesh.materials.append(material)
+        obj = bpy.data.objects.new(name, mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        return obj
+
+    def _footprint_scene(label):
+        """Two meshes on one map, each on its own half of it, and a third on another map."""
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        folder = os.path.join(_footprint_tmp, label)
+        os.makedirs(folder, exist_ok=True)
+        source, other = _write(folder, "tools_BaseColor.png"), _write(folder, "crate_BaseColor.png")
+        tools, crate_mat = btk.create_mat("standard", name="tools_MAT"), btk.create_mat("standard", name="crate_MAT")
+        node = tools.node_tree.nodes.new("ShaderNodeTexImage")
+        node.image = _image("tools_BaseColor.png", folder, "tools_BaseColor.png")
+        crate_mat.node_tree.nodes.new("ShaderNodeTexImage").image = _image(
+            "crate_BaseColor.png", folder, "crate_BaseColor.png"
+        )
+        left, right = _grid("fp_left", 0.0, 0.5, tools), _grid("fp_right", 0.5, 1.0, tools)
+        crate = _grid("fp_crate", 0.0, 1.0, crate_mat)
+        return source, tools, node, left, right, crate
+
+    def _pick(*objects):
+        for obj in bpy.data.objects:
+            obj.select_set(obj in objects)
+        bpy.context.view_layer.objects.active = objects[0] if objects else None
+
+    def _footprint_of_the_selection():
+        source, _tools, _node, left, right, crate = _footprint_scene("selection")
+        _pick(left)
+        part, rest = btk.UvUtils.get_texture_footprint(source)
+        check(
+            "get_texture_footprint: the selected mesh is the part, the other readers the rest",
+            part.shape == (8, 3, 2) and rest.shape == (8, 3, 2)
+            and float(part[..., 0].max()) <= 0.5 + 1e-6 and float(rest[..., 0].min()) >= 0.5 - 1e-6,
+            f"{part.shape} {rest.shape}",
+        )
+        check(
+            "readers: the images reading the file",
+            btk.TexturePathEditor().readers(source) == ["tools_BaseColor.png"],
+        )
+        _pick(crate)
+        part, rest = btk.UvUtils.get_texture_footprint(source)
+        check("get_texture_footprint: a selection reading another map has no part", (part.shape, len(rest)) == ((0, 3, 2), 16))
+        _pick()
+        check("get_texture_footprint: nothing selected, no part", len(btk.UvUtils.get_texture_footprint(source)[0]) == 0)
+        none, rest = btk.UvUtils.get_texture_footprint(os.path.join(_footprint_tmp, "unread.png"))
+        check("get_texture_footprint: a map no image reads", (len(none), len(rest)) == (0, 0))
+        named, rest = btk.UvUtils.get_texture_footprint(source, faces={"fp_right": [0, 1], left: None})
+        check(
+            "get_texture_footprint: faces named in code, by object or name",
+            (len(named), len(rest)) == (12, 4),
+            f"{len(named)} {len(rest)}",
+        )
+        whole = btk.UvUtils.get_uv_triangles(left)
+        check(
+            "get_uv_triangles: faces keeps their triangles alone",
+            len(btk.UvUtils.get_uv_triangles(left, faces=[0])) == 2
+            and len(btk.UvUtils.get_uv_triangles(left, faces=[])) == 0 and len(whole) == 8,
+        )
+
+    def _footprint_of_selected_faces():
+        import bmesh
+
+        source, tools, _node, left, right, _crate = _footprint_scene("faces")
+        _pick(left)
+        bpy.ops.object.mode_set(mode="EDIT")
+        try:
+            edit = bmesh.from_edit_mesh(left.data)
+            for face in edit.faces:
+                face.select = face.index == 0
+            bmesh.update_edit_mesh(left.data)
+            part, rest = btk.UvUtils.get_texture_footprint(source)
+        finally:
+            bpy.ops.object.mode_set(mode="OBJECT")
+        check(
+            "get_texture_footprint: in Edit Mode the selected faces are the part",
+            (len(part), len(rest)) == (2, 14),
+            f"{len(part)} {len(rest)}",
+        )
+        left.data.materials.append(btk.create_mat("standard", name="bare_MAT"))
+        for polygon in left.data.polygons:
+            polygon.material_index = 1 if polygon.index >= 2 else 0
+        part, rest = btk.UvUtils.get_texture_footprint(source)
+        check(
+            "get_texture_footprint: only the faces wearing the material read the map",
+            (len(part), len(rest)) == (4, 8),
+            f"{len(part)} {len(rest)}",
+        )
+
+    def _footprint_is_the_selections_texels_of_the_file():
+        """End to end with the engine that masks by it: V runs up in the layout and down in the file."""
+        import numpy as np
+
+        source, _tools, _node, left, _right, _crate = _footprint_scene("texels")
+        layer = left.data.uv_layers["UVMap"]
+        for loop in left.data.loops:
+            u, v = layer.data[loop.index].uv
+            layer.data[loop.index].uv = (u, v * 0.5)  # the lower left quarter of the layout
+        _pick(left)
+        part, rest = btk.UvUtils.get_texture_footprint(source)
+        mask = ptk.ImgUtils.uv_region_mask(part, 8, rest, padding=0)
+        expected = np.zeros((8, 8), dtype=bool)
+        expected[4:, :4] = True
+        check(
+            "get_texture_footprint: its mask is the selected mesh's texels of the file",
+            bool(np.array_equal(mask, expected)),
+            mask.astype(int).tolist(),
+        )
+        grown = ptk.ImgUtils.uv_region_mask(part, 8, rest, padding=2)
+        check(
+            "get_texture_footprint: its padding grows where no face is, never over the other mesh",
+            bool(grown[3, :3].all() and not grown[:, 4:].any()),
+            grown.astype(int).tolist(),
+        )
+
+    def _footprint_reads_every_node_of_the_map():
+        """Bug: only a material's first Image Texture node of the map was read, so a second one that repeated
+        it, or read it through another UV map, was never seen. Fixed: 2026-12-13."""
+        source, tools, node, left, _right, _crate = _footprint_scene("nodes")
+        _pick(left)
+        nodes, links = tools.node_tree.nodes, tools.node_tree.links
+        second = nodes.new("ShaderNodeTexImage")
+        second.image = node.image
+        mapping, coords = nodes.new("ShaderNodeMapping"), nodes.new("ShaderNodeTexCoord")
+        links.new(coords.outputs["UV"], mapping.inputs["Vector"])
+        links.new(mapping.outputs["Vector"], second.inputs["Vector"])
+        mapping.inputs["Scale"].default_value = (4.0, 4.0, 1.0)
+        try:
+            btk.UvUtils.get_texture_footprint(source)
+            refused = False
+        except ValueError:
+            refused = True
+        check("get_texture_footprint: a second node that repeats the map is refused too", refused)
+        alt = left.data.uv_layers.new(name="alt")
+        for loop in left.data.loops:
+            u, v = left.data.uv_layers["UVMap"].data[loop.index].uv
+            alt.data[loop.index].uv = (u, v + 0.25)
+        uv_node = nodes.new("ShaderNodeUVMap")
+        uv_node.uv_map = "alt"
+        links.new(uv_node.outputs["UV"], second.inputs["Vector"])
+        part, _rest = btk.UvUtils.get_texture_footprint(source)
+        check(
+            "get_texture_footprint: the faces are read in every UV map a node reads the map through",
+            len(part) == 16 and abs(float(part[..., 1].max()) - 1.25) < 1e-5 and float(part[..., 1].min()) < 1e-6,
+            f"{len(part)} {float(part[..., 1].max()) if len(part) else None}",
+        )
+        spare = btk.create_mat("standard", name="spare_MAT")
+        far = spare.node_tree.nodes.new("ShaderNodeTexImage")
+        far.image = node.image
+        far.projection = "BOX"  # not read through a UV map: refused, were a face to wear it
+        try:
+            count = len(btk.UvUtils.get_texture_footprint(source)[0])
+        except ValueError:
+            count = -1
+        check("get_texture_footprint: a material no face wears is not asked", count == 16, f"{count}")
+        for polygon in left.data.polygons:
+            polygon.material_index = 5  # past its one slot: Blender shows the last slot's material
+        check(
+            "get_texture_footprint: a face numbered past the slots wears the last one",
+            len(btk.UvUtils.get_texture_footprint(source)[0]) == 16,
+        )
+
+    def _footprint_refuses_what_is_not_one_to_one():
+        source, tools, node, left, _right, _crate = _footprint_scene("placement")
+        _pick(left)
+        nodes, links = tools.node_tree.nodes, tools.node_tree.links
+        mapping, coords = nodes.new("ShaderNodeMapping"), nodes.new("ShaderNodeTexCoord")
+        links.new(coords.outputs["UV"], mapping.inputs["Vector"])
+        links.new(mapping.outputs["Vector"], node.inputs["Vector"])
+        check("get_texture_footprint: a plain mapping of the UVs is read", len(btk.UvUtils.get_texture_footprint(source)[0]) == 8)
+
+        def refused():
+            try:
+                btk.UvUtils.get_texture_footprint(source)
+            except ValueError:
+                return True
+            return False
+
+        mapping.inputs["Scale"].default_value = (2.0, 1.0, 1.0)
+        check("get_texture_footprint: a map repeated across its faces is refused", refused())
+        mapping.inputs["Scale"].default_value = (1.0, 1.0, 1.0)
+        links.new(coords.outputs["Object"], mapping.inputs["Vector"])
+        check("get_texture_footprint: a map not read through a UV map is refused", refused())
+        alt = left.data.uv_layers.new(name="alt")
+        for loop in left.data.loops:
+            u, v = left.data.uv_layers["UVMap"].data[loop.index].uv
+            alt.data[loop.index].uv = (u, v + 0.25)
+        left.data.uv_layers.active = alt  # the one shown in the editor; the render one is still UVMap
+        links.new(coords.outputs["UV"], mapping.inputs["Vector"])
+        check(
+            "get_texture_footprint: with no UV Map node, the render UV map is read",
+            float(btk.UvUtils.get_texture_footprint(source)[0][..., 1].max()) <= 1.0 + 1e-6,
+        )
+        uv_node = nodes.new("ShaderNodeUVMap")
+        uv_node.uv_map = "alt"
+        links.new(uv_node.outputs["UV"], node.inputs["Vector"])
+        check(
+            "get_texture_footprint: the UV map its node names is the one read",
+            abs(float(btk.UvUtils.get_texture_footprint(source)[0][..., 1].max()) - 1.25) < 1e-5,
+        )
+        bpy.data.images["tools_BaseColor.png"].source = "TILED"
+        still_read = bool(btk.TexturePathEditor().readers(source))
+        check("get_texture_footprint: a tiled set is refused", still_read and refused(), f"still read: {still_read}")
+
+    for _name, _body in (
+        ("get_texture_footprint of the selection", _footprint_of_the_selection),
+        ("get_texture_footprint of selected faces", _footprint_of_selected_faces),
+        ("get_texture_footprint texels", _footprint_is_the_selections_texels_of_the_file),
+        ("get_texture_footprint every node", _footprint_reads_every_node_of_the_map),
+        ("get_texture_footprint refuses", _footprint_refuses_what_is_not_one_to_one),
+    ):
+        try:
+            _body()
+        except Exception as error:  # noqa: BLE001 -- one failed check, not the end of the run
+            traceback.print_exc()
+            check(f"{_name} raised", False, repr(error))
+    import shutil
+
+    shutil.rmtree(_footprint_tmp, ignore_errors=True)
+
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")
     lines.append(traceback.format_exc())

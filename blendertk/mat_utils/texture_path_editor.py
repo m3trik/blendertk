@@ -729,10 +729,21 @@ class TexturePathEditor(ptk.LoggingMixin):
         ``//``-relative inside the project, in one undo step: how a texture-file tool's result takes the source's
         place (the Color Swap's *Use the Result in the Scene*). All or none: an image that refuses
         (:meth:`set_texture_path`) puts back the ones already changed, and its error is raised. Returns how many
-        images changed. Twin of mayatk's."""
-        key = os.path.normcase(os.path.normpath(os.path.abspath(old)))
-        same = lambda path: bool(path) and os.path.normcase(os.path.normpath(path)) == key  # noqa: E731
-        reading = [n for n in self.file_nodes() if same(self.resolve_path(self.stored_path(n), n)[1])]
+        images changed.
+
+        Where *new* is *old* itself (a result written over its source) nothing is repointed: each image reads the
+        file again, its stored path as it was written, and no undo step is pushed (undoing one would bring nothing
+        back); the count is the images that read it again. Twin of mayatk's."""
+        reading = self.readers(old)
+        if ptk.FileUtils.is_same_file(old, new):
+            reread = 0
+            for node in reading:
+                try:
+                    self._image(node).reload()
+                    reread += 1
+                except RuntimeError:  # its file cannot be read now: it keeps what it holds
+                    pass
+            return reread
         was = {}
         with CoreUtils.undo_chunk("Use Texture") as step:
             try:
@@ -747,6 +758,13 @@ class TexturePathEditor(ptk.LoggingMixin):
             if not reading:
                 step.cancel()  # nothing changed: no empty undo step
         return len(reading)
+
+    def readers(self, path: str) -> list:
+        """The images that read the file at *path* (an absolute path, matched as each stored path resolves),
+        by name. Twin of mayatk's."""
+        key = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+        same = lambda stored: bool(stored) and os.path.normcase(os.path.normpath(stored)) == key  # noqa: E731
+        return [n for n in self.file_nodes() if same(self.resolve_path(self.stored_path(n), n)[1])]
 
     def is_file_rename(self, stored: str, typed: str, file_node=None) -> bool:
         """Whether a typed path renames *stored*'s file rather than repointing.
