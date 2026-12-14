@@ -1077,7 +1077,10 @@ class SequencerHost:
             new_end: Where it ends after it.
             ledger: The store's ``edit_ledger``: its claims on the retimed keys
                 are carried with them, as every retime does
-                (``_ShotSequencerInternal._retime_fcurve``); ``None`` skips that.
+                (``_ShotSequencerInternal._retime_fcurve``), and a key a
+                behavior wrote stays on its frame, as an object's own retime
+                leaves it (``ShotSequencer.scale_object_keys``); ``None``
+                skips both.
 
         Returns:
             ``True`` when a remap was actually issued -- a caller that
@@ -1092,8 +1095,12 @@ class SequencerHost:
         if not curves or abs(old_end - old_start) < 1e-6:
             return False
         lo, hi = old_start - 1e-3, old_end + 1e-3
+        looks = ledger.authored_in(old_start, old_end) if ledger is not None else {}
+        still = 0  # curves whose every key in the span is a behavior's
         for fc in curves:
-            _ShotSequencerInternal._retime_fcurve(
+            key = _ShotSequencerInternal._fc_key(obj_name, fc)
+            hold = [t for t, _ in looks.get(key, ())]
+            scaled = _ShotSequencerInternal._retime_fcurve(
                 fc,
                 lo,
                 hi,
@@ -1102,9 +1109,11 @@ class SequencerHost:
                 new_start,
                 new_end,
                 ledger=ledger,
-                key=_ShotSequencerInternal._fc_key(obj_name, fc),
+                key=key,
+                hold=hold,
             )
-        return True
+            still += bool(hold) and not scaled
+        return still < len(curves)
 
     @staticmethod
     def commit_curve_moves(curve_moves: Dict, ledger=None, eps: float = 1e-3) -> None:

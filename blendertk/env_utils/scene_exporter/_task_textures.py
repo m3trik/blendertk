@@ -160,16 +160,16 @@ class _TextureTasksMixin(_TaskDataMixin):
         The task half of the Texture Template combobox (``cmb005``); ``b000``
         folds the one selection into this and
         :meth:`check_material_compatibility`, so there is a single definition
-        to manage. Delegates to :meth:`blendertk.MatUpdater.update_materials`
+        to manage. Delegates to :meth:`blendertk.MatConverter.convert_materials`
         with the template as its workflow config -- the same shared pythontk
         factory the Maya twin runs; only the repath glue is Blender-idiomatic
         (image datablocks, and packed maps land on disk beside the sources
-        rather than into the Principled graph, per MatUpdater's documented
+        rather than into the Principled graph, per MatConverter's documented
         divergence).
 
         **Non-destructive by default** (``run.texture_write_back`` unset -- the
         Texture Output combo at "Export Copies"): the export images'
-        ``filepath``s are recorded, the Map Updater writes its outputs into
+        ``filepath``s are recorded, the Material Converter writes its outputs into
         this run's staging dir (:meth:`_texture_staging_dir`, as
         ``optimize_textures`` stages) and repaths the images at them for the
         write, and ONE deferred restore puts every original path back (and
@@ -177,11 +177,11 @@ class _TextureTasksMixin(_TaskDataMixin):
         object a script would ``with`` -- handed to ``stage_deferred_context``
         because the write must still see the repaths. Sources on disk are
         never touched in this mode. (Maya's twin must snapshot and restore a
-        whole node graph here; Blender's updater only repaths datablocks, so
+        whole node graph here; Blender's converter only repaths datablocks, so
         the paths ARE the state.)
 
         **Write-back mode** (Texture Output at "Scene Files (In Place)"): the
-        Map Updater's plain in-place migration -- outputs land beside their
+        Material Converter's plain in-place migration -- outputs land beside their
         sources, the repaths persist, and are relativized here if
         ``convert_to_relative_paths`` is on (this task now runs after it, so
         the staged mode's absolute paths are never copied into the project).
@@ -194,7 +194,7 @@ class _TextureTasksMixin(_TaskDataMixin):
 
         if not template:
             return None
-        from blendertk.mat_utils._mat_utils import MatUpdater, MatUtils
+        from blendertk.mat_utils._mat_utils import MatConverter, MatUtils
 
         materials = self._get_all_materials()
         if not materials:
@@ -228,7 +228,7 @@ class _TextureTasksMixin(_TaskDataMixin):
         # masks this conversion could not bring to the template fail the
         # export cleanly, with the residuals named and this error above them.
         try:
-            MatUpdater.update_materials(materials=materials, config=config)
+            MatConverter.convert_materials(materials=materials, config=config)
         except Exception:  # noqa: BLE001 — the paired check is the gate
             self.logger.error(
                 f"Texture conversion to {template!r} failed; "

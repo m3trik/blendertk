@@ -423,9 +423,9 @@ class XformUtils(_XformUtilsInternal):
     @CoreUtils.undoable
     def freeze_transforms(
         objects,
-        location=True,
-        rotation=False,
-        scale=True,
+        location=None,
+        rotation=None,
+        scale=None,
         store=True,
         instance_strategy="skip",
         *,
@@ -438,13 +438,16 @@ class XformUtils(_XformUtilsInternal):
         connection_strategy="preserve",
         from_channel_box=False,
     ):
-        """Freeze: apply (bake) the given channels into the object data -- Blender's
+        """Freeze: apply (bake) channels into the object data -- Blender's
         ``transform_apply`` (:meth:`_freeze_channels`), with mayatk's
-        ``freeze_transforms`` keywords: ``translate`` / ``rotate`` name
-        ``location`` / ``rotation``; ``freeze_children`` extends the freeze to every
-        descendant; ``center_pivot`` (0 none, 1 meshes, 2 all geometry; ``True`` is
-        2) re-centers the frozen objects' origins on their bounding boxes
-        afterwards. ``store`` stamps the pre-freeze channels for
+        ``freeze_transforms`` keywords and its channel rule (``makeIdentity``'s):
+        with no channel named the whole transform is frozen, and a named channel
+        excludes the others (``rotate=True`` freezes rotation only; a lone
+        ``translate=False`` names a channel and freezes nothing). ``translate`` /
+        ``rotate`` name ``location`` / ``rotation``; ``freeze_children`` extends the
+        freeze to every descendant; ``center_pivot`` (0 none, 1 meshes, 2 all
+        geometry; ``True`` is 2) re-centers the frozen objects' origins on their
+        bounding boxes afterwards. ``store`` stamps the pre-freeze channels for
         :func:`restore_transforms`; ``instance_strategy`` is the linked-data policy
         (``skip`` / ``preserve`` / ``uninstance``). ``force``, ``delete_history``,
         ``connection_strategy`` and ``from_channel_box`` are Maya's (locked
@@ -454,10 +457,14 @@ class XformUtils(_XformUtilsInternal):
 
         Returns the objects actually baked -- empty when everything was skipped.
         """
-        if translate is not None:
-            location = translate
-        if rotate is not None:
-            rotation = rotate
+        named = (
+            location if translate is None else translate,
+            rotation if rotate is None else rotate,
+            scale,
+        )
+        if all(channel is None for channel in named):  # none named: the whole transform
+            named = (True, True, True)
+        location, rotation, scale = (bool(channel) for channel in named)
         objects = [o for o in ptk.make_iterable(objects) if o]
         if freeze_children:  # descendants too, de-duplicated, order kept
             objects = list(

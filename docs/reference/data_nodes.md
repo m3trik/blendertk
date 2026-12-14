@@ -55,8 +55,7 @@ staged in the scene for it.
 ### Getting the carrier into the FBX
 
 Two exporter options make the carrier readable, both in the Scene Exporter's
-engine baseline `_DEFAULT_FBX_OPTIONS` (shipped as the `game_asset` preset,
-and what an export with no preset uses):
+shipped `game_asset` preset (what an export with no preset chosen loads):
 
 - `use_custom_props=True` -- Blender's FBX exporter drops custom properties
   unless asked. The shipped `default` preset (Blender's own operator defaults)
@@ -77,7 +76,8 @@ carrier and of the files only a record names; its note says so, and what the
 records state in the format's own terms stays.
 
 **Hand-off bridges**: `BlenderExportMixin.include_data_export` (on for
-`WebXrPreview` and `UnityBridge`, off by default) refreshes the carrier's
+`WebXrPreview`, off by default; the Unity bridge runs the Scene Exporter)
+refreshes the carrier's
 `derived` records under a HANDOFF context and **forces** both options where
 the carrier is appended, rather than in the overridable `_fbx_options`, so a
 subclass overriding that method cannot ship a carrier holding nothing. Never

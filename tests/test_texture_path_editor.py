@@ -1887,8 +1887,38 @@ try:
             f"changed={changed} back={_reading(source)} prev={'prev' in bpy.data.images['undo_one'].keys()}",
         )
 
+    def _repoint_rereads_a_source_written_over():
+        """``repoint`` of a file onto itself (the Color Swap's result saved over its source): nothing is repointed.
+        Each image reads the file again, its stored path as written, and no undo step is pushed: undoing one would
+        bring nothing back (mayatk's twin)."""
+        reset()
+        source = write_png(os.path.join(tmp, "reread", "tools_BaseColor.png"), size=4)
+        image = bpy.data.images.load(source)
+        image.name = "reread_one"
+        stored, seen = image.filepath, image.size[0]
+        write_png(source, size=6)
+        stale = image.size[0]  # Blender reads a file once
+        bpy.ops.ed.undo_push(message="baseline")
+        bpy.data.images["reread_one"]["prev"] = 1
+        bpy.ops.ed.undo_push(message="previous op")
+        n = btk.TexturePathEditor().repoint(source, source)
+        image = bpy.data.images["reread_one"]
+        check(
+            "repoint onto itself: the image reads the file again",
+            n == 1 and (seen, stale, image.size[0]) == (4, 4, 6),
+            f"n={n} seen={seen} stale={stale} now={image.size[0]}",
+        )
+        check("...its stored path as written", image.filepath == stored, f"{stored} -> {image.filepath}")
+        bpy.ops.ed.undo()
+        check(
+            "...and no undo step: one undo takes back the edit before it",
+            "prev" not in bpy.data.images["reread_one"].keys(),
+            f"keys={list(bpy.data.images['reread_one'].keys())}",
+        )
+
     for _name, _body in (
         ("repoint takes every reader", _repoint_takes_every_reader),
+        ("repoint rereads a source written over", _repoint_rereads_a_source_written_over),
         ("rename repoints every reader", _rename_repoints_every_reader),
         ("rename keeps the spelling", _rename_keeps_the_spelling),
         ("rename a tile set", _rename_a_tile_set),

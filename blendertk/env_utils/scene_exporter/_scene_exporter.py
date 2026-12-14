@@ -31,7 +31,7 @@ Two designs were weighed for storing that dict:
   headlessly, and is the SAME built-in+user two-tier mechanism already used for this exact
   shape of problem elsewhere in blendertk (``edit_utils.macros``, ``edit_utils.curtain``,
   ``display_utils.color_id``). **Chosen**: it is a straight 1:1 fit for
-  ``_DEFAULT_FBX_OPTIONS`` (no exec/attribute-capture indirection needed to get a plain dict
+  the operator's kwargs (no exec/attribute-capture indirection needed to get a plain dict
   back out), reuses established ecosystem infra rather than inventing a new one, and is
   trivially unit-testable.
 
@@ -63,10 +63,12 @@ from blendertk.env_utils.scene_exporter.task_manager import TaskManager
 from blendertk.node_utils.data_nodes import DataNodes
 from blendertk.env_utils.usd import UsdUtils
 
-# The engine's game-asset baseline (also shipped as the "game_asset" built-in preset -- see
-# presets/game_asset.json): embedded textures so nothing ships missing; baked animation since
-# there's no bake-pipeline task in this cut to have pre-baked it. Used whenever no preset is
-# loaded, and as the seed a fresh "Add Preset" saves from when nothing is selected.
+# The game-asset baseline is the "game_asset" built-in preset (presets/game_asset.json), and
+# only that file: embedded textures so nothing ships missing; baked animation since there's
+# no bake-pipeline task in this cut to have pre-baked it. A run with no preset chosen loads
+# the preset of that name (``SceneExporter.DEFAULT_FBX_PRESET``: the user's own copy where
+# they keep one), a partial preset is merged over the shipped file, and a fresh "Add Preset"
+# is seeded from it. Why it holds what it holds:
 #
 # NOT the "default" built-in preset: that one is Blender's OWN export_scene.fbx defaults,
 # generated from the operator's live RNA (presets/default.json, drift-guarded by
@@ -105,17 +107,6 @@ from blendertk.env_utils.usd import UsdUtils
 # take is also what mayatk's FBX path produces (FBXExportBakeComplexStart/End),
 # so this is the parity-correct setting; per-shot takes, replacing it, are the
 # job of the ``apply_declared_takes`` task, not an accident of the defaults.
-_DEFAULT_FBX_OPTIONS: Dict[str, Any] = {
-    "mesh_smooth_type": "FACE",
-    "use_tspace": True,
-    "embed_textures": True,
-    "path_mode": "COPY",
-    "bake_anim": True,
-    "bake_anim_use_nla_strips": False,
-    "bake_anim_use_all_actions": False,
-    "use_custom_props": True,
-    "object_types": ["EMPTY", "ARMATURE", "MESH"],
-}
 
 
 class SceneExporter(ptk.SceneExporterBase):
@@ -260,7 +251,7 @@ class SceneExporter(ptk.SceneExporterBase):
 
         *preset_file* is the FBX preset the write loads -- a value of
         :attr:`presets`, so a preset NAME here (mayatk's keyword, where it is a
-        file path); ``None`` writes with the built-in defaults.
+        file path); ``None`` loads ``game_asset`` (:attr:`DEFAULT_FBX_PRESET`).
         """
         # First, so a caller's level/handler sees every message of this run,
         # the early aborts below included.
@@ -394,8 +385,8 @@ class SceneExporter(ptk.SceneExporterBase):
             # file locked on Windows until the next run (2026-10-13).
             #
             # The FBX export kwargs for this run: the named preset merged over
-            # the built-in defaults, or the defaults alone when no preset is
-            # selected. Called unconditionally so a prior run's loaded preset
+            # the shipped game-asset baseline, ``game_asset`` itself when none
+            # is selected. Called unconditionally so a prior run's loaded preset
             # never leaks into one with none picked. Whatever the preset says,
             # the deliverable carries its media (``_SELF_CONTAINED_FBX_OPTIONS``),
             # so the texture passes stage in scratch for every FBX
@@ -1016,12 +1007,23 @@ class SceneExporter(ptk.SceneExporterBase):
     def save_fbx_preset(
         cls, name: str, options: Optional[Dict[str, Any]] = None
     ) -> str:
-        """Save *options* (default: :data:`_DEFAULT_FBX_OPTIONS`) as user preset *name*.
+        """Save *options* (default: the shipped game-asset baseline,
+        :meth:`_baseline_fbx_options`) as user preset *name*.
 
         Returns the written path (as ``str``).
         """
-        data = dict(options) if options is not None else dict(_DEFAULT_FBX_OPTIONS)
+        data = dict(options) if options is not None else cls._baseline_fbx_options()
         return str(cls._preset_store().save(name, data))
+
+    @classmethod
+    def _baseline_fbx_options(cls) -> Dict[str, Any]:
+        """The shipped ``game_asset`` preset's options, read from its file
+        (the built-in tier, never a user's copy of the name): what a partial
+        preset is merged over and a new preset is seeded from."""
+        store = cls._preset_store()
+        path = store.path(cls.DEFAULT_FBX_PRESET, "builtin")
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
 
     @classmethod
     def delete_fbx_preset(cls, name: str) -> bool:
@@ -1034,9 +1036,11 @@ class SceneExporter(ptk.SceneExporterBase):
         """The FBX presets the panel's FBX Preset combo lists, keyed by name --
         mirror of mayatk's ``presets``, whose values are file paths; here each
         value is the preset's name, which :meth:`perform_export`'s *preset_file*
-        takes. ``"None"`` maps to ``None``: no preset, the export writes with the
-        built-in defaults (``_DEFAULT_FBX_OPTIONS``)."""
-        return {"None": None, **{name: name for name in self.list_fbx_presets()}}
+        takes. ``game_asset`` (:attr:`DEFAULT_FBX_PRESET`) leads them: what a
+        run with none chosen loads."""
+        return self.default_preset_first(
+            {name: name for name in self.list_fbx_presets()}
+        )
 
     def refresh_fbx_presets(self) -> Dict[str, Optional[str]]:
         """Re-scan the FBX presets (the panel's refresh button) and return
@@ -1197,8 +1201,9 @@ class SceneExporter(ptk.SceneExporterBase):
         PresetStore-backed design, chosen over Blender's native operator-preset system).
 
         Parameters:
-            name: preset name, as returned by :meth:`list_fbx_presets`. Falsy clears any
-                loaded preset, reverting to the built-in defaults (``_DEFAULT_FBX_OPTIONS``).
+            name: preset name, as returned by :meth:`list_fbx_presets`. Falsy loads
+                :attr:`DEFAULT_FBX_PRESET` (``game_asset``: the user's own preset of
+                that name where they keep one, else the shipped one).
             verify: if True, also logs + returns the resolved kwargs (see
                 :meth:`verify_fbx_preset`).
 
@@ -1209,24 +1214,23 @@ class SceneExporter(ptk.SceneExporterBase):
             RuntimeError: *name* does not resolve to an existing preset, or the preset file
                 is malformed.
         """
-        if not name:
-            self._fbx_preset_options = None
-        else:
-            try:
-                options = self._preset_store().load(name)
-            except (KeyError, ValueError, OSError) as e:
-                self.logger.error(f"Failed to load FBX export preset {name!r}: {e}")
-                raise RuntimeError(
-                    f"Failed to load FBX export preset {name!r}: {e}"
-                ) from e
-            self._fbx_preset_options = options
-            self.logger.info(f"Loaded FBX export preset: {name}")
+        name = name or self.DEFAULT_FBX_PRESET
+        try:
+            options = self._preset_store().load(name)
+        except (KeyError, ValueError, OSError) as e:
+            self.logger.error(f"Failed to load FBX export preset {name!r}: {e}")
+            raise RuntimeError(
+                f"Failed to load FBX export preset {name!r}: {e}"
+            ) from e
+        self._fbx_preset_options = options
+        self.logger.info(f"Loaded FBX export preset: {name}")
 
         return self.verify_fbx_preset() if verify else None
 
     def _resolved_fbx_options(self) -> dict:
         """The FBX export kwargs the next write will use — the active preset's options
-        merged over the built-in defaults, with the scene-range-take invariant applied.
+        (``game_asset``'s until one is loaded) merged over the shipped game-asset
+        baseline, with the scene-range-take invariant applied.
         The single home of that merge, shared by :meth:`verify_fbx_preset` (which logs
         it) and :meth:`perform_export`'s media-selfcontained probe.
 
@@ -1234,10 +1238,9 @@ class SceneExporter(ptk.SceneExporterBase):
         settings report included — sees what is actually written; a repair applied after
         the report would make that report lie about the very values it exists to
         disclose."""
-        options = {
-            **_DEFAULT_FBX_OPTIONS,
-            **(getattr(self, "_fbx_preset_options", None) or {}),
-        }
+        if getattr(self, "_fbx_preset_options", None) is None:
+            self.load_fbx_export_preset(None)
+        options = {**self._baseline_fbx_options(), **self._fbx_preset_options}
         self._force_scene_range_take(options)
         options.update(self._SELF_CONTAINED_FBX_OPTIONS)
         return options
@@ -1284,8 +1287,7 @@ class SceneExporter(ptk.SceneExporterBase):
         preset's value. The preset's object types stand either way, as mayatk's
         preset keeps its content choices: an ``fbx_glb`` run's FBX carries a light
         or a camera only where they include ``LIGHT`` or ``CAMERA`` (Blender's
-        ``default`` preset does; the built-in defaults and ``game_asset`` leave
-        both out). A light the FBX carries the GLB built from it carries too,
+        ``default`` preset does; ``game_asset`` leaves both out). A light the FBX carries the GLB built from it carries too,
         as glTF means it (``ptk.MeshConvert.state_glb_lights``); a camera it carries rides
         both, the viewer starting from one and aiming the highlight pass's eye
         with it. Mutates *fbx_options* in place and logs any repair."""
@@ -1359,8 +1361,8 @@ class SceneExporter(ptk.SceneExporterBase):
 
     def verify_fbx_preset(self) -> dict:
         """Return (and log) the FBX export kwargs the next :meth:`perform_export` call will
-        use -- the active preset's options merged over the built-in defaults, or the
-        defaults alone when no preset is loaded. Mirrors mayatk's ``verify_fbx_preset``,
+        use -- the active preset's options merged over the shipped game-asset baseline,
+        ``game_asset``'s own when no preset is loaded. Mirrors mayatk's ``verify_fbx_preset``,
         which logs Maya's live global FBX-exporter settings the same way."""
         options = self._resolved_fbx_options()
         self._log_fbx_options(options)

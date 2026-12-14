@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "blendertk"
-__version__ = "0.31.2"
+__version__ = "0.32.0"
 
 """blendertk — the Blender host library: each tool's API half (its operations and record
 rows), as mayatk is Maya's. tentacle holds the panels and their Slots, shared by both
@@ -750,7 +750,7 @@ MOVED_NAMES = {
         "0.23.0",
     ),
     "MatUpdaterSlots": (
-        "tentacle.slots.tools.mat_updater.MatUpdaterSlots",
+        "tentacle.slots.tools.mat_converter.MatConverterSlots",
         "0.23.0",
     ),
     "HdrManagerSlots": (
@@ -1120,14 +1120,14 @@ MOVED_NAMES = {
     "LightmapWebExport.unwire_lightmaps": ("blendertk.LightmapWebExport.wired_for_export", "0.24.0"),
     "LightmapWebExport.embed_probe": ("blendertk.LightmapWebExport.embed_media", "0.24.0"),
     # Retired aliases whose window closed (2026-11-26). The flat names
-    # (``btk.scene_source``, ``btk.update_materials``) reach the owners still.
+    # (``btk.scene_source``, ``btk.convert_materials``) reach the owners still.
     "EnvUtils.set_scene_source": ("blendertk.DataNodes.set_scene_source", "0.27.0"),
     "EnvUtils.twin_save_target": ("blendertk.DataNodes.twin_save_target", "0.27.0"),
     "EnvUtils.scene_source": ("blendertk.DataNodes.scene_source", "0.27.0"),
     "EnvUtils.scene_project_root": ("blendertk.DataNodes.scene_project_root", "0.27.0"),
     "EnvUtils.scene_workspace": ("blendertk.DataNodes.scene_workspace", "0.27.0"),
     "EnvUtils.scene_source_images_dir": ("blendertk.DataNodes.scene_source_images_dir", "0.27.0"),
-    "MatUtils.update_materials": ("blendertk.MatUpdater.update_materials", "0.27.0"),
+    "MatUtils.update_materials": ("blendertk.MatConverter.convert_materials", "0.27.0"),
     # A record's key and version are its declaration's.
     "DataNodes.SHOT_METADATA": ("pythontk.SceneRecords.SHOTS.key", "0.27.0"),
     "DataNodes.FBX_TAKES": ("pythontk.SceneRecords.SHOTS (each shot's range rides its clip)", "0.27.0"),
@@ -1146,6 +1146,10 @@ MOVED_NAMES = {
     # Each effect is declared once, in pythontk's recipe (2026-11-28): the
     # channel it keys is ``EffectRecipe.channel_of`` (mirror of mayatk's).
     "RenderEffects.EFFECT_CHANNELS": ("pythontk.EffectRecipe.channel_of", "0.28.0"),
+    # The Material Updater is the Material Converter (2026-12-12; mirror of
+    # mayatk's row): the class, and its run's flat name.
+    "MatUpdater": ("blendertk.MatConverter (update_materials is convert_materials)", "0.32.0"),
+    "update_materials": ("blendertk.convert_materials", "0.32.0"),
 }
 
 bootstrap_package(

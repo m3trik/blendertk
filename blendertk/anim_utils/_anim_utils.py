@@ -190,12 +190,15 @@ class _AnimUtilsInternal(object):
             AnimUtils.shift_keys_in_window(fc, None, None, offset)
 
     @staticmethod
-    def _edit_key_times_in_window(fc, lo, hi, remap, inclusive_hi: bool = True) -> int:
+    def _edit_key_times_in_window(
+        fc, lo, hi, remap, inclusive_hi: bool = True, hold=()
+    ) -> int:
         """Apply ``remap(time) -> time`` to *fc*'s keys (and both handles) in ``[lo, hi]``.
 
         The one bulk read-edit-write pass behind :meth:`shift_keys_in_window` and
-        :meth:`remap_keys_in_window`.  Returns the number of keys edited; the
-        curve is ``update()``-d (re-sorted) only when something changed.
+        :meth:`remap_keys_in_window`.  A key on a time of *hold* stays, handles
+        and all.  Returns the number of keys edited; the curve is
+        ``update()``-d (re-sorted) only when something changed.
         """
         n = len(fc.keyframe_points)
         if not n:
@@ -216,15 +219,21 @@ class _AnimUtilsInternal(object):
         hr = [0.0] * (2 * n)
         kps.foreach_get("handle_left", hl)
         kps.foreach_get("handle_right", hr)
+        edited = 0
         for i in range(2 * i0, 2 * i1, 2):
+            if any(abs(co[i] - t) <= 1e-3 for t in hold):
+                continue
             co[i] = remap(co[i])
             hl[i] = remap(hl[i])
             hr[i] = remap(hr[i])
+            edited += 1
+        if not edited:
+            return 0
         kps.foreach_set("co", co)
         kps.foreach_set("handle_left", hl)
         kps.foreach_set("handle_right", hr)
         fc.update()
-        return i1 - i0
+        return edited
 
     @staticmethod
     def interpolation_value(name: str) -> int:
@@ -1535,18 +1544,21 @@ class AnimUtils(_AnimUtilsInternal):
         )
 
     @staticmethod
-    def remap_keys_in_window(fc, lo, hi, old_start, old_end, new_start, new_end) -> int:
+    def remap_keys_in_window(
+        fc, lo, hi, old_start, old_end, new_start, new_end, hold=()
+    ) -> int:
         """Linearly remap *fc*'s keys (and handles) in ``[lo, hi]`` from one span to another.
 
         A key at *t* lands at ``new_start + (t - old_start) * scale``; the Blender
-        analog of Maya's ``scaleKey``.  Returns the number of keys remapped.
+        analog of Maya's ``scaleKey``.  A key on a time of *hold* stays where it
+        is.  Returns the number of keys remapped.
         """
         span = old_end - old_start
         if abs(span) < 1e-9:
             return 0
         scale = (new_end - new_start) / span
         return _AnimUtilsInternal._edit_key_times_in_window(
-            fc, lo, hi, lambda t: new_start + (t - old_start) * scale
+            fc, lo, hi, lambda t: new_start + (t - old_start) * scale, hold=hold
         )
 
     @staticmethod

@@ -178,7 +178,8 @@ class CurtainMesh(ptk.CurtainDrape):
         if self.reduce > 0:
             import blendertk as btk
 
-            btk.decimate(obj, percentage=self.reduce)
+            # At most 99 percent removed: decimate keeps more than 0 (mayatk's CurtainMesh alike).
+            btk.decimate(obj, target=max(100.0 - self.reduce, 1.0))
         return obj
 
 

@@ -122,7 +122,7 @@ try:
     # ImportError branch of its guarded PIL imports; ``ensure_image_deps`` pip-installs Pillow
     # later in the session and calls this to make the already-imported modules see it.
     # A guard that binds only ``Image = None`` leaves its other names UNDEFINED, and an
-    # undefined name is a NameError at the call site — which is how the Material Updater died
+    # undefined name is a NameError at the call site — which is how the Material Converter died
     # with "name 'ImageOps' is not defined" while Pillow was installed and importable.
     # pythontk binds them all now; blendertk still runs against whatever pythontk is installed,
     # so the repair must cover the absent case too.

@@ -66,10 +66,22 @@ def check(name, cond, detail=""):
 try:
     import bpy
     from blendertk.mat_utils._mat_utils import MatUtils
-    from blendertk.env_utils.scene_exporter._scene_exporter import (
-        SceneExporter,
-        _DEFAULT_FBX_OPTIONS,
-    )
+    from blendertk.env_utils.scene_exporter import _scene_exporter as _exporter_module
+    from blendertk.env_utils.scene_exporter._scene_exporter import SceneExporter
+
+    # The game-asset baseline, restated: what a run with no preset chosen writes
+    # with. It is the shipped ``game_asset`` preset; the engine holds no copy.
+    _GAME_ASSET = {
+        "mesh_smooth_type": "FACE",
+        "use_tspace": True,
+        "embed_textures": True,
+        "path_mode": "COPY",
+        "bake_anim": True,
+        "bake_anim_use_nla_strips": False,
+        "bake_anim_use_all_actions": False,
+        "use_custom_props": True,
+        "object_types": ["EMPTY", "ARMATURE", "MESH"],
+    }
 
     def reset_scene():
         bpy.ops.object.select_all(action="DESELECT")
@@ -198,7 +210,7 @@ try:
         json.dumps({"bake_anim": False, "global_scale": 3.0}), encoding="utf-8"
     )
     (_legacy / "default.json").write_text(  # value-equal shadow of the shipped built-in
-        json.dumps(_DEFAULT_FBX_OPTIONS), encoding="utf-8"
+        json.dumps(_GAME_ASSET), encoding="utf-8"
     )
     (_legacy / ".active").write_text(
         json.dumps({"name": "stranded_fbx"}), encoding="utf-8"
@@ -243,7 +255,7 @@ try:
         == {"bake_anim": False, "global_scale": 3.0},
     )
 
-    # ---- built-in "default" preset is discoverable + matches _DEFAULT_FBX_OPTIONS ----------
+    # ---- the built-in presets are discoverable, and each holds what its name says ----------
     names = SceneExporter.list_fbx_presets()
     check(
         "list_fbx_presets() includes both shipped built-ins (default + game_asset)",
@@ -293,9 +305,14 @@ try:
     with open(game_asset_path, "r", encoding="utf-8") as fh:
         on_disk_game_asset = json.load(fh)
     check(
-        "shipped game_asset.json matches _DEFAULT_FBX_OPTIONS (the engine baseline)",
-        on_disk_game_asset == _DEFAULT_FBX_OPTIONS,
-        f"{on_disk_game_asset} != {_DEFAULT_FBX_OPTIONS}",
+        "shipped game_asset.json holds the game-asset baseline",
+        on_disk_game_asset == _GAME_ASSET,
+        f"{on_disk_game_asset} != {_GAME_ASSET}",
+    )
+    check(
+        "the baseline is held once, in the shipped preset (no copy in the engine)",
+        not hasattr(_exporter_module, "_DEFAULT_FBX_OPTIONS")
+        and SceneExporter.DEFAULT_FBX_PRESET == "game_asset",
     )
 
     # The take-structure invariant survives a preset carrying Blender's own values:
@@ -342,13 +359,12 @@ try:
     )
     _exp_take.load_fbx_export_preset(None)
 
-    # ---- save_fbx_preset seeds from _DEFAULT_FBX_OPTIONS when options=None -----------------
+    # ---- save_fbx_preset seeds from the game-asset baseline when options=None --------------
     default_copy_path = SceneExporter.save_fbx_preset("my_default_copy")
     check(
-        "save_fbx_preset(options=None) seeds from _DEFAULT_FBX_OPTIONS",
+        "save_fbx_preset(options=None) seeds from the game-asset baseline",
         os.path.isfile(default_copy_path)
-        and SceneExporter._preset_store().load("my_default_copy")
-        == _DEFAULT_FBX_OPTIONS,
+        and SceneExporter._preset_store().load("my_default_copy") == _GAME_ASSET,
     )
 
     # ---- save a real override preset + list/tier resolution --------------------------------
@@ -380,16 +396,30 @@ try:
         "load_fbx_export_preset merges a partial preset over the built-in defaults",
         resolved["bake_anim"] is False
         and resolved["global_scale"] == 2.0
-        and resolved["mesh_smooth_type"] == _DEFAULT_FBX_OPTIONS["mesh_smooth_type"]
-        and resolved["embed_textures"] == _DEFAULT_FBX_OPTIONS["embed_textures"],
+        and resolved["mesh_smooth_type"] == _GAME_ASSET["mesh_smooth_type"]
+        and resolved["embed_textures"] == _GAME_ASSET["embed_textures"],
         f"{resolved}",
     )
 
-    # ---- clearing (None) reverts to the built-in defaults exactly ---------------------------
+    # ---- no preset chosen (None) is the game_asset preset, the user's own where they keep one
     exp.load_fbx_export_preset(None)
     check(
-        "load_fbx_export_preset(None) clears back to the built-in defaults",
-        exp.verify_fbx_preset() == _DEFAULT_FBX_OPTIONS,
+        "load_fbx_export_preset(None) loads the shipped game_asset preset",
+        exp.verify_fbx_preset() == _GAME_ASSET,
+        f"{exp.verify_fbx_preset()}",
+    )
+    SceneExporter.save_fbx_preset("game_asset", {**_GAME_ASSET, "global_scale": 5.0})
+    exp.load_fbx_export_preset(None)
+    check(
+        "a user's own game_asset preset is what a run with none chosen loads",
+        exp.verify_fbx_preset().get("global_scale") == 5.0,
+        f"{exp.verify_fbx_preset()}",
+    )
+    SceneExporter.delete_fbx_preset("game_asset")
+    exp.load_fbx_export_preset(None)
+    check(
+        "with their copy deleted, the shipped game_asset is back",
+        exp.verify_fbx_preset() == _GAME_ASSET,
         f"{exp.verify_fbx_preset()}",
     )
 
@@ -497,15 +527,20 @@ try:
     from unittest import mock as _api_mock
 
     _api = SceneExporter()
+    SceneExporter.save_fbx_preset("a_sorts_first", {"path_mode": "STRIP"})
     _api_presets = _api.presets
     check(
-        "presets: 'None' first, then every preset keyed and valued by its name",
-        list(_api_presets)[0] == "None"
-        and _api_presets["None"] is None
-        and all(_api_presets[n] == n for n in SceneExporter.list_fbx_presets())
-        and "my_default_copy" in _api_presets,
+        "presets: every preset keyed and valued by its name, game_asset leading, no 'None'",
+        "None" not in _api_presets
+        and list(_api_presets)[0] == "game_asset"
+        and list(_api_presets)[1:]
+        == [n for n in SceneExporter.list_fbx_presets() if n != "game_asset"]
+        and all(_api_presets[n] == n for n in _api_presets)
+        and {"a_sorts_first", "my_default_copy"} <= set(_api_presets),
         f"{_api_presets}",
     )
+    SceneExporter.delete_fbx_preset("a_sorts_first")
+    _api_presets = _api.presets
     check(
         "refresh_fbx_presets returns the fresh presets",
         _api.refresh_fbx_presets() == _api_presets,
@@ -726,10 +761,10 @@ try:
     # folding the carrier into the export set. Prove it end-to-end with a real FBX round-trip
     # (export → wipe scene → re-import) rather than asserting on option dicts alone.
     check(
-        "_DEFAULT_FBX_OPTIONS enable the metadata carrier (use_custom_props + EMPTY)",
-        _DEFAULT_FBX_OPTIONS.get("use_custom_props") is True
-        and "EMPTY" in _DEFAULT_FBX_OPTIONS.get("object_types", []),
-        f"{_DEFAULT_FBX_OPTIONS}",
+        "the game_asset preset enables the metadata carrier (use_custom_props + EMPTY)",
+        on_disk_game_asset.get("use_custom_props") is True
+        and "EMPTY" in on_disk_game_asset.get("object_types", []),
+        f"{on_disk_game_asset}",
     )
 
     from blendertk.node_utils.data_nodes import DataNodes
@@ -1815,13 +1850,13 @@ try:
     # template: a residual MSAO fails a glTF template but is native to (and
     # passes) an HDRP one. The verdict is asked of the maps the materials record
     # names (MaterialRecords.entries, the one reader of the file's materials);
-    # patched at that read / MatUpdater so this pins the keying, the
+    # patched at that read / MatConverter so this pins the keying, the
     # pass-through default, and the delegation.
     from blendertk.env_utils import material_records as _material_records
     from blendertk.mat_utils import _mat_utils as _mu
 
     _real_entries = _material_records.MaterialRecords.__dict__["entries"]
-    _real_update = _mu.MatUpdater.update_materials
+    _real_update = _mu.MatConverter.convert_materials
     try:
         tm_mc = SceneExporter().task_manager
 
@@ -1893,12 +1928,12 @@ try:
             f"passed={passed} msgs={msgs}",
         )
 
-        # convert_textures: delegates to MatUpdater with the template as its
+        # convert_textures: delegates to MatConverter with the template as its
         # config, scoped to the export materials; no-template is a no-op. In
         # write-back mode (Texture Output = Scene Files) the config IS the
         # template — the plain in-place migration.
         calls = []
-        _mu.MatUpdater.update_materials = classmethod(
+        _mu.MatConverter.convert_materials = classmethod(
             lambda cls, materials=None, config=None, **k: calls.append(
                 (list(materials or []), config)
             )
@@ -1914,7 +1949,7 @@ try:
         )
         tm_ct.convert_textures("glTF 2.0")
         check(
-            "convert_textures delegates to MatUpdater with the template config",
+            "convert_textures delegates to MatConverter with the template config",
             len(calls) == 1 and calls[0][1] == "glTF 2.0" and calls[0][0],
             f"calls={calls}",
         )
@@ -1929,7 +1964,7 @@ try:
             f"restores={list(tm_ct._deferred_restores)}",
         )
 
-        # Texture Output = Export Copies (the default): the updater writes into
+        # Texture Output = Export Copies (the default): the converter writes into
         # this run's staging dir, the images are repathed for the write, and
         # the deferred restore puts every original filepath back and removes
         # a temp staging dir. Added: 2026-08-16
@@ -1944,7 +1979,7 @@ try:
             )
             return {}
 
-        _mu.MatUpdater.update_materials = classmethod(_fake_repath)
+        _mu.MatConverter.convert_materials = classmethod(_fake_repath)
         tm_st = SceneExporter().task_manager
         tm_st.objects = [tex_cube]
         tm_st.run = tm_st.run.replace(output_format="glb")  # temp staging
@@ -1953,7 +1988,7 @@ try:
         cfg = seen.get("config") or {}
         staging = cfg.get("move_to_folder")
         check(
-            "convert_textures (Export Copies) runs the updater into a staging dir",
+            "convert_textures (Export Copies) runs the converter into a staging dir",
             isinstance(cfg, dict)
             and cfg.get("preset") == "glTF 2.0"
             and bool(staging)
@@ -1973,13 +2008,13 @@ try:
             f"filepath={tex_node.image.filepath} staging_exists={os.path.exists(staging)}",
         )
 
-        # A MatUpdater exception must not abort the pipeline (TaskFactory
+        # A MatConverter exception must not abort the pipeline (TaskFactory
         # re-raises task exceptions): the guard defers to the paired check,
         # which gates cleanly on the actual post-task state.
         def _boom_update(cls, materials=None, config=None, **k):
             raise RuntimeError("unreadable texture")
 
-        _mu.MatUpdater.update_materials = classmethod(_boom_update)
+        _mu.MatConverter.convert_materials = classmethod(_boom_update)
         tm_ct._cached_materials = ["primed"]
         try:
             tm_ct.convert_textures("glTF 2.0")
@@ -1993,7 +2028,7 @@ try:
         )
     finally:
         _material_records.MaterialRecords.entries = _real_entries
-        _mu.MatUpdater.update_materials = _real_update
+        _mu.MatConverter.convert_materials = _real_update
 
     tm_paths = SceneExporter().task_manager
     tm_paths.objects = [tex_cube]
