@@ -9,8 +9,8 @@ of the split, mirroring :mod:`blendertk.mat_utils.marmoset_bridge`:
   :class:`._substance_engine.SubstanceEngine` that supplies only the scene I/O the
   engine's produce step is written against: the FBX / USD writers, the selection, the
   material manifest, the textures assigned to the selection, the
-  :class:`~blendertk.mat_utils.bake_sets.BakeSourceSet` export and the scene
-  custom-property record of the last export.
+  :class:`~blendertk.mat_utils.bake_sets.BakeSourceSet` export and the store the
+  scene keeps its last sent mesh in.
 * :mod:`_substance_engine` -- ``SubstanceEngine``, the DCC-free Painter half (script
   headers, finding the Painter a script runs in by its instance record or a launch,
   texture staging). Vendored byte-identical from mayatk.
@@ -256,42 +256,27 @@ class SubstanceBridge(SubstanceEngine):
 
         return DataNodes.scene_workspace()
 
-    @classmethod
-    def _recorded_export_path(cls) -> Optional[str]:
-        """Return the FBX path recorded by the last export, or ``None``."""
-        try:
-            import bpy
+    @staticmethod
+    def _scene_store():
+        """Where the scene keeps its last sent mesh. Mirror of mayatk's."""
+        from blendertk.node_utils.data_nodes import DataNodes
 
-            value = bpy.context.scene.get(cls.EXPORT_RECORD_KEY)
-        except Exception:  # noqa: BLE001 -- no bpy / no scene
-            return None
-        if not value:
-            return None
-        return str(value).replace("\\", "/")
+        return DataNodes
 
-    @classmethod
-    def _record_export_path(cls, fbx_path: str) -> None:
-        """Persist *fbx_path* on the scene (custom property, forward slashes),
-        and the .blend that sent it (:attr:`EXPORT_SCENE_KEY`)."""
-        try:
-            import bpy
+    @staticmethod
+    def _old_scene_value(key: str) -> Optional[str]:
+        """The scene's custom property *key*."""
+        import bpy
 
-            bpy.context.scene[cls.EXPORT_RECORD_KEY] = fbx_path.replace("\\", "/")
-            bpy.context.scene[cls.EXPORT_SCENE_KEY] = (cls._scene_path() or "").replace("\\", "/")
-        except Exception as e:  # noqa: BLE001 -- recording is best-effort
-            logger.debug("Could not record export path on the scene: %s", e)
+        value = bpy.context.scene.get(key)
+        return None if value is None else str(value)
 
-    @classmethod
-    def _recorded_export_scene(cls) -> Optional[str]:
-        """The .blend the recorded mesh was sent from (``""`` while it was
-        unsaved), or ``None`` when the record names none."""
-        try:
-            import bpy
+    @staticmethod
+    def _drop_old_scene_value(key: str) -> None:
+        import bpy
 
-            value = bpy.context.scene.get(cls.EXPORT_SCENE_KEY)
-        except Exception:  # noqa: BLE001 -- no bpy / no scene
-            return None
-        return None if value is None else str(value).replace("\\", "/")
+        if key in bpy.context.scene:
+            del bpy.context.scene[key]
 
     @classmethod
     def source_model_path_for(cls, fbx_path: str) -> str:

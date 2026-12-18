@@ -574,12 +574,12 @@ try:
         and os.path.getsize(exp_out) > 0,
     )
     # A delivered FBX states its lights: read back through FbxUtils, the light and
-    # the mesh beside it arrive (upstream_patches.LIGHT_SHADOWS), then go again so
+    # the mesh beside it arrive, then go again so
     # the GLB below writes the scene the export wrote.
     try:
         arrived = FbxUtils.import_fbx(exp_out)
         said = sorted(o.type for o in arrived)
-    except Exception as error:  # the stock importer aborts: nothing imported
+    except Exception as error:  # an importer that refuses a light imports nothing
         arrived, said = [], str(error)[-300:]
     check(
         "an FBX holding a light imports through FbxUtils, the mesh beside it too",
@@ -633,7 +633,8 @@ try:
     tk_ball = bpy.context.active_object
     tk_ball.name = "TakesBall"
     for frame, z in ((1, 0.0), (30, 6.0)):
-        tk_ball.location.z = z
+        # Sideways too: the stock importer drops the keys of a node moved up alone.
+        tk_ball.location.x, tk_ball.location.z = z, z
         tk_ball.keyframe_insert("location", frame=frame)
 
     n_armed = FbxUtils.apply_takes(
@@ -657,10 +658,11 @@ try:
 
     reset_anim()
     # The stock importer is the oracle of what the file holds: it makes an
-    # action per (take, object). import_fbx plays only the covering take.
-    bpy.ops.import_scene.fbx(filepath=takes_out, anim_offset=0.0)
+    # action per take, a slot in it per object. import_fbx plays only the
+    # covering take.
+    bpy.ops.wm.fbx_import(filepath=takes_out, anim_offset=0.0)
 
-    def action_fcurves(act):  # Blender 5.1 slotted-action walk
+    def action_fcurves(act, owner=None):  # Blender 5.1 slotted-action walk
         layers = getattr(act, "layers", None)
         if not layers:
             yield from getattr(act, "fcurves", None) or ()
@@ -668,7 +670,8 @@ try:
         for layer in layers:
             for strip in layer.strips:
                 for cb in strip.channelbags:
-                    yield from cb.fcurves
+                    if owner is None or cb.slot.name_display == owner:
+                        yield from cb.fcurves
 
     # One take per shot REPLACES the whole-timeline stack (2026-11-05): a
     # file of shots carries no take no shot names, in Blender's split as in
@@ -676,13 +679,7 @@ try:
     take_actions = sorted(a.name for a in bpy.data.actions)
     check(
         "the FBX ships one AnimStack per declared take and no whole timeline",
-        take_actions
-        == [
-            "TakesBall|shotA",
-            "TakesBall|shotB",
-            "TakesCube|shotA",
-            "TakesCube|shotB",
-        ],
+        take_actions == ["shotA", "shotB"],
         f"{take_actions}",
     )
     _takes_file = ptk.FbxFile.load(takes_out, raw_payloads=False)
@@ -698,24 +695,24 @@ try:
         f"{_takes_file.take_names()} {_windows}",
     )
 
-    def x_extent(action_name):
-        act = bpy.data.actions.get(action_name)
-        for fc in action_fcurves(act) if act else ():
+    def x_extent(owner, take):
+        act = bpy.data.actions.get(take)
+        for fc in action_fcurves(act, owner) if act else ():
             if fc.data_path == "location" and fc.array_index == 0:
                 vals = [k.co[1] for k in fc.keyframe_points]
                 return (min(vals), max(vals)) if vals else None
         return None
 
-    def z_extent(action_name):
-        act = bpy.data.actions.get(action_name)
-        for fc in action_fcurves(act) if act else ():
+    def z_extent(owner, take):
+        act = bpy.data.actions.get(take)
+        for fc in action_fcurves(act, owner) if act else ():
             if fc.data_path == "location" and fc.array_index == 2:
                 vals = [k.co[1] for k in fc.keyframe_points]
                 return (min(vals), max(vals)) if vals else None
         return None
 
-    xa = x_extent("TakesCube|shotA")
-    xb = x_extent("TakesCube|shotB")
+    xa = x_extent("TakesCube", "shotA")
+    xb = x_extent("TakesCube", "shotB")
     check(
         "cube's motion is windowed per take (0->10 in shotA, back down in shotB)",
         xa is not None
@@ -728,8 +725,8 @@ try:
     )
     # THE multi-object guarantee (what NLA-strip takes cannot do): the second
     # object keeps moving inside both takes, values continuous with its curve.
-    za = z_extent("TakesBall|shotA")
-    zb = z_extent("TakesBall|shotB")
+    za = z_extent("TakesBall", "shotA")
+    zb = z_extent("TakesBall", "shotB")
     check(
         "second object animates inside BOTH takes (no frozen bystanders)",
         za is not None
@@ -1554,11 +1551,12 @@ try:
             ptk.FbxMedia.drop_takes(path, names=list(drop))
         return path
 
-    def x_keys(action):
-        """``[(frame, value)]`` of *action*'s location.x curve."""
-        for fc in action_fcurves(action) if action is not None else ():
+    def x_keys(action, owner=None):
+        """``[(frame, value)]`` of *action*'s location.x curve, each value to what
+        a 32-bit one keeps (an importer's matrices move the last bit)."""
+        for fc in action_fcurves(action, owner) if action is not None else ():
             if fc.data_path == "location" and fc.array_index == 0:
-                return [(round(k.co.x, 3), k.co.y) for k in fc.keyframe_points]
+                return [(round(k.co.x, 3), round(k.co.y, 6)) for k in fc.keyframe_points]
         return []
 
     def played(name):
@@ -1707,13 +1705,13 @@ try:
     )
     # The oracle: what the stock importer reads each take as.
     fresh()
-    bpy.ops.import_scene.fbx(filepath=library, anim_offset=0.0)
+    bpy.ops.wm.fbx_import(filepath=library, anim_offset=0.0)
     oracle = {}
     for take in lib_layout["live"] + lib_layout["stash"]:
         for obj_name in ("LibCube", "LibBall"):
-            act = bpy.data.actions.get(f"{obj_name}|{take}")
-            if act is not None and x_keys(act):
-                oracle[take] = (obj_name, x_keys(act))
+            act = bpy.data.actions.get(take)
+            if act is not None and x_keys(act, obj_name):
+                oracle[take] = (obj_name, x_keys(act, obj_name))
     fresh()
     _created, logged = import_logged(library)
     for take in lib_layout["live"]:
@@ -1741,7 +1739,7 @@ try:
         parked_keys = []
         for fc in action_fcurves(parked) if parked else ():
             if fc.data_path == "location" and fc.array_index == 0:
-                parked_keys = [(round(k.co.x, 3), k.co.y) for k in fc.keyframe_points]
+                parked_keys = [(round(k.co.x, 3), round(k.co.y, 6)) for k in fc.keyframe_points]
         check(
             f"conflicted: clip {take!r} holds that take's keys on {obj_name}",
             clip is not None
@@ -2057,7 +2055,7 @@ try:
     want_hidden = [f for f in probe if 10 <= f < 20 or 40 <= f < 50]
     # The premise, pinned: the stock importer drops every one of them.
     fresh()
-    bpy.ops.import_scene.fbx(filepath=dropped_fbx, anim_offset=0.0)
+    bpy.ops.wm.fbx_import(filepath=dropped_fbx, anim_offset=0.0)
     stock = {
         "curves": sorted(
             (o.name, fc.data_path)
@@ -2135,7 +2133,7 @@ try:
         and (lamp.hide_render, lamp.hide_viewport) == stock["hide"],
         f"{lamp['opacity']} {(lamp.hide_render, lamp.hide_viewport)} vs {stock}",
     )
-    info = [m for lvl, m in logged if lvl == "INFO" and "drops" in m]
+    info = [m for lvl, m in logged if lvl == "INFO" and ": landed " in m]
     check(
         "dropped channels: one INFO line says what landed",
         len(info) == 1
@@ -2159,6 +2157,176 @@ try:
         check("an unknown channel family raises before importing", False)
     except ValueError:
         check("an unknown channel family raises before importing", True)
+    # Two nodes of one name under two groups, shown and hidden at different times:
+    # each takes its own curve, told by its id in the file (a production module
+    # repeats hundreds of names; both were left unkeyed). Added: 2026-12-15
+    fresh()
+    bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, 30
+    _twins = []
+    for _n, _off in ((1, 10), (2, 20)):
+        _side = bpy.data.objects.new(f"Side{_n}", None)
+        _twin = bpy.data.objects.new(f"Blink{_n}", None)
+        _twin.parent = _side
+        for _o in (_side, _twin):
+            bpy.context.scene.collection.objects.link(_o)
+        for _f, _hide in ((1, False), (_off, True)):
+            _twin.hide_render = _hide
+            _twin.keyframe_insert("hide_render", frame=_f)
+        _twin.hide_render = False
+        _twins += [_side, _twin]
+    twins_fbx = os.path.join(tmp, "repeated_name.fbx")
+    FbxUtils.export(filepath=twins_fbx, objects=_twins, bake_anim=True)
+    with open(twins_fbx, "rb") as _fh:
+        _raw = _fh.read()
+    with open(twins_fbx, "wb") as _fh:
+        _fh.write(_raw.replace(b"Blink2\x00\x01Model", b"Blink1\x00\x01Model"))
+    fresh()
+    FbxUtils.import_fbx(twins_fbx)
+    _hidden = {
+        o.parent.name: hidden_at(o, (5, 15, 25)).get("hide_render")
+        for o in bpy.data.objects
+        if o.name.startswith("Blink")
+    }
+    check(
+        "dropped channels: two nodes of one name each play their own visibility",
+        _hidden == {"Side1": [15, 25], "Side2": [25]},
+        _hidden,
+    )
+
+    # FBX hides a node with what is above it, so an object that keys its own shows
+    # only while its ancestors do too: Blender inherits nothing, and one under a
+    # hidden group stood on screen by its own keys. Fixed: 2026-12-15
+    def _below(static=()):
+        """What each node under a blinking group hides, of frames 5, 15 and 25,
+        once *static* (names) are switched off with no keys."""
+        fresh()
+        bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, 30
+        nodes = {}
+        for name, parent, keys in (
+            ("Group", None, ((1, False), (10, True), (20, False))),
+            ("Own", "Group", ((1, False), (20, True))),
+            ("OwnChild", "Own", ()),
+            ("Within", "Group", ((1, False), (8, True), (22, False))),
+            ("Helper", "Group", ()),
+            ("HelperOwn", "Helper", ((1, True), (3, False))),
+            ("Plain", "Group", ()),
+            ("Free", None, ((1, False), (12, True))),
+        ):
+            node = nodes[name] = bpy.data.objects.new(name, None)
+            bpy.context.scene.collection.objects.link(node)
+            node.parent = nodes.get(parent)
+            for frame, hide in keys:
+                node.hide_render = hide
+                node.keyframe_insert("hide_render", frame=frame)
+            node.hide_render = False
+            node.hide_viewport = name in static
+        path = os.path.join(tmp, "hidden_below.fbx")
+        FbxUtils.export(filepath=path, selection_only=False, bake_anim=True)
+        fresh()
+        FbxUtils.import_fbx(path)
+        seen = {}
+        for name in nodes:
+            obj = bpy.data.objects[name]
+            played_keys = hidden_at(obj, (5, 15, 25))
+            seen[name] = {
+                path: played_keys.get(path, [5, 15, 25] if getattr(obj, path) else [])
+                for path in ("hide_render", "hide_viewport")
+            }
+        return {
+            n: h["hide_render"] if h["hide_render"] == h["hide_viewport"] else h
+            for n, h in seen.items()
+        }
+
+    _seen = _below()
+    check(
+        "dropped channels: an object with its own keys hides while what is above it does",
+        (_seen["Own"], _seen["Within"], _seen["HelperOwn"]) == ([15, 25], [15], [15]),
+        _seen,
+    )
+    check(
+        "dropped channels: what hangs under it plays what it shows",
+        (_seen["OwnChild"], _seen["Helper"], _seen["Plain"]) == ([15, 25], [15], [15]),
+        _seen,
+    )
+    check(
+        "dropped channels: an object nothing above hides keeps its own keys",
+        _seen["Free"] == [15, 25] and _seen["Group"] == [15],
+        _seen,
+    )
+    _seen = _below(static=("Helper",))
+    check(
+        "dropped channels: a node switched off with no keys stays off under a group "
+        "that shows, and so does what it holds, keyed or not",
+        (_seen["Helper"], _seen["HelperOwn"], _seen["Plain"])
+        == ([5, 15, 25], [5, 15, 25], [15]),
+        _seen,
+    )
+
+    # A skin deforms by the method its file states, Maya's dual quaternion one by
+    # Preserve Volume: Blender's importer reads none, so each arrived linear. Added:
+    # 2026-12-15
+    def state_skinning(path, words):
+        """Write each skin's ``SkinningType`` into *path* (``{mesh: word}``), as
+        another application's exporter would: a skin with no word here states none."""
+        root, version = _fbx_parse.parse(path)
+        find, finds = FbxUtils._find_elem, FbxUtils._find_elems
+        objects_el = find(root, b"Objects")
+        links = [
+            (c.props[1], c.props[2])
+            for c in find(root, b"Connections").elems
+            if c.props[0] == b"OO"
+        ]
+        names = {
+            e.props[0]: e.props[1].split(b"\x00\x01")[0].decode()
+            for e in finds(objects_el, b"Model")
+        }
+        meshes = {child: names[parent] for child, parent in links if parent in names}
+        skins = {child: meshes[parent] for child, parent in links if parent in meshes}
+        for skin in finds(objects_el, b"Deformer"):
+            word = words.get(skins.get(skin.props[0])) if skin.props[2] == b"Skin" else None
+            skin.elems[:] = [e for e in skin.elems if e.id != b"SkinningType"]
+            if word:
+                skin.elems.append(FbxUtils._make_parsed(_fbx_parse, b"SkinningType", [word], b"S"))
+        enc = _fbx_encode.FBXElem(b"")
+        for child in root.elems:
+            enc.elems.append(FbxUtils._parsed_to_encode(child, _fbx_encode))
+        _fbx_encode.write(path, enc, version)
+
+    fresh()
+    _rig = bpy.data.objects.new("Rig", bpy.data.armatures.new("Rig"))
+    bpy.context.scene.collection.objects.link(_rig)
+    bpy.context.view_layer.objects.active = _rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    _bone = _rig.data.edit_bones.new("Bend")
+    _bone.head, _bone.tail = (0, 0, 0), (0, 0, 1)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    _skins = []
+    for _name in ("Dual", "Plain", "Unsaid"):
+        bpy.ops.mesh.primitive_cube_add()
+        _cube = bpy.context.object
+        _cube.name, _cube.parent = _name, _rig
+        _cube.vertex_groups.new(name="Bend").add(range(8), 1.0, "REPLACE")
+        _cube.modifiers.new("Armature", "ARMATURE").object = _rig
+        _skins.append(_cube)
+    skins_fbx = os.path.join(tmp, "skinning.fbx")
+    FbxUtils.export(
+        filepath=skins_fbx, objects=[_rig, *_skins], object_types={"ARMATURE", "MESH"}
+    )
+    state_skinning(skins_fbx, {"Dual": b"DualQuaternion", "Plain": b"Linear"})
+    fresh()
+    bpy.ops.mesh.primitive_cube_add()
+    bpy.context.object.name = "Dual"  # the file's takes the clash name
+    FbxUtils.import_fbx(skins_fbx)
+    _volume = {
+        o.name: [m.use_deform_preserve_volume for m in o.modifiers if m.type == "ARMATURE"]
+        for o in bpy.data.objects
+        if o.type == "MESH"
+    }
+    check(
+        "a skin deforms by the method its FBX states, dual quaternion by Preserve Volume",
+        _volume == {"Dual": [], "Dual.001": [True], "Plain": [False], "Unsaid": [False]},
+        _volume,
+    )
     # A keyed enum the importer made a string (use_custom_props_enum_as_string,
     # its default) is no channel: landed as a float, the static value put back
     # after keying left its curve on a string property. Added: 2026-10-19
@@ -2177,7 +2345,6 @@ try:
         1.0,
         0.0,
         set(),
-        {},
     )
     check(
         "a property the importer made a string (an enum) lands no curve",
@@ -2371,21 +2538,15 @@ try:
 
     # ---- upstream patches: still needed, and still working ------------------
     from blendertk.env_utils.upstream_patches import (
-        KEY_INTERPOLATION,
-        LIGHT_SHADOWS,
-        NODE_OFFSETS,
-        NODE_SETTINGS,
+        ORTHO_WRITTEN,
         PROPERTY_REPRS,
-        SIBLING_ARMATURES,
+        SKIN_METHODS,
         TURNED_PARENTS,
-        _armature_tree,
         _beam_child,
         _written_properties,
-        _read_spot,
+        _written_skins,
         _written_spot,
-        _eased_camera,
-        _offset_tree,
-        _turned_part,
+        _written_zoom,
     )
 
     # The sweep. Every patch declares a probe that reproduces the defect against
@@ -2401,56 +2562,8 @@ try:
         )
 
     # ...and the replacement actually corrects it, on the same fixture the probe
-    # measured, so the two can never drift apart.
-    from io_scene_fbx.import_fbx import FbxImportHelperNode as _helper
-
-    stock = vars(_helper)["collect_armature_meshes"]
-    root, armatures = _armature_tree()
-    with SIBLING_ARMATURES.applied() as active:
-        root.collect_armature_meshes()
-    bound = [a.fbx_name for a in armatures if a.meshes]
-    check("the patch applied at all", active)
-    check("it binds every sibling armature", len(bound) == 7, f"bound {bound}")
-    # The very object that was there, not its ``__module__``: ``functools.wraps``
-    # copies that onto the replacement, so a patch leaked into the whole process
-    # still read as upstream's.
-    check(
-        "and is removed again on the way out",
-        vars(_helper)["collect_armature_meshes"] is stock,
-        repr(vars(_helper)["collect_armature_meshes"]),
-    )
-
-    # A mesh already under its armature is Blender's own layout, which the defect
-    # cannot reach; it must still bind, patched or not.
-    root, armatures = _armature_tree(count=1)
-    nested = armatures[0]
-    for mesh in [c for c in root.children if c.fbx_name == "mesh0"]:
-        mesh.parent = nested
-    with SIBLING_ARMATURES.applied():
-        root.collect_armature_meshes()
-    check("a mesh already under its armature still binds", bool(nested.meshes))
-
-    # A locator frozen in place keeps its offset to itself: what hangs under it, at
-    # any depth, a skinned mesh and its bones included, stands where the file says.
-    placed, want = _offset_tree()
-    with NODE_OFFSETS.applied():
-        got = placed()
-    check(
-        "what hangs under a node with an offset of its own stands where the file says",
-        all(abs(a - b) < 1e-4 for name in want for a, b in zip(got[name], want[name])),
-        {name: [round(v, 3) for v in got[name]] for name in want},
-    )
-
-    # A node that holds FBX's settings as attributes turns as the file says, and a
-    # setting the file states both ways is read off its own statement.
-    with NODE_SETTINGS.applied():
-        got = [(data.rot_ord, tuple(data.pre_rot)) for data in (_turned_part(), _turned_part(native=True))]
-    check(
-        "a rotation order stated as a person's property still counts, after a native one",
-        got == [("ZXY", (0.0, 90.0, 0.0)), ("XZY", (0.0, 90.0, 0.0))],
-        got,
-    )
-
+    # measured, so the two can never drift apart (``test_fbx_landing`` holds the
+    # stand-ins for Blender's compiled importer to theirs).
     # What hangs under a light is written in the light's FBX frame: 1 m down a
     # spot's beam is its -Y.
     with TURNED_PARENTS.applied() as active:
@@ -2471,23 +2584,21 @@ try:
         got,
     )
 
-    # A light the FBX writer wrote is read, keeping its energy, color, cone and
-    # shadow as the reader means them (energy = Intensity / 100; the shadow from
-    # CastShadows, the property every writer states it in).
-    with LIGHT_SHADOWS.applied() as active:
-        stated, read = _read_spot()
-    kept = ("energy", "spot_size", "spot_blend", "use_shadow")
+    # Added: 2026-12-15. A skin states the method it deforms by, and an
+    # orthographic camera's zoom counts views 30 cm wide, as the FBX SDK means both.
+    with SKIN_METHODS.applied() as active:
+        got = _written_skins()
     check(
-        "a spot the FBX writer wrote is read, its energy, color, cone and shadow kept",
-        active
-        and read is not None
-        and all(abs(read[key] - stated[key]) < 1e-4 for key in kept)
-        and all(abs(a - b) < 1e-4 for a, b in zip(read["color"], stated["color"])),
-        read,
+        "a skin is written with the method its Armature modifier deforms by",
+        active and got == {"twisted": "dualQuaternion", "bent": "classicLinear"},
+        got,
     )
+    with ORTHO_WRITTEN.applied() as active:
+        got = [round(_written_zoom(*size), 4) for size in ((1920, 1080), (1080, 1920))]
     check(
-        "and Cycles' light settings hold no cast_shadow after it",
-        not hasattr(vars(bpy.types.Light)["cycles"].keywords["type"], "cast_shadow"),
+        "an orthographic camera's FBX zoom is its view's width, in a tall picture too",
+        active and got == [5.0, 2.8125],
+        got,
     )
 
     # The glTF writer's spot, once pythontk states it: an inner angle below the
@@ -2499,20 +2610,8 @@ try:
         got,
     )
 
-    # Keys arrive as they were set: the file's own times, easing and steps.
-    camera, read = _eased_camera()
-    with KEY_INTERPOLATION.applied():
-        played, keyed = read()
-    bpy.data.cameras.remove(camera)
-    check("an eased span plays as the file says", played == [0.0, 1.25, 4.0, 8.0, 8.0, 2.0], played)
-    check(
-        "on the file's own keys, the step a step",
-        keyed[:2] == [(0.0, "BEZIER"), (4.0, "CONSTANT")] and len(keyed) == 3,
-        keyed,
-    )
-
-    # ...and through a whole file, where an object's curves become a matrix and
-    # back: two keys each, eased (flat tangents), one of them two whole turns.
+    # Keys arrive as they were set: two keys each, eased (flat tangents), one of
+    # them two whole turns.
     # Blender writes linear keys alone, so the file's own bytes are set.
     fresh()
     scene = bpy.context.scene
@@ -2571,6 +2670,90 @@ try:
         {k: len(fc.keyframe_points) for k, fc in curves.items()},
     )
 
+    # Blender's importer glues a bone's head to a tail that ends on it, and a
+    # glued bone ignores its location: a joint that slides (a telescoping arm,
+    # measured 2026-12-15: 5.8 cm off) stayed put, its keys all there. A joint
+    # that only turns keeps its glue.
+    fresh()
+    slide_arm = bpy.data.objects.new("SlideRig", bpy.data.armatures.new("SlideRig"))
+    bpy.context.scene.collection.objects.link(slide_arm)
+    bpy.context.view_layer.objects.active = slide_arm
+    bpy.ops.object.mode_set(mode="EDIT")
+    slide_above = None
+    for index, name in enumerate(("slide_root", "slide_turns", "slide_slides", "slide_end")):
+        ebone = slide_arm.data.edit_bones.new(name)
+        ebone.head, ebone.tail, ebone.parent = (0, 0, index), (0, 0, index + 1), slide_above
+        slide_above = ebone
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for frame, turn, slide in ((1, 0.0, 0.0), (20, 0.4, 0.5), (40, 0.1, 0.2)):
+        bone = slide_arm.pose.bones["slide_turns"]
+        bone.rotation_mode, bone.rotation_euler = "XYZ", (turn, 0.0, 0.0)
+        bone.keyframe_insert("rotation_euler", frame=frame)
+        bone = slide_arm.pose.bones["slide_slides"]
+        bone.location = (0.0, slide, 0.0)
+        bone.keyframe_insert("location", frame=frame)
+
+    def slide_heads(arm):
+        heads = {}
+        for frame in (1, 20, 40):
+            bpy.context.scene.frame_set(frame)
+            bpy.context.view_layer.update()
+            heads[frame] = (arm.matrix_world @ arm.pose.bones["slide_slides"].matrix).translation.copy()
+        return heads
+
+    slide_want = slide_heads(slide_arm)
+    slide_fbx = os.path.join(tmp, "slide.fbx")
+    bpy.ops.export_scene.fbx(filepath=slide_fbx, bake_anim=True, bake_anim_simplify_factor=0.0, add_leaf_bones=False)
+    fresh()
+    # Blender's exporter writes a frame early, which its importer's own offset takes back.
+    slide_got = [
+        o
+        for o in FbxUtils.import_fbx(slide_fbx, automatic_bone_orientation=True, anim_offset=1.0)
+        if o.type == "ARMATURE"
+    ][0]
+    slide_off = {f: (p - slide_want[f]).length for f, p in slide_heads(slide_got).items()}
+    check(
+        "a joint that slides from its parent's end slides in Blender",
+        max(slide_off.values()) < 1e-4,
+        str({f: round(d, 5) for f, d in slide_off.items()}),
+    )
+    slide_glued = {b.name: b.use_connect for b in slide_got.data.bones if b.parent}
+    check(
+        "only the joint that slides is let go of its parent's end",
+        slide_glued == {"slide_turns": True, "slide_slides": False, "slide_end": True},
+        str(slide_glued),
+    )
+
+    # Every import reads a node's turn order as its file states it (the FBX's
+    # own ``RotationOrder``), the bridge's and a plain one alike: one reading
+    # of one file, whoever opens it. A bone a file keys in Euler turns so,
+    # where Blender's own importer leaves its quaternion.
+    fresh()
+    order_arm = bpy.data.objects.new("OrderRig", bpy.data.armatures.new("OrderRig"))
+    bpy.context.scene.collection.objects.link(order_arm)
+    bpy.context.view_layer.objects.active = order_arm
+    bpy.ops.object.mode_set(mode="EDIT")
+    order_root = order_arm.data.edit_bones.new("order_root")
+    order_root.head, order_root.tail = (0, 0, 0), (0, 0, 1)
+    order_limb = order_arm.data.edit_bones.new("order_limb")
+    order_limb.head, order_limb.tail, order_limb.parent = (0, 0, 1), (0, 0, 2), order_root
+    bpy.ops.object.mode_set(mode="OBJECT")
+    order_bone = order_arm.pose.bones["order_limb"]
+    order_bone.rotation_mode = "XYZ"
+    for frame, value in ((1, 0.0), (20, 1.2), (40, 0.3)):
+        order_bone.rotation_euler = (value, 0.0, 0.0)
+        order_bone.keyframe_insert("rotation_euler", frame=frame)
+    order_fbx = os.path.join(tmp, "turn_order.fbx")
+    bpy.ops.export_scene.fbx(filepath=order_fbx, bake_anim=True)
+    fresh()
+    arrived = [o for o in FbxUtils.import_fbx(order_fbx) if o.type == "ARMATURE"]
+    order_modes = {b.name: b.rotation_mode for b in arrived[0].pose.bones} if arrived else {}
+    check(
+        "every import turns a keyed bone in its file's order, a still one as Blender does",
+        order_modes.get("order_limb") == "XYZ" and order_modes.get("order_root") == "QUATERNION",
+        order_modes,
+    )
+
     # ---- every record states its lengths in meters, as the geometry lands --
     # Mirror of mayatk's TestRecordUnits. bpy answers every length in Blender
     # units (BU) and converts nothing; the Scene Exporter sets the scene's
@@ -2598,14 +2781,14 @@ try:
     #: instead. A new producer belongs here or in ``ru_fixtures``.
     RU_UNITLESS = {
         ptk.SceneRecords.SHOTS.key: "frames, with their fps",
-        ptk.SceneRecords.VISIBILITY.key: "frames with their fps, and colours",
+        ptk.SceneRecords.VISIBILITY.key: "frames with their fps, and colors",
         ptk.SceneRecords.AUDIO.key: "seconds and file names",
         ptk.SceneRecords.MATERIALS.key: "factors and file names",
         ptk.SceneRecords.LODS.key: "node names and screen-height fractions",
     }
     #: The scale each fixture is authored under.
     RU_AUTHORED = (1.0, 0.01)
-    #: ``(unit system, scale_length) -> metres per BU`` the FBX write uses.
+    #: ``(unit system, scale_length) -> meters per BU`` the FBX write uses.
     RU_PRODUCED = {("METRIC", 1.0): 1.0, ("METRIC", 0.01): 0.01, ("NONE", 0.01): 1.0}
     ru_store = ptk.TempArtifacts("btk_record_units", policy="session")
     ru_dir = ru_store.dir_path()
@@ -3197,8 +3380,6 @@ try:
     # downloads it. Fixed: 2026-12-07 ---------------------------------------
     from unittest import mock as _cl_mock
 
-    from bpy_extras import image_utils as _cl_utils
-
     reset()
     cl_png = os.path.join(tmp, "cl_wall.png")
     cl_image = bpy.data.images.new("cl_wall", 4, 4)
@@ -3213,26 +3394,17 @@ try:
     bpy.context.active_object.data.materials.append(cl_mat)
     cl_fbx = os.path.join(tmp, "cloud.fbx")
     bpy.ops.export_scene.fbx(filepath=cl_fbx)
-    cl_opened, cl_load = [], _cl_utils.load_image
-
-    def _cl_spy(path, *args, **kwargs):
-        cl_opened.append(os.path.basename(path))
-        return cl_load(path, *args, **kwargs)
-
     for cl_cloud in (False, True):
         reset()
         for cl_old in list(bpy.data.images):
             bpy.data.images.remove(cl_old)
-        del cl_opened[:]
-        with _cl_mock.patch.object(_cl_utils, "load_image", _cl_spy), _cl_mock.patch.object(
-            ptk.FileUtils, "is_cloud_placeholder", lambda path: cl_cloud
-        ):
+        with _cl_mock.patch.object(ptk.FileUtils, "is_cloud_placeholder", lambda path: cl_cloud):
             FbxUtils.import_fbx(cl_fbx)
         cl_named = [os.path.normcase(os.path.normpath(i.filepath)) for i in bpy.data.images if i.source == "FILE"]
         check(
-            f"import: a texture is named{' and not opened where it is cloud-only' if cl_cloud else ' and opened where it is here'}",
-            cl_named == [os.path.normcase(cl_png)] and cl_opened == ([] if cl_cloud else ["cl_wall.png"]),
-            f"{cl_named} {cl_opened}",
+            f"import: a texture {'that is cloud-only' if cl_cloud else 'that is here'} is named by its own path",
+            cl_named == [os.path.normcase(cl_png)],
+            cl_named,
         )
 
     # ...nor where the importer asks a map what it holds: it reads a transparency

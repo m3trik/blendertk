@@ -8,6 +8,7 @@ per-strategy option declarations (the build defaults), and the selection API ten
 Rig panel drives: the mode table, Steps 1/2/3 and the end anchors read from the selection.
 """
 
+import math
 import sys
 import os
 import traceback
@@ -31,7 +32,7 @@ def check(name, cond, detail=""):
 try:
     import bpy
     import math
-    from mathutils import Vector
+    from mathutils import Matrix, Vector
     import blendertk as btk
     from blendertk.rig_utils.tube_rig import (
         TubeRig,
@@ -557,7 +558,7 @@ try:
     check(
         "b004 rerun: the replacement bone tracks the LATEST anchor",
         any(
-            c.type == "COPY_LOCATION" and c.target is a_second
+            c.type == "CHILD_OF" and c.target is a_second
             for c in arm3.pose.bones[b_second].constraints
         ),
         f"{[(c.type, getattr(c.target, 'name', None)) for c in arm3.pose.bones[b_second].constraints]}",
@@ -920,6 +921,163 @@ try:
         "constrain_ends_from_selection: an anchor drives its end of the mesh",
         xb1 > xb0 + 1.0,
         f"max-x {xb0:.2f} -> {xb1:.2f}",
+    )
+
+    # ---- a rig that came from Maya: the panel's end anchors work on it as on its own. Reported
+    # on a production module: "the tube rig allows adding/constraining the plug end later, but
+    # that was lost". Added: 2026-12-16
+    def maya_rig(module=(0.0, 0.0, 0.0)):
+        """The shape a pull lands (armature ``<rig>_GRP`` with the rig's own record, the skinned
+        ``_jnt_`` chain beside a LONGER hidden proxy chain, ``_start_CTRL`` / ``_end_CTRL``),
+        carried to *module* in pose, its mesh and rest left where it was bound."""
+        import json
+
+        reset()
+        tb = tube("Loom", depth=8.0)
+        made, names = TubeRig(tb, rig_name="Loom_RIG").create_joint_chain(
+            [(0.0, 0.0, -4.0 + 8.0 * i / 6) for i in range(7)], radius=0.5
+        )
+        made.name = "Loom_RIG_GRP"
+        axes = Matrix.Rotation(math.radians(90.0), 4, "X") @ Matrix.Scale(0.01, 4)
+        made.data.transform(axes.inverted())  # Y up and in centimeters, as an FBX from Maya lands it
+        made.matrix_world = axes
+        bpy.context.view_layer.update()
+        for i, n in enumerate(names):
+            made.data.bones[n].name = f"Loom_RIG_jnt_{i + 1}"
+        with RigUtils._active_mode(made, "EDIT"):
+            for eb in made.data.edit_bones:
+                eb.use_connect = False  # Maya's joints are moved, not only turned
+        RigUtils.bind_armature(tb, made, auto_weights=True)
+        made["tubeRigData"] = json.dumps({"name": "Loom_RIG", "strategy": "spline"})
+        above = None
+        for i in range(9):  # longer than the tube's own chain, and no vertex of it
+            at = Vector((0.0, 0.0, -4.0 + i))
+            above = RigUtils.add_bone(
+                made, f"Loom_RIG_proxy_jnt_{i + 1}", at, at + Vector((0, 0, 0.9)), parent=above, deform=False
+            )
+        ctl = {}
+        for end, z in (("start", -4.0), ("end", 4.0)):
+            ctl[end] = mk_empty(f"Loom_RIG_{end}_CTRL", Vector((0.0, 0.0, z)) + Vector(module))
+        bpy.context.view_layer.update()
+        for i in range(6):
+            bone = made.data.bones[f"Loom_RIG_jnt_{i + 1}"]
+            rider = mk_empty(f"{bone.name}.bone", (0, 0, 0))
+            rider["rig_graph"], rider.parent = "helper", ctl["start" if i < 3 else "end"]
+            rider.matrix_world = Matrix.Translation(module) @ made.matrix_world @ bone.matrix_local @ Matrix.Scale(1.02, 4, (0, 1, 0))  # a stretchy rig stands a little stretched
+            RigUtils.add_bone_constraint(made, bone.name, "COPY_TRANSFORMS", target=rider)
+        bpy.context.view_layer.update()
+        stands = (made.matrix_world @ made.pose.bones["Loom_RIG_jnt_1"].head - Vector(module)).z
+        assert made.matrix_world.to_scale().x < 0.02 and abs(stands + 4.0) < 1e-3, stands
+        return tb, made, ctl
+
+    def plug_mesh(name, at):
+        bpy.ops.mesh.primitive_cube_add(size=1.0, location=at)
+        bpy.context.active_object.name = name
+        return bpy.context.active_object
+
+    def verts(o):
+        e = o.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        return [e.matrix_world @ v.co for v in e.data.vertices]
+
+    for label, module in (("where it was bound", (0.0, 0.0, 0.0)), ("carried off by its module", (30.0, 0.0, 5.0))):
+        lm, la, lc = maya_rig(module)
+        base = Vector(module)
+        check(
+            f"a rig from Maya, {label}: the tube's own chain is read, not the longer hidden one",
+            TubeRig._from_armature(la).joints == [f"Loom_RIG_jnt_{i + 1}" for i in range(6)]
+            and TubeRig._from_armature(la).rig_name == "Loom_RIG",
+            f"{TubeRig._from_armature(la).rig_name}: {TubeRig._from_armature(la).joints}",
+        )
+        plug = plug_mesh("Plug", base + Vector((0.0, 0.0, 4.3)))
+        bpy.context.view_layer.update()
+        rest = verts(lm)
+        select_only([lm, la, plug], active=la)
+        try:
+            got = TubeRig.constrain_ends_from_selection()
+        except ValueError as e:
+            got = [("refused", str(e), None)]
+        check(
+            f"a rig from Maya, {label}: a plug that is a mesh is an anchor",
+            [g[:2] for g in got] == [("end", "Plug")],
+            f"{got}",
+        )
+        bpy.context.view_layer.update()
+        jump = max((a - b).length for a, b in zip(verts(lm), rest))
+        check(f"a rig from Maya, {label}: anchoring moves nothing", jump < 0.02, f"{jump:.4f}")
+        plug.location.x += 3.0
+        bpy.context.view_layer.update()
+        went = [(b - a).x for a, b in zip(rest, verts(lm))]
+        far = [w for w, a in zip(went, rest) if (a - base).z > 3.9]
+        near = [w for w, a in zip(went, rest) if (a - base).z < -3.9]
+        check(
+            f"a rig from Maya, {label}: the plug takes its end of the tube and the control along",
+            min(far) > 2.8 and max(map(abs, near)) < 0.3
+            and abs(lc["end"].matrix_world.translation.x - base.x - 3.0) < 1e-3,
+            f"far {min(far):.2f} near {max(map(abs, near)):.2f} control {lc['end'].matrix_world.translation.x:.2f}",
+        )
+        plug.rotation_euler.z = 1.0
+        bpy.context.view_layer.update()
+        turned = lc["end"].matrix_world.to_euler().z
+        pose = (la.matrix_world @ la.pose.bones[got[0][2]].matrix).to_3x3() if got[0][2] else Matrix.Identity(3)
+        rest_turn = (la.matrix_world @ la.data.bones[got[0][2]].matrix_local).to_3x3() if got[0][2] else pose
+        check(
+            f"a rig from Maya, {label}: the plug turns its end too, as Maya's anchor does",
+            abs(turned - 1.0) < 1e-3 and abs((pose @ rest_turn.inverted()).to_euler().z - 1.0) < 1e-3,
+            f"control {turned:.3f} anchor bone {(pose @ rest_turn.inverted()).to_euler().z:.3f}",
+        )
+
+    # The anchor Maya gave it gives way to the new one (its bone, its weights, the control's
+    # hold), as a second anchor of the tool's own does; the control stays where it stood.
+    # It is carried off from its bind, and the vertices at the plug hang on the old anchor alone
+    # (as 2 of 7 production tubes' do): losing it, they went back to the bind pose 127 m away.
+    off = Vector((30.0, 0.0, 5.0))
+    lm, la, lc = maya_rig(off)
+    old_plug, new_plug = mk_empty("OldPlug", off + Vector((0, 0, 4.3))), plug_mesh("NewPlug", off + Vector((0, 0, 4.3)))
+    held = RigUtils.add_bone(la, "Loom_RIG_anchor_end_jnt", (0, 0, 4.3), (0, 0, 5.0))
+    RigUtils.apply_falloff_weights(lm, held, (0, 0, 4.3), 1.0)
+    for v in lm.data.vertices:
+        if v.co.z > 3.99:
+            for g in lm.vertex_groups:
+                g.add([v.index], float(g.name == held), "REPLACE")
+    riders = []
+    for owner, parent, bone in ((la.pose.bones[held], old_plug, None), (lc["end"], la, held)):
+        rider = mk_empty("rider.space", off + Vector((0, 0, 4.3 if bone is None else 4.0)))
+        rider["rig_graph"] = "space"
+        bpy.context.view_layer.update()
+        stood = rider.matrix_world.copy()
+        rider.parent = parent
+        if bone:
+            rider.parent_type, rider.parent_bone = "BONE", bone
+        bpy.context.view_layer.update()
+        rider.matrix_world = stood
+        riders.append(rider.name)
+        if bone:
+            lc["end"].location = (0.0, 0.0, 0.0)  # it stands by its constraints alone
+        con = owner.constraints.new("COPY_LOCATION")
+        con.target = rider
+    bpy.context.view_layer.update()
+    rest = verts(lm)
+    select_only([la, new_plug], active=la)
+    TubeRig.constrain_ends_from_selection()
+    bpy.context.view_layer.update()
+    jump = max((a - b).length for a, b in zip(verts(lm), rest))
+    check("a rig from Maya: anchoring its end again moves nothing", jump < 0.02, f"{jump:.4f}")
+    left = [b.name for b in la.data.bones if "_anchor_" in b.name]
+    check(
+        "a rig from Maya: anchoring its end again replaces the anchor Maya gave it",
+        len(left) == 1 and held not in left and held not in lm.vertex_groups
+        and not [n for n in riders if n in bpy.data.objects]
+        and [c.target for c in lc["end"].constraints] == [new_plug],
+        f"{left} {[c.target and c.target.name for c in lc['end'].constraints]}",
+    )
+    stood = lc["end"].matrix_world.translation.copy()
+    old_plug.location.x += 5.0
+    bpy.context.view_layer.update()
+    check(
+        "a rig from Maya: the control stays where it stood, and the old plug moves nothing",
+        (stood - off - Vector((0, 0, 4.0))).length < 1e-3
+        and (lc["end"].matrix_world.translation - stood).length < 1e-3,
+        f"{stood} -> {lc['end'].matrix_world.translation}",
     )
 
     # ---- Reverse Direction flips Step 1's chain start

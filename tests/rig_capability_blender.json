@@ -11,6 +11,13 @@
    },
    "plugs": []
   },
+  "channel/expr": {
+   "fidelity": "approximate",
+   "params": {
+    "expr": true
+   },
+   "plugs": []
+  },
   "channel/linear": {
    "fidelity": "approximate",
    "params": {
@@ -23,9 +30,18 @@
    "channels": [],
    "fidelity": "approximate",
    "params": {
+    "bind": true,
+    "geom_matrix": true,
     "geometry": [
-     "mesh"
-    ]
+     "mesh",
+     "curve"
+    ],
+    "method": [
+     "classicLinear",
+     "dualQuaternion"
+    ],
+    "rest_points": true,
+    "weights": true
    },
    "plugs": [],
    "roles": [
@@ -67,10 +83,16 @@
      "matrix",
      "independent"
     ],
+    "interp": [
+     "average",
+     "shortest"
+    ],
     "maintain_offset": true,
     "skip": true
    },
-   "plugs": [],
+   "plugs": [
+    "sources.weight"
+   ],
    "roles": [
     "space"
    ]
@@ -92,6 +114,45 @@
    "roles": [
     "goal",
     "pole"
+   ]
+  },
+  "transform/matrix": {
+   "channels": [
+    "offset_parent",
+    "world"
+   ],
+   "fidelity": "approximate",
+   "params": {
+    "constants": true,
+    "expr": true
+   },
+   "plugs": [],
+   "roles": [
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "l",
+    "m",
+    "n",
+    "o",
+    "p",
+    "q",
+    "r",
+    "s",
+    "t",
+    "u",
+    "v",
+    "w",
+    "x",
+    "y",
+    "z"
    ]
   },
   "transform/path": {
@@ -123,13 +184,30 @@
    ],
    "fidelity": "approximate",
    "params": {
+    "aim_axis": true,
     "twist.distribution": [
      "linear"
     ],
     "twist.end": true,
-    "twist.start": true
+    "twist.roll": true,
+    "twist.start": true,
+    "up_axis": true,
+    "up_ref.axis": true,
+    "up_ref.end.axis": true,
+    "up_ref.end.role": true,
+    "up_ref.end.vector": true,
+    "up_ref.kind": [
+     "axis",
+     "object_axis"
+    ],
+    "up_ref.role": true,
+    "up_ref.vector": true
    },
-   "plugs": [],
+   "plugs": [
+    "params.twist.roll",
+    "params.twist.start",
+    "params.twist.end"
+   ],
    "roles": [
     "curve",
     "up_start",

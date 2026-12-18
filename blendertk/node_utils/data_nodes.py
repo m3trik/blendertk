@@ -516,6 +516,11 @@ class DataNodes(ptk.SceneStoreBase):
             "blendertk.mat_utils.emissive_groups",
             "EmissiveGroups",
         ),
+        # Its own record, declared there (``RECORDS``).
+        "substance_sent_mesh": (
+            "blendertk.mat_utils.substance_bridge._substance_engine",
+            "SubstanceEngine",
+        ),
     }
 
     @classmethod

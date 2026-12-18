@@ -425,7 +425,7 @@ try:
                 ptk.AppLauncher.run = staticmethod(real_run)
             arg = (seen.get("args") or [None, ""])[1]
             try:
-                arg.encode(ptk.AppLauncher._ansi_codec())
+                arg.encode(ptk.AppLauncher.ansi_codec())
                 held = True
             except UnicodeEncodeError:
                 held = False

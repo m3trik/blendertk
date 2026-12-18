@@ -1,550 +1,331 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Defects in Blender's own Python that blendertk corrects, each with the probe
-that retires it.
+"""Defects in Blender's own readers and writers that blendertk corrects, each with
+the probe that retires it.
 
 ONE home, so "what do we patch, and does it still need patching?" is a file to
 read rather than a search for ``setattr``. Every entry is a
 :class:`pythontk.UpstreamPatch`: the target, the finding that justifies it, the
-replacement, and a probe that reproduces the defect against the STOCK code.
-``test_fbx_utils`` sweeps them and asserts each is still needed, so the release
+replacement (a **stand-in**, for a compiled reader, names the code of ours that
+fills the gap instead), and a probe that reproduces the defect against the STOCK
+code. ``test_fbx_utils`` sweeps them and asserts each is still needed, so the release
 that fixes one upstream makes that test fail and name the patch to delete.
 
 Nothing here is applied at import. A patch is a ``with`` block at the one call
-site that needs it (:meth:`blendertk.FbxUtils.import_fbx`), so a caller that
+site that needs it (:meth:`blendertk.FbxUtils.export`), so a caller that
 never asked for the correction never gets it, and a traceback through the
 patched frame comes from a module whose source is right here.
 """
 
+import contextlib
 from types import SimpleNamespace
 
 import pythontk as ptk
 
 __all__ = [
-    "KEY_INTERPOLATION",
-    "LIGHT_SHADOWS",
-    "NODE_OFFSETS",
-    "NODE_SETTINGS",
+    "FBX_NODES",
+    "FBX_OPACITY",
+    "ORTHO_WRITTEN",
     "PROPERTY_REPRS",
     "PUNCTUAL_SPEC",
-    "SIBLING_ARMATURES",
+    "SKIN_METHODS",
     "TURNED_PARENTS",
     "USD_COVERAGE",
 ]
 
 
-SIBLING_ARMATURES = ptk.UpstreamPatch(
-    name="io_scene_fbx: sibling armatures skipped on import",
-    target="io_scene_fbx.import_fbx:FbxImportHelperNode.collect_armature_meshes",
+FBX_NODES = ptk.UpstreamPatch(
+    name="wm.fbx_import: where a node stands and how it moves is read in part",
+    target="bpy:ops.wm.fbx_import",
     reason=(
-        "Its non-armature branch walks self.children LIVE while each armature it "
-        "recurses into re-parents its skinned meshes out of that same list "
-        "(mesh.parent = armature -> children.remove(mesh)). Every removal ahead of "
-        "the cursor slides the next sibling into the slot just visited, so sibling "
-        "armatures alternate bind/skip. find_armatures, in the same class, already "
-        "snapshots with tuple(self.children); this method does not. Measured on a "
-        "Maya payload, whose flatten leaves one armature per skin at the scene ROOT "
-        "in name order: of 7 skinned meshes only 4 arrived with an ARMATURE "
-        "modifier, the other 3 keeping their vertex groups and sitting in the bind "
-        "pose while their skeleton animated. Blender's own round trip never hits it "
-        "-- Blender parents a skinned mesh UNDER its armature, so no root list is "
-        "mutated."
+        "It reads an FBX's meshes, skins, shapes and materials well and its nodes "
+        "in part (measured on 5.1.2): keys land on every channel of an object at "
+        "once, straight between them, so an ease, a step, a weighted tangent and a "
+        "repeat are lost; a joint that slides is held to its parent's end; a "
+        "skeleton bound at another size, and what a joint that sets its parent's "
+        "scale aside holds, stand elsewhere; an orthographic camera is as many meters "
+        "wide as its zoom, which counts views 30 units wide. It is compiled, so nothing is "
+        "replaced: FbxUtils.import_fbx has it read a copy that states no place and "
+        "no motion (ptk.FbxMedia.plain_copy), and lands both from the file. Delete "
+        "that call, _fbx_landing and this entry when what it draws is where the "
+        "file says."
     ),
-    tracker="https://projects.blender.org/blender/blender/issues (io_scene_fbx)",
+    tracker="https://projects.blender.org/blender/blender/issues (FBX)",
 )
 
 
-@SIBLING_ARMATURES.replaces
-def _collect_armature_meshes(original, self) -> None:
-    """Visit a snapshot of the children, so a re-parent cannot skip a sibling.
+class _FbxSheet:
+    """An FBX built by hand, in centimeters and Y up, for what Blender's own writer
+    never states. A fixture, not surface: the probes below and ``test_fbx_landing``
+    read and measure the files it writes."""
 
-    Only the non-armature branch is ours; the armature branch is delegated to
-    Blender, so the matrix work stays upstream's and only the iteration changed.
-    """
-    if self.is_armature:
-        return original(self)
-    for child in tuple(self.children):
-        child.collect_armature_meshes()
+    #: ``KeyAttrFlags``: a straight span, a step, one that takes the next key's
+    #: value, and an ease whose tangents the key holds.
+    LINE, STEP, STEP_AHEAD, EASE = 0x4, 0x2, 0x102, 0x408
 
+    def __init__(self, fps: float = 30.0, creator: str = "fixture"):
+        self.fps, self.creator = fps, creator
+        self.objects, self.links = ptk.FbxNode("Objects"), ptk.FbxNode("Connections")
+        self.ids, self.points, self.weights = {}, {}, {}
+        self._last, self._layers = 1000, {}
 
-def _armature_tree(count: int = 7):
-    """``(root, armatures)``: a root holding *count* meshes and then *count*
-    single-bone armatures, one skin each.
+    def add(self, record: str, name: str, kind: str = "", under=0, prop=None, rows=None):
+        """One object of the file, linked *under* another; ``(its id, its record)``."""
+        self._last += 1
+        long = ptk.FbxWriter.i64
+        label = {"AnimationCurveNode": "AnimCurveNode", "AnimationCurve": "AnimCurve"}.get(record, record)
+        label = {"AnimationStack": "AnimStack", "AnimationLayer": "AnimLayer"}.get(record, label)
+        held = self.objects.add(record, long(self._last), f"{name}\x00\x01{label}", kind)
+        stated = held.add("Properties70") if rows else None
+        for key, value in (rows or {}).items():
+            if isinstance(value, tuple):
+                stated.p(key, *((key, "", "A") if key.startswith("Lcl") else ("Vector3D", "Vector", "")), *value)
+            elif isinstance(value, float):
+                stated.p(key, "Number", "", "A", value)
+            else:
+                stated.p(key, "enum", "", "", value)
+        if under is not None:
+            link = self.links.add("C", "OP" if prop else "OO", long(self._last), long(under))
+            link.props += [prop] if prop else []
+        return self._last, held
 
-    The shape a Maya payload produces, where the flatten leaves every skeleton
-    group at the scene ROOT in name order, after the mesh it deforms. Shared by
-    the probe below and by ``test_fbx_utils`` (internal: a fixture, not surface), which runs it under
-    :meth:`~pythontk.UpstreamPatch.applied` to check the replacement binds all of
-    them -- one fixture, so "the bug is still there" and "our fix still works"
-    can never be measured against different trees.
-    """
-    from io_scene_fbx.import_fbx import FbxImportHelperNode as helper
-    from mathutils import Matrix
+    def node(self, name: str, kind: str = "Null", under: int = 0, attribute=None, **rows) -> int:
+        """A node, its settings by their names in the file (``Lcl_Translation``)."""
+        rows = {key.replace("_", " "): value for key, value in rows.items()}
+        uid, _held = self.add("Model", name, kind, under, rows={"RotationActive": 1, **rows})
+        self.ids[name] = uid
+        if kind != "Mesh":
+            self.add("NodeAttribute", name, kind, uid, rows=attribute or {"Size": 100.0})
+        return uid
 
-    def node(name, is_bone=False, is_armature=False):
-        made = helper(None, None, None, is_bone)
-        made.fbx_name = name
-        made.matrix = Matrix()
-        made.is_armature = is_armature
-        return made
+    def mesh(self, name: str, under: int = 0, at=((0.0, 0.0, 0.0),), **rows) -> int:
+        """A node that draws one small square at each place of *at*."""
+        uid, points, faces = self.node(name, "Mesh", under, **rows), [], []
+        for x, y, z in at:
+            first = len(points)
+            points += [(x, y, z), (x + 2.0, y, z), (x + 2.0, y, z + 1.0), (x, y, z + 1.0)]
+            faces += [first, first + 1, first + 2, -first - 4]
+        _id, held = self.add("Geometry", name, "Mesh", uid)
+        held.add("Vertices", ptk.FbxWriter.array("d", [v for point in points for v in point]))
+        held.add("PolygonVertexIndex", ptk.FbxWriter.array("i", faces))
+        self.points[uid] = points
+        return uid
 
-    root = node("root")
-    meshes = [node(f"mesh{i}") for i in range(count)]
-    armatures = [node(f"arm{i}", is_armature=True) for i in range(count)]
-    for child in meshes + armatures:
-        child.parent = root
-    for index, armature in enumerate(armatures):
-        bone = node(f"bone{index}", is_bone=True)
-        bone.parent = armature
-        bone.armature = armature
-        bone.clusters.append((None, {meshes[index]}))
-        meshes[index].armature_setup[armature] = (Matrix(), Matrix())
+    def skin(self, mesh: int, joints, places) -> None:
+        """Bind *mesh*'s squares, one to each of *joints*, at *places* (``{node: where
+        it stood then, as a matrix}``)."""
+        import numpy as np
 
-    return root, armatures
+        array = ptk.FbxWriter.array
+        skin, _held = self.add("Deformer", "", "Skin", self._last)
+        for i, joint in enumerate(joints):
+            _id, held = self.add("Deformer", "", "Cluster", skin)
+            held.add("Indexes", array("i", range(4 * i, 4 * i + 4)))
+            held.add("Weights", array("d", [1.0] * 4))
+            held.add("Transform", array("d", (np.linalg.inv(places[joint]) @ places[mesh]).T.ravel().tolist()))
+            held.add("TransformLink", array("d", places[joint].T.ravel().tolist()))
+            self.links.add("C", "OO", ptk.FbxWriter.i64(joint), ptk.FbxWriter.i64(_id))
+        self.weights[mesh] = list(joints)
 
+    def key(self, node: int, prop: str, axis: str, rows, flag: int = LINE, held=(0.0,) * 4, ends=(), take="Take 001") -> None:
+        """Key one channel: *rows* of ``(frame, value)``, each key's *flag* and four
+        tangent numbers, and how it repeats before and after (*ends*, the file's letters)."""
+        long, array, second = ptk.FbxWriter.i64, ptk.FbxWriter.array, ptk.FbxWriter.TICKS_PER_SECOND
+        if take not in self._layers:
+            stack, _held = self.add("AnimationStack", take)
+            self._layers[take], _held = self.add("AnimationLayer", "BaseLayer", under=stack)
+        driver, _held = self.add("AnimationCurveNode", "T", under=self._layers[take])
+        self.links.add("C", "OP", long(driver), long(node), prop)
+        _id, curve = self.add("AnimationCurve", "", under=driver, prop=f"d|{axis}")
+        curve.add("KeyVer", 4009)
+        curve.add("KeyTime", array("l", [round(frame * second / self.fps) for frame, _v in rows]))
+        curve.add("KeyValueFloat", array("f", [value for _f, value in rows]))
+        curve.add("KeyAttrFlags", array("i", [flag]))
+        curve.add("KeyAttrDataFloat", array("f", held))
+        curve.add("KeyAttrRefCount", array("i", [len(rows)]))
+        for side, letter in zip(("Pre-Extrapolation", "Post-Extrapolation"), ends):
+            curve.add(side).add("Type", letter)
 
-@SIBLING_ARMATURES.detects
-def _sibling_armatures_still_skipped() -> bool:
-    """Whether the STOCK importer still skips half the sibling armatures.
-
-    Stock, they alternate bind/skip; reversing the child order alone binds all of
-    them, which is what identifies this as an iteration-order defect rather than
-    a skinning one.
-    """
-    root, armatures = _armature_tree()
-    root.collect_armature_meshes()
-    return sum(1 for armature in armatures if armature.meshes) != len(armatures)
-
-
-NODE_OFFSETS = ptk.UpstreamPatch(
-    name="io_scene_fbx: a node's own offset moves what hangs under it",
-    target="io_scene_fbx.import_fbx:FbxImportHelperNode.make_bind_pose_local",
-    reason=(
-        "FBX's geometric transform moves what a node draws and is not inherited, as "
-        "blen_read_object_transform_do's own comment says. The importer puts it in "
-        "the object's matrix and hands its children none of the inverse, so each "
-        "stands off by it. Maya writes one for a locator whose transforms were "
-        "frozen: a production scene's parts, each in a locator of its own, arrived "
-        "at about twice their place, 10 m off (156 objects of one scene)."
-    ),
-    tracker="https://projects.blender.org/blender/blender/issues (io_scene_fbx)",
-)
-
-
-@NODE_OFFSETS.replaces
-def _make_bind_pose_local(original, self, parent_matrix=None) -> None:
-    """Take each node's own offset out of what hangs under it, then make the bind
-    poses local to where each parent stands without it.
-
-    The empty itself stays where the file draws it, a locator at its cross. A node
-    that becomes an armature draws nothing of its own, and its bones are read off
-    the file's bind pose: its offset is dropped instead.
-    """
-    from mathutils import Matrix
-
-    if parent_matrix is None:
-        parent_matrix = Matrix()
-        skinned = set()  # each goes to its armature, its place worked out from there
-        self.collect_skeleton_meshes(skinned)
-        _keep_offsets(self, skinned)
-    if self.bind_matrix:
-        own = below = parent_matrix.inverted_safe() @ self.bind_matrix
-    else:
-        own = self.matrix.copy() if self.matrix else None
-        below = self.matrix_as_parent
-    self.bind_matrix = own
-    if below:
-        parent_matrix = parent_matrix @ below
-    for child in self.children:
-        child.make_bind_pose_local(parent_matrix)
-
-
-def _keep_offsets(node, skinned) -> None:
-    """Undo *node*'s own offset for its children, and theirs for what is below."""
-    offset = node.matrix_geom
-    if offset and not offset.is_identity and not node.is_bone:
-        if node.is_armature:
-            node.matrix, node.matrix_geom = node.matrix_as_parent.copy(), None
-            node.fbx_transform_data = node.fbx_transform_data._replace(
-                geom_loc=[0.0] * 3, geom_rot=[0.0] * 3, geom_sca=[1.0] * 3
-            )
-        else:
-            # ``find_correction_matrix`` keeps it, and puts its own before it.
-            for child in node.children:
-                if child not in skinned:
-                    child.pre_matrix = offset.inverted_safe()
-    for child in node.children:
-        _keep_offsets(child, skinned)
-
-
-def _offset_tree():
-    """``(placed, want)``: two locators frozen in place, one in the other, the
-    inner holding a part and a joint that a mesh beside it is skinned to; *placed*
-    runs the importer's own steps on them and answers ``{name: where Blender has
-    it}``, *want* is where the file says.
-
-    Shared by the probe below and by ``test_fbx_utils`` (internal: a fixture, not
-    surface), so both measure one tree.
-    """
-    import io_scene_fbx.import_fbx as importer
-    from mathutils import Matrix
-
-    def node(name, parent, at=(0, 0, 0), drawn=(0, 0, 0), is_bone=False):
-        zero, one = [0.0] * 3, [1.0] * 3
-        made = importer.FbxImportHelperNode(
-            None,
-            None,
-            importer.FBXTransformData(
-                list(map(float, at)), list(map(float, drawn)),
-                zero, zero, zero, zero, zero, "XYZ", Matrix(), zero,
-                one, zero, zero, one,
-            ),
-            is_bone,
-        )
-        made.fbx_name, made.parent = name, parent
-        return made
-
-    def placed():
-        root = node("root", None)
-        root.is_root = True
-        outer = node("outer", root, at=(1, 0, 0), drawn=(10, 20, 30))
-        inner = node("inner", outer, at=(0, 2, 0), drawn=(5, 0, 0))
-        nodes = [node("part", inner, at=(0, 0, 3))]
-        rig = node("rig", inner, drawn=(7, 7, 7))
-        rig.is_armature = rig.has_bone_children = True
-        joint = node("joint", rig, at=(0, 4, 0), is_bone=True)
-        joint.bind_matrix = Matrix.Translation((1, 6, 0))
-        skin = node("skin", inner, at=(0, 0, 8))
-        joint.clusters = [(None, {skin})]
-        root.make_bind_pose_local()
-        root.collect_armature_meshes()
-        root.find_correction_matrix(
-            SimpleNamespace(
-                global_matrix=Matrix(), bake_space_transform=False, automatic_bone_orientation=False,
-                bone_correction_matrix=None,
-            )
+    def write(self, path: str) -> str:
+        """The file at *path*."""
+        settings = ptk.FbxNode("GlobalSettings")
+        held = settings.add("Properties70")
+        for name, value in (("UpAxis", 1), ("UpAxisSign", 1), ("FrontAxis", 2), ("FrontAxisSign", 1),
+                            ("CoordAxis", 0), ("CoordAxisSign", 1), ("TimeMode", 14)):  # fmt: skip
+            held.p(name, "int", "Integer", "", value)
+        held.p("UnitScaleFactor", "double", "Number", "", 1.0)
+        held.p("CustomFrameRate", "double", "Number", "", float(self.fps))
+        return ptk.FbxWriter.write(
+            path, [*ptk.FbxWriter.header_records(self.creator), settings, self.objects, self.links]
         )
 
-        def world(item, matrix=None):
-            matrix = item.get_matrix() if matrix is None else matrix
-            return world(item.parent) @ matrix if item.parent else matrix
+    def misses(self, nodes, made, frames, take: str = "Take 001") -> dict:
+        """How far, in meters, each mesh of the file draws from where the file puts it,
+        at the worst of its points and *frames*: *nodes* its ``ptk.FbxNodes``, *made*
+        the objects an import created."""
+        import bpy
+        import numpy as np
 
-        found = {item.fbx_name: world(item).translation[:] for item in nodes + [outer, inner, skin, joint]}
-        found["joint at rest"] = world(joint, joint.get_bind_matrix()).translation[:]
-        return found
+        from blendertk.core_utils._core_utils import CoreUtils
 
-    return placed, {
-        "outer": (11, 20, 30),
-        "inner": (6, 2, 0),
-        "part": (1, 2, 3),
-        "skin": (1, 2, 8),
-        "joint": (1, 6, 0),
-        "joint at rest": (1, 6, 0),
-    }
+        curves, scene, worst = nodes.curves(take), bpy.context.scene, {}
+        drawn = {obj.name.split(".")[0]: obj for obj in made if obj.type == "MESH"}
+        for frame in frames:
+            tick = round(frame * nodes.ticks / self.fps)
+            places, sizes = {}, {}
 
+            def place(uid):
+                if uid not in places:
+                    held = nodes.sampled(uid, curves.get(uid, {}), [tick])
+                    here, above = nodes.local(uid, held)[0], nodes.nodes[uid].parent
+                    sizes[uid] = held["Lcl Scaling"][0]
+                    places[uid] = here if above is None else place(above) @ here
+                    if above is not None and nodes.nodes[uid].keeps_size:
+                        places[uid][:3, :3] = place(above)[:3, :3] / sizes[above] @ here[:3, :3]
+                return places[uid]
 
-@NODE_OFFSETS.detects
-def _offsets_still_inherited() -> bool:
-    """Whether the STOCK importer still moves a part by its locator's offset."""
-    placed, want = _offset_tree()
-    return max(abs(a - b) for a, b in zip(placed()["part"], want["part"])) > 1e-3
-
-
-NODE_SETTINGS = ptk.UpstreamPatch(
-    name="io_scene_fbx: a node's settings flagged as a person's are not read",
-    target="io_scene_fbx.import_fbx:blen_read_object_transform_preprocess",
-    reason=(
-        "elem_props_find_first passes over every property flagged as a person's. "
-        "Maya gives nodes the format's own settings as attributes when it imports a "
-        "mesh several of them share, and writes such a node's rotation order, "
-        "pre-rotation and pivots once, under that flag: the part is turned in the "
-        "wrong order (a production part 1.4 cm off). The FBX SDK reads them by name."
-    ),
-    tracker="https://projects.blender.org/blender/blender/issues (io_scene_fbx)",
-)
-
-
-@NODE_SETTINGS.replaces
-def _read_transform_settings(original, fbx_props, *args, **kwargs):
-    """Hand Blender's reader the settings as the format spells them, where the node
-    states them under the flag alone."""
-    stated = fbx_props[0] if type(fbx_props) is tuple else fbx_props
-    if stated is not None:
-        own = {prop.props[0] for prop in stated.elems if b"U" not in prop.props[3]}
-        flagged = [
-            prop
-            for prop in stated.elems
-            if b"U" in prop.props[3]
-            and prop.props[0] not in own
-            and prop.props[0].decode("utf-8", "replace") in ptk.FbxFile.NODE_PROPERTIES
-        ]
-        if flagged:
-            native = [
-                prop._replace(props=[prop.props[0], prop.props[1].replace(b"Enum", b"enum"), b"", b"", *prop.props[4:]])
-                for prop in flagged
-            ]
-            stated = stated._replace(elems=[*stated.elems, *native])
-            fbx_props = (stated, *fbx_props[1:]) if type(fbx_props) is tuple else stated
-    return original(fbx_props, *args, **kwargs)
+            scene.frame_set(frame)
+            graph = CoreUtils._evaluated_depsgraph()
+            for uid, points in self.points.items():
+                points = np.hstack([np.array(points), np.ones((len(points), 1))])
+                offset = nodes.offset(uid)
+                if uid in self.weights:
+                    stated = np.vstack([
+                        points[4 * i : 4 * i + 4] @ (place(joint) @ np.linalg.inv(nodes.binds[joint]) @ nodes.skins[uid]).T
+                        for i, joint in enumerate(self.weights[uid])
+                    ])  # fmt: skip
+                else:
+                    stated = points @ (place(uid) if offset is None else place(uid) @ offset).T
+                obj = drawn[nodes.nodes[uid].name].evaluated_get(graph)
+                held = obj.to_mesh()
+                got = np.array([obj.matrix_world @ v.co for v in held.vertices])
+                obj.to_mesh_clear()
+                miss = float(np.linalg.norm(got - (stated @ nodes.upright.T)[:, :3], axis=1).max())
+                worst[nodes.nodes[uid].name] = max(worst.get(nodes.nodes[uid].name, 0.0), miss)
+        return worst
 
 
-def _turned_part(native: bool = False):
-    """The transform the importer reads off a node whose rotation order (ZXY) and
-    pre-rotation are flagged as a person's, as Maya writes one; with *native* it
-    states another order of its own too (XZY), as Blender's exporter writes one.
+def _played_sheet() -> "_FbxSheet":
+    """Everything :data:`FBX_NODES` names, one mesh to each: ``turned`` about pivots in
+    an order of its own, each axis on its own keys; ``stepped``, its third axis
+    weighted and repeating; ``held`` by a frozen locator; ``skin`` on a chain bound
+    before its group grew, whose second joint sets the first's scale aside and slides."""
+    import struct
 
-    Shared by the probe below and by ``test_fbx_utils`` (internal: a fixture, not
-    surface), so both measure one node.
-    """
-    import io_scene_fbx.import_fbx as importer
-    from io_scene_fbx.parse_fbx import FBXElem
-    from mathutils import Matrix
-
-    def prop(name, kind, flag, *values):
-        types = bytearray(b"SSSS" + b"".join(b"D" if isinstance(v, float) else b"I" for v in values))
-        return FBXElem(b"P", [name, kind, b"", flag, *values], types, [])
-
-    stated = [
-        prop(b"RotationOrder", b"Enum", b"A+U", 4),
-        prop(b"RotationActive", b"Bool", b"A+U", 1),
-        prop(b"PreRotation", b"Vector", b"A+U", 0.0, 90.0, 0.0),
-    ]
-    if native:
-        stated.append(prop(b"RotationOrder", b"enum", b"", 1))
-    template = FBXElem(b"Properties70", [], bytearray(), [prop(b"RotationOrder", b"enum", b"", 0)])
-    return importer.blen_read_object_transform_preprocess(
-        (FBXElem(b"Properties70", [], bytearray(), stated), template), None, Matrix(), True
-    )
-
-
-@NODE_SETTINGS.detects
-def _flagged_settings_still_unread() -> bool:
-    """Whether the STOCK importer still turns such a node in the default order."""
-    return _turned_part().rot_ord != "ZXY"
-
-
-KEY_INTERPOLATION = ptk.UpstreamPatch(
-    name="io_scene_fbx: every key reads as linear on import",
-    target="io_scene_fbx.import_fbx:blen_read_animations_action_item",
-    reason=(
-        "A key's interpolation and tangents (KeyAttrFlags, KeyAttrDataFloat) are "
-        "never read: 'correctly interpolating the keyframe values is a TODO', says "
-        "_combine_curve_keyframe_times. A move that eases plays at a constant speed "
-        "(2.8 of 40 cm off half way, from Maya), a step is a ramp to its next key, "
-        "and a rotation goes through a matrix, so a wheel keyed 0 to 360 stands "
-        "still. A file baked to a key per frame shows none of it, which is how "
-        "Blender's own exporter writes one."
-    ),
-    tracker="https://projects.blender.org/blender/blender/issues (io_scene_fbx)",
-)
-
-
-@KEY_INTERPOLATION.replaces
-def _read_interpolated(
-    original, channelbag, item, cnodes, fps, anim_offset, global_scale, shape_key_deforms, fbx_ktime
-):
-    """Hand Blender the curves as keys a straight line plays, then put the
-    authored keys back.
-
-    The importer stays upstream's: its axis conversion, its matrices, its units.
-    It reads a key on every frame a curve eases, steps or turns over
-    (``ptk.FbxFile.sampled_keys``); the fcurves it made are then written with the
-    file's own key times and the tangents or steps that play those samples
-    (``ptk.MathUtils.fit_spans``). An item whose curves are straight, or keyed on
-    every frame, is read by upstream alone.
-    """
     import numpy as np
 
-    read, stated, spans = {}, {}, []
-    for uuid, (curves, fbxprop) in cnodes.items():
-        prop = fbxprop.decode("utf-8", "replace")
-        taken = {}
-        for curve_id, ((element, blen_data), channel) in curves.items():
-            arrays = {
-                child.id.decode("ascii", "replace"): child.props[0]
-                for child in element.elems
-                if child.props and child.id.startswith(b"Key")
-            }
-            times = np.asarray(arrays.get("KeyTime", ()), dtype=np.int64)
-            sampled = None
-            if len(times) > 1 and (np.diff(times) > 0).all():
-                sampled = ptk.FbxFile.sampled_keys(
-                    arrays, prop, fps, fbx_ktime, straight=fbxprop != b"Lcl Rotation"
-                )
-            stated.setdefault(fbxprop.startswith(b"Lcl "), []).append(times)
-            if sampled is not None:
-                element = _with_keys(element, *sampled)
-                times = np.asarray(sampled[0], dtype=np.int64)
-            spans.append((fbxprop.startswith(b"Lcl "), times, sampled is not None))
-            taken[curve_id] = ((element, blen_data), channel)
-        read[uuid] = (taken, fbxprop)
-    if not any(changed for _transform, _times, changed in spans):
-        return original(
-            channelbag, item, cnodes, fps, anim_offset, global_scale, shape_key_deforms, fbx_ktime
-        )
-
-    made = []
-
-    def new(*args, **kwargs):
-        made.append(channelbag.fcurves.new(*args, **kwargs))
-        return made[-1]
-
-    original(
-        SimpleNamespace(fcurves=SimpleNamespace(new=new)),
-        item, read, fps, anim_offset, global_scale, shape_key_deforms, fbx_ktime,
+    sheet, moved = _FbxSheet(), lambda *by: ptk.FbxNodes.moved(by)[0]
+    turned = sheet.mesh(
+        "turned", RotationPivot=(10.0, 0.0, 0.0), RotationOffset=(0.0, 2.0, 0.0), ScalingPivot=(10.0, 0.0, 0.0),
+        PreRotation=(0.0, 0.0, 30.0), RotationOrder=4, Lcl_Translation=(0.0, 20.0, 0.0),
+    )  # fmt: skip
+    sheet.key(turned, "Lcl Rotation", "X", ((1, 0.0), (20, 70.0), (40, 10.0)), sheet.EASE)
+    sheet.key(turned, "Lcl Rotation", "Z", ((5, 0.0), (30, -400.0)))
+    stepped = sheet.mesh("stepped")
+    sheet.key(stepped, "Lcl Translation", "X", ((1, 0.0), (10, 50.0), (20, 10.0)), sheet.STEP)
+    sheet.key(stepped, "Lcl Translation", "Y", ((1, 0.0), (15, 30.0), (40, 5.0)), sheet.STEP_AHEAD)
+    quarters = struct.unpack("<f", struct.pack("<HH", 2500, 2500))[0]
+    sheet.key(
+        stepped, "Lcl Translation", "Z", ((10, 0.0), (15, 6.0), (20, 4.0)),
+        sheet.EASE | 0x03000000, (30.0, -15.0, quarters, 0.0), ends="RA",
+    )  # fmt: skip
+    frozen = sheet.node("frozen", GeometricTranslation=(100.0, 0.0, 0.0), Lcl_Translation=(0.0, 0.0, 50.0))
+    sheet.mesh("held", frozen, Lcl_Translation=(1.0, 2.0, 3.0))
+    grown = sheet.node("grown", Lcl_Translation=(30.0, 0.0, 0.0), Lcl_Scaling=(2.0, 2.0, 2.0))
+    upper = sheet.node("upper", "LimbNode", grown, Lcl_Translation=(0.0, 5.0, 0.0))
+    lower = sheet.node("lower", "LimbNode", upper, Lcl_Translation=(0.0, 10.0, 0.0), InheritType=2)
+    tip = sheet.node("tip", "LimbNode", lower, Lcl_Translation=(0.0, 10.0, 0.0))
+    skin = sheet.mesh("skin", at=((30.0, 5.0, 0.0), (30.0, 15.0, 0.0), (30.0, 25.0, 0.0)))
+    sheet.skin(
+        skin,
+        (upper, lower, tip),
+        {skin: np.eye(4), upper: moved(30, 5, 0), lower: moved(30, 15, 0), tip: moved(30, 25, 0)},
     )
-    # What an fcurve's keys were read at: an object's and a bone's nine or ten
-    # share every time its transform curves have, any other property its own.
-    transforms = [times for transform, times, _changed in spans if transform]
-    axes = [(np.unique(np.concatenate(transforms)), stated[True])] if transforms else []
-    axes += [(times, stated[False]) for transform, times, changed in spans if changed and not transform]
-    for fcurve in made:
-        for ticks, keyed in axes:
-            frames = ticks * (fps / fbx_ktime) + anim_offset
-            if _written_at(fcurve, frames):
-                _refit(fcurve, ticks, frames, np.unique(np.concatenate(keyed)), fbx_ktime / fps)
-                break
+    sheet.key(upper, "Lcl Scaling", "Y", ((1, 1.0), (30, 1.8)), sheet.EASE)
+    sheet.key(lower, "Lcl Translation", "Y", ((10, 10.0), (40, 16.0)))
+    sheet.key(lower, "Lcl Rotation", "Z", ((1, 0.0), (40, 60.0)))
+    return sheet
 
 
-def _with_keys(element, times, values):
-    """A copy of an ``AnimationCurve`` *element* that states these keys."""
-    from array import array
-
-    held = {b"KeyTime": array("q", times), b"KeyValueFloat": array("d", values)}
-    return element._replace(
-        elems=[
-            child._replace(props=[held[child.id]]) if child.id in held else child for child in element.elems
-        ]
-    )
+#: Frames of :func:`_played_sheet` on its keys, between them, and past them.
+_SHEET_FRAMES = (1, 8, 12, 17, 20, 33, 52)
 
 
-def _written_at(fcurve, frames) -> bool:
-    """Whether *fcurve*'s keys are the ones *frames* lists."""
-    import numpy as np
+@FBX_NODES.detects
+def _nodes_still_read_in_part() -> bool:
+    """Whether what the STOCK importer makes of that file is drawn 0.1 mm or more
+    from where the file says."""
+    import os
+    import tempfile
 
-    from blendertk.anim_utils._anim_utils import AnimUtils
-
-    if len(fcurve.keyframe_points) != len(frames):
-        return False
-    return np.allclose(AnimUtils.key_times(fcurve), frames, rtol=1e-6, atol=1e-2)
-
-
-def _refit(fcurve, ticks, frames, keyed, frame_ticks) -> None:
-    """Write *fcurve*, straight from sample to sample, as the keys it was
-    sampled from.
-
-    Parameters:
-        ticks, frames: When each of its samples is, in the file's ticks and in
-            frames.
-        keyed: The ticks the file has keys at.
-        frame_ticks: One frame, in ticks.
-    """
-    import numpy as np
-
-    from blendertk.anim_utils._anim_utils import AnimUtils, _AnimUtilsInternal
-
-    values = np.asarray(AnimUtils.key_arrays(fcurve)[1])
-    # Within what a 32-bit matrix keeps of the value, and a hair of the move.
-    bound = 1e-4 * np.ptp(values) + 2e-6 * max(1.0, np.abs(values).max())
-    is_key = np.isin(ticks, keyed)
-    # A step: two samples closer than any two frames, one of them added for it.
-    edges = np.flatnonzero(np.diff(ticks) < frame_ticks * 0.1)
-    jumps = [i for i in edges if abs(values[i + 1] - values[i]) > bound]
-    # The samples to fit: an edge this curve does not step at is none of its keys.
-    used = np.ones(len(ticks), dtype=bool)
-    for i in edges:
-        if i not in jumps:
-            used[i if is_key[i + 1] else i + 1] = False
-    runs, start = [], 0
-    for end in [*(i + 1 for i in jumps), len(ticks)]:
-        runs.append([i for i in range(start, end) if used[i]])
-        start = end
-    keys = []
-    for number, run in enumerate(runs):
-        steps = number < len(runs) - 1
-        at = np.asarray(run)
-        keep, into, out = ptk.MathUtils.fit_spans(
-            frames[at], values[at], np.flatnonzero(is_key[at]), bound
-        )
-        fitted = []
-        for k, sample in enumerate(keep):
-            mode = "LINEAR"
-            if k + 1 < len(keep):
-                later = keep[k + 1]
-                chord = (values[at[later]] - values[at[sample]]) / (frames[at[later]] - frames[at[sample]])
-                if out[k] != chord or into[k + 1] != chord:
-                    mode = "BEZIER"
-            fitted.append([float(frames[at[sample]]), float(values[at[sample]]), into[k], out[k], mode])
-        if steps:
-            # It holds to the next run: from its last key, or, where the hold is
-            # that key's whole span, from the one before.
-            if len(fitted) > 1 and not is_key[at[keep[-1]]] and abs(fitted[-1][1] - fitted[-2][1]) <= bound:
-                if fitted[-2][4] == "LINEAR":
-                    fitted.pop()
-            fitted[-1][4] = "CONSTANT"
-        keys += fitted
-    if len(keys) > 1:
-        _AnimUtilsInternal._write_fitted_keys(fcurve, keys)
+    sheet = _played_sheet()
+    with tempfile.TemporaryDirectory() as folder:
+        path = sheet.write(os.path.join(folder, "played.fbx"))
+        with _stock_import(path) as made:
+            return max(sheet.misses(ptk.FbxNodes.load(path), made, _SHEET_FRAMES).values()) > 1e-4
 
 
-def _eased_camera():
-    """``(camera, read)``: a camera whose focal length eases 0 to 8 over
-    four frames, then steps to 2, as the importer is handed it, and what reads it
-    into an fcurve.
-
-    Shared by the probe below and by ``test_fbx_utils`` (internal: a fixture, not
-    surface), so both measure one curve. The caller removes the camera.
-    """
-    from array import array
-
-    import bpy
-    import io_scene_fbx.import_fbx as importer
-    from io_scene_fbx.parse_fbx import FBXElem
-
-    ktime = ptk.FbxFile.TICKS_PER_SECOND
-    cubic, constant = 0x00000008 | 0x00000400, 0x00000002
-    fields = {
-        b"KeyTime": array("q", [round(f * ktime / 30) for f in (0, 4, 10)]),
-        b"KeyValueFloat": array("f", [0.0, 8.0, 2.0]),
-        b"KeyAttrFlags": array("i", [cubic, constant, constant]),
-        b"KeyAttrDataFloat": array("f", [0.0] * 12),
-        b"KeyAttrRefCount": array("i", [1, 1, 1]),
-    }
-    element = FBXElem(
-        b"AnimationCurve", [], bytearray(), [FBXElem(k, [v], bytearray(), []) for k, v in fields.items()]
-    )
-    camera = bpy.data.cameras.new("eased")
-
-    def read():
-        action = bpy.data.actions.new("eased")
-        try:
-            slot = action.slots.new(camera.id_type, "Slot")
-            bag = importer.anim_utils.action_ensure_channelbag_for_slot(action, slot)
-            importer.blen_read_animations_action_item(
-                bag, camera, {1: ({2: ((element, None), 0)}, b"FocalLength")}, 30, 0.0, 1.0, {}, ktime
-            )
-            lens = next(fc for fc in bag.fcurves if fc.data_path == "lens")
-            return (
-                [round(lens.evaluate(f), 4) for f in (0, 1, 2, 4, 7, 10)],
-                [(k.co[0], k.interpolation) for k in lens.keyframe_points],
-            )
-        finally:
-            bpy.data.actions.remove(action)
-
-    return camera, read
-
-
-@KEY_INTERPOLATION.detects
-def _keys_still_read_as_linear() -> bool:
-    """Whether the STOCK importer still plays an eased move at a constant speed:
-    a quarter of the way it stands at 2 of 8, where the file says 1.25."""
+@contextlib.contextmanager
+def _stock_import(path: str):
+    """What Blender's importer alone makes of the file at *path*, and the scene as it
+    was after."""
     import bpy
 
-    camera, read = _eased_camera()
+    from blendertk.env_utils._fbx_landing import _FbxLanding
+
+    render, scene = bpy.context.scene.render, bpy.context.scene
+    clock = (render.fps, render.fps_base, scene.frame_start, scene.frame_end, scene.frame_current)
+    kinds = ("objects", "meshes", "armatures", "cameras", "lights", "materials", "images", "actions")
+    kept = {kind: set(getattr(bpy.data, kind)) for kind in kinds}
     try:
-        return abs(read()[0][1] - 1.25) > 1e-3
+        yield _FbxLanding.read(path)
     finally:
-        bpy.data.cameras.remove(camera)
+        bpy.data.batch_remove([d for kind in kinds for d in getattr(bpy.data, kind) if d not in kept[kind]])
+        render.fps, render.fps_base, scene.frame_start, scene.frame_end = clock[:4]
+        scene.frame_set(clock[4])
+
+
+FBX_OPACITY = ptk.UpstreamPatch(
+    name="wm.fbx_import: a plain material's opacity is not read",
+    target="bpy:ops.wm.fbx_import",
+    reason=(
+        "A Lambert, Phong or Blinn that is clear by a number and not by a map comes "
+        "in solid (measured on 5.1.2); a Standard Surface's, and a map's, are read. "
+        "It is compiled, so nothing is replaced: _FbxLanding._stand_opacity gives each "
+        "its own off ptk.FbxNodes.opacities. Delete the two and this entry when it is "
+        "read."
+    ),
+    tracker="https://projects.blender.org/blender/blender/issues (FBX)",
+)
+
+
+def _clear_sheet() -> "_FbxSheet":
+    """A Phong 0.4 opaque by its two rows alone, ``stated`` 0.4 opaque by its one
+    number, and a ``solid`` one, a mesh to each."""
+    sheet = _FbxSheet()
+    for name, rows in (
+        ("clear", {"TransparentColor": (1.0, 1.0, 1.0), "TransparencyFactor": 0.6}),
+        ("stated", {"TransparentColor": (0.6, 0.6, 0.6), "TransparencyFactor": 1.0, "Opacity": 0.4}),
+        ("solid", {"TransparentColor": (0.0, 0.0, 0.0), "TransparencyFactor": 1.0}),
+    ):
+        mesh = sheet.mesh(name)
+        _uid, held = sheet.add("Material", name, under=mesh, rows=rows)
+        held.add("ShadingModel", "phong")
+    return sheet
+
+
+@FBX_OPACITY.detects
+def _opacity_still_unread() -> bool:
+    """Whether the STOCK importer still reads that Phong as solid."""
+    import os
+    import tempfile
+
+    from blendertk.mat_utils._mat_utils import MatUtils
+
+    with tempfile.TemporaryDirectory() as folder:
+        with _stock_import(_clear_sheet().write(os.path.join(folder, "clear.fbx"))) as made:
+            card = next(o for o in made if o.name.startswith("clear"))
+            return MatUtils._principled_node(card.material_slots[0].material).inputs["Alpha"].default_value > 0.9
 
 
 USD_COVERAGE = ptk.UpstreamPatch(
@@ -784,117 +565,177 @@ def _reprs_still_written() -> bool:
     return "group" in written or "pointer" in written
 
 
-LIGHT_SHADOWS = ptk.UpstreamPatch(
-    name="io_scene_fbx: a file holding a light imports nothing, its shadow read from no property",
-    target="io_scene_fbx.import_fbx:blen_read_light",
+SKIN_METHODS = ptk.UpstreamPatch(
+    name="io_scene_fbx: a skin is written without the method it deforms by",
+    target="io_scene_fbx.export_fbx_bin:fbx_data_armature_elements",
     reason=(
-        "blen_read_light ends by copying the light's shadow setting to Cycles' "
-        "(lamp.cycles.cast_shadow = lamp.use_shadow). Cycles keeps it on the light "
-        "itself now, use_shadow, which its panel shows as Cast Shadow, and its "
-        "CyclesLightSettings has no cast_shadow: the AttributeError aborts the whole "
-        "import, so a file stating one light, as every delivered FBX states its "
-        "lights, left nothing in the scene (measured on 5.1.2). And it reads the "
-        "setting from CastShadow, a property no writer states: the FBX SDK's, "
-        "Blender's own writer's and pythontk's is CastShadows, so a light with its "
-        "shadow off came in casting one."
+        "It writes each Skin deformer's version and accuracy and no SkinningType, "
+        "so a mesh whose Armature modifier preserves volume (dual quaternion) is "
+        "read as a linear skin by every application: 1.5 cm off at a 150 degree "
+        "twist in Maya, the skin's method itself unset (measured on 5.1.2). Maya's "
+        "writer states it on every skin, and Blender's importer reads none "
+        "(FbxUtils._land_skinning does)."
     ),
     tracker="https://projects.blender.org/blender/blender/issues (io_scene_fbx)",
 )
 
 
-@LIGHT_SHADOWS.replaces
-def _read_light(original, fbx_tmpl, fbx_obj, settings):
-    """Read the light as upstream does, its shadow setting read from the
-    property the FBX states it in (``CastShadows``) and landing where Cycles
-    keeps it: the light's own ``use_shadow``.
+@SKIN_METHODS.replaces
+def _write_skin_methods(original, root, arm_obj, scene_data) -> None:
+    """Write the armature's deformers as upstream does, then state on each skin
+    the method its mesh's Armature modifier deforms by."""
+    from io_scene_fbx.fbx_utils import elem_data_single_string, get_fbx_uuid_from_key
 
-    For the call alone, Cycles' light settings answer ``cast_shadow`` with
-    their light's ``use_shadow``, so every line of the reader stays upstream's.
-    Without Cycles, or with one that states the setting, it is read as it is.
-    """
-    import bpy
-    from io_scene_fbx import import_fbx as reader
-
-    # The type Cycles registered its ``Light.cycles`` pointer with.
-    held = getattr(vars(bpy.types.Light).get("cycles"), "keywords", {}).get("type")
-    if held is None or "cast_shadow" in held.bl_rna.properties:
-        lamp = original(fbx_tmpl, fbx_obj, settings)
-    else:
-        held.cast_shadow = property(
-            lambda self: self.id_data.use_shadow,
-            lambda self, value: setattr(self.id_data, "use_shadow", value),
+    original(root, arm_obj, scene_data)
+    skins = scene_data.data_deformers_skin.get(arm_obj)
+    if not skins:
+        return
+    # An element holds its values packed: the id as the 8 bytes it is written in.
+    written = {e.props[0]: e for e in root.elems if e.id == b"Deformer" and e.props}
+    for skin_key, mesh, _clusters in skins.values():
+        skin = written.get(get_fbx_uuid_from_key(skin_key).to_bytes(8, "little", signed=True))
+        if skin is None or any(child.id == b"SkinningType" for child in skin.elems):
+            continue
+        volume = any(
+            m.type == "ARMATURE" and m.object == arm_obj.bdata and m.use_deform_preserve_volume
+            for m in mesh.bdata.modifiers
         )
-        try:
-            lamp = original(fbx_tmpl, fbx_obj, settings)
-        finally:
-            del held.cast_shadow
-    props = (
-        reader.elem_find_first(fbx_obj, b"Properties70"),
-        reader.elem_find_first(fbx_tmpl, b"Properties70", reader.fbx_elem_nil),
-    )
-    lamp.use_shadow = reader.elem_props_get_bool(props, b"CastShadows", lamp.use_shadow)
-    return lamp
+        elem_data_single_string(skin, b"SkinningType", b"DualQuaternion" if volume else b"Linear")
 
 
-def _read_spot():
-    """``(stated, read)``: a spot set apart from every default, as set and as
-    the FBX reader reads it back from what the FBX writer wrote of it, each as
-    it stands (stock, or the replacement inside
-    :meth:`~pythontk.UpstreamPatch.applied`); *read* is None where the reader
-    aborted on it.
+def _written_skins() -> dict:
+    """``{mesh: method}`` (``ptk.FbxFile.skinning_methods``) the FBX writer
+    states for a mesh its Armature modifier preserves the volume of and one it
+    does not, as it stands (the stock writer, or the replacement inside
+    :meth:`~pythontk.UpstreamPatch.applied`).
 
-    Written and read in a scene of its own, removed after. Shared by the probe
-    below and by ``test_fbx_utils`` (internal: a fixture, not surface), so both
+    Written from a scene of its own, removed after. Shared by the probe below
+    and by ``test_fbx_utils`` (internal: a fixture, not surface), so both
     measure one file.
     """
-    import math
     import os
     import tempfile
 
     import bpy
 
-    stated = {
-        "energy": 250.0,
-        "color": (1.0, 0.5, 0.25),
-        "spot_size": math.radians(60.0),
-        "spot_blend": 0.25,
-        "use_shadow": False,
-    }
-    scene = bpy.data.scenes.new("read_spot")
-    light = bpy.data.lights.new("read_spot", "SPOT")
-    spot = bpy.data.objects.new("read_spot", light)
-    kept = set(bpy.data.objects) | set(bpy.data.lights)
+    scene = bpy.data.scenes.new("written_skins")
+    arm = bpy.data.armatures.new("written_skins")
+    rig = bpy.data.objects.new("written_skins", arm)
+    meshes, objects = [], []
     try:
-        scene.collection.objects.link(spot)
-        for setting, value in stated.items():
-            setattr(light, setting, value)
-        with tempfile.TemporaryDirectory() as folder:
-            path = os.path.join(folder, "spot.fbx")
-            with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+        scene.collection.objects.link(rig)
+        with bpy.context.temp_override(
+            scene=scene, view_layer=scene.view_layers[0], object=rig, active_object=rig
+        ):
+            scene.view_layers[0].objects.active = rig
+            bpy.ops.object.mode_set(mode="EDIT")
+            bone = arm.edit_bones.new("bend")
+            bone.head, bone.tail = (0.0, 0.0, 0.0), (0.0, 0.0, 1.0)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            for name, volume in (("twisted", True), ("bent", False)):
+                mesh = bpy.data.meshes.new(name)
+                mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 0, 1)], [], [(0, 1, 2)])
+                obj = bpy.data.objects.new(name, mesh)
+                meshes.append(mesh), objects.append(obj)
+                scene.collection.objects.link(obj)
+                obj.parent = rig
+                obj.vertex_groups.new(name="bend").add(range(3), 1.0, "REPLACE")
+                skin = obj.modifiers.new("Armature", "ARMATURE")
+                skin.object, skin.use_deform_preserve_volume = rig, volume
+            with tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "skins.fbx")
                 bpy.ops.export_scene.fbx(filepath=path, bake_anim=False)
-                try:
-                    bpy.ops.import_scene.fbx(filepath=path)
-                except RuntimeError as error:
-                    if "cast_shadow" not in str(error):
-                        raise
-                    return stated, None
-        read = next(o.data for o in scene.objects if o not in kept and o.type == "LIGHT")
-        return stated, {
-            setting: tuple(read.color) if setting == "color" else getattr(read, setting)
-            for setting in stated
-        }
+                return ptk.FbxFile.load(path).skinning_methods()
     finally:
-        made = [d for held in (bpy.data.objects, bpy.data.lights) for d in held if d not in kept]
-        bpy.data.batch_remove([*made, spot, light])
+        bpy.data.batch_remove([*objects, rig, *meshes, arm])
         bpy.data.scenes.remove(scene)
 
 
-@LIGHT_SHADOWS.detects
-def _lights_still_abort() -> bool:
-    """Whether the STOCK reader still aborts on a light the STOCK writer wrote,
-    or reads it with another shadow setting than the one written."""
-    stated, read = _read_spot()
-    return read is None or read["use_shadow"] != stated["use_shadow"]
+@SKIN_METHODS.detects
+def _methods_still_unstated() -> bool:
+    """Whether the STOCK writer still states no method for either skin."""
+    return not _written_skins()
+
+
+ORTHO_WRITTEN = ptk.UpstreamPatch(
+    name="io_scene_fbx: an orthographic camera is written with its scale for its zoom",
+    target="io_scene_fbx.export_fbx_bin:fbx_data_camera_elements",
+    reason=(
+        "It writes ortho_scale, a width in scene units, as OrthoZoom, which the FBX "
+        "SDK counts in views 30 of the file's units wide (Maya writes a 150 cm wide "
+        "camera as 5): a camera 1.5 m wide landed in Maya 45 cm wide (measured on "
+        "5.1.2)."
+    ),
+    tracker="https://projects.blender.org/blender/blender/issues (io_scene_fbx)",
+)
+
+
+@ORTHO_WRITTEN.replaces
+def _write_camera(original, root, cam_obj, scene_data) -> None:
+    """Write the camera as upstream does, its ``OrthoZoom`` restated as the
+    format counts it: the view's WIDTH, whichever side ``ortho_scale`` measures
+    here (the longer one, or the one the camera's Sensor Fit names)."""
+    from io_scene_fbx.fbx_utils import elem_props_set
+
+    original(root, cam_obj, scene_data)
+    camera = cam_obj.bdata.data
+    wide = camera.ortho_scale
+    if camera.type == "ORTHO":
+        corners = [corner.x for corner in camera.view_frame(scene=scene_data.scene)]
+        wide = max(corners) - min(corners)
+    for props in (e for e in root.elems[-1].elems if e.id == b"Properties70"):
+        props.elems[:] = [p for p in props.elems if p.props[0][4:] != b"OrthoZoom"]  # after its length
+        elem_props_set(
+            props, "p_double", b"OrthoZoom", wide * scene_data.settings.global_scale / ptk.FbxWriter.ZOOM_WIDTH
+        )
+
+
+def _written_zoom(width: int = 1920, height: int = 1080) -> float:
+    """The ``OrthoZoom`` the FBX writer states, as it stands (the stock writer,
+    or the replacement inside :meth:`~pythontk.UpstreamPatch.applied`), for an
+    orthographic camera whose ``ortho_scale`` is 1.5 in a scene of meters
+    rendered *width* by *height*: 5, a view 150 cm wide, for a wide picture.
+
+    Written from a scene of its own, removed after. Shared by the probe below
+    and by ``test_fbx_utils`` (internal: a fixture, not surface), so both
+    measure one file.
+    """
+    import os
+    import tempfile
+
+    import bpy
+
+    scene = bpy.data.scenes.new("written_zoom")
+    camera = bpy.data.cameras.new("written_zoom")
+    obj = bpy.data.objects.new("written_zoom", camera)
+    try:
+        scene.collection.objects.link(obj)
+        scene.render.resolution_x, scene.render.resolution_y = width, height
+        camera.type, camera.ortho_scale = "ORTHO", 1.5
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "zoom.fbx")
+            with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+                bpy.ops.export_scene.fbx(filepath=path, bake_anim=False)
+            fbx = ptk.FbxFile.load(path, raw_payloads=False)
+        return next(
+            row["props"][4]
+            for record in fbx.iter_objects()
+            if record["name"] == "NodeAttribute"
+            for block in record["children"]
+            if block["name"] == "Properties70"
+            for row in block["children"]
+            if row["props"][0] == b"OrthoZoom"
+        )
+    finally:
+        bpy.data.objects.remove(obj)
+        bpy.data.cameras.remove(camera)
+        bpy.data.scenes.remove(scene)
+
+
+@ORTHO_WRITTEN.detects
+def _scale_still_written_as_zoom() -> bool:
+    """Whether the STOCK writer still states that camera's zoom as its scale."""
+    return abs(_written_zoom() - 5.0) > 1e-4
 
 
 PUNCTUAL_SPEC = ptk.UpstreamPatch(

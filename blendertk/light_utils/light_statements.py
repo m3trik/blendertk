@@ -45,7 +45,7 @@ nor a light are reported by name; nothing is built on them.
 
 import logging
 import math
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import pythontk as ptk
 
@@ -472,56 +472,23 @@ class LightStatements(_LightStatementsInternal, ptk.HelpMixin):
     def entries(
         cls,
         objects: Optional[Iterable[Any]] = None,
-        path: Optional[Callable[[Any], Sequence[str]]] = None,
-        *,
-        aim: bool = False,
     ) -> Tuple[List[Dict[str, Any]], List[str]]:
         """The bridge sidecar's ``lights`` entries for *objects*' lights
         (``ptk.LightTransfer``): what a Blender sender writes.
 
-        Each light stated (:meth:`read`) is keyed to its node's path in the
-        carrier, and marked ``hidden`` when it contributes nothing (off in
+        Each light stated (:meth:`read`) is keyed to its node's path by the
+        object names, and marked ``hidden`` when it contributes nothing (off in
         renders, or at energy 0).
 
         Parameters:
             objects: As :meth:`read` (default: every light of the scene).
-            path: ``path(obj)`` -> the node's path in the carrier, root to node,
-                each name spelled as the route's exporter writes it. Default: the
-                object names (the FBX exporter writes an object's name as it is);
-                the USD route passes the prim names Blender's exporter writes.
-            aim: The carrier loses the node's rotation (the FBX route): each entry
-                carries the light's -Z and local X in Blender's world axes,
-                ``axis_up`` ``"Z"``.
 
         Returns:
             tuple: ``(entries, notices)``: the section's entries, and :meth:`read`'s notices.
         """
-        from mathutils import Vector
-
-        from blendertk.xform_utils.matrices import Matrices
-
-        if path is None:
-            path = cls._names
         pairs, notices = cls.read(objects)
-        out: List[Dict[str, Any]] = []
-        for obj, statement in pairs:
-            turn = {}
-            if aim:
-                axes = Matrices.authored_world(obj).to_3x3()
-                turn = {
-                    "aim": list((axes @ Vector((0.0, 0.0, -1.0))).normalized()),
-                    "right": list((axes @ Vector((1.0, 0.0, 0.0))).normalized()),
-                    "axis_up": "Z",
-                }
-            out.append(
-                ptk.LightTransfer.entry(
-                    list(path(obj)),
-                    statement,
-                    hidden=bool(obj.hide_render or not obj.data.energy),
-                    **turn,
-                )
-            )
-        return out, notices
+        entry = ptk.LightTransfer.entry
+        return [entry(list(cls._names(obj)), said, hidden=bool(obj.hide_render or not obj.data.energy)) for obj, said in pairs], notices
 
     @classmethod
     def build(cls, obj: Any, statement: Dict[str, Any]) -> Tuple[Any, List[str]]:

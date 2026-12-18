@@ -1,13 +1,14 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Maya bridge engine -- export the Blender selection and run a chosen import template in Maya.
+"""Maya bridge engine -- write the Blender selection as a Maya scene and open it in Maya.
 
 The Blender half of the Maya<->Blender object hand-off (``btk.MayaBridge`` <-> ``mtk.BlenderBridge``).
 A thin :class:`pythontk.ScriptLaunchBridge` subclass: the shared ``send()`` skeleton, the template
-discovery / ``BRIDGE_MODES`` / ``__KEY__`` substitution machinery, and the
+discovery / a script's header / ``__KEY__`` substitution machinery, and the
 render-script-then-launch-a-fresh-app deliverer all live upstream in
-:mod:`pythontk.core_utils.handoff.app_handoff`. The Blender-side selection + FBX export come from
-:class:`blendertk.env_utils.handoff_export.BlenderExportMixin` (shared with the Unity bridge). This
+:mod:`pythontk.core_utils.handoff`. The Blender-side selection comes from
+:class:`blendertk.env_utils.handoff_export.BlenderExportMixin` (shared with the Unity bridge), the file
+from :class:`~blendertk.env_utils.ma_file.ma_stating.MaStating`: a ``.ma``, Maya's own scene text. This
 file owns only the Maya-specific bits, declared as a :class:`pythontk.ScriptLaunchSpec` dataclass
 (executable discovery + the ``-command`` MEL wrapper that exec's the rendered Python template) plus
 the parameter bindings.
@@ -15,8 +16,7 @@ the parameter bindings.
 Two delivery *modes* ride the one export pipeline (:attr:`spec` / :attr:`run_spec`, dispatched by
 ``HandoffBridge.deliverers``): ``send_to`` launches an interactive Maya on the ``import`` template,
 and ``save_as`` (:meth:`~pythontk.ScriptLaunchBridge.save_as`) runs ``mayapy`` headlessly on
-``templates/_save_scene.py`` and returns a written ``.ma`` -- same FBX, same material manifest, no
-second export path.
+``templates/_save_scene.py`` and returns a written ``.ma`` -- the same file, read the same way.
 
 Its panel is tentacle's DCC Bridge (the Maya Bridge in Blender, ``slots/tools/dcc_bridge.py``),
 which reads :meth:`MayaBridge.params_registry` and :attr:`MayaBridge.TEMPLATE_DIR` off this
@@ -27,9 +27,10 @@ Windows-focused (Maya install layout).
 
 from __future__ import annotations
 
+import contextlib
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Tuple
 
 import pythontk as ptk
 from pythontk import SAVE_AS, SEND_TO
@@ -48,7 +49,6 @@ _TEMPLATE_DIR = _PKG_DIR / "templates"
 # need a UI toolkit to know that materials default to on. Mirror of mayatk's.
 DEFAULTS: Dict[str, Any] = {
     "SCOPE": "selected",
-    "CARRIER": "fbx",
     "INCLUDE_MATERIALS": True,
     "INCLUDE_SCENE_DATA": True,
     # The sent lights, each with its statement in the manifest (mirror of mayatk's).
@@ -153,13 +153,15 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
     counterpart is ``mayatk.BlenderBridge``. All Maya-specific config is the :data:`_SPEC` /
     :data:`_RUN_SPEC` dataclasses; this class adds only the Blender parameter bindings.
 
-    Two ways out::
+    Three ways out::
 
         bridge.send(objects)                  # -> a fresh interactive Maya
         bridge.save_as("C:/out/asset.ma")     # -> a .ma on disk (blocking, headless mayapy)
+        bridge.write_transfer("C:/out/asset.ma")  # -> what both hand Maya, as one file
 
     ``save_as`` is Blender's "export to Maya's native format": no Maya window, no manual import
-    step, and ``objects=None`` means the whole scene rather than the selection.
+    step, and ``objects=None`` means the whole scene rather than the selection; so it does to
+    ``write_transfer``, which needs no Maya and is read by ``mayatk.BlenderSceneImport``.
     """
 
     spec = _SPEC
@@ -167,23 +169,18 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
     #: The template folder (``templates/*.py``, both specs' ``template_dir``): what
     #: tentacle's Maya Bridge lists, reads each template's rows from, and opens.
     TEMPLATE_DIR = _TEMPLATE_DIR
-    # Both carriers: Maya reads USD natively through mayaUsd (the receiving
-    # templates route on the payload's extension). FBX first -- the shipped
-    # default; USD is the opt-in parallel, refused for linked duplicates (the
-    # mixin's ``usd_flattens_instances`` stays False: this is a scene hand-off).
-    carriers = ("fbx", "usd")
+    target_package = "mayatk"
+    target_without = (
+        "the scene opens in Maya with its rigs, lights, materials and keys, and leaves its "
+        "shots, its sounds and what only Arnold reads of a light behind"
+    )
+    # Maya's own scene text.
+    carriers = ("ma",)
     # ``save_as`` writes Maya's native scene format; a bare path gets ".ma" (ascii is
     # diffable, greppable, and survives a version bump -- ``.mb`` only on request).
     save_extensions = (".ma", ".mb")
-    # One whole take, never a per-shot split: Maya's importer plays one take,
-    # and the shots cross as manifest data (the ``shots`` section) that mayatk
-    # lands in the Shot Sequencer.
-    split_takes = False
-    # The sent lights cross, each stated in the manifest's ``lights`` section.
-    include_lights = DEFAULTS["INCLUDE_LIGHTS"]
-    # Both scenes are on this machine: Maya's materials name this scene's own
-    # files, and a file node cannot read an image out of an FBX.
-    embed_textures = False
+    #: A whole scene crosses with its motion, whatever the panel's row was left at.
+    scene_params = {"INCLUDE_ANIMATION": True}
     #: Blender's ``file_format`` values Maya's file node opens as 0 x 0
     #: (measured on 2025): an image in one, on disk or stored, is sent as a PNG.
     MAYA_UNREADABLE_FORMATS = ("WEBP",)
@@ -232,6 +229,23 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         )
         return str(candidate) if candidate.is_file() else None
 
+    def save_as(self, out_path: str, objects: Optional[List[Any]] = None, **asked: Any) -> Optional[Dict[str, Any]]:
+        """:meth:`~pythontk.ScriptLaunchBridge.save_as`, and with no Maya on this
+        machine a ``.ma`` all the same: what Maya would be handed is a scene it opens.
+        What Maya finishes in it waits, and the log says so."""
+        out = self.resolve_save_path(out_path)
+        if self.headless_app_path or not out.lower().endswith(".ma"):
+            return super().save_as(out, objects, **asked)
+        kept = {name: value for name, value in asked.items() if name not in ("template", "timeout")}  # Maya's run's alone
+        written = self.write_transfer(out, objects, **kept)
+        if not written:
+            return None
+        self.logger.warning(
+            f"No Maya on this machine: {os.path.basename(written)} is written without it. It opens with its rigs, "
+            "lights, materials and keys; its shots and sounds land when mayatk imports it."
+        )
+        return {"output": written}
+
     # ------------------------------------------------------------------ parameter bindings
     @classmethod
     def params_registry(cls):
@@ -257,14 +271,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
             context = self.params_registry().render_context(params)
         except ImportError:  # no Qt -- pythontk's plain Python-literal formatting
             context = super().render_context(params)
-        # Mirror of mtk.BlenderBridge: the launched child must be able to import
-        # the toolkit or the material rebuild silently degrades to "mayatk
-        # unavailable". Maya honors PYTHONPATH where Blender does not, so this leg
-        # happened to work wherever mayatk was already on it -- by environment
-        # luck, not by construction. Only the two roots the template needs are
-        # passed, never Blender's whole sys.path (its 3.13 stdlib must not shadow
-        # Maya's 3.11).
-        context["EXTRA_SYS_PATH"] = repr(self.import_roots("mayatk", "pythontk"))
+        context.update(self.toolkit_context(_TEMPLATE_DIR / "_landing.py"))
         # What the Maya side names the media after that has no file of its own
         # (``<sourceimages>/<this scene's name>``).
         from blendertk.node_utils.data_nodes import DataNodes
@@ -277,182 +284,356 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         return context
 
     # ------------------------------------------------------------------ payload
-    def _produce(self, objects, request):
-        """Export the FBX (via the mixin), then put the manifest in it.
+    def convert_scene(
+        self,
+        scene_path: str,
+        out_path: str,
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        media_dir: Optional[str] = None,
+    ) -> Optional[str]:
+        """Open the ``.blend`` at *scene_path* in THIS session and write it as a
+        ``.ma`` (:meth:`write_transfer`): what a pull into Maya runs in a Blender of
+        its own. It replaces what the session holds, so never call it in a person's.
 
-        Blender's FBX exporter only carries images wired (almost) directly into
-        Principled sockets -- packed ORM/MSAO through SeparateColor, AO multiplies
-        and node-group plumbing export as NOTHING, so real production materials
-        arrived in Maya gray (live report). The manifest carries each textured
-        material's ORIGINAL image files (one stored in the .blend, with none on
-        disk, or in a format Maya cannot open, written out beside the payload
-        for the Maya side to keep: :meth:`_sent_image`); the Maya-side ``import`` template replays
-        it through mayatk's existing ``BlenderSceneImport`` applier -- the same
-        manifest contract the pull direction has always used. It also carries the
-        exported Empties (name + display type), which the Maya side reads to
-        restore each one as the CORRECT node type -- group vs locator -- so the
-        section is written even for a materials-off send. Best-effort: a
-        manifest failure must never cost the user the send itself.
+        Parameters:
+            scene_path: The scene.
+            out_path: The ``.ma``.
+            params: As :meth:`write_transfer`.
+            media_dir: Where an image stored in the .blend, with no file of its
+                own, is written; beside the ``.ma`` by default.
 
-        The walk covers ``Payload.extras["export_set"]`` -- the mixin's
-        hierarchy closure -- not the caller's seed list: a group-Empty send
-        must manifest its DESCENDANT meshes' materials.
+        Returns:
+            Its path, or ``None`` on a handled, already-logged failure.
         """
-        payload = super()._produce(objects, request)
-        export_set = payload.extras.get("export_set") or objects
-        try:
-            self._write_manifest(
-                export_set,
-                payload.primary,
-                include_materials=bool(request.params.get("INCLUDE_MATERIALS", True)),
-                include_scene_data=bool(
-                    request.params.get(
-                        "INCLUDE_SCENE_DATA", DEFAULTS["INCLUDE_SCENE_DATA"]
-                    )
-                ),
-                include_lights=self._includes_lights(request.params),
-            )
-        except Exception:  # noqa: BLE001
-            self.logger.warning(
-                "No manifest written; Maya keeps the FBX-carried materials "
-                "and falls back to the children-based Empty repair.",
-                exc_info=True,
-            )
-        return payload
+        import bpy
 
-    def _write_manifest(
+        bpy.ops.wm.open_mainfile(filepath=os.path.abspath(str(scene_path)), load_ui=False)
+        kept = {"media_dir": media_dir} if media_dir else {}
+        return self.write_transfer(out_path, params=params, **kept)
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _maya_names(objects) -> Iterator[Dict[str, str]]:
+        """*objects* and the materials they wear under names Maya can hold, for the
+        write alone: yields ``{was: is}`` of the objects, and puts every name back.
+
+        Maya reads no node whose name holds anything but letters, digits and
+        underscores (``CABINET.001``), a namespace's ``:`` aside (``ptk.MaText.spelled``).
+        A spelling already taken gets a number; a linked library's name is not this
+        file's to change, and stays."""
+        import bpy
+
+        sent = set(objects)
+        worn = {slot.material for o in objects for slot in o.material_slots if slot.material}
+        names: Dict[str, str] = {}
+        changed: List[Tuple[Any, str]] = []
+        try:
+            for block, renamed in ((bpy.data.objects, sent), (bpy.data.materials, worn)):
+                taken = {item.name for item in block}
+                # A list first: the collection is ordered by name, so it reorders
+                # under a rename.
+                for item in [item for item in block if item in renamed]:
+                    was = name = item.name
+                    if item.library is None:
+                        name = safe = ptk.MaText.spelled(was)
+                        index = 1
+                        while name != was and name in taken:
+                            name, index = f"{safe}_{index}", index + 1
+                    if name != was:
+                        taken.add(name)
+                        changed.append((item, was))
+                        item.name = name
+                    if renamed is sent:
+                        names[was] = item.name
+            yield names
+        finally:
+            for item, was in changed:
+                item.name = was
+
+    def _produce(self, objects, request):
+        """State *objects* as a ``.ma`` (:meth:`_state`), and beside them what that has no
+        place for, which the Maya side lands (mayatk's ``BlenderSceneImport.import_payload``).
+
+        The scene is a person's, open in front of them, so everything the write needs
+        changed is put back: the names Maya cannot hold (:meth:`_maya_names`) and what is
+        hidden (Blender evaluates no hidden object: it would be written at the world's
+        origin). Animation is written only where something reads time.
+
+        ``Payload.extras["export_set"]`` is what was written: the hierarchy closure of
+        *objects*.
+        """
+        from blendertk.anim_utils._anim_utils import AnimUtils
+        from blendertk.anim_utils.shots.shot_sequencer.sequencer_host import SequencerHost
+
+        params = {**DEFAULTS, **request.params}
+        rig_mode = params.get("RIG_MODE") or "auto"
+        if rig_mode not in ptk.RIG_MODES:
+            raise ValueError(f"RIG_MODE must be one of {ptk.RIG_MODES}, not {rig_mode!r}")
+        # A scene nothing reads time in holds one pose, whatever constraints and
+        # drivers it holds and however long its range: it crosses as a still.
+        params["INCLUDE_ANIMATION"] = (
+            self._includes_animation(params) and AnimUtils.scene_reads_time()
+        )
+        objects = self.scope_closure(self._settled(objects), params)
+        if not params["INCLUDE_LIGHTS"]:
+            # One that holds something stays, as the group it is then.
+            objects = [obj for obj in objects if obj.type != "LIGHT" or obj.children]
+        path = request.get("payload_path") or self._make_payload_path(
+            self.payload_extension(request)
+        )
+        with SequencerHost.transient_edit(), self._maya_names(objects) as names:
+            stating = self._stating(objects, params, names)
+            sections = self._manifest_sections(
+                objects,
+                path,
+                params,
+                rig=rig_mode == "rig",
+                names=names,
+                media_dir=request.get("media_dir"),
+                told=stating.told,
+            )
+            self._state(stating, objects, path, sections)
+        return ptk.Payload(primary=path, extras={"export_set": objects})
+
+    def _stating(self, objects: List[Any], params: Dict[str, Any], names: Mapping[str, str]) -> Any:
+        """What writes *objects* as a ``.ma`` (``MaStating``), told what a person knows
+        each by where the write renamed it (*names*, :meth:`_maya_names`)."""
+        import bpy
+
+        from blendertk.env_utils.ma_file.ma_stating import MaStating
+
+        scene = bpy.context.scene
+        return MaStating(
+            objects,
+            (scene.frame_start, scene.frame_end) if params["INCLUDE_ANIMATION"] else None,
+            self.logger,
+            units=bool(params["APPLY_UNIT_SCALE"]),
+            triangulate=bool(params["TRIANGULATE"]),
+            materials=bool(params["INCLUDE_MATERIALS"]),
+            up=params.get("UP_AXIS") or "y",
+            known={is_: was for was, is_ in names.items() if is_ != was},
+        )
+
+    def _state(self, stating: Any, objects: List[Any], path: str, sections: Dict[str, Any]) -> None:
+        """Write *objects* as the ``.ma`` at *path* (*stating*, :meth:`_stating`): their
+        geometry, places and motion, and each of *sections* the file can state; what is left
+        of them goes with it."""
+        from blendertk.anim_utils._anim_utils import AnimUtils
+
+        with AnimUtils.evaluable_override(objects):
+            stating.write(path, sections)
+        for notice in stating.notices:
+            self.logger.warning(notice)
+        self._put_manifest(stating.left, path)
+
+    def _read(self, what: str, section: Callable[[], Any]) -> Any:
+        """*section*'s answer; one that cannot be read is left out and said, and the
+        rest still crosses."""
+        try:
+            return section()
+        except Exception:  # noqa: BLE001
+            self.logger.warning(f"{what} could not be read: sent without.", exc_info=True)
+            return None
+
+    def _manifest_sections(
         self,
         objects,
-        fbx_path: str,
-        include_materials: bool = True,
-        include_scene_data: bool = True,
-        include_lights: bool = False,
-    ) -> None:
-        """Write the payload's manifest for *objects* (no-op when there is nothing to say).
+        path: str,
+        params: Mapping[str, Any],
+        rig: bool = False,
+        names: Optional[Mapping[str, str]] = None,
+        media_dir: Optional[str] = None,
+        told: Optional[Callable[[str], str]] = None,
+    ) -> Dict[str, Any]:
+        """What is said of *objects* beside their geometry, each section that has something
+        to say. One that cannot be read is left out and said.
 
-        *include_lights* adds the ``lights`` section (:meth:`_manifest_lights`):
-        each sent light's statement, keyed to its node as the carrier spells it.
-
-        Same schema as the pull direction's collector in
-        ``mayatk/env_utils/blender_bridge/templates/_import_scene.py`` (kept in
-        step by hand -- that copy is dependency-free by template contract and runs
-        the whole scene; this one is in-process and scoped to the exported set):
-        one entry per material with its resolved image files, plus
-        ``scene_materials`` naming EVERY material on the set so the Maya side's
-        rename-on-clash matching can't claim an untextured sibling, plus
-        ``empties`` (see :meth:`_manifest_empties`) and ``instances`` (see
-        :meth:`_manifest_instances`).
-
-        *include_scene_data* adds the scene's portable records
-        (``DataNodes.transfer_sections``): the shots under ``shots`` and every
-        other one keyed under ``records``, memberships and ledger claims
-        scoped to the export set -- neither carrier has a place for them, and
-        mayatk's ``BlenderSceneImport`` lands them through the same engine.
-        Names are recorded as Blender spells them; the Maya side respells
-        through its importer (``FBXASC`` off an FBX, the sanitized prim off a
-        USD), as it does for every other section.  Written atomically
-        (``ptk.HandoffManifest``): a send that died mid-write must not leave a
-        truncated manifest the consumer would read as "nothing to say".
+        Parameters:
+            objects: What is written: the hierarchy closure, each as it is named in the file.
+            path: The file they are said of.
+            params: What the send asks for, a panel's rows.
+            rig: Say the scene's rig, for the file to hold where it can.
+            names: ``{was: is}`` of the objects renamed for the write
+                (:meth:`_maya_names`): a record holds the names a person knows.
+            media_dir: Where an image with no file of its own is written
+                (:meth:`_sent_image`); ``<path>.media`` by default.
+            told: What the file holds an object written as a name by
+                (``MaStating.told``): a record names each node so, a path where two
+                share a name.
         """
-        import bpy
-
+        from blendertk.env_utils._env_utils import EnvUtils
         from blendertk.node_utils.data_nodes import DataNodes
 
-        empties = self._manifest_empties(objects)
-        instances = self._manifest_instances(objects)
-        lights = self._manifest_lights(objects, fbx_path) if include_lights else []
-        scene_data = (
-            DataNodes.transfer_sections(
-                objects=[o if isinstance(o, str) else o.name for o in objects]
-            )
-            if include_scene_data
-            else {}
-        )
-        def sent(image):
-            return self._sent_image(image, fbx_path)
+        names = dict(names or {})
+        known_as = {is_: was for was, is_ in names.items()}
 
-        entries: List[Dict[str, Any]] = []
-        by_material: Dict[str, Dict[str, Any]] = {}
-        scene_materials: List[str] = []
-        for obj in objects if include_materials else ():
-            obj = bpy.data.objects.get(obj) if isinstance(obj, str) else obj
-            if obj is None or obj.type != "MESH":
-                continue
-            for slot in obj.material_slots:
-                mat = slot.material
-                if mat is None:
-                    continue
-                if mat.name not in scene_materials:
-                    scene_materials.append(mat.name)
-                if mat.name in by_material:
-                    entry = by_material[mat.name]
-                    if obj.name not in entry["objects"]:
-                        entry["objects"].append(obj.name)
-                    continue
-                files, image_nodes = self._material_files(mat, sent)
-                entry = self._material_entry(
-                    mat, [obj.name], files, images=image_nodes, sent=sent
-                )
-                if image_nodes == 0 and not entry.get("props"):
-                    # Nothing to state (no image, and no Principled BSDF to
-                    # read a value from): the carrier's material stands. A
-                    # material of values alone is an entry of them.
-                    continue
-                by_material[mat.name] = entry
-                # File-less entries are written too: a textured material whose
-                # image paths never resolved (a broken link, a generated image)
-                # must surface as a NAMED warning Maya-side, never as gray
-                # geometry.
-                entries.append(entry)
-        if not entries and not empties and not instances and not scene_data and not lights:
-            return
+        def spell(name: str) -> str:
+            # A record may name what is not in the set, or gone: spelled alike.
+            written = names.get(name) or (ptk.MaText.spelled(name) if names else name)
+            return told(written) if told else written
+
+        # By the name a record knows each by, and by the one it is found under now.
+        known = list(dict.fromkeys(name for o in objects for name in (known_as.get(o.name, o.name), o.name)))
+        store = media_dir or os.path.splitext(path)[0] + ".media"
+        said = ptk.HandoffManifest
+        rows = (
+            (said.EMPTIES, True, "Empties", lambda: self._manifest_empties(objects)),
+            (said.VISIBILITY, True, "What the screen hides", lambda: self._manifest_visibility(objects)),
+            (said.SCENE, True, "The time setup", EnvUtils.scene_settings),
+            (said.LIGHTS, params["INCLUDE_LIGHTS"], "Lights", lambda: self._manifest_lights(objects)),
+            (said.KEYS, params["INCLUDE_ANIMATION"], "The keys set by hand", lambda: self.key_curves(objects, told)),
+            (said.RIG, rig, "The rig", lambda: self._manifest_rig(params)),
+            # Sections of their own: the shots' and the other records', the materials' and their names.
+            (None, params["INCLUDE_SCENE_DATA"], "Scene records", lambda: DataNodes.transfer_sections(spell=spell, objects=known)),
+            (None, params["INCLUDE_MATERIALS"], "Materials", lambda: self._manifest_materials(objects, store)),
+        )
+        sections: Dict[str, Any] = {}
+        for name, wanted, what, read in rows:
+            got = self._read(what, read) if wanted else None
+            sections.update({name: got} if name else got or {})
+        return {name: section for name, section in sections.items() if section}
+
+    def _put_manifest(self, said: Dict[str, Any], path: str) -> None:
+        """Put the sections *said* in the file at *path*, and say what they carry."""
         manifest_cls = ptk.HandoffManifest
-        manifest_cls.build(
-            **{
-                manifest_cls.VERSION_KEY: manifest_cls.VERSION,
-                manifest_cls.MATERIALS: entries,
-                manifest_cls.SCENE_MATERIALS: scene_materials,
-                manifest_cls.EMPTIES: empties,
-                # Absent = no light sent.
-                manifest_cls.LIGHTS: lights or None,
-                # Absent = no linked duplicate in the set; the consumer gates
-                # its replay, and the spelling check, on the section.
-                **(
-                    {
-                        manifest_cls.INSTANCES: instances,
-                        manifest_cls.FORMAT_KEY: manifest_cls.FORMAT_NAMES,
-                    }
-                    if instances
-                    else {}
-                ),
-                **scene_data,
-            }
-        ).write(fbx_path)
-        carried = [k for k in scene_data if k != manifest_cls.RECORDS] + sorted(
-            scene_data.get(manifest_cls.RECORDS) or {}
-        )
-        self.logger.info(
-            f"Manifest: {len(entries)} material(s), "
-            f"{len(empties)} Empty(ies), "
-            f"{len(lights)} light(s), "
-            f"{len(instances)} linked-duplicate set(s)"
-            + (f", scene data ({', '.join(carried)})" if carried else "")
-            + " carried."
-        )
+        if not said:
+            return
+        manifest_cls.build(**{manifest_cls.VERSION_KEY: manifest_cls.VERSION, **said}).write(path)
 
-    def _manifest_lights(self, objects, payload_path: str) -> List[Dict[str, Any]]:
-        """The ``lights`` section for the lights among *objects*
-        (``btk.LightStatements.entries``), each keyed to its node as the
-        carrier's exporter spells it: on FBX the object names (Blender's FBX
-        writer keeps a name as it is; Maya's importer escapes what Maya cannot
-        hold, and the Maya side respells), with the light's aim, since the
-        carrier reconciles a light's axis; on USD the object's prim
-        (``UsdUtils.export_prim_path``, no root prim), which Maya's importer reads
-        with the light's as one (``ptk.UsdObjects``). What a light's read
-        reported is logged by name."""
+        def count(name: str) -> int:
+            return len(said.get(name) or ())
+
+        records = [manifest_cls.SHOTS] * (manifest_cls.SHOTS in said) + sorted(
+            said.get(manifest_cls.RECORDS) or {}
+        )
+        carried = [
+            f"{count(manifest_cls.MATERIALS)} material(s)",
+            f"{count(manifest_cls.LIGHTS)} light(s)",
+            records and f"scene data ({', '.join(records)})",
+        ]
+        self.logger.info(f"For the Maya side to finish: {', '.join(part for part in carried if part)}.")
+
+    def _manifest_materials(self, objects, media_dir: str) -> Dict[str, Any]:
+        """The ``materials`` section of *objects*, and ``scene_materials``, every one
+        they wear; ``{}`` where none states anything.
+
+        One entry per material (:meth:`_material_entry`), naming its own image files
+        (one stored in the .blend, with none on disk, or in a format Maya cannot open,
+        written out under *media_dir*: :meth:`_sent_image`). An entry whose images
+        never resolved (a broken link, a generated image) is written too: it must
+        surface as a named warning in Maya, never as gray geometry."""
+
+        def sent(image):
+            return self._sent_image(image, media_dir)
+
+        worn: Dict[Any, List[str]] = {}
+        for obj in objects:
+            if obj.type == "MESH":
+                for mat in dict.fromkeys(slot.material for slot in obj.material_slots if slot.material):
+                    worn.setdefault(mat, []).append(obj.name)
+        entries: List[Dict[str, Any]] = []
+        for mat, wearers in worn.items():
+            files, image_nodes = self._material_files(mat, sent)
+            entry = self._material_entry(mat, wearers, files, images=image_nodes, sent=sent)
+            # With no image, and no Principled BSDF to read a value from, it is
+            # its viewport color.
+            if image_nodes or entry.get("props"):
+                entries.append(entry)
+        if not entries:  # the names only tell the entries' materials from the rest
+            return {}
+        return {
+            ptk.HandoffManifest.MATERIALS: entries,
+            ptk.HandoffManifest.SCENE_MATERIALS: [mat.name for mat in worn],
+        }
+
+    @staticmethod
+    def _manifest_visibility(objects) -> Dict[str, Any]:
+        """The ``visibility`` section: ``{name: [[frame, 1|0], ...]}`` for an object
+        whose show/hide is keyed, in Maya's sense (1 shows), and ``{name: 0}`` for
+        one the screen does not show.
+
+        Each says itself (:meth:`_shown`). What an ancestor's keys
+        already say is left out: Maya inherits visibility and Blender does not, so
+        an import into Blender keys an ancestor's show/hide onto each descendant,
+        and sent back as they stand they would go one level deeper every round trip
+        (65 -> 85 animated objects in one, measured). An object hidden by its keys
+        is not stated hidden as well, which would pin it, and neither are the scene's
+        data nodes, which every toolkit hides for itself."""
+        from blendertk.node_utils.data_nodes import DataNodes
+
+        shown = {obj: MayaBridge._shown(obj) for obj in objects}
+        tracks = {obj: keys for obj, keys in shown.items() if isinstance(keys, list) and keys}
+        out: Dict[str, Any] = {}
+        for obj, keys in tracks.items():
+            above = obj.parent
+            while above is not None and above not in tracks:
+                above = above.parent
+            if above is None or tracks[above] != keys:
+                out[obj.name] = keys
+        for obj, state in shown.items():
+            if state == 0 and not DataNodes.is_carrier(obj.name):
+                out[obj.name] = 0
+        return out
+
+    #: What a key hides an object by, the one a person sees first.
+    _HIDES = ("hide_viewport", "hide_render")
+
+    @classmethod
+    def _shown(cls, obj: Any) -> Any:
+        """How the screen shows *obj*, in Maya's sense: 1 shown, 0 hidden, or the
+        keys that say (``[[frame, 1 | 0], ...]``; ``hide_viewport``'s before
+        ``hide_render``'s: the way to Blender lands both from one Maya channel, and
+        it is the one a person sees)."""
+        from blendertk.anim_utils._anim_utils import AnimUtils
+        from blendertk.env_utils.usd import UsdUtils
+
+        curves = {fc.data_path: fc for fc in AnimUtils.get_fcurves([obj])}
+        for path in cls._HIDES:
+            if path in curves:
+                return sorted([float(k.co[0]), 0.0 if k.co[1] else 1.0] for k in curves[path].keyframe_points)
+        return 0 if UsdUtils.hidden_objects([obj]) else 1
+
+    def _rig_frames(self, params: Dict[str, Any]) -> List[float]:
+        """The frames a send's rig is sampled at for its check: the ends and the middle
+        of the range an animated write bakes, else the frame a static one is written at."""
         import bpy
 
-        from blendertk.env_utils.usd import UsdUtils
+        scene = bpy.context.scene
+        if self._includes_animation(params):
+            start, end = scene.frame_start, scene.frame_end
+            return [float(frame) for frame in sorted({start, (start + end) // 2, end})]
+        return [float(scene.frame_current)]
+
+    def has_rig_logic(self, objects) -> bool:
+        """Whether rig logic moves what a send of *objects* ships
+        (``RigGraphExtractor.has_rig_logic``): the question a panel asks before it
+        offers ``RIG_MODE`` ``"rig"``. Twin of mayatk's ``BlenderBridge.has_rig_logic``."""
+        from blendertk.rig_utils.rig_graph_extract import RigGraphExtractor
+
+        return RigGraphExtractor().has_rig_logic(scope=self._hierarchy_closure(objects))
+
+    def _manifest_rig(self, params: Mapping[str, Any]) -> Dict[str, Any]:
+        """The ``rig`` section: the scene's rig (``RigGraphExtractor.section``), which the
+        file holds as Maya's own nodes where it can; the rest arrives as its keys."""
+        from blendertk.rig_utils.rig_graph_extract import RigGraphExtractor
+
+        section = RigGraphExtractor().section(self._rig_frames(params)) or {}
+        records = (section.get("graph") or {}).get("records") or []
+        if not records:
+            return {}
+        self.logger.info(
+            f"Rig: {len(records)} record(s) to build for Maya, "
+            f"{section['coverage'].get('unaccounted', 0)} driver(s) unaccounted."
+        )
+        return section
+
+    def _manifest_lights(self, objects) -> List[Dict[str, Any]]:
+        """The ``lights`` section for the lights among *objects*
+        (``btk.LightStatements.entries``), each keyed to its node by the object
+        names, with the light's aim. What a light's read reported is logged by name."""
+        import bpy
+
         from blendertk.light_utils.light_statements import LightStatements
 
         found = []
@@ -462,12 +643,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
                 found.append(obj)
         if not found:
             return []
-        if self.carrier_of(payload_path) == "usd":
-            lights, notices = LightStatements.entries(
-                found, path=lambda o: UsdUtils.export_prim_path(o).strip("/").split("/")
-            )
-        else:
-            lights, notices = LightStatements.entries(found, aim=True)
+        lights, notices = LightStatements.entries(found)
         for notice in notices:
             self.logger.warning(notice)
         return lights
@@ -476,11 +652,8 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
     def _manifest_empties(objects) -> List[Dict[str, str]]:
         """``[{name, display_type}, ...]`` for every EMPTY in the export set.
 
-        FBX cannot say what an Empty *was*: every null becomes a Maya locator on
-        import, and the old children-based repair then demoted EVERY parent to a
-        plain group -- including locators that legitimately parent geometry
-        (snap points, rig handles). The display type carries the author's
-        intent: ``PLAIN_AXES`` (Blender's default) reads as "structure" -- a
+        Maya tells a group from a locator, and an Empty is either. The display type
+        carries the author's intent: ``PLAIN_AXES`` (Blender's default) reads as "structure" -- a
         parent becomes a Maya group, a leaf a locator -- while any OTHER
         display type is a deliberate marker and stays a locator even with
         children. A ``maya_node_type`` custom property
@@ -495,60 +668,76 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         empties = []
         for obj in objects:
             obj = bpy.data.objects.get(obj) if isinstance(obj, str) else obj
-            if obj is None or obj.type != "EMPTY":
-                continue
-            entry = {"name": obj.name, "display_type": obj.empty_display_type}
+            if obj is None or obj.type not in ("EMPTY", "CURVES"):
+                continue  # hair (CURVES) has no shape in the file: a node like an Empty's
+            entry = {"name": obj.name, "display_type": getattr(obj, "empty_display_type", "PLAIN_AXES")}
             node_type = obj.get(NodeUtils.MAYA_NODE_TYPE_PROP)
             if node_type:
                 entry[ptk.HandoffManifest.NODE_TYPE_KEY] = str(node_type)
             empties.append(entry)
         return empties
 
-    @staticmethod
-    def _has_active_modifier(ob) -> bool:
-        """Whether *ob* carries an active modifier, which leaves it out of its
-        linked duplicates' instance set. One that reshapes it (an Array, a Mirror)
-        makes the exporter write it a mesh of its own; an Armature deforms it per
-        object, and one shared Maya shape carries one deformation under every
-        instance. mayatk's pull templates carry a copy, held to this by a test."""
-        return any(mod.show_viewport or mod.show_render for mod in ob.modifiers)
+    #: Each transform data path -> its ``ptk.HandoffManifest.KEY_FAMILIES``
+    #: family (a turn stated as an axis and angle crosses as its samples).
+    KEYED_PATHS = {
+        "location": "translate",
+        "rotation_euler": "rotate",
+        "scale": "scale",
+        "rotation_quaternion": "quaternion",
+    }
 
     @staticmethod
-    def _manifest_instances(objects) -> List[List[str]]:
-        """``[[names sharing one mesh], ...]``: the export set's linked duplicates.
+    def key_curves(
+        objects: Optional[List[Any]] = None, told: Optional[Callable[..., str]] = None
+    ) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """The hand-off manifest's ``keys`` (``ptk.HandoffManifest.KEYS``):
+        ``{node: {channel: curve}}``, each hand-set transform fcurve whole, an
+        object's and each of its pose bones' (under the bone's name).
 
-        Maya's FBX importer honors most of the sharing a payload carries and
-        breaks the rest, and duplicates whose material slots are linked to the
-        object land as separate shapes (measured): mayatk's
-        ``BlenderSceneImport`` rebuilds the instances from this section, as it
-        does from the pull's. An object with an active modifier is left out
-        (:meth:`_has_active_modifier`). Names as Blender spells them, as in every
-        other section; each group sorted, and the groups, so one scene sent
-        twice writes one manifest.
+        What moves a node is stated as samples, one a frame where a curve is not
+        plain; these go in the samples' place, so an author's keys, tangents and steps
+        arrive as they were set (``ptk.KeyCurve.land``). *channel* is ``ptk.HandoffManifest``'s
+        vocabulary (:attr:`KEYED_PATHS`); *curve* is ``ptk.KeyCurve.to_dict``
+        data in Blender's units (``AnimUtils.get_key_curves``). A curve keyed
+        on every frame is a bake, whose samples say all its keys do: left out.
+        The transfer's alone: no delivery reads it.
+
+        Parameters:
+            objects: The objects to read; ``None`` -- every one in the scene.
+            told: What a file holds each node by (``MaStating.told``: ``told(object)``,
+                ``told(armature, bone)``); the section then names each so, the bones of
+                two armatures that share a name apart.
+
+        Returns:
+            The section, ``{}`` when nothing listed is keyed by hand.
         """
         import bpy
 
-        by_mesh: Dict[int, List[str]] = {}
+        from blendertk.anim_utils._anim_utils import AnimUtils
+
+        objects = list(bpy.context.scene.objects) if objects is None else list(objects)
+        prefix = 'pose.bones["'
+        out: Dict[str, Dict[str, Dict[str, Any]]] = {}
         for obj in objects:
-            obj = bpy.data.objects.get(obj) if isinstance(obj, str) else obj
-            if obj is None or obj.type != "MESH" or obj.data is None:
-                continue
-            if MayaBridge._has_active_modifier(obj):
-                continue
-            names = by_mesh.setdefault(obj.data.as_pointer(), [])
-            if obj.name not in names:
-                names.append(obj.name)
-        return sorted(sorted(names) for names in by_mesh.values() if len(names) > 1)
+            for fc in AnimUtils.get_fcurves([obj]):
+                owner, path = obj.name, fc.data_path
+                if path.startswith(prefix):
+                    owner, _, path = path[len(prefix) :].partition('"].')
+                    owner = told(obj.name, owner) if told else owner
+                elif told:
+                    owner = told(owner)
+                family = MayaBridge.KEYED_PATHS.get(path)
+                axes = ptk.HandoffManifest.KEY_FAMILIES.get(family or "", "")
+                if fc.array_index >= len(axes):
+                    continue
+                for curve in AnimUtils.get_key_curves([fc]):
+                    if not ptk.MathUtils.keyed_every_frame(curve.times(), [k.value for k in curve.keys]):
+                        out.setdefault(owner, {})[family + axes[fc.array_index]] = curve.to_dict()
+        return out
 
     @staticmethod
     def _node_tree(mat):
-        """The tree *mat* renders through (``MatUtils.get_node_tree``).
-
-        A seam: mayatk's pull templates carry a dependency-free copy of
-        :meth:`_material_files` with this gate inlined, and their drift guard
-        runs that method lifted from this source against a stub that supplies
-        it -- so the method itself imports nothing.
-        """
+        """The tree *mat* renders through (``MatUtils.get_node_tree``)."""
         from blendertk.mat_utils._mat_utils import MatUtils
 
         return MatUtils.get_node_tree(mat)
@@ -636,9 +825,9 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         return _MatUtilsInternal._abspath(image)
 
     @classmethod
-    def _sent_image(cls, image, payload_path: str) -> str:
-        """*image*'s file as the send of *payload_path* names it: its own, or a
-        copy written under ``<payload>.media`` of one stored in the .blend with
+    def _sent_image(cls, image, media_dir: str) -> str:
+        """*image*'s file as a payload names it: its own, or a copy written under
+        *media_dir* of one stored in the .blend with
         none on disk, and as a PNG of one in a format Maya cannot open
         (:attr:`MAYA_UNREADABLE_FORMATS`), on disk or stored. The Maya side
         copies those into its project and removes them with the payload
@@ -647,7 +836,7 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
 
         return _MatUtilsInternal._stored_image_file(
             image,
-            store=os.path.splitext(payload_path)[0] + ".media",
+            store=media_dir,
             refuse=cls.MAYA_UNREADABLE_FORMATS,
         )
 
@@ -655,9 +844,8 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
     def _file_on_disk(path: Optional[str]) -> Optional[str]:
         """*path* as a file that is on disk, or None.
 
-        UDIM/UVTILE sets flatten to their lowest existing tile -- neither FBX nor
-        the manifest's per-file classification has a tiling concept, and one real
-        tile beats an unresolvable token (mirror of the pull collector's rule).
+        UDIM/UVTILE sets flatten to their lowest existing tile: a material's entry
+        names one file a slot, and one real tile beats an unresolvable token.
         """
         if not path:
             return None
@@ -712,37 +900,6 @@ class MayaBridge(BlenderExportMixin, ptk.ScriptLaunchBridge):
         path = f"__import__('json').loads(__import__('os').environ.pop('{var}'))[0]"
         run = "(lambda p: exec(compile(open(p, 'rb').read(), p, 'exec'), globals()))"
         return f'python("{run}({path})")'
-
-    @staticmethod
-    def list_templates() -> List[Path]:
-        """User-visible templates in ``templates/`` (skips underscore-prefixed)."""
-        return ptk.ScriptTemplate.list_templates(_TEMPLATE_DIR, ".py")
-
-    #: Modes a user-visible template may declare — DERIVED from the specs that serve
-    #: them, never restated. The helpers filter declarations against this and silently
-    #: fall back to the first entry for anything outside it, so a mode a spec delivers
-    #: but this list forgot mislabels that template as an interactive send, which then
-    #: routes through ``send()`` and launches a GUI Maya on a script that never populates
-    #: ``__OUT_FILE__``. ``_SPEC`` stays first so the fallback is still ``send_to``.
-    #: (The staticmethods below need this without an instance, hence not
-    #: ``HandoffBridge.modes``.)
-    template_modes_allowed: Tuple[str, ...] = tuple(_SPEC.modes) + tuple(
-        _RUN_SPEC.modes
-    )
-
-    @classmethod
-    def template_modes(cls, template_path: Path) -> Tuple[str, ...]:
-        """Modes a template declares via ``BRIDGE_MODES``; ``("send_to",)`` fallback."""
-        return ptk.ScriptTemplate.template_modes(
-            template_path, cls.template_modes_allowed
-        )
-
-    @classmethod
-    def list_template_modes(cls) -> List[Tuple[str, str]]:
-        """``[(stem, mode), ...]`` for every (template, mode) pairing."""
-        return ptk.ScriptTemplate.list_template_modes(
-            _TEMPLATE_DIR, ".py", cls.template_modes_allowed
-        )
 
 
 # -----------------------------------------------------------------------------

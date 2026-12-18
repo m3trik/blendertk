@@ -8,6 +8,7 @@ Covers the export-and-hand-off foundation shared by the Substance / Marmoset / R
 
 import sys
 import os
+import shutil
 import tempfile
 import traceback
 
@@ -189,10 +190,8 @@ try:
 
     from blendertk.mat_utils.substance_bridge import _substance_bridge as _sub_mod
     from blendertk.mat_utils.marmoset_bridge import _marmoset_bridge as _mar_mod
-    from blendertk.env_utils.maya_bridge import _maya_bridge as _maya_mod
 
     for _mod, _cls, _templates in (
-        (_maya_mod, "MayaBridge", ("import",)),
         (_mar_mod, "MarmosetBridge", ("bake", "import", "lookdev")),
         (_sub_mod, "SubstanceBridge", ("new_project", "update_mesh")),
     ):
@@ -573,19 +572,12 @@ try:
         f"{resolved}",
     )
 
-    # ---- mayatk's Blender-side templates vendor a blendertk reader ----------
-    # The mirror of the guard blendertk's own templates get from mayatk's suite.
-    # mayatk's conversion templates run in whatever Blender IT finds, which may have
-    # no blendertk, so they carry a dependency-free COPY of the scene-clock reader --
-    # allowed only while a test proves it still matches its source (CODE_STANDARD 6:
-    # a drift-GUARDED copy is the one sanctioned duplicate). Executed from its AST,
-    # never imported: an unrendered template is not importable at all.
+    # ---- the scene clock, as a hand-off states it -----------------------------
     import ast as _ast
 
     import bpy as _bpy
 
     from blendertk.env_utils._env_utils import EnvUtils as _EnvUtils
-    from blendertk.env_utils.usd import UsdUtils
 
     _scene = _bpy.context.scene
     _scene.render.fps, _scene.render.fps_base = 30, 1.0
@@ -605,73 +597,7 @@ try:
         MONO, "mayatk", "mayatk", "env_utils", "blender_bridge", "templates"
     )
 
-    def _mtk_source(path):
-        """A mayatk template's text with the texts its folder's templates share placed
-        in it (``__SCENE_READERS__`` is ``_scene_readers.py``): what its own renderer
-        makes, the per-run values aside."""
-        import glob
-        import pythontk
-
-        def _read(file):
-            with open(file, encoding="utf-8") as fh:
-                return fh.read()
-
-        readers = glob.glob(os.path.join(os.path.dirname(path), "_*_readers.py"))
-        shared = {os.path.basename(r)[1:-3].upper(): _read(r) for r in readers}
-        return pythontk.StrUtils.replace_delimited(_read(path), shared)
-
-    for _name in ("_import_scene.py", "_import_scene_usd.py"):
-        _path = os.path.join(_mtk_templates, _name)
-        if not os.path.isfile(_path):
-            # NOT a pass for the comparison: name what actually happened, so an
-            # absent sibling can never read as "the copies match".
-            check(
-                f"mayatk/{_name}: sibling checkout absent, clock-copy guard NOT run",
-                True,
-                _path,
-            )
-            continue
-        _module = _ast.parse(_mtk_source(_path))
-        _fn = next(
-            (
-                n
-                for n in _module.body
-                if isinstance(n, _ast.FunctionDef) and n.name == "scene_settings"
-            ),
-            None,
-        )
-        if _fn is None:
-            check(
-                f"mayatk/{_name}: scene_settings copy matches EnvUtils",
-                False,
-                "template lost scene_settings()",
-            )
-            continue
-        # Imports + literal constants only: a rendering placeholder is not a literal.
-        _prelude = []
-        for _node in _module.body:
-            if isinstance(_node, (_ast.Import, _ast.ImportFrom)):
-                _prelude.append(_node)
-            elif isinstance(_node, _ast.Assign):
-                try:
-                    _ast.literal_eval(_node.value)
-                except (ValueError, TypeError, SyntaxError):
-                    continue
-                _prelude.append(_node)
-        _ns = {}
-        exec(
-            compile(_ast.Module(body=_prelude + [_fn], type_ignores=[]), _path, "exec"),
-            _ns,
-        )
-        _got_clock = _ns["scene_settings"](_bpy)
-        check(
-            f"mayatk/{_name}: scene_settings copy matches EnvUtils (no hand-keeping)",
-            _got_clock == _want_clock,
-            f"{_got_clock} != {_want_clock}",
-        )
-
-    # The guard set the clock to non-default values to prove the readers agree on
-    # them; put it back, so a check appended after this one cannot silently inherit
+    # Non-default values, so that no reading can pass by coincidence; put it back, so a check appended after this one cannot silently inherit
     # 30 fps and an enabled preview range. The file's `reset()` clears objects and
     # materials, never the scene clock.
     _scene.use_preview_range = False
@@ -683,41 +609,22 @@ try:
     # (2026-12-06). Every function is compiled, not the module run: the save
     # template's last lines are the child's exit.
     import pythontk as _ptk
-    from pxr import Usd as _Usd, UsdGeom as _UsdGeom
 
     def _send_template(name, **rendered):
         path = os.path.join(_mtk_templates, name)
-        with open(path, encoding="utf-8") as fh:
-            module = _ast.parse(fh.read())
+        with open(path, encoding="utf-8") as fh, open(
+            os.path.join(_mtk_templates, "_landing.py"), encoding="utf-8"
+        ) as landing:  # the text both scripts name (BlenderBridge.render_context)
+            module = _ast.parse(fh.read().replace("__LANDING__", landing.read()))
         body = [n for n in module.body if isinstance(n, (_ast.Import, _ast.ImportFrom, _ast.FunctionDef))]
         ns = dict(
-            EXTRA_SYS_PATH=[],
-            USD_EXTENSIONS=(".usd", ".usda", ".usdc", ".usdz"),
-            APPLY_UNIT_SCALE=True,
-            INCLUDE_ANIMATION=True,
-            SEND_FBX_OPTIONS={},
+            OPTIONS={"include_animation": True},
             CLEAR_SCENE=True,
             FRAME_VIEW=False,
-            SOURCE_SCENE="C:/elsewhere/room.ma",
             **rendered,
         )
         exec(compile(_ast.Module(body=body, type_ignores=[]), path, "exec"), ns)
         return ns
-
-    def _streaming_usd(path):
-        """A USD whose one mesh moves its points: the importer streams them."""
-        stage = _Usd.Stage.CreateNew(path)
-        stage.SetStartTimeCode(1)
-        stage.SetEndTimeCode(3)
-        mesh = _UsdGeom.Mesh.Define(stage, "/cloth")
-        mesh.CreateFaceVertexCountsAttr([3])
-        mesh.CreateFaceVertexIndicesAttr([0, 1, 2])
-        points = mesh.CreatePointsAttr()
-        for frame in (1, 2, 3):
-            points.Set([(0, 0, 0), (1, 0, 0), (0, frame, 0)], frame)
-        stage.GetRootLayer().Save()
-        manifest = _ptk.HandoffManifest
-        manifest.build(**{manifest.VERSION_KEY: manifest.VERSION, manifest.MATERIALS: []}).write(path)
 
     if os.path.isfile(os.path.join(_mtk_templates, "import.py")):
         with _ptk.TempArtifacts("btk_send_templates", policy="scoped") as _store:
@@ -740,8 +647,15 @@ try:
             _bpy.ops.mesh.primitive_cube_add()
             _bpy.context.active_object.name = "crate"
             _bpy.context.active_object.data.materials.append(_mat)
-            _sent = os.path.join(_store.dir_path(), "sent.fbx")
-            _bpy.ops.export_scene.fbx(filepath=_sent, path_mode="ABSOLUTE")
+            _sent = os.path.join(_store.dir_path(), "sent.ma")
+            _writer = btk.MayaBridge(maya_path="C:/fake/maya.exe")
+            _writer._produce(
+                [_bpy.context.active_object],
+                _ptk.HandoffRequest(
+                    template="import", mode="send_to", params=_writer.merge_params(None), extras={"payload_path": _sent}
+                ),
+            )
+            _again = shutil.copy2(_sent, os.path.join(_store.dir_path(), "again.ma"))
             _script = os.path.splitext(_sent)[0] + ".py"
             open(_script, "w").close()
             _bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -749,7 +663,7 @@ try:
                 _old = _bpy.data.objects.new(_name, None)
                 _bpy.context.scene.collection.objects.link(_old)
                 _old.hide_viewport = _hidden
-            _send_template("import.py", FBX_PATH=_sent)["main"]()
+            _send_template("import.py", PAYLOAD=_sent)["main"]()
             check(
                 "mayatk/import.py: Clear Scene takes a hidden object too",
                 [o.name for o in _bpy.data.objects] == ["crate"],
@@ -769,26 +683,14 @@ try:
                 f"{_read} != {[_png]}",
             )
 
-            # Points streamed from the payload, with no project to take them.
-            _sent = os.path.join(_store.dir_path(), "sent.usd")
-            _streaming_usd(_sent)
-            _bpy.ops.wm.read_factory_settings(use_empty=True)
-            _send_template("import.py", FBX_PATH=_sent)["main"]()
-            check(
-                "mayatk/import.py keeps a payload the scene still streams points from",
-                os.path.isfile(_sent)
-                and [c.filepath for c in _bpy.data.cache_files if c.users] == [_sent],
-                f"{[(c.filepath, c.users) for c in _bpy.data.cache_files]}",
-            )
-
-            # A save that fails leaves no stream beside the .blend it did not write.
+            # A save that fails leaves nothing where the .blend was to be.
+            _sent = _again
             _lost = os.path.join(_store.dir_path(), "lost.blend")
             _ns = _send_template(
                 "_save_scene.py",
-                FBX_PATH=_sent,
+                PAYLOAD=_sent,
                 OUT_FILE=os.path.join(_sent, "lost.blend"),  # under a file: no such folder
                 OUT_PART=os.path.join(_sent, "lost.part.blend"),
-                ARTIFACT_FILE=_lost,
             )
             try:
                 _ns["main"]()
@@ -796,7 +698,7 @@ try:
             except Exception:
                 _failed = True
             check(
-                "mayatk/_save_scene.py: a failed save leaves nothing beside its .blend",
+                "mayatk/_save_scene.py: a failed save leaves no .blend",
                 _failed and [n for n in os.listdir(os.path.dirname(_lost)) if n.startswith("lost")] == [],
                 f"{_failed} {sorted(os.listdir(os.path.dirname(_lost)))}",
             )
@@ -804,8 +706,8 @@ try:
             # A save that dies before its rename leaves no .blend: it saved straight to
             # __OUT_FILE__, so an app that died part way through left a non-empty file
             # the run counted as finished, which replaced the user's (2026-12-09).
-            _out = os.path.join(_store.dir_path(), "cloth.blend")
-            _part = os.path.join(_store.dir_path(), "cloth.part.blend")
+            _out = os.path.join(_store.dir_path(), "room.blend")
+            _part = os.path.join(_store.dir_path(), "room.part.blend")
             _replace = os.replace
 
             def _died(src, dst, *args, **kwargs):
@@ -813,9 +715,7 @@ try:
                     raise SystemExit(3)
                 return _replace(src, dst, *args, **kwargs)
 
-            _ns = _send_template(
-                "_save_scene.py", FBX_PATH=_sent, OUT_FILE=_out, OUT_PART=_part, ARTIFACT_FILE=_out
-            )
+            _ns = _send_template("_save_scene.py", PAYLOAD=_sent, OUT_FILE=_out, OUT_PART=_part)
             os.replace = _died
             try:
                 _ns["main"]()
@@ -829,30 +729,13 @@ try:
                 _died_mid_save and not os.path.exists(_out) and os.path.isfile(_part),
                 f"{_died_mid_save} {sorted(os.listdir(os.path.dirname(_out)))}",
             )
-            for _left in (_part, os.path.join(_store.dir_path(), "cloth.points.usd")):
-                if os.path.exists(_left):
-                    os.remove(_left)
-
-            # The save: the stream goes beside the .blend, named relative to it.
-            _ns = _send_template(
-                "_save_scene.py", FBX_PATH=_sent, OUT_FILE=_out, OUT_PART=_part, ARTIFACT_FILE=_out
-            )
+            os.remove(_part)
             _ns["main"]()
-            os.remove(_sent)
             _bpy.ops.wm.open_mainfile(filepath=_out)
-            _caches = [c for c in _bpy.data.cache_files if c.users]
-            _cloth = _bpy.data.objects.get("cloth")
-            _heights = []
-            for _frame in (1, 3):
-                _bpy.context.scene.frame_set(_frame)
-                _eval = _cloth.evaluated_get(_bpy.context.evaluated_depsgraph_get())
-                _heights.append(round(max(max(v.co) for v in _eval.data.vertices), 4))
             check(
-                "mayatk/_save_scene.py: the saved file streams from its own copy",
-                [c.filepath for c in _caches] == ["//cloth.points.usd"]
-                and os.path.isfile(os.path.join(os.path.dirname(_out), "cloth.points.usd"))
-                and _heights[1] > _heights[0],
-                f"{[c.filepath for c in _caches]} {_heights}",
+                "mayatk/_save_scene.py: the saved file holds the payload's objects",
+                "crate" in _bpy.data.objects and not os.path.exists(_part),
+                f"{[o.name for o in _bpy.data.objects]}",
             )
             _bpy.ops.wm.read_factory_settings(use_empty=True)
 
@@ -861,8 +744,8 @@ try:
     # export or save left a non-empty file the run counted as finished (the exit
     # code is advisory), which the pull imported or cached. Each writes its part
     # (ScriptRunner.part_path, __OUT_PART__) and renames it last (2026-12-09):
-    # mayatk's two Blender-side conversions, blendertk's own bake and its re-save
-    # of a bake into the project, run here.
+    # blendertk's own bake and its re-save of a bake into the project, run here (the
+    # conversions are write_transfer: test_maya_bridge).
     from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport as _MSI
 
     def _run_dying(main, part):
@@ -884,19 +767,6 @@ try:
             os.replace = real
         return False
 
-    def _conversion(path, rendered):
-        """The ``main`` of template *path* rendered with *rendered* (a
-        renderer's ``__KEY__`` context), its module's last lines -- the child's
-        exit -- left out."""
-        module = _ast.parse(_ptk.StrUtils.replace_delimited(_mtk_source(path), rendered))
-        body = [n for n in module.body if not isinstance(n, (_ast.Try, _ast.Expr))]
-        ns = {}
-        exec(compile(_ast.Module(body=body, type_ignores=[]), path, "exec"), ns)
-        return ns["main"]
-
-    def _slashed(path):
-        return path.replace("\\", "/")
-
     with _ptk.TempArtifacts("btk_conversion_dies", policy="scoped") as _store:
         _folder = _store.dir_path()
         _bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -906,38 +776,6 @@ try:
         _bpy.ops.wm.save_as_mainfile(filepath=_blend, copy=True)
         _payload = os.path.join(_folder, "room.fbx")
         _bpy.ops.export_scene.fbx(filepath=_payload)
-        for _name, _token, _file in (
-            ("_import_scene.py", "OUT_FBX", "conv.fbx"),
-            ("_import_scene_usd.py", "OUT_USD", "conv.usd"),
-        ):
-            _path = os.path.join(_mtk_templates, _name)
-            if not os.path.isfile(_path):
-                lines.append(f"SKIP mayatk/{_name}: sibling checkout absent | {_path}")
-                continue
-            _out = os.path.join(_folder, _file)
-            _part = _ptk.ScriptRunner.part_path(_out)
-            _main = _conversion(
-                _path,
-                {
-                    "SRC_PATH": _slashed(_blend),
-                    _token: _slashed(_out),
-                    "OUT_PART": _slashed(_part),
-                    "EMBED_TEXTURES": "False",
-                    "INCLUDE_ANIMATION": "False",
-                    "TEX_DIR": "",
-                    "EXTRA_SYS_PATH": "[]",
-                    "RIG_MODE": repr("auto"),
-                    "RIG_CAPABILITY": repr(""),
-                    "MANIFEST_VERSION": repr(_ptk.HandoffManifest.VERSION),
-                },
-            )
-            _died = _run_dying(_main, _part)
-            check(
-                f"mayatk/{_name}: a conversion that dies before its rename leaves no artifact",
-                _died and not os.path.exists(_out) and os.path.isfile(_part),
-                f"{_died} {sorted(os.listdir(_folder))}",
-            )
-
         # blendertk's bake, rendered by its own renderer.
         _out = os.path.join(_folder, "bake.blend")
         _part = _ptk.ScriptRunner.part_path(_out)
@@ -981,8 +819,8 @@ try:
                 raise RuntimeError(f"no artifact {artifact}")
 
         _saved = (
-            _MSI.__dict__["bake_source"],
-            _MSI.__dict__["_bakes"],
+            _ptk.ForeignSceneImport.__dict__["bake_source"],
+            _ptk.ForeignSceneImport.__dict__["_bakes"],
             _ptk.ScriptRunner.__dict__["run_script_to_artifact"],
         )
         _MSI.bake_source = classmethod(lambda cls, path: "C:/elsewhere/room.ma")
@@ -1002,344 +840,6 @@ try:
         )
         _bpy.ops.wm.read_factory_settings(use_empty=True)
     _scene = _bpy.context.scene
-
-    # ---- mayatk's pull template: what the FBX exporter drops ships as an Empty -----
-    # Blender's FBX exporter writes no node for a hair-type Curves object -- what its
-    # USD importer makes of every Maya control curve -- so the Maya side lost the
-    # object, its keys and its place in the hierarchy. The template gives it an
-    # Empty of the same name that follows it; run here, where bpy exists.
-    _mtk_fbx_template = os.path.join(_mtk_templates, "_import_scene.py")
-    if not os.path.isfile(_mtk_fbx_template):
-        # Neither OK nor FAIL: a check that cannot run must not count as a
-        # pass (the runner tallies OK/FAIL lines; a SKIP line is neither).
-        lines.append(
-            "SKIP mayatk/_import_scene.py: sibling checkout absent, stand-in "
-            f"NOT run | {_mtk_fbx_template}"
-        )
-    else:
-        import pythontk as _ptk
-
-        _module = _ast.parse(_mtk_source(_mtk_fbx_template))
-        _wanted = ("stand_in_dropped_objects",)
-        _body = [
-            n
-            for n in _module.body
-            if isinstance(n, (_ast.Import, _ast.ImportFrom))
-            or (isinstance(n, _ast.FunctionDef) and n.name in _wanted)
-            or (
-                isinstance(n, _ast.Assign)
-                and any(
-                    isinstance(t, _ast.Name) and t.id == "FBX_DROPPED_TYPES"
-                    for t in n.targets
-                )
-            )
-        ]
-        _ns = {}
-        exec(
-            compile(
-                _ast.Module(body=_body, type_ignores=[]), _mtk_fbx_template, "exec"
-            ),
-            _ns,
-        )
-        _bpy.ops.wm.read_factory_settings(use_empty=True)
-        _scene = _bpy.context.scene
-        _scene.frame_start, _scene.frame_end = 1, 10
-        _col = _scene.collection
-        _root = _bpy.data.objects.new("si_root", None)
-        _col.objects.link(_root)
-        _hair_data = _bpy.data.hair_curves.new("si_ctrl")
-        _hair_data.add_curves([2])
-        _hair = _bpy.data.objects.new("si_ctrl", _hair_data)
-        _col.objects.link(_hair)
-        _hair.parent = _root
-        _hair["note"] = "authored"
-        for _frame, _y in ((1, 0.0), (10, 3.0)):
-            _hair.location = (0.0, _y, 0.0)
-            _hair.keyframe_insert("location", frame=_frame)
-        _under = _bpy.data.objects.new("si_under", None)
-        _col.objects.link(_under)
-        _under.parent = _hair
-        _under.location = (1.0, 0.0, 0.0)
-        _follower = _bpy.data.objects.new("si_follower", None)
-        _col.objects.link(_follower)
-        _follower.constraints.new("COPY_LOCATION").target = _hair
-
-        def _worlds():
-            out = {}
-            for _frame in (1, 5, 10):
-                _scene.frame_set(_frame)
-                out[_frame] = {
-                    o.name.split("__")[0]: [list(r) for r in o.matrix_world]
-                    for o in _scene.objects
-                }
-            return out
-
-        _before = _worlds()
-        _named = _ns["stand_in_dropped_objects"](_bpy)
-        _stand_in = _bpy.data.objects.get("si_ctrl")
-        _after = _worlds()
-        check(
-            "mayatk pull template: a hair Curves control gets an Empty of its name",
-            _named == ["si_ctrl"]
-            and _stand_in is not None
-            and _stand_in.type == "EMPTY"
-            and _stand_in.parent == _root
-            and _under.parent == _stand_in
-            and _stand_in.get("note") == "authored",
-            f"{_named} {_stand_in and _stand_in.type}",
-        )
-        _moved = [
-            (_frame, _name)
-            for _frame in _before
-            for _name in ("si_ctrl", "si_under", "si_follower")
-            if max(
-                abs(a - b)
-                for ra, rb in zip(_before[_frame][_name], _after[_frame][_name])
-                for a, b in zip(ra, rb)
-            )
-            > 1e-6
-        ]
-        check(
-            "mayatk pull template: the stand-in, its child and a follower keep their "
-            "world motion at every frame",
-            not _moved,
-            str(_moved),
-        )
-        _fbx = os.path.join(tmp, "stand_in.fbx")
-        _bpy.ops.export_scene.fbx(
-            filepath=_fbx,
-            use_custom_props=True,
-            add_leaf_bones=False,
-            bake_anim=True,
-            bake_anim_use_nla_strips=False,
-            bake_anim_use_all_actions=False,
-        )
-        _file = _ptk.FbxFile.load(_fbx, raw_payloads=False)
-        _models = {}
-        _kinds = {}
-        for _rec in _file.iter_objects():
-            _props = _rec["props"]
-            if _props and isinstance(_props[0], int):
-                _kinds[_props[0]] = _rec["name"]
-                if _rec["name"] == "Model":
-                    _models[_props[0]] = _ptk.FbxFile.display_name(_props[1])
-        _parents = {}
-        _animated = set()
-        for _kind, _child, _parent, _prop in _file.connections():
-            if _child in _models and _parent in _models:
-                _parents[_models[_child]] = _models[_parent]
-            if _parent in _models and _kinds.get(_child) == "AnimationCurveNode":
-                _animated.add(_models[_parent])
-        check(
-            "mayatk pull template: the FBX ships the stand-in, parented and keyed, "
-            "and never the source",
-            _parents.get("si_ctrl") == "si_root"
-            and _parents.get("si_under") == "si_ctrl"
-            and "si_ctrl" in _animated
-            and not any("__fbx_stand_in_source" in m for m in _models.values()),
-            f"{sorted(_models.values())} parents={_parents} animated={sorted(_animated)}",
-        )
-
-    # ---- mayatk's pull templates: a scene nothing reads time in crosses as a still --
-    # The bake keyed every bone of an armature with no animation (an unkeyed skinned
-    # rig came back to Maya with 90 curves on its 10 joints), and the USD route
-    # sampled the whole playback range for a constraint alone. Blender's own answer
-    # to "what changes with the frame" is what its dependency graph re-evaluates on
-    # a frame step; run here, where bpy exists.
-    _time_fns = {}
-    for _name in ("_import_scene.py", "_import_scene_usd.py"):
-        _path = os.path.join(_mtk_templates, _name)
-        if not os.path.isfile(_path):
-            lines.append(
-                f"SKIP mayatk/{_name}: sibling checkout absent, time probe NOT run "
-                f"| {_path}"
-            )
-            continue
-        _text = _mtk_source(_path)
-        _module = _ast.parse(_text)
-        _fn = next(
-            (
-                n
-                for n in _module.body
-                if isinstance(n, _ast.FunctionDef) and n.name == "_reads_time"
-            ),
-            None,
-        )
-        _main = next(
-            (
-                n
-                for n in _module.body
-                if isinstance(n, _ast.FunctionDef) and n.name == "main"
-            ),
-            None,
-        )
-        check(
-            f"mayatk/{_name}: main() turns the animation off where nothing reads time",
-            _fn is not None
-            and _main is not None
-            and "if INCLUDE_ANIMATION and not _reads_time(bpy):"
-            in (_ast.get_source_segment(_text, _main) or ""),
-            "no _reads_time()" if _fn is None else "main() never asks it",
-        )
-        if _fn is None:
-            continue
-        _ns = {}
-        exec(compile(_ast.Module(body=[_fn], type_ignores=[]), _path, "exec"), _ns)
-        _time_fns[_name] = (_ns["_reads_time"], _ast.get_source_segment(_text, _fn))
-
-    def _time_scene(build):
-        """A fresh empty scene holding two cubes, after *build(a, b)*."""
-        _bpy.ops.wm.read_factory_settings(use_empty=True)
-        _bpy.ops.mesh.primitive_cube_add()
-        _a = _bpy.context.active_object
-        _bpy.ops.mesh.primitive_cube_add(location=(3, 0, 0))
-        _b = _bpy.context.active_object
-        build(_a, _b)
-        _bpy.context.scene.frame_set(7)
-
-    def _constrain(a, b):
-        b.constraints.new("COPY_LOCATION").target = a
-
-    def _unkeyed_rig(a, b):
-        _bpy.ops.object.armature_add()
-        _rig = _bpy.context.active_object
-        a.parent = _rig
-        a.modifiers.new("Armature", "ARMATURE").object = _rig
-
-    def _drive_from_a(a, b):
-        _driver = b.driver_add("location", 2).driver
-        _driver.type = "AVERAGE"
-        _var = _driver.variables.new()
-        _var.targets[0].id = a
-        _var.targets[0].data_path = "location.x"
-
-    def _key(a, b):
-        for _frame, _x in ((1, 0.0), (20, 5.0)):
-            a.location.x = _x
-            a.keyframe_insert("location", frame=_frame)
-
-    def _drive_from_frame(a, b):
-        b.driver_add("location", 2).driver.expression = "frame * 0.1"
-
-    _time_cases = (
-        ("two still objects", lambda a, b: None, False),
-        ("a constraint alone", _constrain, False),
-        ("a skinned armature with no key", _unkeyed_rig, False),
-        ("a driver between two properties", _drive_from_a, False),
-        ("a keyed channel", _key, True),
-        ("a driver that reads the frame", _drive_from_frame, True),
-    )
-    for _name, (_probe, _source) in sorted(_time_fns.items()):
-        _wrong = []
-        for _label, _build, _want in _time_cases:
-            _time_scene(_build)
-            _got = _probe(_bpy)
-            if _got is not _want or _bpy.context.scene.frame_current != 7:
-                _wrong.append(
-                    f"{_label}: {_got}, frame {_bpy.context.scene.frame_current}"
-                )
-        check(
-            f"mayatk/{_name}: the time probe tells a still scene from a moving one, "
-            "and leaves the frame where it was",
-            not _wrong,
-            "; ".join(_wrong),
-        )
-    _bpy.ops.wm.read_factory_settings(use_empty=True)
-
-    # ---- mayatk's pull scripts: what the screen hides is stated, then shown ---------
-    # Neither exporter can write a hidden object where it stands (Blender does not
-    # evaluate one nothing shown depends on, so a hidden part under a moving carriage
-    # landed 116 cm off in Maya), and each says "hidden" for the monitor toggle alone
-    # (2026-12-07). Run here, where bpy exists.
-    _readers = os.path.join(_mtk_templates, "_scene_readers.py")
-    if not os.path.isfile(_readers):
-        lines.append(f"SKIP mayatk/_scene_readers.py: sibling checkout absent | {_readers}")
-    else:
-        import re as _re
-
-        _hs_ns = {"re": _re}
-        with open(_readers, encoding="utf-8") as _fh:
-            exec(compile(_fh.read(), _readers, "exec"), _hs_ns)
-
-        def _hs_cube(name, parent=None, collection=None):
-            _bpy.ops.mesh.primitive_cube_add()
-            obj = _bpy.context.active_object
-            obj.name, obj.parent = name, parent
-            if collection is not None:
-                for held in list(obj.users_collection):
-                    held.objects.unlink(obj)
-                collection.objects.link(obj)
-            return obj
-
-        _hs_parts = []
-        for _where in ("hs_eye_off", "hs_monitor_off", "hs_excluded"):
-            _hs_parts.append(_bpy.data.collections.new(_where))
-            _bpy.context.scene.collection.children.link(_hs_parts[-1])
-        _hs_carriage = _hs_cube("hs_carriage")
-        _hs_carriage.location.x = 4.0
-        _hs_cube("hs_shown", _hs_carriage)
-        _hs_cube("hs_toggle", _hs_carriage).hide_viewport = True
-        _hs_cube("hs_eye", _hs_carriage).hide_set(True)
-        for _where in _hs_parts:
-            _hs_cube("in_" + _where.name, _hs_carriage, _where)
-        _hs_cube("data_export").hide_viewport = True  # hidden by the toolkit, on every side
-        _hs_blink = _hs_cube("hs_keyed", _hs_carriage)
-        for _frame, _off in ((1, True), (10, False)):
-            _hs_blink.hide_viewport = _off
-            _hs_blink.keyframe_insert("hide_viewport", frame=_frame)
-        _hs_parts[1].hide_viewport = True
-        _bpy.context.view_layer.layer_collection.children["hs_eye_off"].hide_viewport = True
-        # Taken out of the view layer: neither exporter writes what is not in it.
-        _bpy.context.view_layer.layer_collection.children["hs_excluded"].exclude = True
-        _bpy.context.view_layer.update()
-        _hs_want = sorted(o.name for o in UsdUtils.hidden_objects())
-        check(
-            "mayatk pull scripts: hidden_objects is blendertk's own",
-            sorted(o.name for o in _hs_ns["hidden_objects"](_bpy)) == _hs_want
-            and {"in_hs_eye_off", "in_hs_monitor_off"} <= set(_hs_want),
-            str(_hs_want),
-        )
-        _hs_stated = {}
-        _hs_ns["state_hidden"](_bpy, _hs_stated)
-        check(
-            "mayatk pull scripts: state_hidden names each object the screen does not "
-            "show, keyed ones and the data nodes aside",
-            _hs_stated
-            == dict.fromkeys(("hs_toggle", "hs_eye", "in_hs_eye_off", "in_hs_monitor_off", "in_hs_excluded"), 0),
-            str(_hs_stated),
-        )
-        _bpy.context.scene.frame_set(1)
-        check(
-            "mayatk pull scripts: every object is then shown for the writer, at its "
-            "place on every frame",
-            all(o.visible_get() for o in _bpy.data.objects)
-            and "in_hs_excluded" in _bpy.context.view_layer.objects
-            and all(
-                round(o.matrix_world.translation.x, 4) == 4.0
-                for o in _hs_carriage.children
-            ),
-            str({o.name: (o.visible_get(), o.matrix_world.translation.x) for o in _bpy.data.objects}),
-        )
-        _hs_carriage["InheritType"], _hs_carriage["Color"], _hs_carriage["part_number"] = 1, 2, "A-12"
-        _hs_blink["Color"] = 3
-        _hs_fn = next(
-            n
-            for n in _ast.parse(_mtk_source(_mtk_fbx_template)).body
-            if isinstance(n, _ast.FunctionDef) and n.name == "drop_format_settings"
-        )
-        _hs_ns["_extend_sys_path"] = lambda: None
-        exec(compile(_ast.Module(body=[_hs_fn], type_ignores=[]), _mtk_fbx_template, "exec"), _hs_ns)
-        check(
-            "mayatk pull script: FBX's own node settings leave the custom properties, "
-            "a person's stay",
-            _hs_ns["drop_format_settings"](_bpy) == 1
-            and "InheritType" not in _hs_carriage
-            and "Color" not in _hs_carriage
-            and _hs_carriage["part_number"] == "A-12"
-            and _hs_blink["Color"] == 3,
-            str(dict(_hs_carriage.items())),
-        )
-        _bpy.ops.wm.read_factory_settings(use_empty=True)
 
     # ---- the Substance bake source ships its HIDDEN members too ----------------
     # Blender's FBX export is selection-based and drops whatever it cannot select,
@@ -1833,29 +1333,6 @@ try:
             f"adopted={_adopted} unasked={_unasked} warned={_adopt_warned.called}",
         )
 
-        # The record's Blender half: the mesh and the .blend that sent it ride
-        # the scene (mayatk's test covers the shared engine, never this binding).
-        _Sub = type(_sub_bridge)
-        _here = (bpy.data.filepath or "").replace("\\", "/")
-        _Sub._record_export_path("C:\\cache\\a.fbx")
-        check(
-            "the record names its mesh and the .blend that sent it",
-            _Sub._recorded_export_path() == "C:/cache/a.fbx" and _Sub._recorded_export_scene() == _here,
-            f"{_Sub._recorded_export_path()} from {_Sub._recorded_export_scene()!r}",
-        )
-        check(
-            "the scene that sent its mesh is no conflict",
-            _sub_bridge.recorded_mesh_conflict() is None,
-            repr(_sub_bridge.recorded_mesh_conflict()),
-        )
-        del bpy.context.scene[_Sub.EXPORT_SCENE_KEY]
-        check(
-            "a record from before the sender was kept names no scene: asked once",
-            _Sub._recorded_export_scene() is None and _sub_bridge.recorded_mesh_conflict() == "",
-            f"{_Sub._recorded_export_scene()!r} {_sub_bridge.recorded_mesh_conflict()!r}",
-        )
-        del bpy.context.scene[_Sub.EXPORT_RECORD_KEY]
-
         # Visible Only ships no hidden child, and the pairs sidecar must agree
         # with the file: it classified the group's HIDDEN `_source` child (which
         # never shipped) while the export left it out.
@@ -1888,6 +1365,71 @@ try:
     except Exception as e:  # noqa: BLE001
         check("a scoped group ships its subtree", False, repr(e))
         lines.append(traceback.format_exc())
+
+    # ---- the last sent Painter mesh follows its scene ---------------------------
+    # Measured 2026-12-15: a file sent before its first save, then renamed or
+    # moved, had its own Update Mesh refused as another scene's.
+    try:
+        # The record's Blender half, through what Blender itself does to a file
+        # (mayatk's test covers the shared engine, never this binding): the mesh
+        # and the .blend that sent it, kept with the scene.
+        from blendertk.mat_utils.substance_bridge._substance_bridge import SubstanceBridge as _Sub
+
+        _sub_bridge = _Sub()
+        _sub_bridge.logger.setLevel("CRITICAL")
+        _sent_root = os.path.join(tmp, "sent_mesh")
+        _hp_ptk.Workspace.create(_sent_root, create_dirs=False)
+
+        def _sent_file(*parts):
+            return os.path.join(_sent_root, *parts).replace("\\", "/")
+
+        def _same(a, b):
+            return os.path.normcase(os.path.realpath(a or "")) == os.path.normcase(os.path.realpath(b))
+
+        def _owns(mesh):
+            return _sub_bridge.recorded_mesh_conflict() is None and _same(_Sub._recorded_export_path(), mesh)
+
+        def _said():
+            return f"{_Sub._recorded_export_path()!r} conflict={_sub_bridge.recorded_mesh_conflict()!r}"
+
+        _mesh = _sent_file("cache", "substance", "a.fbx")
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        _Sub._record_export_path(_mesh.replace("/", "\\"))
+        check("a mesh sent from an unsaved file is its own", _owns(_mesh), _said())
+        bpy.ops.wm.save_as_mainfile(filepath=_sent_file("a.blend"))
+        check("and still its own once the file is saved", _owns(_mesh), _said())
+        bpy.ops.wm.save_as_mainfile(filepath=_sent_file("b.blend"))
+        check(
+            "a Save As copy is told whose mesh it names",
+            _same(_sub_bridge.recorded_mesh_conflict(), _sent_file("a.blend")),
+            _said(),
+        )
+        os.rename(_sent_file("a.blend"), _sent_file("renamed.blend"))
+        bpy.ops.wm.open_mainfile(filepath=_sent_file("renamed.blend"))
+        check("a renamed file owns the mesh it sent", _owns(_mesh), _said())
+
+        _scene = bpy.context.scene
+        _Sub.SENT_MESH.clear(_Sub._scene_store())
+        _scene[_Sub.EXPORT_RECORD_KEY] = _mesh
+        _scene[_Sub.EXPORT_SCENE_KEY] = _sent_file("renamed.blend")
+        check("a file from before the record is read", _owns(_mesh), _said())
+        del _scene[_Sub.EXPORT_SCENE_KEY]
+        check(
+            "a record from before the sender was kept names no scene: asked once",
+            _sub_bridge.recorded_mesh_conflict() == "",
+            _said(),
+        )
+        _Sub._record_export_path(_mesh)
+        check(
+            "the next send moves it over",
+            _owns(_mesh) and _Sub.EXPORT_RECORD_KEY not in _scene,
+            _said(),
+        )
+    except Exception as e:  # noqa: BLE001
+        check("the last sent Painter mesh follows its scene", False, repr(e))
+        lines.append(traceback.format_exc())
+    finally:
+        bpy.ops.wm.read_factory_settings(use_empty=True)
 
     # ---- a Marmoset bake roundtrip puts the baked maps back ---------------------
     # The panel's Assign Material row did nothing in Blender: the bridge had no
@@ -2108,7 +1650,6 @@ try:
         check("a Marmoset bake roundtrip puts the baked maps back", False, repr(e))
         lines.append(traceback.format_exc())
 
-    import shutil
 
     shutil.rmtree(tmp, ignore_errors=True)
 

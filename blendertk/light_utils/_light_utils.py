@@ -186,7 +186,7 @@ class LightUtils(_LightUtilsInternal):
         else:
             intensity = 1.0 if strength is None else strength
             exposure = 0.0
-        bg.inputs["Strength"].default_value = intensity * (2.0**exposure)
+        bg.inputs["Strength"].default_value = ptk.LightStatement.level(intensity, exposure)
         bpy.context.scene.render.film_transparent = not visible
 
         world = bpy.context.scene.world

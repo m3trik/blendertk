@@ -109,6 +109,7 @@ DEFAULT_INCLUDE = {
     # ``FbxUtils.export`` under "*". Consumers use ``btk.UsdUtils.export_selection_usd`` /
     # ``.import_usd``. The zero-dep sniffing/packaging floor is shared in ``pythontk.file_utils.usd``.
     "env_utils.usd": "UsdUtils",
+    "env_utils.scene_import": "SceneImport",
     # Headless test/launch harness — mirror of mayatk's ``env_utils.maya_connection.MayaConnection``.
     # Launches a FRESH ``blender --background`` per run (session-safe by construction); no bpy.
     "env_utils.blender_connection": [
@@ -303,6 +304,7 @@ DEFAULT_INCLUDE = {
         "SubstanceBridge",
     ],
     "anim_utils._anim_utils": "*",
+    "anim_utils.deformation": "Deformation",
     "anim_utils.playblast_exporter": ["PlayblastExporter"],
     # Per-concern key-timing modules — mirror of mayatk's ``anim_utils.scale_keys`` /
     # ``stagger_keys`` (engine class + module-level fn). The fns also stay on ``AnimUtils``
@@ -1150,6 +1152,35 @@ MOVED_NAMES = {
     # mayatk's row): the class, and its run's flat name.
     "MatUpdater": ("blendertk.MatConverter (update_materials is convert_materials)", "0.32.0"),
     "update_materials": ("blendertk.convert_materials", "0.32.0"),
+    # A Maya scene comes in over FBX alone, which streams nothing (2026-12-15).
+    "MayaSceneImport.import_stream_home": (
+        "removed: an FBX's animation lands as keys, so no file is kept to stream it", "0.33.0"
+    ),
+    # The bakes a project keeps are the shared base's, one for both hosts (2026-12-16).
+    "BAKE_CACHE_KIND": ("pythontk.ForeignSceneImport.BAKE_CACHE_KIND", "0.33.0"),
+    "BAKE_SOURCE_SUFFIX": ("pythontk.ForeignSceneImport.BAKE_SOURCE_SUFFIX", "0.33.0"),
+    # An FBX is read by Blender's compiled importer, which the patches of the
+    # Python add-on do not reach (2026-12-15).
+    "KEY_INTERPOLATION": (
+        "blendertk.FbxUtils.import_fbx (Blender's compiled reader, its gaps filled from the file)",
+        "0.33.0",
+    ),
+    "LIGHT_SHADOWS": (
+        "blendertk.FbxUtils.import_fbx (Blender's compiled reader, its gaps filled from the file)",
+        "0.33.0",
+    ),
+    "NODE_OFFSETS": (
+        "blendertk.FbxUtils.import_fbx (Blender's compiled reader, its gaps filled from the file)",
+        "0.33.0",
+    ),
+    "NODE_SETTINGS": (
+        "blendertk.FbxUtils.import_fbx (Blender's compiled reader, its gaps filled from the file)",
+        "0.33.0",
+    ),
+    "SIBLING_ARMATURES": (
+        "blendertk.FbxUtils.import_fbx (Blender's compiled reader, its gaps filled from the file)",
+        "0.33.0",
+    ),
 }
 
 bootstrap_package(

@@ -6,6 +6,7 @@ pose-bone constraints and drivers become records, everything else that drives th
 scene becomes ``opaque``, and ``coverage()`` -- not the plan -- is the bar.
 """
 
+import math
 import os
 import sys
 import traceback
@@ -84,6 +85,25 @@ try:
         driven, "scale", 2, ctrl_a, "LOC_Y", expression="a + b", var_name="a"
     )
     RigUtils.add_transform_var(fc2, "b", ctrl_b, "LOC_Z")
+    # Blender's own show and hide: a flag says HIDDEN, so what the graph's
+    # visibility states is 1 minus it. One in the viewport and a render alike,
+    # one the two say differently, and one through a remap.
+    hidden, split, stepped = empty("hidden"), empty("split"), empty("stepped")
+    for o in (hidden, split, stepped):
+        o.parent = rig
+    for o, path, expr in (
+        (hidden, "hide_viewport", "a"),
+        (hidden, "hide_render", "a"),
+        (split, "hide_viewport", "a * 2.0 + -1.0"),
+        (split, "hide_render", "a"),
+        (stepped, "hide_viewport", "a"),
+    ):
+        fc3 = RigUtils._driver_add(o, path)
+        fc3.driver.type, fc3.driver.expression = "SCRIPTED", expr
+        RigUtils.add_prop_var(fc3, "a", ctrl_a, '["stretch"]')
+        if o is stepped:
+            for x, y in ((0.0, 1.0), (1.0, 0.0)):
+                fc3.keyframe_points.insert(x, y).interpolation = "LINEAR"
 
     data = RigGraphExtractor().extract()
     graph = RigGraph.from_dict(data)
@@ -91,7 +111,8 @@ try:
     def recs(shape, op):
         return [r for r in graph.records if r.shape == shape and r.op == op]
 
-    check("graph is well formed", graph.validate() == [], str(graph.validate()[:3]))
+    check("graph is well formed", graph.problems() == [], str(graph.problems()[:3]))
+    check("graph is the shape it declares", RigGraph.validate(data).errors == [], str(RigGraph.validate(data).errors[:3]))
     check("source is blender", data["source"]["app"] == "blender")
     cov = graph.coverage()
     check(
@@ -104,6 +125,25 @@ try:
         "ids are the exporter's prim paths",
         "/rig/driven" in ids and "/rig/rig_skeleton" in ids,
         str(sorted(ids))[:200],
+    )
+    shows = {
+        r.target: (r.op, r.params, len(r.provenance))
+        for r in graph.records
+        if r.shape == "channel" and r.target.endswith(".visibility")
+    }
+    check(
+        "a driven hide flag is read as what shows the object, viewport and render alike one record",
+        shows
+        == {
+            "/rig/hidden.visibility": ("linear", {"scale": -1.0, "offset": 1.0}, 2),
+            "/rig/split.visibility": ("linear", {"scale": -2.0, "offset": 2.0}, 1),
+            "/rig/stepped.visibility": (
+                "curve",
+                {"points": [[0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0]], "interp": "linear"},
+                1,
+            ),
+        },
+        str(shows),
     )
     blends = recs("transform", "blend")
     check(
@@ -121,7 +161,7 @@ try:
         and aims[0].params["aim_axis"] == [1.0, 0.0, 0.0],
         str([(r.target, r.params) for r in aims])[:300],
     )
-    lin = recs("channel", "linear")
+    lin = [r for r in recs("channel", "linear") if not r.target.endswith(".visibility")]
     check(
         "a*k+b driver -> linear",
         len(lin) == 1
@@ -166,6 +206,97 @@ try:
         all(r.provenance for r in graph.records),
     )
 
+    # ---- where a chain ends, and the way a remap goes through its keys ------
+    # Added: 2026-12-16. An IK's chain left out the joint its solver ends at, and Maya's
+    # handle went to the last bone's head; a remap lost its handles.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    coll = bpy.context.scene.collection
+    goal, given = empty("goal", (0, 4, 0)), empty("given")
+    whole, bare = RigUtils.create_armature("whole"), RigUtils.create_armature("bare")
+    for arm, points in ((whole, [(0, 0, 0), (0, 2, 1), (0, 4, 0), (0, 5, 0)]), (bare, [(0, 0, 0), (0, 2, 1), (0, 4, 0)])):
+        bones = RigUtils.add_bone_chain(arm, points, prefix="j")
+        ik = arm.pose.bones[bones[1]].constraints.new("IK")
+        ik.target, ik.chain_count = goal, 2
+    fc4 = RigUtils.add_transform_driver(given, "location", 0, goal, "LOC_X", expression="a", var_name="a")
+    while fc4.keyframe_points:  # the two a new driver comes with
+        fc4.keyframe_points.remove(fc4.keyframe_points[0])
+    for x, y in ((0.0, 0.0), (2.0, 4.0)):
+        fc4.keyframe_points.insert(x, y).interpolation = "BEZIER"
+    for held, (left, right) in zip(fc4.keyframe_points, (((-1, 0), (1, 0)), ((1, 2), (3, 6)))):
+        held.handle_left_type = held.handle_right_type = "FREE"
+        held.handle_left, held.handle_right = left, right
+    read = [RigGraph.from_dict(RigGraphExtractor().extract())][0].records
+    chains = {r.target["chain"][0].split("/")[1]: (r.target["chain"], r.params.get("tip")) for r in read if r.op == "ik"}
+    check(
+        "an IK's chain ends at the joint that stands where it ends",
+        chains["whole"] == (["/whole/j_00", "/whole/j_01", "/whole/j_02"], None),
+        str(chains),
+    )
+    check(
+        "where none does, at the tip of the last",
+        chains["bare"][0] == ["/bare/j_00", "/bare/j_01"]
+        and all(abs(a - b) < 1e-5 for a, b in zip(chains["bare"][1], (0.0, 5.0 ** 0.5, 0.0))),
+        str(chains),
+    )
+    remap = next(r for r in read if r.op == "curve")
+    slopes = [[round(math.tan(math.radians(v)) * bpy.context.scene.render.fps, 4) for v in point[2:]] for point in remap.params["points"]]
+    check("a remap keeps the way it goes into and out of each key", slopes[0][1] == 0.0 and slopes[1][0] == 2.0, str(slopes))
+
+    # ---- what the builder builds is read back as what it was built from ------
+    # Added: 2026-12-16. A parent constraint came back as a point and an orient
+    # constraint: the arm between the two nodes no longer swung as the space turned,
+    # and a pulled FK hose's second control stood 0.95 cm off in Maya. Its weights
+    # came back as the stack's influences.
+    from blendertk.rig_utils.rig_graph_build import RigGraphBuilder
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    coll = bpy.context.scene.collection
+    held = [empty(n, at) for n, at in (
+        ("s_a", (0, 0, 0)), ("s_b", (3, 0, 0)), ("s_c", (0, 3, 0)), ("both", (1, 1, 0)), ("placed", (1, 0, 1)),
+        ("point", (2, 0, 0)), ("turned", (0, 0, 2)), ("apart", (2, 2, 0)),
+    )]  # fmt: skip
+
+    def blend(rid, owner, channels, spaces, compose):
+        return {
+            "id": rid, "shape": "transform", "op": "blend", "target": {"id": owner, "channels": channels},
+            "sources": [{"id": s, "role": "space", "weight": w} for s, w in spaces],
+            "params": {"compose": compose, "maintain_offset": True},
+        }  # fmt: skip
+
+    stated = [
+        blend("b1", "/both", ["translate", "rotate"], [("/s_a", 0.5), ("/s_b", 0.3), ("/s_c", 0.2)], "matrix"),
+        blend("b2", "/placed", ["translate"], [("/s_a", 1.0)], "matrix"),
+        blend("b3", "/point", ["translate"], [("/s_a", 0.75), ("/s_b", 0.25)], "independent"),
+        blend("b4", "/turned", ["rotate"], [("/s_b", 1.0)], "independent"),
+        blend("b5", "/apart", ["translate"], [("/s_a", 1.0)], "independent"),
+        blend("b6", "/apart", ["rotate"], [("/s_a", 1.0)], "independent"),
+    ]
+    RigGraphBuilder().build(
+        {"version": 1, "source": {"app": "maya", "linear_unit": "m", "up_axis": "z", "census": {}},
+         "policy": {"fallback": "bake"}, "nodes": [{"id": f"/{o.name}"} for o in held], "records": stated},
+        held,
+    )  # fmt: skip
+
+    def told(records):
+        return sorted(
+            (r["target"]["id"], r["target"]["channels"], r["params"]["compose"],
+             [(s["id"], round(s["weight"], 4)) for s in r["sources"]])
+            for r in records
+        )  # fmt: skip
+
+    again = told(r for r in RigGraphExtractor().extract()["records"] if r["op"] == "blend")
+    check("a built blend is read back as the record it was built from", again == told(stated), again)
+
+    # What a space carries in its turn, it carries whether or not the turn is taken too.
+    bpy.data.objects["s_a"].rotation_euler.z = 1.5707963267948966
+    bpy.context.view_layer.update()
+    swung = {n: [round(v, 4) for v in bpy.data.objects[n].matrix_world.translation] for n in ("placed", "apart")}
+    check(
+        "an offset turns with its space where the record's compose is matrix, and holds still where it is not",
+        swung == {"placed": [0.0, 1.0, 1.0], "apart": [2.0, 2.0, 0.0]},
+        swung,
+    )
+
     # ---- a REAL rig nobody here authored: Blender's own bundled Rigify -------
     # The fixture above is ours, so it can only test what we already thought of.
     # Rigify is the de-facto standard Blender rig and is generated headless in
@@ -204,8 +335,8 @@ try:
         _rgraph = RigGraph.from_dict(_rdata)
         check(
             "rigify: the extracted graph is well formed",
-            _rgraph.validate() == [],
-            str(_rgraph.validate()[:3]),
+            _rgraph.problems() == [] and RigGraph.validate(_rdata).errors == [],
+            str(_rgraph.problems()[:3] + RigGraph.validate(_rdata).errors[:3]),
         )
         _rcov = _rgraph.coverage()
         check(

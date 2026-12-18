@@ -280,6 +280,146 @@ class _UsdUtilsInternal(object):
         return carried
 
     @staticmethod
+    def _strip_materials_scope(imported: List[Any], usd_path: str, log: Any) -> List[Any]:
+        """Drop the Empty Blender materializes for a pure-materials Scope prim
+        (mayaUSDExport's ``mtl``) and return the surviving imported objects.
+
+        PRIM-PATH KEYED, never name-keyed: only a ``Scope`` prim whose whole
+        subtree is material machinery qualifies, so a user object that happens
+        to be named ``mtl`` (not in *imported*), or a real Xform/Mesh prim named
+        ``mtl``, is untouched. Any depth: a whole-scene export puts the scope at
+        the root, a selection export nests it under the
+        first exported root. Each candidate Empty is matched by its own prim
+        path -- the parent chain with Blender's ``.001`` collision suffixes
+        stripped, since the Empty may arrive renamed when the open scene already
+        holds that name.
+
+        Cosmetic by contract: any failure logs and keeps everything --
+        structural fidelity is the replay's job, not this sweep's.
+        """
+        try:
+            from pxr import Usd
+
+            stage = Usd.Stage.Open(usd_path)
+        except Exception as e:  # noqa: BLE001 -- cosmetic; never fail the import
+            log.warning(f"Materials-scope strip skipped ({e}).")
+            return imported
+        if not stage:
+            return imported
+        material_types = {"Scope", "Material", "Shader", "NodeGraph"}
+        scope_paths = set()
+        for prim in Usd.PrimRange(stage.GetPseudoRoot()):
+            if prim.GetTypeName() != "Scope":
+                continue
+            # An EMPTY scope qualifies too: a scene with only default shading
+            # still gets an ``mtl`` Scope from mayaUSDExport (measured), and
+            # nothing under it is ever user data.
+            descendants = list(Usd.PrimRange(prim))[1:]
+            if all(p.GetTypeName() in material_types for p in descendants):
+                scope_paths.add(str(prim.GetPath()))
+        if not scope_paths:
+            return imported
+
+        import bpy
+
+        kept, removed = [], 0
+        for o in imported:
+            if (
+                getattr(o, "type", None) == "EMPTY"
+                and not o.children
+                and UsdUtils.prim_path(o) in scope_paths
+            ):
+                try:
+                    bpy.data.objects.remove(o, do_unlink=True)
+                    removed += 1
+                    continue
+                except (ReferenceError, RuntimeError):
+                    pass
+            kept.append(o)
+        if removed:
+            log.info(
+                f"Removed {removed} materials-scope Empty(ies) "
+                f"({', '.join(sorted(scope_paths))})."
+            )
+        return kept
+
+    @staticmethod
+    def _free_reset_prims(usd_path: str, imported: List[Any], log: Any) -> int:
+        """Stop prims that declare ``!resetXformStack!`` from being moved by their
+        ancestors (:meth:`UsdUtils.honor_reset_xform_stack`, which leaves a
+        skeleton-bound mesh to its armature); returns the count.
+
+        Maya writes that token for ``offsetParentMatrix``-driven nodes -- a matrix
+        constraint rig -- and Blender's importer ignores it, so an animated ancestor
+        displaces them. Measured on a production pull: 7 wire looms 1.0-1.4 m out of
+        place, matching Maya to 0.001 m once re-rooted. Runs BEFORE
+        :meth:`_own_animation`, whose bake samples world space.
+
+        Best-effort like the other USD repairs: a failure logs and keeps the import.
+        """
+        try:
+            rerooted = UsdUtils.honor_reset_xform_stack(usd_path, imported)
+        except Exception as error:  # noqa: BLE001
+            log.warning(
+                f"Reset-xform-stack repair failed ({error}); parent-independent "
+                "prims keep the transforms their ancestors impose on them."
+            )
+            return 0
+        if rerooted:
+            log.info(
+                f"Freed {rerooted} parent-independent prim(s) so their ancestors "
+                "no longer move them (!resetXformStack!)."
+            )
+        return rerooted
+
+    @staticmethod
+    def _own_animation(usd_path: str, imported: List[Any], log: Any, clean: bool = True, read: Optional[str] = None) -> int:
+        """Bake the USD importer's Transform Cache constraints into keyframes so the
+        imported animation is owned data, not a by-path stream from *usd_path*.
+
+        The bake range is the authored time-code range of *read* (the file told at
+        the scene's rate: ``ptk.UsdLayers.paced``; default the file), else the scene
+        range. *clean* is :meth:`UsdUtils.bake_transform_caches`'s. Best-effort: a
+        failed bake keeps the constraint (and logs), never the import.
+
+        Deforming objects are reported, not fixed: one whose points are time-sampled
+        (a deformer its exporter could not write as a skin or blend shape) arrives
+        with a Mesh Sequence Cache modifier streaming its points from the file, and
+        no key can own that: the file stays part of the scene.
+        """
+        try:
+            stage = UsdUtils.scene_settings(read or usd_path)
+            frame_range = (
+                (stage["anim_start"], stage["anim_end"])
+                if "anim_start" in stage and "anim_end" in stage
+                else None
+            )
+            baked = UsdUtils.bake_transform_caches(imported, frame_range, clean=clean)
+        except Exception as e:  # noqa: BLE001
+            log.warning(
+                f"Transform-cache bake failed ({e}); animation still streams from {usd_path}."
+            )
+            return 0
+        if baked:
+            log.info(
+                f"Baked USD transform caches to keys on {baked} object(s)."
+            )
+        streaming = [
+            obj.name
+            for obj in imported
+            if any(
+                getattr(mod, "type", "") == "MESH_SEQUENCE_CACHE"
+                for mod in getattr(obj, "modifiers", ())
+            )
+        ]
+        if streaming:
+            log.warning(
+                f"{len(streaming)} deforming object(s) stream their points from "
+                f"{usd_path} (e.g. {streaming[0]}): keep that file with the scene."
+            )
+        return baked
+
+    @staticmethod
     def _own_properties(objects):
         """Give each of *objects* the custom properties its data came with: of an
         object and its data in one prim, Blender's USD importer puts them all on
@@ -290,6 +430,57 @@ class _UsdUtilsInternal(object):
             for key, value in list(data.items()) if data is not None else ():
                 if key not in obj:
                     obj[key] = value
+
+    @staticmethod
+    def _land_skinning(filepath, objects) -> int:
+        """Deform each skin of *objects*, imported from the layer at *filepath*,
+        by the method its prim states (``ptk.UsdLayers.skinning_methods``);
+        return how many that changed. Blender's USD importer binds a skin and
+        reads no method. Matched by prim path, so a leaf name two prims share
+        stays told apart."""
+        from blendertk.rig_utils._rig_utils import RigUtils
+
+        methods = ptk.UsdLayers.skinning_methods(filepath)
+        if not methods:
+            return 0
+        # A mesh whose object has children states its own a prim below it.
+        for path, data in ptk.UsdObjects.pairs(filepath, hidden=True).items():
+            if data in methods:
+                methods[path] = methods.pop(data)
+        stated = {o: methods.get(UsdUtils.prim_path(o)) for o in objects}
+        return RigUtils.apply_skinning_methods({o: m for o, m in stated.items() if m})
+
+    @staticmethod
+    def _land_lights(filepath, objects) -> List[Any]:
+        """Make each light of *objects*, imported from the layer at *filepath*,
+        the light its prim states (``ptk.UsdLightPass.statements``), what the
+        builds report logged once for the file; return *objects*, an empty a
+        light was built on replaced by it. Blender's USD importer reads an
+        intensity its own way (measured on 5.1: a sun 4 times too bright, any
+        other light 10,000 times on a centimeter stage). Matched by prim path.
+        """
+        import logging
+
+        from blendertk.light_utils.light_statements import LightStatements
+
+        stated = ptk.UsdLightPass.statements(filepath)
+        if not stated:
+            return objects
+        paths = {obj: UsdUtils.prim_path(obj) for obj in objects}
+        out, notices = [], []
+        for obj in objects:
+            if paths[obj] in stated:
+                try:
+                    obj, said = LightStatements.build(obj, stated[paths[obj]])
+                except Exception as error:  # one light never costs the import
+                    said = [f"The light {paths[obj]} was left as imported: {error}"]
+                notices += said
+            out.append(obj)
+        if notices:
+            logging.getLogger(__name__).info(
+                f"The lights of {filepath}:\n  " + "\n  ".join(notices)
+            )
+        return out
 
     @staticmethod
     def _caches_reading(filepath):
@@ -338,12 +529,16 @@ class _UsdUtilsInternal(object):
                 image.filepath = file
 
     @staticmethod
-    def _stream_from(filepath, joined, objects, layer=None):
+    def _stream_from(filepath, joined, objects, layer=None, pace=1.0):
         """Have *objects*, imported from *joined* (a layer read over the file:
         ``ptk.UsdObjects.joined`` of *layer*, default the file), stream what they
         read as they play from *filepath* itself: a keyed transform or a deforming
         mesh arrives as a cache read from the file it came from, and *joined* is
-        gone with the session."""
+        gone with the session. *pace* is the frames of the file a frame of the
+        scene is: a cache reads the file by its frame number, so one at another
+        rate is led by a driver (measured on 5.1)."""
+        from blendertk.rig_utils._rig_utils import RigUtils
+
         data = ptk.UsdObjects.pairs(layer or filepath, hidden=True)
         caches = _UsdUtilsInternal._caches_reading(joined)
         for obj in objects:
@@ -352,6 +547,9 @@ class _UsdUtilsInternal(object):
                     modifier.object_path = data.get(modifier.object_path, modifier.object_path)
         for cache in caches:
             cache.filepath = os.path.abspath(filepath)
+            if abs(pace - 1.0) > 1e-6:
+                cache.override_frame = True
+                RigUtils._driver_add(cache, "frame").driver.expression = f"frame*{pace!r}"
 
     @staticmethod
     def _mute_visibility_curves(objects):
@@ -527,6 +725,9 @@ class UsdUtils(_UsdUtilsInternal):
         "import_usd_preview": True,
         "merge_parent_xform": False,
     }
+
+    #: The time codes a second of a stage that states no rate: USD's own rule.
+    DEFAULT_RATE = 24.0
 
     #: The ``customData`` mayaUsd reads to make no joint of a ``Skeleton`` prim
     #: (``ptk.UsdJoints.mark_containers``), which its own exporter stamps on each
@@ -1292,18 +1493,52 @@ class UsdUtils(_UsdUtilsInternal):
         return count
 
     @staticmethod
-    def import_scene(filepath: str, **usd_opts) -> List[Any]:
-        """Import a hand-off USD layer the way the bridges do: EVERY prim
+    def import_scene(
+        filepath: str,
+        adopt_rate: Optional[bool] = None,
+        own_animation: bool = True,
+        clean_keys: bool = True,
+        **usd_opts,
+    ) -> List[Any]:
+        """Import a USD layer, as every caller of it does: EVERY prim
         (:attr:`INTERCHANGE_IMPORT_OPTIONS`, *usd_opts* on top), the invisible
-        ones landing HIDDEN (:meth:`apply_visibility`), Maya's primary UV set
+        ones landing HIDDEN (:meth:`apply_visibility`), a skin deforming by the
+        method the layer states (:meth:`_land_skinning`), each light the one its
+        prim states (:meth:`_land_lights`), Maya's primary UV set
         render-active (:meth:`activate_uv_map`) and a mesh with shape keys one
         object, no armature (``ptk.UsdJoints.blend_shapes_alone``), then what a reader says of
         the file (``ptk.UsdDelivery.report``), as the FBX import says it. The
         mirror of mayatk's ``UsdUtils.import_scene``; returns the objects
-        created."""
+        created.
+
+        *adopt_rate* plays the scene at the stage's frame rate. By default only a
+        scene that holds nothing does (``EnvUtils.scene_has_content``); another
+        keeps its own, its range too, and the motion its speed: each key lands at
+        the second it had, as ``FbxUtils.import_fbx`` has it.
+
+        Three more corrections of how Blender reads a layer, each logged and never
+        the import's failure: the Empty made for a scope that holds materials alone
+        is removed (:meth:`_strip_materials_scope`), a prim that resets its
+        transform stack is freed of its ancestors (:meth:`honor_reset_xform_stack`),
+        and with *own_animation* the animation read as Transform Cache constraints
+        is keyed, so the scene owns it (:meth:`bake_transform_caches`; *clean_keys*
+        is its ``clean``, off for a caller that thins the keys itself)."""
+        import logging
+
+        from blendertk.env_utils._env_utils import EnvUtils
+        from blendertk.env_utils._node_landing import _NodeLanding
+
         opts = dict(UsdUtils.INTERCHANGE_IMPORT_OPTIONS)
         opts.update(usd_opts)
-        given = filepath
+        given, log = filepath, logging.getLogger(__name__)
+        clock = UsdUtils.scene_settings(filepath)
+        if adopt_rate is None:
+            adopt_rate = not EnvUtils.scene_has_content()
+        if not adopt_rate:
+            opts.setdefault("set_frame_range", False)
+        own = clock.get("fps", UsdUtils.DEFAULT_RATE)
+        fps = own if adopt_rate and "fps" in clock else EnvUtils.scene_settings()["fps"]
+        _NodeLanding.keep_time(fps, own, log if "anim_start" in clock else None)
         # A layer stating LOD groups as variant sets (Unreal's, the Scene
         # Exporter's) imports one variant alone; expand them so every level
         # arrives (mirror of mayatk's). An object stated in two prims, as one
@@ -1312,23 +1547,31 @@ class UsdUtils(_UsdUtilsInternal):
         # A mesh's shape keys come with no skeleton USD carries them on, and as
         # Blender's reader takes them with no SkelRoot either, the object a
         # SkelRoot was written as is read as one, as below.
-        read = ptk.UsdJoints.blend_shapes_alone(source, plain_roots=True) or source
+        # The importer keeps a stage's frame numbers, so one at another rate is
+        # read told at the scene's.
+        told = ptk.UsdLayers.paced(source, fps) or source
+        read = ptk.UsdJoints.blend_shapes_alone(told, plain_roots=True) or told
         joined = ptk.UsdObjects.joined(read, hidden=True)
         imported = UsdUtils.import_usd(joined or read, **opts)
         if joined or read != source:
-            _UsdUtilsInternal._stream_from(source, joined or read, imported, read)
+            _UsdUtilsInternal._stream_from(source, joined or read, imported, read, own / fps)
         _UsdUtilsInternal._own_properties(imported)
         if not opts.get("import_visible_only"):
             UsdUtils.apply_visibility(read, imported)
+        _UsdUtilsInternal._land_skinning(read, imported)
+        if opts.get("import_lights", True):
+            imported = _UsdUtilsInternal._land_lights(joined or read, imported)
         UsdUtils.activate_uv_map(imported)
         from blendertk.node_utils.data_nodes import DataNodes
 
         DataNodes.conceal(imported)
-        import logging
-
+        imported = _UsdUtilsInternal._strip_materials_scope(imported, given, log)
+        _UsdUtilsInternal._free_reset_prims(told, imported, log)
+        if own_animation:
+            _UsdUtilsInternal._own_animation(given, imported, log, clean=clean_keys, read=told)
         ptk.HandoffRecord.say(
             lambda: ptk.UsdDelivery.report(given),
-            logging.getLogger(__name__),
+            log,
             f"USD {os.path.basename(given)}",
         )
         return imported
@@ -1402,7 +1645,7 @@ class UsdUtils(_UsdUtilsInternal):
         Blender's USD importer does not import animated transforms as keys: each
         animated prim gets a Transform Cache constraint that streams from the USD
         file **on disk, by path** — so a scene imported from a temp intermediate
-        (the bridges' cached conversions, swept by age) loses its animation the
+        (a cached conversion, swept by age) loses its animation the
         moment that file goes, and a linked/opened bake carries a dependency on a
         path nobody else has. Keys are owned data; a cache path is not.
 
@@ -1628,28 +1871,17 @@ class UsdUtils(_UsdUtilsInternal):
         (see ``EnvUtils.SCENE_SETTINGS_KEYS``): ``fps`` from ``timeCodesPerSecond``
         and the animation range from ``startTimeCode`` / ``endTimeCode``. The
         fallback for a source with no conversion manifest — Blender's importer
-        applies the range (``set_frame_range``) but never the fps. Reads through the
-        ``pxr`` bindings Blender bundles; keys the stage doesn't author are omitted
-        and ``{}`` is returned when the stage can't be opened.
+        applies the range (``set_frame_range``) but never the fps. The one reading
+        every application shares (``ptk.UsdLayers.clock``, through the ``pxr`` bindings
+        Blender bundles), its range rounded to the whole frames a Blender scene has;
+        keys the stage doesn't author are omitted and ``{}`` is returned when the stage
+        can't be opened.
         """
-        try:
-            from pxr import Usd
-
-            stage = Usd.Stage.Open(os.path.abspath(os.path.expandvars(filepath)))
-        except Exception:  # noqa: BLE001 — a record, never a failed import
-            return {}
-        if stage is None:
-            return {}
-        out = {}
-        if stage.HasAuthoredMetadata("timeCodesPerSecond"):
-            fps = float(stage.GetTimeCodesPerSecond())
-            if fps > 0:
-                out["fps"] = fps
-        if stage.HasAuthoredTimeCodeRange():
-            start, end = stage.GetStartTimeCode(), stage.GetEndTimeCode()
-            out["anim_start"] = int(round(start))
-            out["anim_end"] = int(round(end))
-        return out
+        stated: Dict[str, Any] = dict(ptk.UsdLayers.clock(os.path.abspath(os.path.expandvars(filepath))))
+        for key in ("anim_start", "anim_end"):
+            if key in stated:
+                stated[key] = int(round(stated[key]))
+        return stated
 
     @staticmethod
     def export_selection_usd(filepath=None, objects=None, **usd_opts):

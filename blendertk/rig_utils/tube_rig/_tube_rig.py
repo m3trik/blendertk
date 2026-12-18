@@ -54,6 +54,8 @@ classes, :class:`TubeRigBundle`, ``TUBE_STRATEGIES`` and the panel's ``RIG_MODES
 """
 
 import contextlib
+import json
+import re
 from typing import Callable, Optional
 
 import pythontk as ptk
@@ -104,16 +106,15 @@ class _TubeRigInternal(object):
             return bone_index
         opposite = n - 1 if idx == 0 else 0
 
-        db = armature.data.bones
-        mw = armature.matrix_world
+        pose, mw = armature.pose.bones, armature.matrix_world  # as it stands: its module may have moved
 
         def _head(j):
-            return mw @ db[bones[j]].head_local
+            return mw @ pose[bones[j]].head
 
         here = (_head(idx) - anchor_pos).length
         there = (_head(opposite) - anchor_pos).length
         # 1% of the end-to-end span is the noise floor we require to act.
-        margin = (_head(0) - (mw @ db[bones[-1]].tail_local)).length * 0.01
+        margin = (_head(0) - (mw @ pose[bones[-1]].tail)).length * 0.01
         return opposite if there < here - margin else bone_index
 
     @staticmethod
@@ -130,13 +131,27 @@ class _TubeRigInternal(object):
     #: stretch): Step 2 refuses a chain carrying one rather than stacking a second rig on it.
     _CONTROL_CONSTRAINTS = ("SPLINE_IK", "COPY_LOCATION", "STRETCH_TO", "DAMPED_TRACK")
 
-    @staticmethod
-    def _ordered_chain(armature):
+    #: The rig's own record on its group, which a pull lands on the rig's armature (mayatk's
+    #: ``TubeRig.DATA_ATTR``): its name and how it was built.
+    DATA_ATTR = "tubeRigData"
+
+    @classmethod
+    def _record(cls, armature) -> dict:
+        """The record a rig made in Maya carries (:attr:`DATA_ATTR`); empty for one made here."""
+        try:
+            held = json.loads(armature.get(cls.DATA_ATTR) or "{}")
+        except (TypeError, ValueError):
+            return {}
+        return held if isinstance(held, dict) else {}
+
+    @classmethod
+    def _ordered_chain(cls, armature):
         """Bone names root->tip for the deform chain — Spline IK needs the chain order (``bones[-1]``
-        is the tip it constrains). Walks parent→first-child from a root. When the armature ALSO holds
+        is the tip it constrains). Walks parent→first-child from a root, and picks the parentless
+        root whose chain the bound mesh hangs on (most of its vertex groups), else the LONGEST one:
         isolated control bones (an ``enable_twist`` roll control, end-anchor bones — all parentless
-        AND childless), picks the parentless root whose chain is LONGEST, so those single-bone helpers
-        can't be mistaken for the deform chain (order-independent, unlike picking the first root)."""
+        AND childless) can't be mistaken for the deform chain, nor the helper chains a rig from Maya
+        carries beside it, which are as long (order-independent, unlike picking the first root)."""
 
         def walk(root):
             chain, b = [], root
@@ -145,8 +160,10 @@ class _TubeRigInternal(object):
                 b = b.children[0] if b.children else None
             return chain
 
+        mesh = cls._bound_mesh(armature)
+        groups = set(mesh.vertex_groups.keys()) if mesh else ()
         chains = [walk(b) for b in armature.data.bones if b.parent is None]
-        return max(chains, key=len) if chains else []
+        return max(chains, key=lambda c: (sum(n in groups for n in c), len(c))) if chains else []
 
     @staticmethod
     def _bound_mesh(armature):
@@ -209,15 +226,16 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         return pts
 
     def _chain_points(self):
-        """World positions of the chain's bone heads plus its tip (``[]`` without a chain)."""
+        """World positions of the chain's bone heads plus its tip (``[]`` without a chain), as it
+        stands now: what they are measured against is the mesh as it is deformed."""
         arm = self.armature
         if arm is None or not self.joints:
             return []
-        db, mw = arm.data.bones, arm.matrix_world
-        bones = [db[b] for b in self.joints if db.get(b) is not None]
+        mw = arm.matrix_world
+        bones = [pb for pb in (arm.pose.bones.get(b) for b in self.joints) if pb is not None]
         if not bones:
             return []
-        return [mw @ b.head_local for b in bones] + [mw @ bones[-1].tail_local]
+        return [mw @ b.head for b in bones] + [mw @ bones[-1].tail]
 
     def estimate_tube_radius(self, centerline=None):
         """Measure the tube's radius from the mesh surface -- mirror of mayatk's.
@@ -603,7 +621,20 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         Spline IK constraint on the chain carries the driver curve, and each of the
         curve's Hook modifiers records which control point it binds
         (``hook_curve_point`` sets ``vertex_indices``) — the lowest-index hook's
-        object is the start control, the highest the end control."""
+        object is the start control, the highest the end control. A rig from Maya names its
+        controls instead (``<rig>_start_CTRL`` / ``_end_CTRL``, or numbered), its curve
+        hanging on helpers of the transfer."""
+        import bpy
+
+        stem = re.escape(self.rig_name)
+        ends = re.compile(rf"{stem}_{'start' if index == 0 else 'end'}_CTRL")
+        numbered = re.compile(rf"{stem}_(?:ctrl_)?(\d+)_CTRL")
+        named = [o for o in bpy.context.scene.objects if ends.fullmatch(o.name)]
+        if not named:
+            counted = [(int(m.group(1)), o) for o in bpy.context.scene.objects for m in [numbered.fullmatch(o.name)] if m]
+            named = [o for _n, o in sorted(counted, key=lambda pair: pair[0])]
+        if named:
+            return named[0 if index == 0 else -1]
         curve = None
         for bn in reversed(bones):
             pb = armature.pose.bones.get(bn)
@@ -619,7 +650,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             return None
         hooks = {}
         for mod in curve.modifiers:
-            if mod.type == "HOOK" and mod.object is not None:
+            if mod.type == "HOOK" and mod.object is not None and "rig_graph" not in mod.object:
                 indices = tuple(mod.vertex_indices)
                 if indices:
                     hooks[indices[0]] = mod.object
@@ -627,7 +658,24 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             return None
         return hooks[min(hooks)] if index == 0 else hooks[max(hooks)]
 
-    def _clear_end_anchor(self, armature, mesh, bone_name, control=None):
+    @staticmethod
+    def _off_bone(frame, bone, point) -> float:
+        """How far *point* is from pose bone *bone* as it stands, *frame* its armature's world."""
+        from mathutils.geometry import intersect_point_line
+
+        head, tail = frame @ bone.head, frame @ bone.tail
+        _at, along = intersect_point_line(point, head, tail)
+        return (head.lerp(tail, min(max(along, 0.0), 1.0)) - point).length
+
+    @staticmethod
+    def _follow(anchor):
+        """*anchor*'s world matrix without its scale: what a ``CHILD_OF`` that takes no scale holds."""
+        from mathutils import Matrix
+
+        place, turn, _size = anchor.matrix_world.decompose()
+        return Matrix.LocRotScale(place, turn, None)
+
+    def _clear_end_anchor(self, armature, mesh, bone_name, control=None, end_bone=None):
         """Delete a previous :meth:`constrain_end_with_falloff` result for ONE end — mirror of
         mayatk's ``TubeRig._clear_end_anchor``, so re-anchoring REPLACES rather than stacks.
 
@@ -639,25 +687,67 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         ``removeInfluence``): :meth:`RigUtils.apply_falloff_weights` scaled every other group on
         an affected vertex by the SAME ``(1 - w)``, so dropping the anchor group leaves the
         remaining weights in their original proportions and Blender's armature deform
-        normalizes them back — the deform is bit-for-bit the pre-anchor one.
+        normalizes them back — the deform is bit-for-bit the pre-anchor one. A vertex the anchor
+        held alone goes to *end_bone*, the bone it was anchored over: with no weight left it
+        would fall back to the bind pose.
+
+        The anchor a rig brought from Maya (``<bone_name>_jnt``) goes the same way, with what
+        the transfer hung between it, its plug and the control; the control stays where it stood.
         """
+        import bpy
+
+        named = re.compile(rf"{re.escape(bone_name)}(_jnt\d*)?")
+        gone = [b.name for b in armature.data.bones if named.fullmatch(b.name)]
+        riders = {}  # what the transfer placed on the plug for the bone, and on the bone for the control
+
+        def let_go(owner, held):
+            for c in list(owner.constraints):
+                if held(c):
+                    target = getattr(c, "target", None)
+                    if target is not None and target.get("rig_graph") == "space":
+                        riders[target.name] = target
+                    owner.constraints.remove(c)
 
         if control is not None:
-            for c in [c for c in control.constraints if c.name.startswith(bone_name)]:
-                control.constraints.remove(c)
-        vg = mesh.vertex_groups.get(bone_name) if mesh else None
-        if vg is not None:
-            mesh.vertex_groups.remove(vg)
-        pb = armature.pose.bones.get(bone_name)
-        if pb is not None:  # pose constraints die with the bone, but be explicit
-            for c in list(pb.constraints):
-                pb.constraints.remove(c)
-        if armature.data.bones.get(bone_name) is not None:
+            stood = control.matrix_world.copy()
+            count = len(control.constraints)
+            let_go(
+                control,
+                lambda c: c.name.startswith(bone_name)
+                or (
+                    getattr(c, "target", None) is not None
+                    and c.target.parent == armature
+                    and c.target.parent_bone in gone
+                ),
+            )
+            if len(control.constraints) != count:
+                bpy.context.view_layer.update()
+                control.matrix_world = stood
+        for name in gone:
+            vg = mesh.vertex_groups.get(name) if mesh else None
+            if vg is not None:
+                influences = {
+                    g.index for g in mesh.vertex_groups if g.name in armature.data.bones and g.name not in gone
+                }
+                alone = [
+                    v.index
+                    for v in mesh.data.vertices
+                    if any(g.group == vg.index and g.weight > 1e-6 for g in v.groups)
+                    and sum(g.weight for g in v.groups if g.group in influences) < 1e-6
+                ]
+                mesh.vertex_groups.remove(vg)
+                if alone and end_bone:
+                    end = mesh.vertex_groups.get(end_bone) or mesh.vertex_groups.new(name=end_bone)
+                    end.add(alone, 1.0, "REPLACE")
+            let_go(armature.pose.bones[name], lambda c: True)
+        for rider in riders.values():
+            bpy.data.objects.remove(rider)
+        if gone:
             with RigUtils._active_mode(armature, "EDIT"):
                 ebones = armature.data.edit_bones
-                eb = ebones.get(bone_name)
-                if eb is not None:
-                    ebones.remove(eb)
+                for name in gone:
+                    ebones.remove(ebones[name])
+        bpy.context.view_layer.update()
 
     def constrain_end_with_falloff(
         self,
@@ -672,9 +762,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
     ):
         """Constrain one end of a BOUND tube rig to an external *anchor* object with a distance-falloff
         weight blend — Blender mirror of mayatk's ``constrain_end_with_falloff`` (the granular Step-4
-        utility). Grafts an *anchor bone* onto *armature* at the anchor's position, ``COPY_LOCATION``s
-        it to *anchor* (so it tracks the anchor's motion; translation-following avoids the bind-time
-        pose jump a rotation-copy would cause — see the twist divergence note), then paints falloff
+        utility). Grafts an *anchor bone* onto *armature* at the anchor's position, has it follow
+        *anchor* from where it stands (a ``CHILD_OF``: its place and its turn, as Maya's
+        parentConstraint does; its scale never), then paints falloff
         weights (:meth:`RigUtils.apply_falloff_weights`) so *mesh* vertices near that end blend onto
         the anchor bone over *falloff* world units: the near-end skin sticks to the anchor, fading to
         the existing deform by the radius.
@@ -695,12 +785,11 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         smoothstep by default, as mayatk's -- C1 at the radius, so the blend meets
         the untouched weights without the crease ring a linear falloff leaves.
 
-        Divergence vs Maya: Maya's parentConstraint copies position AND orientation; the Blender port
-        copies translation only (``COPY_LOCATION``) to stay bind-time-stable headlessly — anchor
-        rotation-follow would need a maintain-offset ``CHILD_OF`` inverse (same family as ``chk_twist``,
-        deferred with it)."""
+        The rig may stand off its bind pose (its module moved since): the bone's rest, and the
+        weights, are placed where the anchor would have stood at the bind, so anchoring moves
+        nothing."""
         import bpy
-        from mathutils import Vector
+        from mathutils import Matrix, Vector
 
         bpy.context.view_layer.update()
         db = armature.data.bones
@@ -736,19 +825,35 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         # constraint + curve hooks, both independent of the anchor assembly.
         if control is None and idx in (0, len(bones) - 1):
             control = self._end_control(armature, bones, 0 if idx == 0 else -1)
-        self._clear_end_anchor(armature, mesh, bone_name, control)
+        self._clear_end_anchor(armature, mesh, bone_name, control, constrained)
 
+        # How far the tube at the anchor stands from where it was bound, in the world: the
+        # module it rides may have moved, and the tube bent.
+        near = min((armature.pose.bones[b] for b in bones), key=lambda b: self._off_bone(mw, b, anchor_pos))
+        place, turn, _stretch = near.matrix.decompose()
+        stands = Matrix.LocRotScale(place, turn, None) @ db[near.name].matrix_local.inverted()
+        carried = mw @ stands @ mw.inverted()
+        rest_pos = carried.inverted() @ anchor_pos
         anchor_bone = RigUtils.add_bone(
             armature,
             bone_name,
-            head=anchor_pos,
-            tail=anchor_pos + axis * length,
+            head=rest_pos,
+            tail=rest_pos + axis * length,
             radius=head_radius,
             deform=True,
         )
-        # the anchor bone tracks the external anchor object; the graft deforms via the matching group.
+        # the anchor bone tracks the external anchor object, held where the end stands now; the
+        # graft deforms via the matching group.
         RigUtils.add_bone_constraint(
-            armature, anchor_bone, "COPY_LOCATION", target=anchor
+            armature,
+            anchor_bone,
+            "CHILD_OF",
+            target=anchor,
+            owner_space="WORLD",  # a new bone constraint's own is the armature's
+            use_scale_x=False,
+            use_scale_y=False,
+            use_scale_z=False,
+            inverse_matrix=self._follow(anchor).inverted() @ carried,
         )
         if control is not None:
             # named off the bone so the replace sweep can find it
@@ -756,7 +861,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                 control, anchor, name=f"{bone_name}_child_of"
             )  # coherent end-assembly follow (curve hook + bones)
         RigUtils.apply_falloff_weights(
-            mesh, anchor_bone, anchor_pos, falloff, profile=profile
+            mesh, anchor_bone, rest_pos, falloff, profile=profile
         )
         return anchor_bone
 
@@ -791,10 +896,12 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         """A handle on the rig *armature* belongs to — the stand-in for mayatk's ``for_node``,
         read from the scene: its root is the armature's parent, its mesh the one an Armature
         modifier binds to it, its name the armature's minus the ``_arm`` :meth:`create_armature`
-        adds (*rig_name* names a hand-made armature's rig)."""
+        adds (*rig_name* names a hand-made armature's rig). A rig made in Maya carries its name in
+        its own record (:meth:`_record`)."""
         name = armature.name
         if name.endswith("_arm"):
             rig_name = name[: -len("_arm")]
+        rig_name = cls._record(armature).get("name") or rig_name
         rig = cls(cls._bound_mesh(armature), rig_name=rig_name or name)
         rig._root = armature.parent
         rig.armature = armature
@@ -994,7 +1101,11 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         cls._strategy(strategy)
         sel = list(CoreUtils.selected_objects())
         arm = next((o for o in sel if o.type == "ARMATURE"), None)
-        anchors = [o for o in sel if o != arm and o.type != "MESH"]
+        bound = cls._bound_mesh(arm) if arm else None
+        # the tube itself may be selected with them; before it is bound, no mesh can be told from it
+        anchors = [
+            o for o in sel if o not in (arm, bound) and o.type != "ARMATURE" and (bound or o.type != "MESH")
+        ]
         if arm is None or not anchors:
             raise ValueError(
                 "Select the rig's armature and the anchor object for each tube end to "
@@ -1015,9 +1126,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             )
 
         bpy.context.view_layer.update()
-        mw, db = arm.matrix_world, arm.data.bones
-        p_start = mw @ db[bones[0]].head_local
-        p_end = mw @ db[bones[-1]].tail_local
+        mw, pose = arm.matrix_world, arm.pose.bones  # as it stands: its module may have moved
+        p_start = mw @ pose[bones[0]].head
+        p_end = mw @ pose[bones[-1]].tail
         # each anchor to its nearest tube end (order-independent); two anchors off
         # one end are refused rather than silently collapsed onto it
         nearest = [

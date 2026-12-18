@@ -19,6 +19,7 @@ of blendertk); the Qt-only bridge slots that call this stay Qt-free too.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import pythontk as ptk
@@ -313,6 +314,47 @@ class MatManifest(ptk.HelpMixin):
                     entry["image"]["file"] = path
                 else:
                     entry["image"].pop("file", None)
+                placed = cls._placed(node).stated()
+                if placed:
+                    entry["image"]["uv"] = placed
+
+    @staticmethod
+    def _placed(node) -> "ptk.UvPlacement":
+        """How an Image Texture *node* lies: by the Mapping (Point) on its Vector, and on the
+        UV map a UV Map node names before it."""
+
+        def feeds(node):
+            socket = node.inputs.get("Vector")
+            return socket.links[0].from_node if socket is not None and socket.is_linked else None
+
+        placed, source = ptk.UvPlacement(), feeds(node)
+        if source is not None and source.type == "MAPPING" and source.vector_type == "POINT":
+            location, rotation, scale = (source.inputs[name].default_value for name in ("Location", "Rotation", "Scale"))
+            placed = ptk.UvPlacement((scale[0], scale[1]), math.degrees(rotation[2]), (location[0], location[1]))
+            source = feeds(source)
+        if source is not None and source.type == "UVMAP":
+            placed = placed._replace(uv_set=source.uv_map)
+        return placed
+
+    @staticmethod
+    def _place(tree, node, uv: "ptk.UvPlacement") -> None:
+        """Lay the Image Texture *node* by *uv*, through a Mapping node, and a UV Map node
+        where it names a set."""
+        if uv == ptk.UvPlacement():
+            return
+        surface = tree.nodes.new("ShaderNodeUVMap" if uv.uv_set else "ShaderNodeTexCoord")
+        if uv.uv_set:
+            surface.uv_map = uv.uv_set
+        if uv._replace(uv_set="") == ptk.UvPlacement():
+            tree.links.new(surface.outputs["UV"], node.inputs["Vector"])
+            return
+        mapping = tree.nodes.new("ShaderNodeMapping")
+        mapping.vector_type = "POINT"
+        mapping.inputs["Location"].default_value = (*uv.offset, 0.0)
+        mapping.inputs["Rotation"].default_value = (0.0, 0.0, math.radians(uv.rotation))
+        mapping.inputs["Scale"].default_value = (*uv.scale, 1.0)
+        tree.links.new(surface.outputs["UV"], mapping.inputs["Vector"])
+        tree.links.new(mapping.outputs["Vector"], node.inputs["Vector"])
 
     # ------------------------------------------------------------------
     # Restore
@@ -484,7 +526,8 @@ class MatManifest(ptk.HelpMixin):
         Image Texture node, read as color where a
         map takes its color for a color channel, else as data (never
         Blender's load default: a PNG loads as sRGB, so a roughness map
-        arrived gamma-decoded); one read by its alpha alone keeps its own.
+        arrived gamma-decoded); one read by its alpha alone keeps its own. One that is
+        tiled, turned or moved reads through a Mapping node.
         A material given an opacity or an emission map is set to show it, as the
         engine sets one it builds (``create_pbr_material``).
 
@@ -521,8 +564,8 @@ class MatManifest(ptk.HelpMixin):
                 spaces.setdefault(file, "Non-Color")
 
         refused: List[str] = []
-        images: Dict[str, Any] = {}  # the Image Texture node of each file
-        splits: Dict[str, Any] = {}  # and its Separate Color
+        images: Dict[Any, Any] = {}  # the Image Texture node of each file, as it is tiled
+        splits: Dict[Any, Any] = {}  # and its Separate Color
         under = None  # the Normal Map built here: what its bump perturbs
         # The bump last, whatever the order given: it goes over the normal map.
         for stated in sorted(maps, key=lambda m: m["channel"] == "bump"):
@@ -553,7 +596,8 @@ class MatManifest(ptk.HelpMixin):
                 refused.append(f"{channel}: a normal map is read whole, as it is")
                 continue
 
-            node = images.get(file)
+            uv = ptk.UvPlacement.of(stated.get("uv"))
+            node = images.get((file, uv))
             if node is None:
                 image = cls._find_or_load_image(file)
                 if file in spaces:
@@ -561,15 +605,16 @@ class MatManifest(ptk.HelpMixin):
                         image.colorspace_settings.name = spaces[file]
                     except (AttributeError, TypeError):
                         pass
-                node = images[file] = tree.nodes.new("ShaderNodeTexImage")
+                node = images[file, uv] = tree.nodes.new("ShaderNodeTexImage")
                 node.image = image
+                cls._place(tree, node, uv)
 
             if output == "a":
                 source = node.outputs["Alpha"]
             elif output:
-                split = splits.get(file)
+                split = splits.get(node.name)
                 if split is None:
-                    split = splits[file] = tree.nodes.new("ShaderNodeSeparateColor")
+                    split = splits[node.name] = tree.nodes.new("ShaderNodeSeparateColor")
                     tree.links.new(node.outputs["Color"], split.inputs["Color"])
                 source = split.outputs[{"r": "Red", "g": "Green", "b": "Blue"}[output]]
             else:

@@ -345,8 +345,8 @@ try:
     )
     check(
         "maya_bridge render_template substitutes path + params",
-        "FBXImport" in rendered
-        and 'FBX_PATH = r"C:/t/x.fbx"' in rendered
+        "BlenderSceneImport" in rendered
+        and 'PAYLOAD = r"C:/t/x.fbx"' in rendered
         and "__" not in rendered,
     )
     # The Rebuild Shader choice is Maya's shader vocabulary (mayatk.GameShader's own

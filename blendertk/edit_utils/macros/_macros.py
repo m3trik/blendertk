@@ -162,15 +162,107 @@ class DisplayMacros(_ViewportMixin):
     # The viewport-background cycle, in display (sRGB) values — mtk's
     # ``DisplayMacros.BACKGROUND_CYCLE`` step for step, so the same key gives the same
     # look in both DCCs. Step 0's ``None`` means "whatever the app itself shows by
-    # default" (Maya: its gradient; Blender: the theme background).
+    # default" (Maya: its gradient; Blender: the user's theme background). A step's
+    # color is one triple for a solid background, or a (top, bottom) pair of triples
+    # for a gradient.
     BACKGROUND_CYCLE = (
         ("Theme", None),
+        ("Gray Gradient", ((0.618, 0.618, 0.618), (0.052, 0.052, 0.052))),
         ("Black", (0.0, 0.0, 0.0)),
         ("Dark Gray", (0.36, 0.36, 0.36)),
         ("Mid Gray", (0.5, 0.5, 0.5)),
         ("Light Gray", (0.631, 0.631, 0.631)),
         ("White", (1.0, 1.0, 1.0)),
     )
+
+    # A Blender viewport draws no gradient of its own: a draw handler before the
+    # scene is painted over by the background, one at the far plane paints over the
+    # grid (both measured, 5.1.2). The only gradient is the theme's 3D View
+    # background, a saved preference, so a gradient step borrows it: the theme's own
+    # (type, top, bottom) is kept here while a cycle gradient shows, and given back
+    # when the cycle leaves it and from ``exit_pre``, which runs before Blender
+    # autosaves its preferences on quit (measured). Writing it never marks the
+    # preferences changed, so the borrow alone causes no save.
+    _theme_stash = None
+    # The factory 3D View background (Blender Dark, read from a fresh 5.1.2 config):
+    # what the theme gets back when a cycle gradient shows with nothing kept, i.e.
+    # when the preferences were saved by hand while it showed.
+    FACTORY_THEME_BACKGROUND = ("SINGLE_COLOR", (61 / 255,) * 3, (48 / 255,) * 3)
+
+    @staticmethod
+    def _is_gradient(color) -> bool:
+        """True for a :attr:`BACKGROUND_CYCLE` color that is a (top, bottom) pair of
+        triples, False for one solid triple."""
+        return len(color) == 2
+
+    @staticmethod
+    def _theme_gradients():
+        import bpy
+
+        return bpy.context.preferences.themes[0].view_3d.space.gradients
+
+    @classmethod
+    def _theme_step(cls, gradients):
+        """Index of the cycle gradient the theme shows, or None for the user's own
+        theme background. The theme stores 8-bit colors, so a match allows 1/255."""
+        if gradients.background_type != "LINEAR":
+            return None
+        shown = tuple(gradients.high_gradient) + tuple(gradients.gradient)
+        for i, (_, color) in enumerate(cls.BACKGROUND_CYCLE):
+            if color is None or not cls._is_gradient(color):
+                continue
+            if all(abs(a - b) <= 1 / 255 for a, b in zip(color[0] + color[1], shown)):
+                return i
+        return None
+
+    @staticmethod
+    def _write_theme(gradients, background):
+        """Write a (type, top, bottom) theme background, leaving the preferences'
+        unsaved-changes flag as it was."""
+        import bpy
+
+        prefs = bpy.context.preferences
+        dirty = prefs.is_dirty
+        gradients.background_type, gradients.high_gradient, gradients.gradient = (
+            background
+        )
+        prefs.is_dirty = dirty
+
+    @classmethod
+    def _borrow_theme(cls, top, bottom):
+        """Show a cycle gradient through the theme, keeping the theme's own first.
+
+        The kept background lives on :class:`DisplayMacros` itself, never on a
+        subclass the call came through, so the ``exit_pre`` handler finds it.
+        """
+        import bpy
+
+        gradients = cls._theme_gradients()
+        if cls._theme_step(gradients) is None:
+            DisplayMacros._theme_stash = (
+                gradients.background_type,
+                tuple(gradients.high_gradient),
+                tuple(gradients.gradient),
+            )
+        guard = DisplayMacros._return_theme_on_exit
+        if guard not in bpy.app.handlers.exit_pre:
+            bpy.app.handlers.exit_pre.append(bpy.app.handlers.persistent(guard))
+        cls._write_theme(gradients, ("LINEAR", top, bottom))
+
+    @classmethod
+    def _return_theme(cls):
+        """Give the theme its own background back, if a cycle gradient borrowed it."""
+        gradients = cls._theme_gradients()
+        if cls._theme_step(gradients) is not None:
+            cls._write_theme(
+                gradients, DisplayMacros._theme_stash or cls.FACTORY_THEME_BACKGROUND
+            )
+        DisplayMacros._theme_stash = None
+
+    @staticmethod
+    def _return_theme_on_exit(_user_exit=True):
+        """``exit_pre`` handler: the theme goes back before the preferences autosave."""
+        DisplayMacros._return_theme()
 
     @staticmethod
     def _scene_linear(rgb):
@@ -198,29 +290,40 @@ class DisplayMacros(_ViewportMixin):
     def _background_index(cls, shading) -> int:
         """Index into :attr:`BACKGROUND_CYCLE` of the background currently shown.
 
-        Anything that is not a viewport color — the theme, or a world/HDRI background
-        — is step 0, the app default. A viewport color resolves to the nearest step by
-        value, so a background set by something else (``btk.StyleSetter``, a hand-picked
-        color) still lands on the cycle and the next press advances from there instead
-        of restarting it.
+        The theme is step 0, the app default, unless it shows a cycle gradient (then
+        that step); a world/HDRI background is step 0 too. A viewport color resolves
+        to the nearest solid step by value, so a background set by something else
+        (``btk.StyleSetter``, a hand-picked color) still lands on the cycle and the
+        next press advances from there instead of restarting it.
         """
+        if shading.background_type == "THEME":
+            step = cls._theme_step(cls._theme_gradients())
+            return 0 if step is None else step
         if shading.background_type != "VIEWPORT":
             return 0
         value = cls._display_value(shading.background_color)
-        solid = [i for i, (_, c) in enumerate(cls.BACKGROUND_CYCLE) if c is not None]
-        return min(
-            solid, key=lambda i: abs(sum(cls.BACKGROUND_CYCLE[i][1]) / 3.0 - value)
-        )
+        cycle = cls.BACKGROUND_CYCLE
+        solid = [
+            i
+            for i, (_, c) in enumerate(cycle)
+            if c is not None and not cls._is_gradient(c)
+        ]
+        return min(solid, key=lambda i: abs(sum(cycle[i][1]) / 3.0 - value))
 
     @classmethod
     def m_cycle_background(cls):
-        """Cycle the viewport background: theme -> black -> dark/mid/light gray -> white.
+        """Cycle the viewport background: theme -> gray gradient -> black ->
+        dark/mid/light gray -> white.
 
         Blender has no background cycle of its own; this is mayatk's — itself Maya's
-        Alt+B cycle (gradient / black / 0.36 / 0.631) extended with a value-neutral mid
-        gray and a white backdrop for reading silhouettes — so the same chord gives the
-        same look in both DCCs. Solid shading only: Material Preview and Rendered draw
-        the world, which this deliberately leaves alone.
+        Alt+B cycle (gradient / black / 0.36 / 0.631) extended with a gray gradient, a
+        value-neutral mid gray and a white backdrop for reading silhouettes — so the
+        same chord gives the same look in both DCCs. Solid shading only: Material
+        Preview and Rendered draw the world, which this deliberately leaves alone.
+
+        The gray gradient is drawn by the theme (see :attr:`_theme_stash`), so like
+        Maya's it shows in every viewport on the theme background; the theme's own
+        background comes back when the cycle moves on, and before Blender quits.
 
         Returns:
             The label of the background that was applied, or ``""`` when there is no 3D
@@ -232,12 +335,17 @@ class DisplayMacros(_ViewportMixin):
 
         shading = space.shading
         index = (cls._background_index(shading) + 1) % len(cls.BACKGROUND_CYCLE)
-        label, rgb = cls.BACKGROUND_CYCLE[index]
-        if rgb is None:
+        label, color = cls.BACKGROUND_CYCLE[index]
+        if color is not None and cls._is_gradient(color):
+            cls._borrow_theme(*color)
             shading.background_type = "THEME"
         else:
-            shading.background_color = cls._scene_linear(rgb)
-            shading.background_type = "VIEWPORT"
+            cls._return_theme()
+            if color is None:
+                shading.background_type = "THEME"
+            else:
+                shading.background_color = cls._scene_linear(color)
+                shading.background_type = "VIEWPORT"
         if area:
             area.tag_redraw()
         return label

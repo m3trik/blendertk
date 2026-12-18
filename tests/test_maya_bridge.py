@@ -57,12 +57,14 @@ try:
 
     # ---- template discovery (Qt-free) ---------------------------------------
     pairs = MayaBridge.list_template_modes()
-    stems = {t for t, _ in pairs}
     # The three near-identical recipes collapsed into one options-driven template.
-    check("templates discovered", stems == {"import"}, f"{sorted(stems)}")
-    check("all modes send_to", all(m == "send_to" for _, m in pairs))
     check(
-        "template_modes parses BRIDGE_MODES",
+        "templates discovered",
+        pairs == [("import", "send_to")],
+        f"{pairs}",
+    )
+    check(
+        "template_modes reads the header's Mode line",
         MayaBridge.template_modes(_TEMPLATE_DIR / "import.py") == ("send_to",),
     )
     # tentacle's Maya Bridge lists, reads and opens the engine's folder.
@@ -78,7 +80,7 @@ try:
     check(
         "allowed modes cover every registered spec mode",
         set(MayaBridge.template_modes_allowed)
-        == set(MayaBridge.spec.modes) | set(MayaBridge.run_spec.modes),
+        == {*MayaBridge.spec.modes, *MayaBridge.run_spec.modes},
         f"{MayaBridge.template_modes_allowed}",
     )
     check(
@@ -93,8 +95,8 @@ try:
     # ---- raw template text (Qt-free; render_template itself needs Qt) -------
     import_txt = (_TEMPLATE_DIR / "import.py").read_text()
     check(
-        "import template: FBXImport + the carrier-neutral payload placeholder",
-        "FBXImport" in import_txt and "__PAYLOAD_PATH__" in import_txt,
+        "import template: the payload placeholder",
+        "__PAYLOAD_PATH__" in import_txt,
     )
     check(
         "import template: export-options placeholders present (panel visibility)",
@@ -104,36 +106,25 @@ try:
         "unified template exposes both scene-behavior options",
         "__FRAME_VIEW__" in import_txt and "__CLEAR_SCENE__" in import_txt,
     )
-    # Post-import repairs (regressions: sent hierarchies arrived as locators; real
-    # production materials arrived gray). The Maya-side execution is pinned by
-    # mayatk's suite + live probe; here we pin the template's wiring.
+    # The Maya-side execution is pinned by mayatk's suite; here we pin the template's wiring.
+    landing_txt = (_TEMPLATE_DIR / "_landing.py").read_text()
     check(
-        "import template: parent Empties -> plain groups (locator strip)",
-        "restore_empty_groups" in import_txt and 'exactType="locator"' in import_txt,
+        "landing: the payload lands through mayatk's one consumer",
+        'engine(log_level="WARNING").import_payload(' in landing_txt
+        and "import BlenderSceneImport" in landing_txt
+        and "path, shader_type=shader_type" in landing_txt,
     )
     check(
-        "import template: the payload lands through mayatk's one consumer",
-        'engine(log_level="WARNING").import_payload(' in import_txt
-        and "import BlenderSceneImport" in import_txt
-        and "FBX_PATH, via=CARRIER, shader_type=SHADER_TYPE" in import_txt,
+        "landing: with no mayatk there, Maya imports its own text, no plugin's options in it",
+        'type="mayaAscii"' in landing_txt and "returnNewNodes=True" in landing_txt and "FBX" not in landing_txt,
     )
+    # One import path, one text: the bare import was two token-identical copies.
     check(
-        "import template: deterministic import (reset + add mode, new-node diff)",
-        "FBXResetImport" in import_txt and "returnNewNodes=True" in import_txt,
-    )
-    # FBXResetImport restores Maya 2025's factory "No Animation" take selector, so a
-    # reset with no take re-select drops every animCurve (probed: 0 curves before,
-    # 1 after); a FIXED index aborts a takeless import and returns no nodes at all.
-    # `-ti -1` alone (the last take) played ONE shot of every animated push, which
-    # writes the whole timeline first and a take per shot after it (2026-10-11), so
-    # the engine imports every take, and the bare fallback the take covering the
-    # rest (else -1) -- pin the recipe, never a literal index.
-    check(
-        "import template: the fallback re-selects the covering take (else -1)",
-        "fallback_take(mel, FBX_PATH, cmds.warning)" in import_txt
-        and '"FBXImportSetTake -ti {}".format(take)' in import_txt
-        and "FBXGetTakeLocalTimeSpan" in import_txt
-        and "FBXImportSetTake -ti -1" not in import_txt,
+        "both scripts name the landing and import nothing themselves",
+        all(
+            txt.count("\n__LANDING__\n") == 1 and "i=True" not in txt and "import_payload(PAYLOAD" in txt
+            for txt in (import_txt, (_TEMPLATE_DIR / "_save_scene.py").read_text())
+        ),
     )
 
     # ---- MEL command builder (Qt-free) --------------------------------------
@@ -220,108 +211,10 @@ try:
         # ProcessExit, never a bare os._exit: on Windows that still runs every DLL's
         # detach, where Maya's destructors fault -- a crash dump plus a [Recovered]
         # copy of the saved scene in the temp dir per save_as (the pulls' shape).
-        and "ProcessExit.hard_exit(code)" in save_txt
-        # ... on BOTH exits: the helper's own fallback is the only bare one.
-        and save_txt.count("os._exit(") == 1,
+        and save_txt.rstrip().endswith("pythontk.ProcessExit.run(main)")
+        and "os._exit(" not in save_txt,
     )
-    check(
-        "save template: bare-mayapy fallback re-selects the covering take (see import twin)",
-        "fallback_take(mel, FBX_PATH, cmds.warning)" in save_txt
-        and '"FBXImportSetTake -ti {}".format(take)' in save_txt
-        and "FBXImportSetTake -ti -1" not in save_txt,
-    )
-    # One import path, two copies: each template runs in its own Maya, and the
-    # fallback cannot import mayatk (that is what makes it the fallback), so each
-    # carries the whole path -- the consumer call and the bare import it falls
-    # back to -- held token for token below. The interactive template once kept a
-    # hand-made copy of the engine's Empty repair, whose rename-on-clash match had
-    # already diverged from the engine's.
     import ast as _take_ast
-
-    def _covering(text, name="covering_take"):
-        fn = next(
-            (
-                n
-                for n in _take_ast.walk(_take_ast.parse(text))
-                if isinstance(n, _take_ast.FunctionDef) and n.name == name
-            ),
-            None,
-        )
-        if fn is None:
-            return None
-        if isinstance(fn.body[0], _take_ast.Expr):  # the docstring
-            fn.body = fn.body[1:]
-        if name.endswith("covering_take"):  # mayatk's is a staticmethod
-            fn.name, fn.decorator_list = "covering_take", []
-        return _take_ast.dump(fn)
-
-    # mayatk is the reference: the vendored covering_take is its
-    # FbxUtils._covering_take, docstring aside (mayatk's own bake template is held
-    # to the same body by its test_scene_import). Read from the sibling checkout;
-    # an install without one has nothing to drift from.
-    _mtk_fbx = os.path.join(MONO, "mayatk", "mayatk", "env_utils", "fbx_utils.py")
-    if os.path.isfile(_mtk_fbx):
-        with open(_mtk_fbx, encoding="utf-8") as _fh:
-            _mtk_rule = _covering(_fh.read(), "_covering_take")
-        check(
-            "covering_take is mayatk's FbxUtils._covering_take, token for token",
-            _mtk_rule is not None and _covering(import_txt) == _mtk_rule,
-        )
-    # Every name the two Maya-side scripts need to land a payload, compared as
-    # source: a fix made in one and not the other fails here. The setup around the
-    # landing (a new scene, a save, a view fit) is each mode's own business.
-    _SHARED = (
-        "USD_EXTENSIONS",
-        "USD_IMPORT_OPTIONS",
-        "_extend_sys_path",
-        "scene_import",
-        "import_payload",
-        "import_usd",
-        "restore_usd_locators",
-        "covering_take",
-        "fallback_take",
-        "import_fbx",
-        "restore_empty_groups",
-    )
-
-    def _top_level(text):
-        out = {}
-        for node in _take_ast.parse(text).body:
-            if isinstance(node, _take_ast.FunctionDef):
-                out[node.name] = _take_ast.get_source_segment(text, node)
-            elif isinstance(node, _take_ast.Assign):
-                for target in node.targets:
-                    if isinstance(target, _take_ast.Name):
-                        out[target.id] = _take_ast.get_source_segment(text, node)
-        return out
-
-    _send, _save = _top_level(import_txt), _top_level(save_txt)
-    _drifted = [n for n in _SHARED if _send.get(n) is None or _send[n] != _save.get(n)]
-    check(
-        "import + save templates land one way: the import path, token for token",
-        not _drifted,
-        f"drifted: {_drifted}",
-    )
-
-    def _lands(text):
-        main = next(
-            n
-            for n in _take_ast.parse(text).body
-            if isinstance(n, _take_ast.FunctionDef) and n.name == "main"
-        )
-        return [
-            _take_ast.unparse(n)
-            for n in _take_ast.walk(main)
-            if isinstance(n, _take_ast.Call)
-            and isinstance(n.func, _take_ast.Name)
-            and n.func.id == "import_payload"
-        ]
-
-    check(
-        "import + save templates: main lands the payload once, through import_payload",
-        _lands(import_txt) == _lands(save_txt) == ["import_payload(cmds, mel)"],
-        f"import={_lands(import_txt)} save={_lands(save_txt)}",
-    )
 
     # 2026-12-03: a save whose sidecar materials did not land named the payload's
     # .fbm in temp (measured: the FBX's own materials read it, and the temp sweep
@@ -347,7 +240,7 @@ try:
 
     check(
         "both templates: a texture read from temp is copied to the scene's media home",
-        "media_home=media_home()" in (_save.get("import_payload") or "")
+        "media_home=media_home()" in landing_txt
         and _returned(save_txt, "media_home")
         == ["scene_import()._media_home(ARTIFACT_FILE, root)", "None"]
         and _returned(import_txt, "media_home")
@@ -363,7 +256,7 @@ try:
         for n in _take_ast.parse(save_txt).body
         if isinstance(n, _take_ast.FunctionDef) and n.name == "media_home"
     )
-    _home_ns = {"ARTIFACT_FILE": "C:/no/such/project/scenes/shot.ma"}
+    _home_ns = {"ARTIFACT_FILE": "C:/no/such/project/scenes/shot.ma", "pythontk": ptk}
     exec(
         compile(
             _take_ast.Module(body=[_home_fn], type_ignores=[]), "media_home", "exec"
@@ -439,11 +332,7 @@ try:
     sa_orig_mayapy_env = os.environ.get("MAYAPY_EXE")
     os.environ["MAYAPY_EXE"] = sa_mayapy
     sa_orig_run = ScriptRunDeliverer.run
-    sa_orig_export = btk.FbxUtils.export_selection_fbx
     ScriptRunDeliverer.run = staticmethod(sa_fake_run)
-    btk.FbxUtils.export_selection_fbx = lambda filepath=None, objects=None, **o: (
-        filepath
-    )
     try:
         reset()
         bpy.ops.mesh.primitive_cube_add()
@@ -509,149 +398,55 @@ try:
             "the interactive import template is rejected for save_as (preflight)",
             sa_bad is None and not sa_runs,
         )
+
+        class NoMaya(MayaBridge):
+            headless_app_path = None
+
+        sa_alone = os.path.join(sa_dir, "alone.ma")
+        sa_said = []
+        sa_none = NoMaya()
+        sa_none.logger = type("L", (), {n: (lambda _self, *a, **k: sa_said.append(str(a[0]))) for n in ("debug", "info", "warning", "error", "success")})()
+        sa_result = sa_none.save_as(sa_alone)
+        check(
+            "with no Maya on the machine a .ma is written all the same, and the log says what waits",
+            sa_result == {"output": sa_alone}
+            and "SaveAsCube" in {n.name for n in ptk.MaText.load(sa_alone).nodes.values()}
+            and not sa_runs
+            and any("shots" in line for line in sa_said),
+            f"{sa_result} {sa_said}",
+        )
+        sa_handed, sa_write = [], NoMaya.write_transfer
+        NoMaya.write_transfer = lambda _self, out, objects=None, **kept: sa_handed.append(kept) or out
+        try:
+            sa_none.save_as(sa_alone, params={"a": 1}, media_dir="X:/kept", template="_save_scene", timeout=5)
+        finally:
+            NoMaya.write_transfer = sa_write
+        check(
+            "what was asked of the file holds there too (a media folder), and what was of Maya's run goes",
+            sa_handed == [{"params": {"a": 1}, "media_dir": "X:/kept"}],
+            f"{sa_handed}",
+        )
+        check(
+            "only Maya writes a .mb: refused where there is none",
+            sa_none.save_as(os.path.join(sa_dir, "alone.mb")) is None
+            and not os.path.exists(os.path.join(sa_dir, "alone.mb")),
+        )
     finally:
         ScriptRunDeliverer.run = staticmethod(sa_orig_run)
-        btk.FbxUtils.export_selection_fbx = sa_orig_export
         if sa_orig_mayapy_env is None:
             os.environ.pop("MAYAPY_EXE", None)
         else:
             os.environ["MAYAPY_EXE"] = sa_orig_mayapy_env
         shutil.rmtree(sa_dir, ignore_errors=True)
 
-    # ---- the take a Maya-side import plays (2026-10-11; real mayapy) --------------
-    # A multi-take FBX keeps ONE take in Maya (FBXImportSetTake). The bare fallback
-    # cannot merge, so it plays the take covering every other -- wherever it sits --
-    # else the last, and names what it left out. Executed from the template's own
-    # source in a fresh mayapy, then imported with the take it picked.
-    if mayapys:
-        import json as _json
+    # ---- the shared export mixin's FBX half (bpy; plain params dict, no Qt) ------
+    # This bridge writes a ``.ma`` alone (2026-12-16); the mixin's FBX writer serves the
+    # asset bridges, and any bridge that offers it.
+    class FbxHandoff(MayaBridge):
+        """A bridge that offers an FBX."""
 
-        tk_dir = os.path.join(HERE, "temp_tests", f"maya_takes_{os.getpid()}")
-        os.makedirs(tk_dir, exist_ok=True)
-        try:
+        carriers = ("fbx",)
 
-            def tk_write(name, takes):
-                reset()
-                for a in list(bpy.data.actions):
-                    bpy.data.actions.remove(a)
-                bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, 100
-                bpy.ops.mesh.primitive_cube_add()
-                cube = bpy.context.active_object
-                cube.name = "TkCube"
-                for f in range(1, 101):
-                    cube.location.x = f * 0.1
-                    cube.keyframe_insert("location", index=0, frame=f)
-                path = os.path.join(tk_dir, name)
-                if takes:
-                    btk.FbxUtils.apply_takes(takes)
-                try:
-                    btk.FbxUtils.export(
-                        filepath=path, objects=[cube], bake_anim=bool(takes)
-                    )
-                finally:
-                    btk.FbxUtils.reset_takes()
-                return path
-
-            # An armed split REPLACES the scene-range take (one take per shot,
-            # 2026-11-05), so a file whose cover sits beside its slices -- an
-            # older push -- is written with the cover as a take of its own.
-            shots = [("early", 1, 30), ("late", 50, 70)]
-            tk_files = {
-                "push": tk_write("push.fbx", [("Whole", 1, 100)] + shots),
-                "shots": tk_write("shots.fbx", shots),
-                "cover_last": tk_write("cover_last.fbx", shots + [("Whole", 1, 100)]),
-                "static": tk_write("static.fbx", []),
-            }
-            tk_out = os.path.join(tk_dir, "result.json")
-            tk_script = os.path.join(tk_dir, "probe.py")
-            with open(tk_script, "w", encoding="utf-8") as fh:
-                fh.write(
-                    "import ast, json, os, sys\n"
-                    "import maya.standalone\n"
-                    "maya.standalone.initialize(name='python')\n"
-                    "import maya.cmds as cmds, maya.mel as mel\n"
-                    "cmds.loadPlugin('fbxmaya', quiet=True)\n"
-                    f"sys.path.insert(0, {os.path.join(MONO, 'pythontk')!r})\n"
-                    f"TEMPLATE = {str(_TEMPLATE_DIR / 'import.py')!r}\n"
-                    f"FILES = {tk_files!r}\n"
-                    "tree = ast.parse(open(TEMPLATE, encoding='utf-8').read())\n"
-                    "fns = [n for n in tree.body if isinstance(n, ast.FunctionDef)"
-                    " and n.name in ('covering_take', 'fallback_take')]\n"
-                    "ns = {'os': os}\n"
-                    "exec(compile(ast.Module(body=fns, type_ignores=[]), TEMPLATE,"
-                    " 'exec'), ns)\n"
-                    "out = {}\n"
-                    "for key, path in FILES.items():\n"
-                    "    warned = []\n"
-                    "    take = ns['fallback_take'](mel, path, warned.append)\n"
-                    "    cmds.file(new=True, force=True)\n"
-                    "    for c in ('FBXResetImport', 'FBXImportMode -v add',"
-                    " 'FBXImportSetTake -ti {}'.format(take)):\n"
-                    "        mel.eval(c)\n"
-                    "    nodes = cmds.file(path.replace(chr(92), '/'), i=True,"
-                    " type='FBX', ignoreVersion=True, returnNewNodes=True) or []\n"
-                    "    times = cmds.keyframe('TkCube', attribute='translateX',"
-                    " query=True, timeChange=True) or []\n"
-                    "    out[key] = {'take': take, 'warned': warned,"
-                    " 'nodes': len(nodes), 'keys': [round(t) for t in times]}\n"
-                    f"json.dump(out, open({tk_out!r}, 'w'))\n"
-                    "sys.stdout.flush()\n"
-                    "from pythontk.core_utils.process_exit import ProcessExit\n"
-                    "ProcessExit.hard_exit(0)\n"
-                )
-            tk_run = subprocess.run(
-                [mayapys[-1], tk_script],
-                capture_output=True,
-                text=True,
-                timeout=600,
-            )
-            tk_seen = {}
-            if os.path.isfile(tk_out):
-                with open(tk_out, encoding="utf-8") as fh:
-                    tk_seen = _json.load(fh)
-            tk_detail = ascii(
-                {
-                    k: (v.get("take"), len(v.get("keys") or ()), v.get("warned"))
-                    for k, v in tk_seen.items()
-                }
-                or (tk_run.returncode, tk_run.stderr[-600:])
-            )
-            whole = list(range(1, 101))
-            push = tk_seen.get("push", {})
-            check(
-                "fallback (mayapy): the push's whole-timeline take plays -- every frame",
-                push.get("take") == 1
-                and push.get("keys") == whole
-                and not push.get("warned"),
-                tk_detail,
-            )
-            cover = tk_seen.get("cover_last", {})
-            check(
-                "fallback (mayapy): a cover listed LAST still plays",
-                cover.get("take") == 3 and cover.get("keys") == whole,
-                tk_detail,
-            )
-            split = tk_seen.get("shots", {})
-            check(
-                "fallback (mayapy): no cover -- the last take plays, the rest named",
-                split.get("take") == -1
-                and split.get("keys") == list(range(50, 71))
-                and len(split.get("warned") or ()) == 1
-                and "early" in split["warned"][0],
-                tk_detail,
-            )
-            static = tk_seen.get("static", {})
-            check(
-                "fallback (mayapy): a takeless file still imports (-1), silently",
-                static.get("take") == -1
-                and static.get("nodes", 0) > 0
-                and not static.get("warned"),
-                tk_detail,
-            )
-        finally:
-            shutil.rmtree(tk_dir, ignore_errors=True)
-
-    # ---- FBX export via _export_objects (bpy; plain params dict, no Qt) ------
     captured = {}
 
     def fake_export(filepath=None, objects=None, **opts):
@@ -668,7 +463,7 @@ try:
     orig_export = btk.FbxUtils.export_selection_fbx
     btk.FbxUtils.export_selection_fbx = fake_export
     try:
-        bridge = MayaBridge(maya_path="C:/fake/maya.exe")
+        bridge = FbxHandoff(maya_path="C:/fake/maya.exe")
         tmp_fbx = os.path.join(tempfile.gettempdir(), "btk_maya_bridge_test.fbx")
 
         # full materials
@@ -682,6 +477,7 @@ try:
             tmp_fbx,
             {
                 "INCLUDE_MATERIALS": True,
+                "EMBED_TEXTURES": False,
                 "TRIANGULATE": True,
                 "APPLY_UNIT_SCALE": True,
             },
@@ -693,7 +489,7 @@ try:
         check(
             "export(full): opts map params, the textures named where they are",
             captured["opts"].get("use_triangles") is True
-            and captured["opts"].get("embed_textures") is False
+            and not captured["opts"].get("embed_textures")
             and captured["opts"].get("path_mode") == "ABSOLUTE"
             and captured["opts"].get("apply_unit_scale") is True,
         )
@@ -726,8 +522,8 @@ try:
         um_before = {o.name for o in bpy.data.objects}, {m.name for m in bpy.data.meshes}
         um_fbx = os.path.join(um_dir, "out", "unshaded.fbx")
         os.makedirs(os.path.dirname(um_fbx))
-        MayaBridge(maya_path="C:/fake/maya.exe")._export_fbx(
-            [um_root, um_cube], um_fbx, {"INCLUDE_MATERIALS": False, "EMBED_TEXTURES": True}
+        FbxHandoff(maya_path="C:/fake/maya.exe")._export_fbx(
+            [um_root, um_cube], um_fbx, {"INCLUDE_MATERIALS": False}
         )
         um_file = ptk.FbxFile.load(um_fbx)
         # A texture the send drops is copied nowhere (copying one in the cloud
@@ -755,12 +551,110 @@ try:
     finally:
         shutil.rmtree(um_dir, ignore_errors=True)
 
-    # ---- USD carrier (bpy; ``btk.UsdUtils.export`` stubbed) ------------------
-    # The same send produced as a USD layer: opt-in beside FBX, native
+    # ---- the records settle before the send lists what it ships -----------------
+    # Settling them deletes a carrier an append left beside the scene's own
+    # (``ptk.SceneStoreBase.migrate``); a whole-scene send had it in its list and
+    # failed on the deleted object. Added: 2026-12-15
+    class ShipsTheRecords(MayaBridge):
+        """A bridge whose send ships the scene's records (the web preview's way)."""
+
+        include_data_export = True
+
+    for _settle_class in (MayaBridge, ShipsTheRecords):
+        reset()
+        bpy.ops.mesh.primitive_cube_add()
+        bpy.context.active_object.name = "settled_cube"
+        ptk.SceneRecords.LIGHTMAPS.save(btk.DataNodes, {"objects": []})
+        _left = bpy.data.objects.new("data_export.001", None)
+        bpy.context.scene.collection.objects.link(_left)
+        _left["lightmap_metadata"] = '{"version": 1, "objects": []}'
+        _settle_bridge = _settle_class(maya_path="C:/fake/maya.exe")
+        _settle_request = ptk.HandoffRequest(
+            template="import", mode="send_to", params=_settle_bridge.merge_params(None)
+        )
+        try:
+            _sent = _settle_bridge._produce(
+                _settle_bridge._scene_objects(), _settle_request
+            )
+            _names = {n.name for n in ptk.MaText.load(_sent.primary).nodes.values()}
+        except (ReferenceError, RuntimeError) as _error:
+            _names = {repr(_error)}
+        check(
+            f"a leftover carrier among the sent objects costs {_settle_class.__name__} nothing",
+            "settled_cube" in _names
+            and "data_export.001" not in _names
+            and bpy.data.objects.get("data_export.001") is None,
+            str(_names),
+        )
+
+    # ---- a send without lights leaves them out, whole ---------------------------
+    # One became an empty group of its name. A light that holds something stays as that.
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    _lit = bpy.context.active_object
+    _lit.name = "lit_cube"
+    for _name in ("lone_light", "holding_light"):
+        _light = bpy.data.objects.new(_name, bpy.data.lights.new(_name, "POINT"))
+        bpy.context.scene.collection.objects.link(_light)
+    _lit.parent = bpy.data.objects["holding_light"]
+    for _wanted in (True, False):
+        _bridge = MayaBridge(maya_path="C:/fake/maya.exe")
+        _sent = _bridge._produce(
+            _bridge._scene_objects(),
+            ptk.HandoffRequest(
+                template="import", mode="send_to", params=_bridge.merge_params({"INCLUDE_LIGHTS": _wanted})
+            ),
+        )
+        _text = ptk.MaText.load(_sent.primary)
+        _kinds = {n.name: n.type for n in _text.nodes.values() if not n.default}
+        check(
+            f"a send with lights {'on' if _wanted else 'off'} holds {'both' if _wanted else 'none'}",
+            ("lone_light" in _kinds) is _wanted
+            and "holding_light" in _kinds
+            and list(_kinds.values()).count("pointLight") == (2 if _wanted else 0),
+            str(_kinds),
+        )
+
+    # ---- what a person turns off, or on, shapes the file ---------------------------------
+    reset()
+    bpy.context.scene.unit_settings.scale_length = 0.01
+    bpy.ops.mesh.primitive_cube_add(location=(3, 0, 0))
+    _asked = bpy.context.active_object
+    _asked.name = "asked_cube"
+    _asked.data.materials.append(bpy.data.materials.new("paint"))
+    for _params, _place, _corners, _wears in (
+        ({}, 3.0, 4, "paint"),
+        ({"APPLY_UNIT_SCALE": False, "TRIANGULATE": True, "INCLUDE_MATERIALS": False}, 300.0, 3, "initialShadingGroup"),
+    ):
+        _bridge = MayaBridge(maya_path="C:/fake/maya.exe")
+        _sent = _bridge._produce(
+            [_asked], ptk.HandoffRequest(template="import", mode="send_to", params=_bridge.merge_params(_params))
+        )
+        _read = ptk.MaReading(_sent.primary)
+        ((_uid, _node),) = [(uid, n) for uid, n in _read.nodes.nodes.items() if n.name == "asked_cube"]
+        _faces = {len(face) for face in _read.nodes.mesh(_uid).faces}
+        _groups = [n.name for n in _read.text.nodes.values() if n.type == "shadingEngine" and n.sources.get("dagSetMembers[0]")]
+        check(
+            f"a send with {sorted(_params) or 'nothing'} set apart from the defaults is written so",
+            abs(_read.nodes.world(_uid)[0][3] - _place) < 1e-3
+            and _faces == {_corners}
+            and [name.startswith(_wears) for name in _groups] == [True],
+            (_read.nodes.world(_uid)[0][3], _faces, _groups),
+        )
+
+    # ---- the shared export mixin's USD half (bpy; ``UsdUtils.export`` stubbed) -
+    # The mixin's USD writer
+    # serves the texturing bridges, and any bridge that offers it: native
     # materials-off, animation sampled only where it moves, and LOUD where USD
-    # cannot carry what FBX carries -- linked duplicates are refused, since a
-    # flat layer would land in Maya as N independent shapes (the silent
-    # structural loss that reverted a USD default on 2026-08-02).
+    # flattens what FBX carries (linked duplicates).
+    check("the Maya bridge writes a Maya scene", MayaBridge.carriers == ("ma",))
+    check("no option of the send picks another", "CARRIER" not in DEFAULTS)
+
+    class UsdHandoff(MayaBridge):
+        """A bridge that offers USD beside FBX, flat copies refused (the default)."""
+
+        carriers = ("fbx", "usd")
+
     usd_captured = {}
 
     def fake_usd_export(
@@ -776,40 +670,7 @@ try:
     orig_usd_export = btk.UsdUtils.export
     btk.UsdUtils.export = staticmethod(fake_usd_export)
     try:
-        from blendertk.env_utils.maya_bridge._maya_bridge import (
-            DEFAULTS as _MB_DEFAULTS,
-        )
-
-        bridge = MayaBridge(maya_path="C:/fake/maya.exe")
-        check(
-            "carrier: the bridge offers fbx then usd", bridge.carriers == ("fbx", "usd")
-        )
-        check("carrier: FBX is the default", _MB_DEFAULTS["CARRIER"] == "fbx")
-        check(
-            "carrier: the Maya-side templates route a USD payload to the USD importer",
-            all(
-                "USD Import"
-                in open(os.path.join(_TEMPLATE_DIR, t), encoding="utf-8").read()
-                and "__PAYLOAD_PATH__"
-                in open(os.path.join(_TEMPLATE_DIR, t), encoding="utf-8").read()
-                for t in ("import.py", "_save_scene.py")
-            ),
-        )
-        # Pinned to the literal mayatk's UsdUtils.INTERCHANGE_IMPORT_OPTIONS
-        # serializes to (its test pins the same literal): keys, and Blender's
-        # render-active ``st`` landing as Maya's ``map1``.
-        _USD_IMPORT_OPTIONS = "readAnimData=1;remapUVSetsTo=[[st,map1]]"
-        check(
-            "carrier: the Maya-side templates import with the interchange options",
-            all(
-                f'USD_IMPORT_OPTIONS = "{_USD_IMPORT_OPTIONS}"'
-                in open(os.path.join(_TEMPLATE_DIR, t), encoding="utf-8").read()
-                and "options=USD_IMPORT_OPTIONS,"
-                in open(os.path.join(_TEMPLATE_DIR, t), encoding="utf-8").read()
-                for t in ("import.py", "_save_scene.py")
-            ),
-        )
-
+        bridge = UsdHandoff(maya_path="C:/fake/maya.exe")
         reset()
         bpy.ops.mesh.primitive_cube_add()
         cube = bpy.context.active_object
@@ -1029,19 +890,16 @@ try:
     cube_b.data.materials.append(bare)
     cube_b.data.materials.append(stored)
 
-    manifest_fbx = os.path.join(tempfile.gettempdir(), "btk_mb_manifest.fbx")
-    manifest_media = os.path.splitext(manifest_fbx)[0] + ".media"
+    manifest_ma = os.path.join(tempfile.gettempdir(), "btk_mb_manifest.ma")
+    manifest_media = os.path.splitext(manifest_ma)[0] + ".media"
     shutil.rmtree(manifest_media, ignore_errors=True)
-    manifest_path = manifest_fbx + ".manifest.json"
-    if os.path.isfile(manifest_path):
-        os.remove(manifest_path)
-    MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest(
-        [cube_a, cube_b], manifest_fbx
-    )
-    import json
 
-    with open(manifest_path, "r", encoding="utf-8") as fh:
-        manifest = json.load(fh)
+    def said_of(objects, **params):
+        """What a send says of *objects* beside their geometry."""
+        sent = MayaBridge(maya_path="C:/fake/maya.exe")
+        return sent._manifest_sections(objects, manifest_ma, sent.merge_params(params))
+
+    manifest = said_of([cube_a, cube_b])
     entries = {e["name"]: e for e in manifest["materials"]}
     check(
         "manifest: one entry per material that states a map, an image or a value",
@@ -1058,6 +916,11 @@ try:
         f"{entries.get('MB_flat')}",
     )
     check(
+        "manifest: each section holds what it declares",
+        ptk.TransferSections.problems(manifest) == [],
+        f"{ptk.TransferSections.problems(manifest)}",
+    )
+    check(
         "manifest: a value stands beside a map, never in its place",
         "base_color" not in entries["MB_textured"]["props"]
         and "roughness" in entries["MB_textured"]["props"],
@@ -1072,14 +935,12 @@ try:
     # the map the graph makes of it (behind a Mix it is still the base color's).
     check(
         "manifest: an entry is the material's reading, its image stated once",
-        manifest["version"] == ptk.HandoffManifest.VERSION
-        and ptk.MaterialReading.check(entries["MB_textured"]) == []
-        and entries["MB_textured"]["maps"]
+        entries["MB_textured"]["maps"]
         == [{"channel": "baseColor", "file": os.path.abspath(tex_path)}]
         and "files" not in entries["MB_textured"]
         and "slots" not in entries["MB_textured"]
         and entries["MB_textured"]["shader_type"] == "principled_bsdf",
-        f"{manifest['version']} {entries['MB_textured']}",
+        str(entries["MB_textured"]),
     )
     # 2026-12-03: the entry with no file was what the Maya side warned of by
     # name; its values now build the material, so the entry says the image.
@@ -1120,7 +981,6 @@ try:
         "MB_bare" in manifest["scene_materials"],
         f"{manifest['scene_materials']}",
     )
-    os.remove(manifest_path)
 
     # An image on disk in a format Maya cannot open is sent as a PNG too: the
     # refusal read only images stored in the .blend. Fixed: 2026-12-09
@@ -1142,9 +1002,7 @@ try:
     bpy.ops.mesh.primitive_cube_add()
     disk_cube = bpy.context.active_object
     disk_cube.data.materials.append(disk_mat)
-    MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest([disk_cube], manifest_fbx)
-    with open(manifest_path, "r", encoding="utf-8") as fh:
-        disk_entry = next(e for e in json.load(fh)["materials"] if e["name"] == "MB_disk")
+    disk_entry = next(e for e in said_of([disk_cube])["materials"] if e["name"] == "MB_disk")
     disk_sent = [m["file"] for m in disk_entry["maps"]]
     check(
         "manifest: an image on disk in a format Maya cannot open is sent as a PNG beside the payload, its own file kept",
@@ -1159,7 +1017,6 @@ try:
     )
     shutil.rmtree(manifest_media, ignore_errors=True)
     shutil.rmtree(disk_dir, ignore_errors=True)
-    os.remove(manifest_path)
 
     # Maya opens files through the SYSTEM ANSI code page: an image in a project
     # folder it cannot hold (Cyrillic on cp1252) came back from the send as a file
@@ -1185,11 +1042,7 @@ try:
             bpy.ops.mesh.primitive_cube_add()
             cube_c = bpy.context.active_object
             cube_c.data.materials.append(star_mat)
-            MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest(
-                [cube_c], manifest_fbx
-            )
-            with open(manifest_path, "r", encoding="utf-8") as fh:
-                star_entry = json.load(fh)["materials"][0]
+            star_entry = said_of([cube_c])["materials"][0]
             star_paths = [stated["file"] for stated in star_entry["maps"]] + list(
                 star_entry.get("files") or ()
             )
@@ -1204,7 +1057,6 @@ try:
                 ),
                 ascii(star_paths),
             )
-            os.remove(manifest_path)
             bpy.data.objects.remove(cube_c)
         shutil.rmtree(star_root, ignore_errors=True)
 
@@ -1222,11 +1074,7 @@ try:
     _shot_store.edit_ledger.record_key(
         f"{cube_a.name}|location|0", 24.0, _shot.shot_id, "end"
     )
-    MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest(
-        [cube_a, cube_b], manifest_fbx
-    )
-    with open(manifest_path, "r", encoding="utf-8") as fh:
-        manifest = json.load(fh)
+    manifest = said_of([cube_a, cube_b])
     _shots = manifest.get("shots") or {}
     check(
         "manifest: the shots section rides along, scoped to the sent objects",
@@ -1235,12 +1083,7 @@ try:
         == {cube_a.name: {"translateX": [[24.0, _shot.shot_id, "end"]]}},
         str(_shots),
     )
-    os.remove(manifest_path)
-    MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest(
-        [cube_a, cube_b], manifest_fbx, include_scene_data=False
-    )
-    with open(manifest_path, "r", encoding="utf-8") as fh:
-        manifest = json.load(fh)
+    manifest = said_of([cube_a, cube_b], INCLUDE_SCENE_DATA=False)
     check(
         "manifest: include_scene_data=False leaves the section out",
         "shots" not in manifest,
@@ -1255,57 +1098,10 @@ try:
         and _merged.get("INCLUDE_SCENE_DATA") is not False,
         str(_merged.get("INCLUDE_SCENE_DATA")),
     )
-    os.remove(manifest_path)
     ShotStore.clear_active()
     ShotStore._prefs_dir_override = None
     bpy.context.scene.pop("shot_store", None)
 
-    # ---- linked duplicates: the consumer's instance replay --------------------
-    # Maya's FBX importer honors most of the sharing a payload carries and breaks
-    # the rest, and duplicates whose slots are linked to the object land as
-    # separate shapes (measured): mayatk rebuilds the instances from the
-    # section, as it does from the pull's. 2026-12-03: the send wrote none.
-    bpy.ops.mesh.primitive_cube_add()
-    dup_a = bpy.context.active_object
-    dup_a.name = "MB_dup"
-    dup_b = bpy.data.objects.new("MB_dup.001", dup_a.data)
-    dup_c = bpy.data.objects.new("MB_dup.002", dup_a.data)
-    dup_mod = bpy.data.objects.new("MB_dup.003", dup_a.data)
-    dup_arm = bpy.data.objects.new("MB_dup.004", dup_a.data)
-    for _dup in (dup_b, dup_c, dup_mod, dup_arm):
-        bpy.context.scene.collection.objects.link(_dup)
-    # An active modifier leaves the object out of the set: an Array makes the
-    # exporter write it a mesh of its own, and an Armature deforms it per object,
-    # which one shared Maya shape cannot carry.
-    dup_mod.modifiers.new("MB_array", "ARRAY")
-    dup_arm.modifiers.new("MB_skin", "ARMATURE")
-    MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest(
-        [dup_c, dup_a, dup_mod, dup_b, dup_arm, cube_a], manifest_fbx
-    )
-    with open(manifest_path, "r", encoding="utf-8") as fh:
-        manifest = json.load(fh)
-    check(
-        "manifest: linked duplicates are one set, named as Blender spells them",
-        manifest.get("instances") == [["MB_dup", "MB_dup.001", "MB_dup.002"]]
-        and manifest.get("format") == ptk.HandoffManifest.FORMAT_NAMES,
-        f"{manifest.get('instances')} {manifest.get('format')}",
-    )
-    os.remove(manifest_path)
-    MayaBridge(maya_path="C:/fake/maya.exe")._write_manifest(
-        [dup_a, dup_mod, cube_a], manifest_fbx
-    )
-    with open(manifest_path, "r", encoding="utf-8") as fh:
-        manifest = json.load(fh)
-    check(
-        "manifest: a set with no linked duplicate carries no section, no spelling",
-        "instances" not in manifest and "format" not in manifest,
-        str(sorted(manifest)),
-    )
-    os.remove(manifest_path)
-    _dup_mesh = dup_a.data
-    for _dup in (dup_a, dup_b, dup_c, dup_mod, dup_arm):
-        bpy.data.objects.remove(_dup)
-    bpy.data.meshes.remove(_dup_mesh)
     os.remove(tex_path)
 
     # ---- launch env: Blender-private OCIO stripped, foreign inherited --------
@@ -1643,16 +1439,15 @@ try:
         for _o in (_prop, _rig_loc, _rig_grp):
             bpy.data.objects.remove(_o, do_unlink=True)
 
-    # ---- a hand-off ships ONE whole take, never a per-shot split (2026-10-13) -----
-    # Bug: the send armed the scene's declared shots as takes, so the FBX carried a
-    # stack per shot beside the scene stack. Maya's importer plays one take and the
-    # shots cross as manifest data, so the split is nothing the receiver reads.
+    # ---- the shots' motion: split into takes for an engine, whole for Maya ---------------
+    # A bridge whose far side plays takes ships one per shot; a ``.ma`` has one clock, and
+    # the shots cross as data.
     import pythontk as ptk
     from blendertk.node_utils.data_nodes import DataNodes
-    from blendertk.env_utils.unity_bridge._unity_bridge import UnityBridge
-    from blendertk.env_utils.webxr_preview import WebXrPreview
 
     reset()
+    ShotStore.clear_active()
+    ptk.SceneRecords.SHOT_STORE.clear(DataNodes)
     _scene = bpy.context.scene
     _range = (_scene.frame_start, _scene.frame_end)
     _scene.frame_start, _scene.frame_end = 1, 100
@@ -1662,19 +1457,12 @@ try:
     for _frame, _x in ((1, 0.0), (40, 4.0), (100, 10.0)):
         _whole.location.x = _x
         _whole.keyframe_insert("location", frame=_frame)
-    ptk.SceneRecords.SHOTS.save(
-        DataNodes,
-        {
-            "shots": [
-                {"clip": "Shot_A", "start": 10, "end": 30, "objects": []},
-                {"clip": "Shot_B", "start": 50, "end": 70, "objects": []},
-            ]
-        },
-    )
+    for _shot in (("Shot_A", 10, 30), ("Shot_B", 50, 70)):
+        ShotStore.active().define_shot(*_shot)
     _tmp = ptk.TempArtifacts("btk_maya_bridge_whole_take", policy="scoped")
     try:
         _out = _tmp.path(extension=".fbx")
-        MayaBridge(maya_path="C:/fake/maya.exe")._export_fbx(
+        FbxHandoff(maya_path="C:/fake/maya.exe")._export_fbx(
             [_whole], _out, {"INCLUDE_ANIMATION": True}
         )
         _fbx = ptk.FbxFile.load(_out, raw_payloads=False, span_arrays=("KeyTime",))
@@ -1684,9 +1472,19 @@ try:
             for name, span in _fbx.take_spans().items()
         }
         check(
-            "hand-off: a scene with shots ships ONE take holding the whole animation",
-            len(_takes) == 1 and list(_spans.values()) == [(1.0, 100.0)],
+            "hand-off: an FBX ships a take per shot",
+            {"Shot_A": (10.0, 30.0), "Shot_B": (50.0, 70.0)}.items() <= _spans.items(),
             f"takes={_takes} spans={_spans}",
+        )
+        _wr_whole = os.path.join(_tmp.dir_path(), "whole.ma")
+        MayaBridge(maya_path="C:/fake/maya.exe").write_transfer(_wr_whole, [_whole])
+        _read = ptk.MaReading(_wr_whole)
+        _curves = [c for c in _read.text.nodes.values() if c.type == "animCurveTL"]
+        _xs = [x for c in _curves for x in _read.values.curve(c).xs]
+        check(
+            "hand-off: Maya gets the whole animation as it is keyed",
+            len(_curves) == 3 and [round(v * _scene.render.fps) for v in (min(_xs), max(_xs))] == [1, 100],
+            f"{len(_curves)} {sorted(_xs)}",
         )
         check(
             "hand-off: no take stays armed after the write",
@@ -1695,7 +1493,7 @@ try:
         # The twin of mayatk's TestStaticHandoffShipsNoAnimation: a send with
         # INCLUDE_ANIMATION off carries no animation -- no take, no curve.
         _static = _tmp.path(extension=".fbx")
-        MayaBridge(maya_path="C:/fake/maya.exe")._export_fbx(
+        FbxHandoff(maya_path="C:/fake/maya.exe")._export_fbx(
             [_whole], _static, {"INCLUDE_ANIMATION": False}
         )
         _sfbx = ptk.FbxFile.load(_static, raw_payloads=False)
@@ -1715,15 +1513,409 @@ try:
         )
     finally:
         _tmp.cleanup()
-        for _spec in (ptk.SceneRecords.SHOTS,):
+        ShotStore.clear_active()
+        for _spec in (ptk.SceneRecords.SHOTS, ptk.SceneRecords.SHOT_STORE):
             _spec.clear(DataNodes)
         _scene.frame_start, _scene.frame_end = _range
-    check(
-        "hand-off: only the bridges whose far side plays takes split them",
-        MayaBridge.split_takes is False
-        and UnityBridge.split_takes is True
-        and WebXrPreview.split_takes is True,
-    )
+
+    # ---- the one writer: a send, a saved scene, a transfer file and a pull ------
+    # The scene is a person's, open in front of them: whatever a write needs changed
+    # (names Maya cannot hold, what is hidden) is put back.
+    import logging as _wr_logging
+
+    _wr_tmp = ptk.TempArtifacts("btk_one_writer", policy="scoped")
+    _wr_home = _wr_tmp.dir_path()
+    _wr_bridge = MayaBridge(maya_path="C:/fake/maya.exe")
+    _M = ptk.HandoffManifest
+
+    class _Said(_wr_logging.Handler):
+        """What the bridge logs, kept."""
+
+        def __init__(self):
+            super().__init__()
+            self.lines = []
+
+        def emit(self, record):
+            self.lines.append((record.levelname, record.getMessage()))
+
+    def _wr_scene():
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, 10
+        bpy.context.scene.frame_set(4)
+        return bpy.context.scene.collection
+
+    def _wr_obj(name, data=None, parent=None, where=None):
+        obj = bpy.data.objects.new(name, data)
+        (where or bpy.context.scene.collection).objects.link(obj)
+        obj.parent = parent
+        return obj
+
+    def _wr_mesh(name):
+        mesh = bpy.data.meshes.new(name)
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+        return mesh
+
+    def _wr_key(obj, path, *values, index=-1):
+        for frame, value in zip((1, 10), values):
+            setattr(obj, path, value)
+            obj.keyframe_insert(path, frame=frame, index=index)
+
+    def _wr_world(names=None):
+        """Each object's place at every frame sampled, and all a write could have left."""
+        scene, here, out = bpy.context.scene, bpy.context.scene.frame_current, {}
+        for frame in (1, 5, 10):
+            scene.frame_set(frame)
+            for obj in scene.objects:
+                if not obj.visible_get():  # not evaluated: its matrix is of the last frame it was
+                    continue
+                out[frame, obj.name] = [round(v, 5) for row in obj.matrix_world for v in row]
+        scene.frame_set(here)
+        for obj in scene.objects:
+            out[obj.name] = (
+                obj.parent.name if obj.parent else None,
+                obj.hide_viewport, obj.hide_render, obj.hide_get(), obj.select_get(),
+                sorted(obj.keys()), [c.type for c in obj.constraints],
+                [s.material.name for s in obj.material_slots if s.material],
+                [(fc.data_path, fc.mute, len(fc.keyframe_points)) for fc in btk.AnimUtils.get_fcurves([obj])],
+            )
+        out["scene"] = (here, sorted(bpy.data.objects.keys()), sorted(bpy.data.materials.keys()))
+        return out
+
+    class _WrFile:
+        """The ``.ma`` a write made, read back."""
+
+        def __init__(self, path):
+            self.reading = ptk.MaReading(path)
+            self.nodes = {node.name: uid for uid, node in self.reading.nodes.nodes.items()}
+            self.left = _M.read(path)  # what it says beside its nodes
+
+        def at(self, name):
+            return [row[3] for row in self.reading.nodes.world(self.nodes[name])[:3]]
+
+        def parent(self, name):
+            uid = self.reading.nodes.nodes[self.nodes[name]].parent
+            return next((other for other, at in self.nodes.items() if at == uid), None)
+
+        def shape(self, name):
+            return [self.reading.text.nodes[kid].name for kid in self._node(name).children if self.reading.text.nodes[kid].type == "mesh"]
+
+        def _node(self, name):
+            return self.reading.text.find(name)[0]
+
+    try:
+        # -- names Maya cannot hold -----------------------------------------------
+        _home = _wr_scene()
+        _shared = _wr_mesh("crate")
+        _mat = bpy.data.materials.new("Paint.001")
+        _shared.materials.append(_mat)
+        _twin_mat = bpy.data.materials.new("crate.001")  # an object's name too
+        _taken = _wr_obj("crate_001", _wr_mesh("other"))
+        _taken.data.materials.append(_twin_mat)
+        _first, _second = _wr_obj("crate", _shared), _wr_obj("crate.001", _shared)
+        _wr_key(_second, "location", (0, 0, 0), (3, 0, 0))
+        _second.select_set(True)
+        ShotStore.clear_active()
+        ShotStore.active().define_shot("Intro", 1, 10, objects=["crate.001", "gone.001"])
+        _before = _wr_world()
+        _out = os.path.join(_wr_home, "names.ma")
+        check("write_transfer: writes the whole scene to the path asked for", _wr_bridge.write_transfer(_out) == _out)
+        _file = _WrFile(_out)
+        check(
+            "writer: a name Maya cannot hold is spelled so it can, a taken one by a number",
+            set(_file.nodes) == {"crate", "crate_001", "crate_001_1"},
+            sorted(_file.nodes),
+        )
+        check(
+            "writer: two objects of one mesh are two instances of its shape",
+            _file.shape("crate") == _file.shape("crate_001_1") != _file.shape("crate_001"),
+            [_file.shape(n) for n in sorted(_file.nodes)],
+        )
+        with MayaBridge._maya_names(list(bpy.context.scene.objects)) as _names:
+            check(
+                "writer: what each was called is known while it is renamed, for the records that name it",
+                _names == {"crate": "crate", "crate_001": "crate_001", "crate.001": "crate_001_1"},
+                _names,
+            )
+        _members = [shot["objects"] for shot in ((_file.left.get(_M.SHOTS) or {}).get("store") or {}).get("shots") or ()]
+        check(
+            "writer: a shot names its objects as the file does",
+            _members == [["crate_001_1"]],
+            _file.left.get(_M.SHOTS),
+        )
+        ShotStore.clear_active()
+        _worn = {e["name"]: e["objects"] for e in _file.reading.materials().get(_M.MATERIALS) or ()}
+        check(
+            "writer: an object and a material of one name keep their own spellings",
+            sorted(map(sorted, _worn.values())) == [["crate", "crate_001_1"], ["crate_001"]]
+            and "Paint_001" in _worn
+            and not set(_worn) & set(_file.nodes),
+            _worn,
+        )
+        _after = _wr_world()
+        check(
+            "writer: the scene is as it was, names and selection too",
+            _after == _before,
+            {k: (_before.get(k), _after.get(k)) for k in {*_before, *_after} if _before.get(k) != _after.get(k)},
+        )
+        _lib = os.path.join(_wr_home, "lib.blend")
+        bpy.data.libraries.write(_lib, {_second})
+        _home = _wr_scene()
+        with bpy.data.libraries.load(_lib, link=True) as (_src, _dst):
+            _dst.objects = ["crate.001"]
+        _home.objects.link(_dst.objects[0])
+        with MayaBridge._maya_names(list(bpy.context.scene.objects)) as _names:
+            check(
+                "writer: a linked library's name is not this file's to change",
+                _names == {"crate.001": "crate.001"},
+                _names,
+            )
+
+        # -- two of one name --------------------------------------------------------
+        # Blender numbers the second of two Maya keeps under two parents: the file holds
+        # the bare name again, and what goes with it names each by its path there.
+        _home = _wr_scene()
+        _one = _wr_obj("twin", _wr_mesh("one"), _wr_obj("first"))
+        _two = _wr_obj("twin.001", _wr_mesh("two"), _wr_obj("second"))
+        _two.data.materials.append(bpy.data.materials.new("Paint"))
+        _lamp = _wr_obj("lamp", bpy.data.lights.new("lamp", "POINT"), _two)
+        ShotStore.clear_active()
+        ShotStore.active().define_shot("Intro", 1, 10, objects=["twin.001", "twin"])
+        _before = _wr_world()
+        _out = os.path.join(_wr_home, "twins.ma")
+        _wr_bridge.write_transfer(_out)
+        _file = _WrFile(_out)
+        _paths = sorted(_file.reading.scene.path(n) for n in _file.reading.scene.every("transform"))
+        check(
+            "writer: a name Blender numbered is the bare name under its own parent",
+            [p for p in _paths if "twin" in p and not p.endswith("lamp")] == ["|first|twin", "|second|twin"],
+            _paths,
+        )
+        _members = [shot["objects"] for shot in ((_file.left.get(_M.SHOTS) or {}).get("store") or {}).get("shots") or ()]
+        check(
+            "writer: a shot names each of two that share a name by its path in the file",
+            [sorted(names) for names in _members] == [["first|twin", "second|twin"]],
+            _file.left.get(_M.SHOTS),
+        )
+        _lit = [entry["path"] for entry in _file.left.get(_M.LIGHTS) or ()]
+        check("writer: a light is named by its path in the file", _lit == [["second", "twin", "lamp"]], _lit)
+        _worn = [e["objects"] for e in _file.left.get(_M.MATERIALS) or ()]
+        check("writer: a material's wearer by its path in the file", _worn == [["second|twin"]], _worn)
+        check("writer: no problem with what it says", not ptk.TransferSections.problems(_file.left), ptk.TransferSections.problems(_file.left))
+        ShotStore.clear_active()
+        _after = _wr_world()
+        check("writer: the scene is as it was, both of them named as before", _after == _before and {"twin", "twin.001"} <= set(bpy.data.objects.keys()))
+
+        # Two armatures, each with a bone of one name keyed by hand: each joint keeps its own
+        # keys. The keys name a bone by its path in the file, as the records name a node.
+        _home = _wr_scene()
+        for _arm_name, _keyed in (("rig_a", ((1, 0.0), (10, 0.8))), ("rig_b", ((1, 0.0), (4, 0.9), (10, 0.2)))):
+            _arm = _wr_obj(_arm_name, bpy.data.armatures.new(_arm_name))
+            bpy.context.view_layer.objects.active = _arm
+            bpy.ops.object.mode_set(mode="EDIT")
+            _bone = _arm.data.edit_bones.new("spine")
+            _bone.head, _bone.tail = (0, 0, 0), (0, 0, 1)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            _pose = _arm.pose.bones["spine"]
+            _pose.rotation_mode = "XYZ"
+            for _frame, _turn in _keyed:
+                _pose.rotation_euler.z = _turn
+                _pose.keyframe_insert("rotation_euler", index=2, frame=_frame)
+        _out = os.path.join(_wr_home, "spines.ma")
+        _wr_bridge.write_transfer(_out)
+        _text = ptk.MaText.load(_out)
+        _clock = ptk.MaEval(_text)
+        _times = {}
+        for _path in ("rig_a|spine", "rig_b|spine"):
+            _joint = _text.find(_path)[0]
+            _curves = [_text.nodes[uid] for plug, (uid, _o) in _joint.sources.items() if plug.startswith("rotate")]
+            _times[_path] = sorted({round(x * _clock.fps, 3) for c in _curves for x in _clock.curve(c).xs})
+        check(
+            "writer: two bones of one name in two armatures each keep their own keys",
+            _times == {"rig_a|spine": [1, 10], "rig_b|spine": [1, 4, 10]},
+            _times,
+        )
+
+        # -- what the screen hides --------------------------------------------------
+        _home = _wr_scene()
+        _cart = _wr_obj("cart", _wr_mesh("cart"))
+        _wr_key(_cart, "location", (0, 0, 0), (6, 0, 0))
+        _parts = {n: bpy.data.collections.new(n) for n in ("eye_off", "monitor_off", "excluded")}
+        for _part in _parts.values():
+            _home.children.link(_part)
+        _wr_obj("shown", _wr_mesh("shown"), _cart)
+        _wr_obj("toggled", _wr_mesh("toggled"), _cart).hide_viewport = True
+        _wr_obj("eyed", _wr_mesh("eyed"), _cart).hide_set(True)
+        for _name, _part in _parts.items():
+            _wr_obj("in_" + _name, _wr_mesh(_name), _cart, _part)
+        _blink = _wr_obj("blink", _wr_mesh("blink"), _cart)
+        _wr_key(_blink, "hide_viewport", False, True)
+        _under = _wr_obj("under", _wr_mesh("under"), _wr_obj("gap", None, _blink))
+        _wr_key(_under, "hide_viewport", False, True)  # its ancestor's, as an import into Blender keys it
+        _own = _wr_obj("own", _wr_mesh("own"), _blink)
+        _wr_key(_own, "hide_viewport", True, False)
+        _parts["monitor_off"].hide_viewport = True
+        _layers = bpy.context.view_layer.layer_collection.children
+        _layers["eye_off"].hide_viewport = True
+        _layers["excluded"].exclude = True
+        bpy.context.view_layer.update()
+        _before = _wr_world()
+        _out = os.path.join(_wr_home, "hidden.ma")
+        _wr_bridge.write_transfer(_out)
+        _file = _WrFile(_out)
+        _shown_as = {}
+        for _name in _file.nodes:
+            _node = _file._node(_name)
+            _curve = _file.reading.values.source(_node, "visibility")
+            if _curve:
+                _curve = _file.reading.values.curve(_curve[0])
+                _shown_as[_name] = [[round(x * 24.0, 3), y] for x, y in zip(_curve.xs, _curve.ys)]
+            elif not _file.reading.values.get(_node, "visibility"):
+                _shown_as[_name] = 0
+        check(
+            "writer: show/hide crosses in Maya's sense, an ancestor's said once, and what the screen hides",
+            _shown_as
+            == {
+                "toggled": 0, "eyed": 0, "in_eye_off": 0, "in_monitor_off": 0, "in_excluded": 0,
+                "blink": [[1.0, 1.0], [10.0, 0.0]], "own": [[1.0, 0.0], [10.0, 1.0]],
+            },
+            _shown_as,
+        )
+        _apart = {n: [round(abs(a - b), 4) for a, b in zip(_file.at(n), _file.at("cart"))] for n in _file.nodes if n != "cart"}
+        check(
+            "writer: a hidden object is written where it stands, not at the world's origin",
+            set(_shown_as) < set(_apart) and not any(any(v) for v in _apart.values()),
+            {k: v for k, v in _apart.items() if any(v)} or sorted(_apart),
+        )
+        _after = _wr_world()
+        check(
+            "writer: and is hidden again after, by what hid it",
+            _after == _before
+            and _parts["monitor_off"].hide_viewport
+            and _layers["eye_off"].hide_viewport
+            and _layers["excluded"].exclude,
+            {k: (_before.get(k), _after.get(k)) for k in {*_before, *_after} if _before.get(k) != _after.get(k)},
+        )
+
+        # -- an object of a kind Maya has none of --------------------------------------
+        _home = _wr_scene()
+        _root = _wr_obj("root")
+        _hair_data = bpy.data.hair_curves.new("ctrl")
+        _hair_data.add_curves([2])
+        _hair = _wr_obj("ctrl", _hair_data, _root)
+        _hair["note"] = "authored"
+        _wr_key(_hair, "location", (0, 0, 0), (0, 3, 0))
+        _child = _wr_obj("child", _wr_mesh("child"), _hair)
+        _child.location = (1, 0, 0)
+        _follow = _wr_obj("follower", _wr_mesh("follower"))
+        _follow.constraints.new("COPY_LOCATION").target = _hair
+        _before = _wr_world()
+        _out = os.path.join(_wr_home, "stand_in.ma")
+        _wr_bridge.write_transfer(_out)
+        _file = _WrFile(_out)
+        check(
+            "writer: a hair-type Curves object crosses under its name, its children under it",
+            {n: _file.parent(n) for n in _file.nodes} == {"root": None, "ctrl": "root", "child": "ctrl", "follower": None}
+            and "note" in _file._node("ctrl").added,
+            {n: _file.parent(n) for n in _file.nodes},
+        )
+        check("writer: with its motion", "ty" in str(sorted(_file._node("ctrl").sources)) or "translate" in str(sorted(_file._node("ctrl").sources)), sorted(_file._node("ctrl").sources))
+        _after = _wr_world()
+        check("writer: and the object is back in its place", _after == _before and _hair.name == "ctrl",
+              {k: (_before.get(k), _after.get(k)) for k in {*_before, *_after} if _before.get(k) != _after.get(k)})
+
+        # -- a still, linked duplicates, a legacy lightmap marker --------------------------
+        _home = _wr_scene()
+        _box = _wr_mesh("box")
+        for _name in ("a", "b", "shaped", "off"):
+            _wr_obj(_name, _box)
+        bpy.data.objects["shaped"].modifiers.new("Array", "ARRAY")
+        _idle = bpy.data.objects["off"].modifiers.new("Array", "ARRAY")
+        _idle.show_viewport = _idle.show_render = False
+        _out = os.path.join(_wr_home, "still.ma")
+        _wr_bridge.write_transfer(_out)
+        _file = _WrFile(_out)
+        check(
+            "writer: a duplicate an active modifier shapes is no instance; an idle one's is",
+            _file.shape("a") == _file.shape("b") == _file.shape("off") != _file.shape("shaped"),
+            [_file.shape(n) for n in sorted(_file.nodes)],
+        )
+        check(
+            "writer: a scene nothing reads time in crosses as a still",
+            not [n.name for n in _file.reading.text.nodes.values() if n.type.startswith("animCurve")],
+        )
+        # -- a file converted by the same write, and the rig ------------------------------
+        _home = _wr_scene()
+        _lead, _led = _wr_obj("lead"), _wr_obj("led", _wr_mesh("led"))
+        _wr_key(_lead, "location", (0, 0, 0), (0, 0, 5))
+        check("has_rig_logic: keys alone are none", not _wr_bridge.has_rig_logic([_lead, _led]))
+        _led.constraints.new("COPY_LOCATION").target = _lead
+        check("has_rig_logic: a constraint is", _wr_bridge.has_rig_logic([_led]))
+        _kept = os.path.join(_wr_home, "kept.ma")
+        _wr_bridge.write_transfer(_kept, params={"RIG_MODE": "rig"})
+        _room = os.path.join(_wr_home, "room.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=_room, copy=True)
+        _wr_scene()
+        _pulled = os.path.join(_wr_home, "pulled.ma")
+        check(
+            "convert_scene: opens the file and writes its transfer file",
+            _wr_bridge.convert_scene(_room, _pulled, params={"RIG_MODE": "rig"}) == _pulled
+            and bpy.data.filepath and os.path.samefile(bpy.data.filepath, _room),
+            bpy.data.filepath,
+        )
+
+        def _lines(path):
+            """The file but its header and the ids of its nodes."""
+            with open(path, encoding="utf-8") as fh:
+                return [l for l in fh if not l.startswith(("//", "fileInfo")) and "rename -uid" not in l]
+
+        check("convert_scene: which is what the open scene's own write makes", _lines(_kept) == _lines(_pulled))
+        _rigs = [[n.type for n in ptk.MaText.load(os.path.join(_wr_home, f"{f}.ma")).nodes.values() if n.type == "pointConstraint"] for f in ("kept", "still")]
+        check("write_transfer: a rig is stated only when asked for", _rigs == [["pointConstraint"], []], _rigs)
+        _bad = os.path.join(_wr_home, "sideways.ma")
+        check(
+            "write_transfer: a rig mode of no meaning is refused",
+            _wr_bridge.write_transfer(_bad, params={"RIG_MODE": "sideways"}) is None and not os.path.exists(_bad),
+        )
+
+        # -- a write that goes wrong --------------------------------------------------------
+        _wr_scene()
+        _wr_obj("part.001", _wr_mesh("part"))
+        _wr_obj("marker")
+        _heard = _Said()
+        _wr_bridge.logger.addHandler(_heard)
+
+        def _raises(*_args, **_kwargs):
+            raise OSError("no space")
+
+        _real = {n: MayaBridge.__dict__[n] for n in ("_manifest_visibility", "_put_manifest")}
+        try:
+            MayaBridge._manifest_visibility = _raises
+            _out = os.path.join(_wr_home, "half.ma")
+            check(
+                "writer: a section that cannot be read is left out and said, and the rest crosses",
+                _wr_bridge.write_transfer(_out) == _out
+                and set(_WrFile(_out).nodes) == {"part", "marker"}  # the number Blender gave it is not Maya's
+                and any("What the screen hides" in text for level, text in _heard.lines if level == "WARNING"),
+                _heard.lines,
+            )
+            MayaBridge._manifest_visibility = _real["_manifest_visibility"]
+            MayaBridge._put_manifest = _raises
+            _out = os.path.join(_wr_home, "refused.ma")
+            check(
+                "write_transfer: a file that cannot be finished is refused, and none is left",
+                _wr_bridge.write_transfer(_out) is None
+                and not [n for n in os.listdir(_wr_home) if n.startswith("refused")]
+                and any("no space" in text for level, text in _heard.lines if level == "ERROR"),
+                _heard.lines[-3:],
+            )
+        finally:
+            for _name, _fn in _real.items():
+                setattr(MayaBridge, _name, _fn)
+            _wr_bridge.logger.removeHandler(_heard)
+        check("writer: a failed write puts every name back too", "part.001" in bpy.data.objects, sorted(bpy.data.objects.keys()))
+    finally:
+        _wr_tmp.cleanup()
+        bpy.ops.wm.read_factory_settings(use_empty=True)
 
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")

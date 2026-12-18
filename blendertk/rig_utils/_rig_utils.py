@@ -971,6 +971,7 @@ class RigUtils:
             # skeleton whose visibility is ANIMATED, so at the import frame its armature
             # is routinely hidden and every edit-mode primitive here would fail on it.
             with CoreUtils.visible_override(obj):
+                selected = obj.select_get()
                 view_layer.objects.active = obj
                 obj.select_set(True)
                 bpy.ops.object.mode_set(mode=mode)
@@ -978,6 +979,7 @@ class RigUtils:
                     yield
                 finally:
                     bpy.ops.object.mode_set(mode="OBJECT")
+                    obj.select_set(selected)
                     view_layer.objects.active = prev_active
 
     @staticmethod
@@ -1226,6 +1228,13 @@ class RigUtils:
         return new_names
 
     @staticmethod
+    def hide_bone(armature, bone_name: str) -> None:
+        """Hide *bone_name* where a rig is posed. Since Blender 5 that is the pose
+        bone's own switch; the bone's hides it where the skeleton is edited alone."""
+        pose = armature.pose.bones[bone_name]
+        (pose if hasattr(pose, "hide") else pose.bone).hide = True
+
+    @staticmethod
     def add_bone_constraint(
         armature, bone_name, ctype, target=None, subtarget=None, **props
     ):
@@ -1278,6 +1287,29 @@ class RigUtils:
         mod = mesh.modifiers.new("Armature", "ARMATURE")
         mod.object = armature
         return mod
+
+    @staticmethod
+    def apply_skinning_methods(methods) -> int:
+        """Deform each skinned mesh by the method its source states.
+
+        Parameters:
+            methods: ``{object: method}``, a method by its UsdSkel word, as
+                ``ptk.UsdLayers.skinning_methods`` and
+                ``ptk.FbxFile.skinning_methods`` read it off a file.
+                ``dualQuaternion`` is an Armature modifier's Preserve Volume,
+                Blender's own dual-quaternion skinning; any other is linear.
+
+        Returns:
+            The number of modifiers switched.
+        """
+        switched = 0
+        for obj, method in methods.items():
+            dual = method == "dualQuaternion"
+            for mod in getattr(obj, "modifiers", ()):
+                if mod.type == "ARMATURE" and mod.use_deform_preserve_volume != dual:
+                    mod.use_deform_preserve_volume = dual
+                    switched += 1
+        return switched
 
     @staticmethod
     def apply_falloff_weights(
@@ -1438,7 +1470,9 @@ class RigUtils:
         (a ``LOC_DIFF`` variable named ``var_name``), each read in *space*, a target
         ``transform_space``: ``"LOCAL_SPACE"`` reads each object's own channels (its
         ``matrix_basis``, without the parent-inverse), so two siblings' distance ignores any scale
-        above their parent. Replaces a Maya ``distanceBetween`` +
+        above their parent. An object with no parent is the exception: Blender's local space of
+        one takes the object's own rotation out (measured), so pass ``"WORLD_SPACE"`` for it.
+        Replaces a Maya ``distanceBetween`` +
         driven key. ``expression`` is evaluated with that variable in scope (default just the
         distance).
 

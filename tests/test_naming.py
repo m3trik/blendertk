@@ -8,6 +8,7 @@ panel calls (scope_objects, select_by_name, select_link, UNSUPPORTED_TYPES).
 """
 
 import sys, os, traceback
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -109,6 +110,30 @@ try:
     o = empty("PlainCube")
     Naming.rename([o], "foo__bar")
     check("rename explicit __ preserved", o.name == "foo__bar", o.name)
+
+    # ---- rename: blank fields change nothing (mayatk parity) ----------------------------------
+    reset()
+    a, b = empty("a__b_"), empty("Cube.001")
+    Naming.rename([a, b], "")
+    check(
+        "rename with both fields blank changes nothing",
+        (a.name, b.name) == ("a__b_", "Cube.001"),
+        f"{a.name},{b.name}",
+    )
+
+    # ---- rename: a ':' in a name is matched and stripped as any text (mayatk parity) ----------
+    reset()
+    o = empty("ns:box")
+    Naming.rename([o], "", fltr="ns:*")
+    check("rename strips a namespace the filter names", o.name == "box", o.name)
+
+    # ---- rename: the no-match warning ends at the pattern (mayatk parity) ---------------------
+    reset()
+    o = empty("box")
+    with mock.patch.object(Naming.logger, "warning") as warned:
+        Naming.rename([o], "", fltr="ns:*")
+    said = [c.args[0] for c in warned.call_args_list]
+    check("rename no-match warning", said == ["No objects matched 'ns:*'"], str(said))
 
     # ---- rename: paired '|' terms (mayatk parity) ---------------------------------------------
     reset()

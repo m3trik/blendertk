@@ -446,7 +446,7 @@ class ReferenceManager(ptk.LoggingMixin, _ReferenceManagerInternal):
             ref.library.reload()
             moved.append(ref)
         if moved:
-            self.logger.info(f"Moved {len(moved)} linked bake(s) out of temp.")
+            self.logger.info(f"Moved {len(moved)} linked file(s) out of temp.")
         return moved
 
     def purge_unused_bakes(self, dry_run: bool = False) -> list:
@@ -527,7 +527,7 @@ class ReferenceManager(ptk.LoggingMixin, _ReferenceManagerInternal):
                 file_path, project=project or self.bake_project_root()
             )
         except Exception as e:  # noqa: BLE001 - reported; nothing is opened
-            self.logger.warning(f"Could not bake {file_path}: {e}")
+            self.logger.warning(f"Could not convert {file_path}: {e}")
             return None
 
     @staticmethod
@@ -645,7 +645,7 @@ class ReferenceManager(ptk.LoggingMixin, _ReferenceManagerInternal):
                 file_path = _scratch_twins().create(source, baked)
             except OSError as e:
                 raise OSError(
-                    f"the working copy of its bake could not be written ({e})"
+                    f"its working copy could not be written ({e})"
                 ) from e
         if not os.path.isfile(file_path):
             raise FileNotFoundError(f"Scene file not found: {file_path}")

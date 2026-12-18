@@ -9,7 +9,7 @@ class for both hosts: it holds a :class:`HierarchySyncSession`
 (``btk.HierarchySyncSession``) and calls only this API, the calls mayatk's
 ``HierarchySyncSession`` answers for Maya. Blender has no namespaces: the
 reference is linked as a **library** (``EnvUtils.link_blend_file``) into its own
-collection, excluded from the view layer -- an ``.fbx`` reference is converted
+collection, excluded from the view layer -- an ``.fbx`` or a Maya scene is converted
 to a throwaway ``.blend`` first (``HierarchySync.stage_reference_blend``) -- and
 kept, cached by path and file time, until it is released. A tree node is the
 ``bpy`` object itself.
@@ -115,7 +115,7 @@ class HierarchySyncSession(ptk.LoggingMixin):
 
         from blendertk.env_utils._env_utils import EnvUtils
 
-        # A .blend links directly; an FBX is converted to a throwaway .blend first,
+        # A .blend links directly; any other is converted to a throwaway .blend first,
         # so the rest is format-agnostic. The staged file is deleted on release.
         blend_path, temp_blend = HierarchySync.stage_reference_blend(
             resolved, self.logger
@@ -171,8 +171,8 @@ class HierarchySyncSession(ptk.LoggingMixin):
         return objects
 
     def release_reference(self) -> None:
-        """Remove the held reference library (and the ``.blend`` an FBX
-        reference was staged into), and the sandbox collection."""
+        """Remove the held reference library (and the ``.blend`` a
+        reference of another format was staged into), and the sandbox collection."""
         if self._cached_reference_import is not None:
             lib = self._cached_reference_import.get("library")
             if lib is not None:
@@ -260,7 +260,7 @@ class HierarchySyncSession(ptk.LoggingMixin):
         """Diff the scene's local objects against *reference_path* (linked or reused).
 
         Parameters:
-            reference_path: The reference ``.blend`` or ``.fbx``.
+            reference_path: The reference (:meth:`reference_formats`).
             fuzzy_matching: Match renamed objects by name similarity.
             dry_run: The repairs this analysis feeds report without editing.
             filter_meshes: Leave mesh objects out of the diff.
@@ -452,7 +452,7 @@ class HierarchySyncSession(ptk.LoggingMixin):
         Parameters:
             targets: The reference objects to pull, by hierarchy path
                 (:meth:`node_path`).
-            reference_path: The reference ``.blend`` or ``.fbx``.
+            reference_path: The reference (:meth:`reference_formats`).
             fuzzy_matching: Kept for the mirror (a Blender pull resolves each
                 target by its exact path).
             dry_run: Report what would be pulled, without pulling it.

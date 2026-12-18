@@ -2537,6 +2537,39 @@ try:
         "optimize_keys releases every object of a slot it emptied",
         all(o.animation_data is None or o.animation_data.action is None for o in (first, second)),
     )
+    import math
+
+    # baked_only: what thins a bake leaves an author's keys as set, a held curve
+    # and a flat run included; a bake (a key per frame, its still frames dropped
+    # or not) is thinned in every pass, extremes too.
+    reset()
+    authored = bpy.data.objects.new("authored", None)
+    baked = bpy.data.objects.new("baked", None)
+    for _o in (authored, baked):
+        bpy.context.scene.collection.objects.link(_o)
+    for f, v in ((1, 0.0), (12, 0.0), (40, 0.0), (90, -6.5), (110, -3.0)):
+        authored.location.z = v
+        authored.keyframe_insert("location", index=2, frame=f)
+    for f in (1, 30):
+        authored.location.x = 2.0
+        authored.keyframe_insert("location", index=0, frame=f)
+    for f in range(1, 61):
+        baked.location.x = math.sin(f * 0.1) * 3.0 if f < 40 or f > 50 else 0.5
+        baked.keyframe_insert("location", index=0, frame=f)
+        baked.location.y = 4.0
+        baked.keyframe_insert("location", index=1, frame=f)
+    before = {fc.array_index: len(fc.keyframe_points) for fc in btk.get_fcurves(authored)}
+    stats = {}
+    btk.optimize_keys([authored, baked], value_tolerance=-1, baked_only=True, stats=stats)
+    after = {fc.array_index: len(fc.keyframe_points) for fc in btk.get_fcurves(authored)}
+    baked_left = {fc.array_index: len(fc.keyframe_points) for fc in btk.get_fcurves(baked)}
+    check(
+        "optimize_keys baked_only: an author's keys stay as set, a bake is thinned",
+        after == before == {0: 2, 2: 5}
+        and 1 not in baked_left
+        and 2 < baked_left.get(0, 0) < 60,
+        f"authored {before} -> {after}; baked {baked_left}; {stats}",
+    )
 
     # ---- simplify_curve -----------------------------------------------------
     reset()
@@ -3389,6 +3422,103 @@ try:
         and kc_inf["REPEAT_OFFSET"][1] == "cycle_offset"
         and kc_inf["MIRROR"][1] == "oscillate",
         kc_inf,
+    )
+
+    # set_key_curves writes what get_key_curves reads: a curve another host
+    # keyed (Maya's: slopes at the thirds, or weighted handles; steps, lines,
+    # broken tangents) plays the same once it is an fcurve's keys.
+    def kc_maya(weighted, pre="constant", post="constant"):
+        CK = ptk.CurveKey
+        keys = [
+            CK(1.0, 0.0, (-1.0, 0.0), (1.0, 0.0)),
+            CK(12.0, 0.0, (-1.0, 0.0), (1.0, 0.0), interpolation="step"),
+            CK(90.0, -6.5, (-6.0, 1.5), (9.0, -4.0), broken=True),
+            CK(110.0, -3.0, (-1.0, 0.25), (1.0, 0.25), interpolation="linear"),
+            CK(118.0, 2.0, (-2.0, 0.0), (2.0, 0.0)),
+        ]
+        return ptk.KeyCurve(keys, weighted=weighted, pre_infinity=pre, post_infinity=post)
+
+    def kc_blank(name):
+        ob = bpy.data.objects.new(name, None)
+        bpy.context.scene.collection.objects.link(ob)
+        ob.keyframe_insert("location", index=0, frame=1)
+        return btk.get_fcurves([ob])[0]
+
+    kc_written = {}
+    for kc_name, kc_src in (
+        ("unweighted", kc_maya(False)),
+        ("weighted", kc_maya(True)),
+        ("linear ends", kc_maya(False, "linear", "linear")),
+        ("cycled", kc_maya(True, "cycle", "oscillate")),
+    ):
+        kc_fc = kc_blank("kcSet_" + kc_name.replace(" ", "_"))
+        kc_left = btk.AnimUtils.set_key_curves({kc_fc: kc_src})
+        kc_worst_at, t = 0.0, -40.0
+        while t <= 200.0:
+            kc_worst_at = max(kc_worst_at, abs(kc_src.evaluate(t) - kc_fc.evaluate(t)))
+            t += 0.37
+        kc_written[kc_name] = (
+            kc_left,
+            len(kc_fc.keyframe_points),
+            round(kc_worst_at, 6),
+            [kp.interpolation[0] for kp in kc_fc.keyframe_points],
+        )
+    check(
+        "set_key_curves: a curve another host keyed plays the same as an fcurve",
+        all(
+            left == [] and n == 5 and err < 1e-4 and modes == ["B", "C", "B", "L", "B"]
+            for left, n, err, modes in kc_written.values()
+        ),
+        kc_written,
+    )
+    kc_round = kc_curve("kcRound", ("BEZIER", "CONSTANT", "LINEAR", "BEZIER"), ("FREE", "FREE"))
+    kc_fc = kc_blank("kcRoundTrip")
+    btk.AnimUtils.set_key_curves({kc_fc: btk.AnimUtils.get_key_curves([kc_round])[0]})
+    check(
+        "set_key_curves: what get_key_curves read writes back as it was",
+        max(abs(kc_round.evaluate(t / 4.0) - kc_fc.evaluate(t / 4.0)) for t in range(-40, 120)) < 1e-6,
+    )
+    # A shape Blender's keys cannot state is refused, the fcurve left as it was.
+    kc_next = kc_maya(False)
+    kc_next.keys[1].interpolation = "stepnext"
+    kc_mixed = kc_maya(False, "linear", "constant")
+    kc_refused = {}
+    for kc_name, kc_src in (("stepnext", kc_next), ("one end linear", kc_mixed)):
+        kc_fc = kc_blank("kcRefused_" + kc_name.replace(" ", "_"))
+        kc_refused[kc_name] = (
+            btk.AnimUtils.set_key_curves({kc_fc: kc_src}) == [kc_fc],
+            len(kc_fc.keyframe_points),
+        )
+    check(
+        "set_key_curves: a span or an infinity Blender cannot state is refused",
+        all(v == (True, 1) for v in kc_refused.values()),
+        kc_refused,
+    )
+    # A last key's interpolation has no span to draw: a step-next one writes.
+    kc_last = kc_maya(False)
+    kc_last.keys[-1].interpolation = "stepnext"
+    kc_fc = kc_blank("kcLastStepNext")
+    check(
+        "set_key_curves: a step-next last key writes, no span to draw",
+        btk.AnimUtils.set_key_curves({kc_fc: kc_last}) == []
+        and len(kc_fc.keyframe_points) == len(kc_last.keys),
+    )
+    # A step-next span between two keys of one value holds: a step states it.
+    kc_hold = ptk.KeyCurve(
+        [
+            ptk.CurveKey(0.0, 2.0, interpolation="stepnext"),
+            ptk.CurveKey(10.0, 2.0),
+            ptk.CurveKey(20.0, 5.0),
+        ],
+        weighted=False,
+    )
+    kc_fc = kc_blank("kcHeldStepNext")
+    check(
+        "set_key_curves: a step-next span that holds writes as a step",
+        btk.AnimUtils.set_key_curves({kc_fc: kc_hold}) == []
+        and kc_fc.keyframe_points[0].interpolation == "CONSTANT"
+        and max(abs(kc_hold.evaluate(t / 4.0) - kc_fc.evaluate(t / 4.0)) for t in range(0, 80)) < 1e-6,
+        [kp.interpolation for kp in kc_fc.keyframe_points],
     )
 
     kc_shift = kc_curve("kcShift", ("BEZIER",) * 4)

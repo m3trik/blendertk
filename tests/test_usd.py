@@ -335,37 +335,6 @@ try:
         f"{[getattr(o, 'name', o) for o in imported_fp]}",
     )
 
-    # ---- via="usd" conversion route: template selection (no Maya needed) ----
-    eng = MayaSceneImport(maya_path="X:/definitely/not/maya.exe", log_level="WARNING")
-    s_usd = eng.render_script("C:/scenes/s.ma", "C:/tmp/out.usd", via="usd")
-    check(
-        "render_script(via='usd') targets mayaUSDExport",
-        "mayaUSDExport" in s_usd
-        and "C:/scenes/s.ma" in s_usd
-        and "C:/tmp/out.usd" in s_usd,
-    )
-    check(
-        "usd template translates ShaderFX, not the surface family",
-        "StingrayPBS" in s_usd and "usd_safe_materials" in s_usd,
-    )
-    # The default is FBX: its instancing is format-native on both sides, so no
-    # sidecar replay stands between a Maya instance set and Blender linked
-    # duplicates. USD's equivalent is a recorded grouping replayed on import, and
-    # that replay degrades SILENTLY into a flattened scene -- so USD is opt-in.
-    s_def = eng.render_script("C:/scenes/s.ma", "C:/tmp/out.fbx")
-    check(
-        "render_script default is the FBX route",
-        "FBXExport" in s_def and "mayaUSDExport" not in s_def,
-    )
-    s_fbx = eng.render_script("C:/scenes/s.ma", "C:/tmp/out.fbx", via="fbx")
-    check("render_script via='fbx' is explicit-equivalent", "FBXExport" in s_fbx)
-    check("render_script via='usd' stays available (opt-in)", "mayaUSDExport" in s_usd)
-    try:
-        eng.render_script("a.ma", "b", via="alembic")
-        check("unknown via -> ValueError", False)
-    except ValueError:
-        check("unknown via -> ValueError", True)
-
     # ---- interchange: Y-up, hidden objects, prim paths, primary UV set ------
     # Production pull 2026-08-22: a .blend landed in Maya rotated +90 X (Z-up
     # stage, mayaUsd converts nothing on import), its hidden bake-source set
@@ -863,6 +832,84 @@ try:
         set(ptk.UsdLayers.skinning_methods(linear_path).values()) == {"classicLinear"},
         str(ptk.UsdLayers.skinning_methods(linear_path)),
     )
+    # Blender's importer reads a light's intensity its own way: a sun landed 4 times
+    # too bright, any other 10,000 on a centimeter stage, and only the Maya bridge put
+    # them right. The shared import lands what the prim states, a light its writer
+    # left as a plain transform included. Added: 2026-12-15
+    from pxr import Usd as _LUsd, UsdGeom as _LGeom, UsdLux as _LLux
+
+    _stated = {
+        "point": {"type": "SphereLight", "intensity": 2.5, "normalize": True, "radius": 0.05},
+        "area": {"type": "RectLight", "intensity": 38.0, "normalize": True, "width": 0.8, "height": 0.4},
+        "sun": {"type": "DistantLight", "intensity": 3.0, "angle": 2.0, "normalize": True},
+    }
+    lights_path = os.path.join(tmp, "stated_lights.usda")
+    _ls = _LUsd.Stage.CreateNew(lights_path)
+    _LGeom.SetStageMetersPerUnit(_ls, 0.01)
+    _LGeom.SetStageUpAxis(_ls, _LGeom.Tokens.y)
+    _LGeom.Xform.Define(_ls, "/rig")
+    for _n, _s in _stated.items():
+        _l = getattr(_LLux, _s["type"]).Define(_ls, f"/rig/{_n}")
+        _LGeom.XformCommonAPI(_l).SetTranslate((0.0, 300.0, 0.0))
+    _ls.GetRootLayer().Save()
+    ptk.UsdLightPass.apply(
+        lights_path, [ptk.LightTransfer.entry(["rig", n], s) for n, s in _stated.items()]
+    )
+    _landed = UsdUtils.import_scene(lights_path)
+    from blendertk.light_utils.light_statements import LightStatements as _LS
+
+    _read = {o.name: ptk.LightStatement.resolved(s) for o, s in _LS.read(_landed)[0]}
+    _off = {
+        (n, k): (v, _read.get(n, {}).get(k))
+        for n, s in _stated.items()
+        for k, v in s.items()
+        if (abs((_read.get(n, {}).get(k) or 0.0) / v - 1.0) > 1e-3 if isinstance(v, float) else _read.get(n, {}).get(k) != v)
+    }
+    check("import_scene lands each light as its prim states it", not _off, str(_off))
+    for _o in _landed:
+        bpy.data.objects.remove(_o, do_unlink=True)
+    # Each light's build stands alone: one that raises never costs the import.
+    _build = _LS.build
+
+    def _failing(obj, *args, **kwargs):
+        if obj.name.startswith("sun"):
+            raise RuntimeError("no such light")
+        return _build(obj, *args, **kwargs)
+
+    _LS.build = staticmethod(_failing)
+    try:
+        _landed = UsdUtils.import_scene(lights_path)
+    finally:
+        _LS.build = _build
+    _names = sorted(o.name for o in _landed)
+    check(
+        "import_scene lands a file one of whose lights does not build",
+        _names == ["area", "point", "rig", "sun"],
+        str(_names),
+    )
+    for _o in _landed:
+        bpy.data.objects.remove(_o, do_unlink=True)
+    _landed = UsdUtils.import_scene(lights_path, import_lights=False)
+    check(
+        "import_scene with the lights left out builds none",
+        not [o for o in _landed if o.type == "LIGHT"],
+        str([(o.name, o.type) for o in _landed]),
+    )
+    for _o in _landed:
+        bpy.data.objects.remove(_o, do_unlink=True)
+    # Blender's importer binds a skin and never reads its method (2026-12-15: the
+    # shared import lands it, for every caller; it was the Maya bridge's alone).
+    for _path, _dual in ((fixed_path, True), (linear_path, False)):
+        _landed = UsdUtils.import_scene(_path)
+        _mods = [m for o in _landed for m in o.modifiers if m.type == "ARMATURE"]
+        check(
+            "import_scene deforms a skin by the method its layer states: "
+            + ("dual quaternion, Preserve Volume" if _dual else "linear"),
+            bool(_mods) and all(m.use_deform_preserve_volume is _dual for m in _mods),
+            str([(m.id_data.name, m.use_deform_preserve_volume) for m in _mods]),
+        )
+        for _o in _landed:
+            bpy.data.objects.remove(_o, do_unlink=True)
     check(
         "pinning is idempotent -- a repaired layer reports nothing left to do",
         ptk.UsdLayers.pin_primvar_indices(fixed_path) == 0,
@@ -1687,6 +1734,81 @@ try:
         [(o.name, o.type, o.parent and o.parent.name) for o in bpy.data.objects],
     )
     bpy.context.scene.frame_set(1)
+
+    # ---- a scene that holds work keeps its rate; what comes in keeps its speed,
+    # as a .ma and an FBX do: the importer keeps a stage's frame numbers. A mesh
+    # whose points stream from the file plays at that pace too. Fixed: 2026-12-17
+    from pxr import Gf as _pc_gf, Usd as _pc_usd, UsdGeom as _pc_geom, UsdSkel as _pc_skel
+
+    _pc_path = os.path.join(tmp, "paced.usda")
+    _pc = _pc_usd.Stage.CreateNew(_pc_path)
+    _pc.SetTimeCodesPerSecond(30)
+    _pc.SetStartTimeCode(0)
+    _pc.SetEndTimeCode(45)
+    _pc_geom.SetStageUpAxis(_pc, "Z")
+    _pc_geom.SetStageMetersPerUnit(_pc, 1)
+    _pc_at = _pc_geom.Xform.Define(_pc, "/pole").AddTranslateOp()
+    _pc_cloth = _pc_geom.Mesh.Define(_pc, "/pole/cloth")
+    _pc_cloth.CreateFaceVertexCountsAttr([4])
+    _pc_cloth.CreateFaceVertexIndicesAttr([0, 1, 2, 3])
+    _pc_points = _pc_cloth.CreatePointsAttr()
+    _pc_seen = _pc_geom.Xform.Define(_pc, "/pole/flag").CreateVisibilityAttr()
+    _pc_free = _pc_geom.Xform.Define(_pc, "/pole/free")
+    _pc_free.SetResetXformStack(True)
+    _pc_free.AddTranslateOp().Set((0, 7, 0))
+    _pc_root = _pc_skel.Root.Define(_pc, "/rig")
+    _pc_bones = _pc_skel.Skeleton.Define(_pc, "/rig/bones")
+    _pc_bones.CreateJointsAttr(["hip"])
+    _pc_bones.CreateBindTransformsAttr([_pc_gf.Matrix4d(1)])
+    _pc_bones.CreateRestTransformsAttr([_pc_gf.Matrix4d(1)])
+    _pc_walk = _pc_skel.Animation.Define(_pc, "/rig/walk")
+    _pc_walk.CreateJointsAttr(["hip"])
+    _pc_walk.CreateRotationsAttr([_pc_gf.Quatf(1)])
+    _pc_walk.CreateScalesAttr([(1, 1, 1)])
+    _pc_moves = _pc_walk.CreateTranslationsAttr()
+    _pc_skel.BindingAPI.Apply(_pc_bones.GetPrim()).CreateAnimationSourceRel().SetTargets(["/rig/walk"])
+    for _f, _x, _z in ((0, 0, 0), (15, 8, 3), (45, 2, 1)):
+        _pc_at.Set((_x, 0, 0), _f)
+        _pc_points.Set([(0, 0, _z), (1, 0, _z), (1, 1, _z), (0, 1, _z)], _f)
+        _pc_moves.Set([(_x, 0, 0)], _f)
+    _pc_seen.Set("inherited", 0)
+    _pc_seen.Set("invisible", 30)
+    _pc.GetRootLayer().Save()
+
+    def _pc_state(made):
+        """Where each thing is at the three seconds that tell the motion, and the scene's clock."""
+        scene, rows = bpy.context.scene, []
+        fps = scene.render.fps / scene.render.fps_base
+        named = {o.name: o for o in made}
+        for second in (0.0, 0.5, 1.5):
+            scene.frame_set(round(second * fps))
+            graph = bpy.context.evaluated_depsgraph_get()
+            pole, cloth = (named[n].evaluated_get(graph) for n in ("pole", "cloth"))
+            bone = next(o for o in made if o.type == "ARMATURE").pose.bones["hip"].matrix.translation.x
+            rows.append((round(pole.matrix_world.translation.x, 2), round(cloth.data.vertices[0].co.z, 2), round(bone, 2)))
+        hides = next(c for c in btk.AnimUtils.get_fcurves(named["flag"]) if c.data_path == "hide_viewport")
+        free = [round(v, 2) for v in named["free"].matrix_world.translation]
+        return fps, rows, [k.co.x for k in hides.keyframe_points if k.co.y][:1], free
+
+    for _how, _read in (
+        ("import_scene", lambda: UsdUtils.import_scene(_pc_path)),
+        ("a pull", lambda: btk.MayaSceneImport().import_payload(_pc_path)),
+    ):
+        for _holds, _rate, _gone in ((True, 24.0, 24.0), (False, 30.0, 30.0)):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            bpy.context.scene.render.fps = 24
+            bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, 100
+            if _holds:
+                bpy.ops.mesh.primitive_cube_add()
+            bpy.context.scene.frame_set(12)
+            _got = _pc_state(_read())
+            _want = (_rate, [(0.0, 0.0, 0.0), (8.0, 3.0, 8.0), (2.0, 1.0, 2.0)], [_gone], [0.0, 7.0, 0.0])
+            if _how == "import_scene":  # the parent a prim resets is the pull's to undo
+                _got, _want = _got[:3], _want[:3]
+            check(f"{_how} into a scene of another rate that {'holds work' if _holds else 'holds nothing'}", _got == _want, _got)
+            _span = (bpy.context.scene.frame_start, bpy.context.scene.frame_end)
+            check(f"{_how}: the range is {'the scene own' if _holds else 'the file own'}", _span == ((1, 100) if _holds else (0, 45)), _span)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
 
     # ---- a cloud-only texture is named by the import, never opened: that
     # downloads it, and Blender's importer opens each file a material names

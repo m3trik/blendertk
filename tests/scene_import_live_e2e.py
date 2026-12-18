@@ -183,11 +183,9 @@ assign([cyl], sr)
 cmds.sets(cyl + ".f[0:9]", edit=True, forceElement="e2e_phong_absSG")
 
 # e2e_inst_*: an INSTANCED shape whose instances carry DIFFERENT materials.
-# The trap that the 2026-08-02 user report exposed: with mayaUSDExport's
-# exportInstances=True, a scene holding any instance exports ZERO materials for
-# the WHOLE file (every object arrives unshaded), and the geometry lands in a
-# `prototypes` collection of uneditable collection-instance Empties. Every other
-# trap here is single-object, so none of them could catch it.
+# The trap of the 2026-08-02 user report: the instances must arrive sharing one
+# mesh, each with its own material, and cost no other object its shading. Every
+# other trap here is single-object, so none of them could catch it.
 inst_base = cmds.polyCube(width=1, height=1, depth=1, name="e2e_inst_base")[0]
 cmds.move(0, 3, 0, inst_base)
 inst_b = cmds.instance(inst_base, name="e2e_inst_b")[0]
@@ -289,8 +287,7 @@ try:
     import time
 
     t0 = time.time()
-    # via="fbx": this leg pins the FBX-route traps (phong translation + manifest
-    # rebuild) -- this is the default route. USD has its own leg below.
+    # The traps of the phong translation and the manifest rebuild.
     import logging
 
     eng = btk.MayaSceneImport()
@@ -302,7 +299,7 @@ try:
                 warned.append(record.getMessage())
 
     eng.logger.addHandler(_Capture())
-    imported = eng.import_scene(src, via="fbx", timeout=600)
+    imported = eng.import_scene(src, timeout=600)
     first_duration = time.time() - t0
     # Every Maya scene holds a default surface shader nothing wears: it travels
     # in no FBX, so an entry for it could only warn of a slot it never had
@@ -376,7 +373,7 @@ try:
     # Conversion cache: an identical second import must skip the Maya launch
     # (its cost is Blender's FBX import only).
     t0 = time.time()
-    imported2 = btk.MayaSceneImport().import_scene(src, via="fbx", timeout=600)
+    imported2 = btk.MayaSceneImport().import_scene(src, timeout=600)
     second_duration = time.time() - t0
     check(
         "conversion cache: second import skips the Maya launch",
@@ -384,79 +381,13 @@ try:
         f"{first_duration:.1f}s -> {second_duration:.1f}s",
     )
 
-    # ---- via="usd" route: the SAME trap scene through the USD intermediate --
-    # A/B against the FBX legs above: materials must arrive NATIVELY (registry
-    # UsdPreviewSurface -> Principled), with no manifest rebuild involved.
+    # --- instancing regression (user report 2026-08-02) ------------------------
     bpy.ops.object.select_all(action="SELECT")
     bpy.ops.object.delete()
-    imported_usd = btk.MayaSceneImport().import_scene(src, via="usd", use_cache=False, timeout=600)
-    objs_u = {o.name: o for o in imported_usd if o.type == "MESH"}
-    check("USD route: all seven meshes imported", len(objs_u) == 7, f"{sorted(objs_u)}")
-    cube_u = next((o for n, o in objs_u.items() if "cube" in n), None)
-    check(
-        "USD route: live construction history evaluated (12+4 verts)",
-        cube_u is not None and len(cube_u.data.vertices) == 16,
-        f"{len(cube_u.data.vertices) if cube_u else 0}",
-    )
-    for tag, why in (
-        ("e2e_cube", "phong exports via the registry"),
-        ("e2e_sphere", "standardSurface exports NATIVELY (no translation)"),
-        ("e2e_cone", "project-relative path (workspace + absolute asset refs)"),
-        ("e2e_stingray", "ShaderFX translated to standardSurface"),
-    ):
-        obj = next((o for n, o in objs_u.items() if tag in n), None)
-        check(
-            f"USD route: {tag} texture arrived — {why}",
-            obj is not None and textured(obj),
-        )
-    sting_u = next((o for n, o in objs_u.items() if "e2e_stingray" in n), None)
-    check(
-        "USD route: stingray packed metallic wired (native or manifest replay)",
-        sting_u is not None and metallic_linked(sting_u),
-    )
-    # The FBX route's manifest rides the USD too (2026-08-22): mayaUsd's
-    # exporter writes no normal off a bump2d chain, so without the replay a
-    # production pull landed every material with normal=None.
-    check(
-        "USD route: e2e_stingray normal map arrived (manifest replay on top of USD)",
-        sting_u is not None and usable_images(sting_u) >= 3
-        and any(
-            n.type == "NORMAL_MAP"
-            for m in sting_u.data.materials
-            if btk.MatUtils.get_node_tree(m) is not None
-            for n in m.node_tree.nodes
-        ),
-        f"{usable_images(sting_u) if sting_u else 0} image(s)",
-    )
-    check(
-        "USD route: materials carry their SHADER names, not the shading group's",
-        not any(
-            m.name.endswith("SG") for o in objs_u.values()
-            for m in getattr(o.data, "materials", []) if m
-        ),
-        str(sorted({m.name for o in objs_u.values() for m in getattr(o.data, "materials", []) if m})),
-    )
-
-    # --- instancing regression (user report 2026-08-02) ------------------------
-    # exportInstances=True made a scene holding ANY instance export ZERO materials
-    # for the WHOLE file, and delivered geometry as uneditable collection-instance
-    # Empties under a `prototypes` collection. All three symptoms pinned here.
-    proto_colls = [c for c in bpy.data.collections if "proto" in c.name.lower()]
-    check(
-        "USD route: no `prototypes` collection (instances flattened to real meshes)",
-        not proto_colls,
-        f"{[c.name for c in proto_colls]}",
-    )
-    inst_empties = [
-        o for o in bpy.data.objects if o.type == "EMPTY" and o.instance_collection
-    ]
-    check(
-        "USD route: no uneditable collection-instance Empties",
-        not inst_empties,
-        f"{[o.name for o in inst_empties]}",
-    )
+    imported3 = btk.MayaSceneImport().import_scene(src, timeout=600)
+    objs_u = {o.name: o for o in imported3 if o.type == "MESH"}
     inst_objs = {n: o for n, o in objs_u.items() if "e2e_inst" in n}
-    check("USD route: both instances arrived as real meshes", len(inst_objs) == 2,
+    check("both instances arrived as real meshes", len(inst_objs) == 2,
           f"{sorted(inst_objs)}")
     # The scene-wide symptom: every OTHER object must still be shaded.
     unshaded = [
@@ -464,7 +395,7 @@ try:
         if not (getattr(o.data, "materials", None) and any(o.data.materials))
     ]
     check(
-        "USD route: instances present, yet every mesh still carries a material",
+        "instances present, yet every mesh still carries a material",
         not unshaded,
         f"unshaded={unshaded}",
     )
@@ -477,22 +408,21 @@ try:
     inst_mats = set().union(*(effective_mats(o) for o in inst_objs.values())) \
         if inst_objs else set()
     check(
-        "USD route: per-instance materials stay DISTINCT (not collapsed)",
+        "per-instance materials stay DISTINCT (not collapsed)",
         len(inst_mats) == 2,
         f"{sorted(inst_mats)}",
     )
-    # The whole point of the flatten-then-rebuild design: Maya's instance sets
-    # come back as Blender linked duplicates. Without the sidecar replay these
-    # two objects would carry independent geometry and the scene's memory
-    # profile would be wrong (production-blocking, reported 2026-08-02).
+    # Maya's instance sets come back as Blender linked duplicates: two objects
+    # with independent geometry would give the scene the wrong memory profile
+    # (production-blocking, reported 2026-08-02).
     inst_data = {o.data.name for o in inst_objs.values()}
     check(
-        "USD route: instances share ONE mesh datablock (linked duplicates)",
+        "instances share ONE mesh datablock (linked duplicates)",
         len(inst_objs) == 2 and len(inst_data) == 1,
         f"objects={sorted(inst_objs)} datablocks={sorted(inst_data)}",
     )
     check(
-        "USD route: the differing instance shader rides an OBJECT-linked slot",
+        "the differing instance shader rides an OBJECT-linked slot",
         any(
             s.link == "OBJECT"
             for o in inst_objs.values()
@@ -500,19 +430,6 @@ try:
             if s.material
         ),
     )
-    # The re-link must free the mesh it displaced. Scoped to the instance set:
-    # this leg runs after the FBX leg, whose deleted objects leave their own
-    # orphans behind, so a scene-wide sweep would measure the harness, not the
-    # feature.
-    inst_orphans = [
-        m.name for m in bpy.data.meshes if m.users == 0 and "e2e_inst" in m.name
-    ]
-    check(
-        "USD route: the displaced instance mesh is freed (memory reclaimed)",
-        not inst_orphans,
-        f"{inst_orphans}",
-    )
-
     # Cached payloads persist BY DESIGN (detached policy, stale-swept);
     # anything else with the scratch prefix is a leak.
     leftovers = [

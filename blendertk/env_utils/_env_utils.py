@@ -114,9 +114,8 @@ class _EnvUtilsInternal(object):
         current = bpy.data.filepath
         if not (current and path):
             return False
-        return os.path.normcase(os.path.normpath(current)) == os.path.normcase(
-            os.path.normpath(path)
-        )
+        # By the file, not its spelling: a junction's path to the open scene is the open scene.
+        return ptk.FileUtils.is_same_file(current, path)
 
     @staticmethod
     def _save_open_file():
@@ -150,10 +149,27 @@ class _EnvUtilsInternal(object):
         return objs
 
     @staticmethod
+    def _moving_range(options):
+        """The frames what *options* write moves over, or None where it holds still or
+        the animation is not asked for (``UsdUtils.sampling_frame_range``)."""
+        import bpy
+
+        from blendertk.core_utils._core_utils import CoreUtils
+        from blendertk.env_utils.usd import UsdUtils
+
+        if not options["include_animation"]:
+            return None
+        return UsdUtils.sampling_frame_range(
+            list(CoreUtils.selected_objects())  # the view layer's: windowless-safe
+            if options["selection_only"]
+            else list(bpy.context.scene.objects)
+        )
+
+    @staticmethod
     def _write_scene_fbx(file_path, options, progress):
         """Export Scene's FBX: ``FbxUtils.export``, the toggles mapped to its
-        ``object_types`` / ``use_tspace`` / ``path_mode``; each light it writes
-        then its statement (``FbxUtils.state_lights``), as the Scene
+        ``object_types`` / ``use_tspace`` / ``path_mode`` / ``bake_anim``; each light
+        it writes then its statement (``FbxUtils.state_lights``), as the Scene
         Exporter's FBX states it."""
         from blendertk.core_utils._core_utils import CoreUtils
         from blendertk.env_utils.fbx_utils import FbxUtils
@@ -173,6 +189,8 @@ class _EnvUtilsInternal(object):
             use_tspace=options["include_tangents"],
             path_mode="COPY" if options["embed_textures"] else "AUTO",
             embed_textures=options["embed_textures"],
+            # Baked frame by frame: a scene that holds still is not walked for it.
+            bake_anim=EnvUtils._moving_range(options) is not None,
         )
         # Every light the write can hold: the included ones, and a shadow
         # source the type filter lets through (one the file lacks is passed over).
@@ -184,16 +202,13 @@ class _EnvUtilsInternal(object):
         EnvUtils.export_scene_as_obj(
             file_path=file_path,
             selection_only=options["selection_only"],
-            materials=options["embed_textures"],
+            materials=options["include_materials"],
         )
 
     @staticmethod
     def _write_scene_usd(file_path, options, progress):
         """Export Scene's USD: the interchange set of the Scene Exporter's USD format,
         the toggles mapped to the exporter's own switches."""
-        import bpy
-
-        from blendertk.core_utils._core_utils import CoreUtils
         from blendertk.env_utils.usd import UsdUtils
 
         usd_options = dict(UsdUtils.DELIVERABLE_EXPORT_OPTIONS)
@@ -202,12 +217,7 @@ class _EnvUtilsInternal(object):
             export_lights=options["include_lights"],
             export_armatures=options["include_skins"],
         )
-        objects = (
-            list(CoreUtils.selected_objects())  # the view layer's: windowless-safe
-            if options["selection_only"]
-            else list(bpy.context.scene.objects)
-        )
-        frame_range = UsdUtils.sampling_frame_range(objects)
+        frame_range = EnvUtils._moving_range(options)
         if frame_range:
             usd_options["export_animation"] = True
         UsdUtils.export(
@@ -243,8 +253,126 @@ class _EnvUtilsInternal(object):
                     use_selection=options["selection_only"],
                     export_cameras=options["include_cameras"],
                     export_lights=options["include_lights"],
+                    export_skins=options["include_skins"],
+                    export_animations=options["include_animation"],
+                    export_tangents=options["include_tangents"],
                     export_extras=True,  # carries the lightmaps record
                 )
+
+    #: What a selection's .blend takes from the scene it leaves: the clock, the units
+    #: and the color management its objects are read with, as ``(struct, properties)``.
+    _SCENE_SETTINGS = (
+        ("", ("frame_start", "frame_end", "frame_current", "world")),
+        (
+            "render",
+            ("fps", "fps_base", "engine", "resolution_x", "resolution_y", "resolution_percentage"),
+        ),
+        ("unit_settings", ("system", "system_rotation", "scale_length", "length_unit")),
+        ("display_settings", ("display_device",)),
+        ("view_settings", ("view_transform", "look", "exposure", "gamma")),
+    )
+
+    @staticmethod
+    def _write_scene_blend(file_path, options, progress):
+        """Export Scene's .blend: Blender's own file of the scene (a saved copy) or of
+        the selection, what it reads with it (:meth:`_write_selection_blend`). The open
+        file stays the one that is open.
+
+        Written over the open file it would replace it on disk, a selection's with all
+        the rest gone, so that is refused."""
+        import bpy
+
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        if os.path.splitext(file_path)[1].lower() != ".blend":  # Blender would add its own
+            raise ValueError(
+                f"{os.path.basename(file_path)} is not a Blender scene: expected .blend."
+            )
+        if EnvUtils._is_open_file(file_path):
+            raise ValueError(
+                f"{os.path.basename(file_path)} is the open scene: export it under "
+                "another name, or save the scene."
+            )
+        if options["selection_only"]:
+            EnvUtils._write_selection_blend(file_path, CoreUtils.selected_objects())
+            return
+        with CoreUtils.window_context_override():
+            bpy.ops.wm.save_as_mainfile(filepath=file_path, copy=True, check_existing=False)
+
+    @staticmethod
+    def _objects_read_by(objects):
+        """*objects* and every object they read, directly or through their data: a
+        parent, what a modifier, a constraint or a driver targets. What only fills a
+        collection they instance is the collection's."""
+        import bpy
+
+        reads = {}
+        for used, users in bpy.data.user_map().items():
+            for user in users:
+                reads.setdefault(user, []).append(used)
+        found = dict.fromkeys(objects)
+        seen, queue = set(objects), list(objects)
+        while queue:
+            for used in reads.get(queue.pop(), ()):
+                if used in seen or isinstance(used, (bpy.types.Collection, bpy.types.Scene)):
+                    continue
+                seen.add(used)
+                queue.append(used)
+                if isinstance(used, bpy.types.Object):
+                    found[used] = None
+        return list(found)
+
+    @staticmethod
+    def _write_selection_blend(file_path, objects):
+        """Write *objects* to a .blend that opens on them: in a scene of their own, with
+        this one's settings (:attr:`_SCENE_SETTINGS`) and the objects of this view layer
+        they read. One that layer leaves out (a bone's widget) goes along as data."""
+        import bpy
+
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        if not objects:
+            raise RuntimeError("Nothing selected to export.")
+        for obj in objects:
+            obj.update_from_editmode()
+        with CoreUtils.window_context_override():
+            source, layer = bpy.context.scene, bpy.context.view_layer
+        here, title = set(layer.objects), source.name
+        scene = bpy.data.scenes.new(title)
+        try:
+            for path, names in EnvUtils._SCENE_SETTINGS:
+                old, new = (getattr(s, path) if path else s for s in (source, scene))
+                for name in names:
+                    try:
+                        setattr(new, name, getattr(old, name))
+                    except (AttributeError, TypeError):  # not this Blender's, or not this engine's
+                        continue
+            for obj in EnvUtils._objects_read_by(objects):
+                if obj in here:
+                    scene.collection.objects.link(obj)
+            own = scene.view_layers[0]
+            own.update()
+            for obj in scene.collection.objects:
+                obj.hide_set(obj.hide_get(view_layer=layer), view_layer=own)
+            # Two scenes cannot share the name the file's is to open under.
+            source.name, scene.name = f"{title}~", title
+            bpy.data.libraries.write(file_path, {scene}, path_remap="RELATIVE_ALL")
+        finally:
+            bpy.data.scenes.remove(scene)
+            source.name = title
+
+    @staticmethod
+    def _copy_layer_state(source, target):
+        """Give the layer collections under *target* what those of the same collection
+        under *source* hide: a rig's widgets are left out of its view layer, and shown
+        they would cover it."""
+        theirs = {child.collection: child for child in source.children}
+        for child in target.children:
+            match = theirs.get(child.collection)
+            if match is not None:
+                for name in ("exclude", "hide_viewport", "holdout", "indirect_only"):
+                    setattr(child, name, getattr(match, name))
+                _EnvUtilsInternal._copy_layer_state(match, child)
 
 
 class EnvUtils(_EnvUtilsInternal):
@@ -1515,13 +1643,76 @@ class EnvUtils(_EnvUtilsInternal):
         """The engine CLASS that pulls a file into this scene through the other DCC:
         ``MayaSceneImport`` here. Mirror of mayatk's (its ``BlenderSceneImport``).
 
-        Its ``import_scene(src, via=...)`` converts a .ma / .mb in a fresh headless
-        mayapy, imports a USD natively and a glTF natively (KTX2 decoded first);
+        Its ``import_scene(src)`` reads a .ma, an .fbx, a USD and a glTF (KTX2 decoded
+        first) as they are, and has a headless mayapy write a .mb as a .ma first;
         ``SCENE_EXTENSIONS`` are the scene files it converts.
         """
         from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
 
         return MayaSceneImport
+
+    @staticmethod
+    def scene_import():
+        """The engine CLASS that reads a file Blender reads itself, an ``.fbx``, a USD or
+        a glTF: ``SceneImport``. Mirror of mayatk's: its ``reads(path)`` says whether a
+        file is its own or :meth:`foreign_scene_import`'s."""
+        from blendertk.env_utils.scene_import import SceneImport
+
+        return SceneImport
+
+    @staticmethod
+    def import_scene_file(path):
+        """Import another .blend into the open scene; return the objects that came,
+        selected. Mirror of mayatk's (a ``.ma`` / ``.mb`` there).
+
+        Everything its scenes hold is appended, in its collections, and what the file
+        hides comes in hidden; a name already here is numbered. The open scene keeps its
+        own clock, units and world. To follow the file instead, reference it (the
+        Reference Manager; :meth:`link_blend_file`).
+
+        Raises:
+            FileNotFoundError: No file at *path*.
+            ValueError: *path* is not a ``.blend``.
+        """
+        import bpy
+
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        if os.path.splitext(path)[1].lower() != ".blend":
+            raise ValueError(f"{os.path.basename(path)} is not a Blender scene: expected .blend.")
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"No such scene: {path}")
+        before = set(bpy.data.objects)
+        with CoreUtils.undo_chunk("Import scene"), CoreUtils.window_context_override():
+            with bpy.data.libraries.load(path, link=False) as (held, wanted):
+                wanted.scenes = list(held.scenes)
+                if not held.scenes:  # a file of assets
+                    wanted.objects = list(held.objects)
+            home, layer = bpy.context.scene.collection, bpy.context.view_layer
+            came = [scene for scene in wanted.scenes if scene is not None]
+            for scene in came:
+                for child in scene.collection.children:
+                    if child.name not in home.children:
+                        home.children.link(child)
+                for obj in scene.collection.objects:
+                    if obj.name not in home.objects:
+                        home.objects.link(obj)
+            for obj in wanted.objects:
+                if obj is not None:
+                    home.objects.link(obj)
+            layer.update()
+            for scene in came:
+                theirs = scene.view_layers[0]
+                EnvUtils._copy_layer_state(theirs.layer_collection, layer.layer_collection)
+                layer.update()
+                for obj in theirs.objects:
+                    if obj.hide_get(view_layer=theirs) and obj.name in layer.objects:
+                        obj.hide_set(True, view_layer=layer)
+                bpy.data.scenes.remove(scene)
+            shown = set(bpy.context.scene.objects)
+            new = [obj for obj in bpy.data.objects if obj not in before and obj in shown]
+            CoreUtils.select(new)
+        return new
 
     #: Blender's own import / export commands by the name a panel lists them under:
     #: ``(operator id, the properties it is invoked with)``, each opening the
@@ -1532,8 +1723,6 @@ class EnvUtils(_EnvUtilsInternal):
         "import": {
             "Import OBJ": ("wm.obj_import", {}),
             "Import Collada": ("wm.collada_import", {}),
-            "Append from .blend": ("wm.append", {}),
-            "Link from .blend": ("wm.link", {}),
         },
         "export": {
             "Export Selection": ("export_scene.fbx", {"use_selection": True}),
@@ -1623,6 +1812,7 @@ class EnvUtils(_EnvUtilsInternal):
         "obj": "_write_scene_obj",
         "glb": "_write_scene_glb",
         "usd": "_write_scene_usd",
+        "blend": "_write_scene_blend",
     }
 
     @classmethod
@@ -1635,7 +1825,9 @@ class EnvUtils(_EnvUtilsInternal):
         include_cameras=False,
         include_lights=False,
         include_skins=False,
+        include_animation=True,
         include_tangents=True,
+        include_materials=True,
         embed_textures=True,
         progress=None,
     ):
@@ -1643,28 +1835,34 @@ class EnvUtils(_EnvUtilsInternal):
         writer behind the Scene panel's Export Scene and its Export-list one-shots.
         Mirror of mayatk's ``EnvUtils.export_scene`` (the same options, each host's
         route): Blender writes GLB natively (no FBX hop) and USD through the
-        interchange export.
+        interchange export; a ``.blend`` is Blender's own file of what is written,
+        whole: the options under *selection_only* do not apply to it. Shape keys ride
+        every format that states them.
 
         Parameters:
-            file_path (str): The file to write.
-            file_format (str): ``"fbx"``, ``"obj"``, ``"glb"`` or ``"usd"``
+            file_path (str): The file to write, in a folder made where there is none.
+            file_format (str): ``"fbx"``, ``"obj"``, ``"glb"``, ``"usd"`` or ``"blend"``
                 (:attr:`SCENE_WRITERS`).
             selection_only (bool): Write the selection, not the whole scene.
             include_cameras (bool): Cameras ride the FBX / GLB / USD.
             include_lights (bool): Lights ride the FBX / GLB / USD. The GLB's
                 and the USD's are each light's statement; one a GLB cannot
                 state (an area light) is named in the log and left out.
-            include_skins (bool): Armatures ride the FBX / USD.
-            include_tangents (bool): Per-vertex tangent space (FBX).
-            embed_textures (bool): Pack the maps into an FBX; an OBJ writes its
-                ``.mtl``.
+            include_skins (bool): Armatures ride the FBX / GLB / USD.
+            include_animation (bool): What moves rides the FBX / GLB / USD, sampled
+                over the scene's range.
+            include_tangents (bool): Per-vertex tangent space (FBX, GLB).
+            include_materials (bool): The ``.mtl`` beside an OBJ, with its maps.
+            embed_textures (bool): Pack the maps into an FBX (a GLB always holds its
+                own).
             progress (callable): ``progress(text=...)`` for a slow leg (none here).
 
         Returns:
             str: *file_path*.
 
         Raises:
-            ValueError: An unknown *file_format*; the writer's own errors otherwise.
+            ValueError: An unknown *file_format*, or a scene file written over the
+                open scene; the writer's own errors otherwise.
         """
         writer = cls.SCENE_WRITERS.get(file_format)
         if writer is None:
@@ -1677,9 +1875,12 @@ class EnvUtils(_EnvUtilsInternal):
             "include_cameras": include_cameras,
             "include_lights": include_lights,
             "include_skins": include_skins,
+            "include_animation": include_animation,
             "include_tangents": include_tangents,
+            "include_materials": include_materials,
             "embed_textures": embed_textures,
         }
+        os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
         getattr(cls, writer)(
             file_path, options, progress or (lambda *args, **kwargs: None)
         )

@@ -412,11 +412,16 @@ try:
         and btk.EnvUtils.foreign_scene_import() is MayaSceneImport
         and MayaSceneImport.SCENE_EXTENSIONS == (".ma", ".mb"),
     )
+    check(
+        "scene_import: the reader of the files Blender reads itself",
+        btk.EnvUtils.scene_import() is btk.SceneImport,
+    )
     _imports = btk.EnvUtils.get_file_commands("import")
     _exports = btk.EnvUtils.get_file_commands("export")
     check(
         "get_file_commands: Blender's registered import / export operators, by name",
-        {"Import OBJ", "Append from .blend", "Link from .blend"} <= set(_imports)
+        "Import OBJ" in _imports
+        and not any(".blend" in name for name in _imports)  # import_scene_file's
         and {"Export Selection", "Export FBX", "Export OBJ", "Export glTF"}
         <= set(_exports),
         f"{_imports} | {_exports}",
@@ -604,7 +609,191 @@ try:
             f"{[spec.name for spec in _usd_layer.rootPrims]} "
             f"default={_usd_layer.defaultPrim!r}",
         )
+
+        # ---- what the toggles carry. Added: 2026-12-17
+        def _rigged_scene():
+            """A keyed box, a tube its armature bends, a widget in a hidden collection
+            the armature's bone draws, and a prop in a collection of its own."""
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            scene = bpy.context.scene
+            scene.render.fps, scene.frame_start, scene.frame_end = 30, 1, 20
+            made = {}
+
+            def add(name, data=None, home=None):
+                made[name] = bpy.data.objects.new(name, data)
+                (home or scene.collection).objects.link(made[name])
+                return made[name]
+
+            bpy.ops.mesh.primitive_cube_add()
+            made["box"] = bpy.context.active_object
+            made["box"].name = "box"
+            made["box"].keyframe_insert("location", frame=1)
+            made["box"].location.x = 5.0
+            made["box"].keyframe_insert("location", frame=20)
+            rig = add("rig", bpy.data.armatures.new("rig"))
+            bpy.context.view_layer.objects.active = rig
+            bpy.ops.object.mode_set(mode="EDIT")
+            bone = rig.data.edit_bones.new("root")
+            bone.tail = (0.0, 0.0, 1.0)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            tube = add("tube", made["box"].data.copy())
+            tube.vertex_groups.new(name="root").add(range(8), 1.0, "REPLACE")
+            tube.modifiers.new("Armature", "ARMATURE").object = rig
+            props = bpy.data.collections.new("Props")
+            inner = bpy.data.collections.new("Inner")
+            widgets = bpy.data.collections.new("Widgets")
+            scene.collection.children.link(props)
+            props.children.link(inner)
+            scene.collection.children.link(widgets)
+            add("prop", made["box"].data.copy(), inner)
+            add("widget", made["box"].data.copy(), widgets)
+            rig.pose.bones["root"].custom_shape = made["widget"]
+            add("tucked", made["box"].data.copy())
+            bpy.context.view_layer.update()
+            made["tucked"].hide_set(True)
+            bpy.context.view_layer.layer_collection.children["Widgets"].exclude = True
+            return made
+
+        def _gltf(path):
+            with ptk.MeshConvert.open_glb(path) as edit:
+                return edit.gltf
+
+        _rigged_scene()
+        _still, _moving = (
+            btk.EnvUtils.export_scene(
+                os.path.join(_export_dir, f"moves_{on}.fbx"), "fbx", include_animation=on, embed_textures=False
+            )
+            for on in (False, True)
+        )
+        _curves = [
+            {k[:2] for take in ptk.FbxFile.load(path, raw_payloads=False).take_curves().values() for k in take}
+            for path in (_still, _moving)
+        ]
+        check(
+            "export_scene: an FBX plays what moves, and nothing when not asked to",
+            not _curves[0] and ("box", "Lcl Translation") in _curves[1],
+            f"{_curves}",
+        )
+        _bare, _full = (
+            _gltf(
+                btk.EnvUtils.export_scene(
+                    os.path.join(_export_dir, f"all_{on}.glb"),
+                    "glb",
+                    include_skins=on,
+                    include_animation=on,
+                    include_tangents=on,
+                )
+            )
+            for on in (False, True)
+        )
+        _attributes = [
+            {name for mesh in gltf["meshes"] for prim in mesh["primitives"] for name in prim["attributes"]}
+            for gltf in (_bare, _full)
+        ]
+        check(
+            "export_scene: a GLB takes the skin, animation and tangent toggles",
+            not (_bare.get("skins") or _bare.get("animations"))
+            and bool(_full.get("skins") and _full.get("animations"))
+            and "TANGENT" not in _attributes[0]
+            and {"TANGENT", "JOINTS_0"} <= _attributes[1],
+            f"{_attributes} {_bare.get('animations')}",
+        )
+        _ranges = []
+        for _on in (False, True):
+            _layer = _Sdf.Layer.FindOrOpen(
+                btk.EnvUtils.export_scene(
+                    os.path.join(_export_dir, f"moves_{_on}.usda"), "usd", include_animation=_on
+                )
+            )
+            _ranges.append(_layer.HasEndTimeCode() and _layer.endTimeCode > _layer.startTimeCode)
+        check("export_scene: a USD samples what moves, and nothing when not asked to", _ranges == [False, True], f"{_ranges}")
+
+        # ---- Blender's own file, written and read. Added: 2026-12-17
+        _made = _rigged_scene()
+        _open = os.path.join(_export_dir, "open.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=_open)
+        btk.CoreUtils.select([_made["tube"]])
+        _scenes = [s.name for s in bpy.data.scenes]
+        _whole = btk.EnvUtils.export_scene(os.path.join(_export_dir, "whole.blend"), "blend")
+        _part = btk.EnvUtils.export_scene(
+            os.path.join(_export_dir, "part.blend"), "blend", selection_only=True
+        )
+        check(
+            "export_scene: a .blend is written beside the open one, which stays as it was",
+            os.path.isfile(_whole)
+            and os.path.isfile(_part)
+            and os.path.normcase(bpy.data.filepath) == os.path.normcase(_open)
+            and [s.name for s in bpy.data.scenes] == _scenes
+            and btk.CoreUtils.selected_objects() == [_made["tube"]],
+            f"{bpy.data.filepath} {[s.name for s in bpy.data.scenes]} {btk.CoreUtils.selected_objects()}",
+        )
+        _size = os.path.getsize(_open)
+        try:
+            btk.EnvUtils.export_scene(_open, "blend", selection_only=True)
+            _over = ""
+        except ValueError as _error:
+            _over = str(_error)
+        check(
+            "export_scene: a .blend is never written over the open one",
+            "open scene" in _over and os.path.getsize(_open) == _size,
+            _over,
+        )
+        try:
+            btk.EnvUtils.export_scene(os.path.join(_export_dir, "open"), "blend")
+            _bare = ""
+        except ValueError as _error:
+            _bare = str(_error)
+        check("export_scene: a .blend is written under its own extension", ".blend" in _bare, _bare)
+        btk.CoreUtils.select([])
+        try:
+            btk.EnvUtils.export_scene(_part, "blend", selection_only=True)
+            _none = ""
+        except RuntimeError as _error:
+            _none = str(_error)
+        check("export_scene: a .blend of nothing selected says so", "othing selected" in _none, _none)
+
+        bpy.ops.wm.open_mainfile(filepath=_part)
+        check(
+            "export_scene: a selection's .blend opens on it and what moves it, on the scene's clock",
+            {o.name for o in bpy.context.scene.objects} == {"tube", "rig"}
+            and "widget" in bpy.data.objects  # the bone still draws it
+            and [s.name for s in bpy.data.scenes] == _scenes
+            and (bpy.context.scene.render.fps, bpy.context.scene.frame_end) == (30, 20),
+            f"{[o.name for o in bpy.context.scene.objects]} {[s.name for s in bpy.data.scenes]}",
+        )
+
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.mesh.primitive_cube_add()
+        bpy.context.active_object.name = "box"
+        _fps = bpy.context.scene.render.fps
+        _came = btk.EnvUtils.import_scene_file(_whole)
+        _layer = bpy.context.view_layer
+        check(
+            "import_scene_file: a .blend comes in whole, in its collections, beside what is here",
+            {o.name for o in _came} == {"box.001", "rig", "tube", "prop", "widget", "tucked"}
+            and set(bpy.context.scene.objects) == set(bpy.data.objects)
+            and {c.name for c in bpy.context.scene.collection.children} == {"Props", "Widgets"}
+            and [c.name for c in bpy.data.collections["Props"].children] == ["Inner"]
+            and len(bpy.data.scenes) == 1
+            and bpy.context.scene.render.fps == _fps,
+            f"{[o.name for o in _came]} {[c.name for c in bpy.context.scene.collection.children]} {[s.name for s in bpy.data.scenes]}",
+        )
+        check(
+            "import_scene_file: what the file hides comes in hidden, the rest selected",
+            _layer.layer_collection.children["Widgets"].exclude
+            and bpy.data.objects["tucked"].hide_get()
+            and {o.name for o in btk.CoreUtils.selected_objects()} == {"box.001", "rig", "tube", "prop"},
+            f"{[o.name for o in btk.CoreUtils.selected_objects()]}",
+        )
+        _refused = []
+        for _path in (os.path.join(_export_dir, "x.ma"), os.path.join(_export_dir, "gone.blend")):
+            try:
+                btk.EnvUtils.import_scene_file(_path)
+            except (ValueError, FileNotFoundError) as _error:
+                _refused.append(type(_error).__name__)
+        check("import_scene_file: refuses another kind, and no file", _refused == ["ValueError", "FileNotFoundError"], f"{_refused}")
     finally:
+        bpy.ops.wm.read_factory_settings(use_empty=True)  # lets go of the files
         shutil.rmtree(_export_dir, ignore_errors=True)
 
     # ---- get_env_info: mayatk's call by behavior -- its key names, a KeyError for
