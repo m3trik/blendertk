@@ -4,7 +4,7 @@
 (``btk.FbxUtils`` ↔ ``mtk.FbxUtils``).
 
 Mirrors the module + class name and the **portable export/import** surface over
-``bpy.ops.export_scene.fbx`` / ``import_scene.fbx``, including the animation-takes trio
+``bpy.ops.export_scene.fbx`` / ``wm.fbx_import``, including the animation-takes trio
 ``apply_takes`` / ``apply_takes_from_node`` / ``reset_takes`` (one AnimStack = one Unity
 AnimationClip per declared take). Two intentional divergences from mayatk:
 
@@ -54,12 +54,9 @@ from blendertk.core_utils._core_utils import CoreUtils
 # Blender's own defects we correct, declared once beside the probe that retires
 # each. Import-safe: nothing is applied until a ``with`` block asks for it.
 from blendertk.env_utils.upstream_patches import (
-    KEY_INTERPOLATION,
-    LIGHT_SHADOWS,
-    NODE_OFFSETS,
-    NODE_SETTINGS,
+    ORTHO_WRITTEN,
     PROPERTY_REPRS,
-    SIBLING_ARMATURES,
+    SKIN_METHODS,
     TURNED_PARENTS,
 )
 
@@ -1413,76 +1410,29 @@ class _FbxUtilsInternal(object):
 
     # ---- import: every take's animation -----------------------------------
 
-    #: The ID collection behind each ``ActionSlot.target_id_type`` the FBX
-    #: importer animates (objects; shape keys, cameras and materials on data).
-    _ANIMATED_ID_COLLECTIONS = {
-        "OBJECT": "objects",
-        "KEY": "shape_keys",
-        "CAMERA": "cameras",
-        "MATERIAL": "materials",
-    }
-
-    @staticmethod
-    @contextlib.contextmanager
-    def _cloud_images_named():
-        """The importer names a cloud-only texture without opening it: Blender reads a
-        file it loads, which downloads it, and a transfer needs only its path.
-
-        While it runs, each such image is of an empty file of its name (a stand-in),
-        so what the importer asks of one opens nothing: a transparency map's channels,
-        read to wire it, and a diffuse map's depth, read to take its alpha (measured
-        on 5.1.2 by access times: both opened their files). It reads no data there, as
-        from a file it cannot read: the map's color is wired and no alpha taken. Then
-        each image of a stand-in, a copy the importer made included, names its file,
-        read when something shows it (the USD pull's way, ``ptk.UsdLayers.redirected``).
-        """
-        import bpy
-        from bpy_extras import image_utils
-
-        load = image_utils.load_image
-        with ptk.TempArtifacts("btk_fbx_cloud", policy="scoped") as scratch:
-            named = {}
-
-            def stand_in(imagepath, *args, **kwargs):
-                if not ptk.FileUtils.is_cloud_placeholder(imagepath):
-                    return load(imagepath, *args, **kwargs)
-                # A folder each (``dir_path`` mints one a call): two maps may share a name.
-                here = os.path.join(scratch.dir_path(), os.path.basename(imagepath))
-                open(here, "wb").close()
-                named[os.path.normcase(here)] = os.path.normpath(imagepath)
-                return bpy.data.images.load(here)
-
-            image_utils.load_image = stand_in
-            try:
-                yield
-            finally:
-                image_utils.load_image = load
-                for image in bpy.data.images if named else ():
-                    file = named.get(os.path.normcase(os.path.normpath(bpy.path.abspath(image.filepath))))
-                    if file:
-                        image.filepath = file
-
     @staticmethod
     def _take_layout(filepath: str, log: logging.Logger) -> Tuple[Any, Any]:
-        """``(ptk.FbxFile, its take_layout())`` of *filepath*, its curve arrays
-        read once -- the channels the importer drops are read off the same
-        file (:meth:`_land_channels`). ``(None, None)`` where the reader cannot
-        read it -- an ASCII or damaged file reaches the importer as it is, and
-        the importer reports it.  Whatever the read trips on (a parser error
-        on an odd file, not only the reader's ``ValueError``): the layout only
-        refines the import, so the importer's own take rule runs, as before
-        the layout was read (mayatk's ``_take_layout``)."""
+        """``(ptk.FbxFile, its take_layout())`` of *filepath*, its curve arrays and
+        matrices read once, for all that is read of it. ``(None, None)`` where the
+        reader cannot read it -- an ASCII or damaged file reaches Blender's
+        importer as it is, and that reports it. Whatever the read trips on (a
+        parser error on an odd file, not only the reader's ``ValueError``): the
+        import goes on by the importer's own rules (mayatk's ``_take_layout``)."""
         if not ptk.FbxFile.is_fbx(filepath):
+            log.warning(
+                f"FBX {os.path.basename(filepath)}: no binary FBX; Blender's importer "
+                "alone reads it, so what it keeps of pivots, joint scale and takes is its own."
+            )
             return None, None
         try:
             fbx = ptk.FbxFile.load(
-                filepath, decode_arrays=ptk.FbxFile.CURVE_ARRAYS, raw_payloads=False
+                filepath, decode_arrays=ptk.FbxNodes.ARRAYS, raw_payloads=False
             )
             return fbx, fbx.take_layout()
         except Exception as error:  # noqa: BLE001 - only refines the import
             log.warning(
-                f"FBX {os.path.basename(filepath)}: its takes cannot be read "
-                f"({error}); it imports as written.",
+                f"FBX {os.path.basename(filepath)}: its nodes and takes cannot be read "
+                f"({error}); it imports as Blender's importer alone reads it.",
                 exc_info=not isinstance(error, ValueError),
             )
             return None, None
@@ -1494,113 +1444,32 @@ class _FbxUtilsInternal(object):
         parked: List[str],
         scratch: Callable[[], str],
     ) -> Tuple[str, Optional[str]]:
-        """``(file the importer reads, the take that plays in it)``.
-
-        That file holds exactly the takes that matter: the live ones as ONE
-        (``ptk.FbxMedia.merge_takes`` where the file splits them), then each
-        *parked* take whole as its own stack (``keep=``). Anything else -- a
-        covering take's slices, an empty take, a take left out -- is dropped
-        from a *scratch* copy (``drop_takes``), so the importer builds no action
-        only to have it thrown away. The file itself when nothing is to go.
-        """
+        """``(file that is read, the take that plays in it)``: *filepath* itself, or
+        a *scratch* copy with the live takes as one where the file splits them
+        (``ptk.FbxMedia.merge_takes``), each *parked* take whole beside it
+        (``keep=``)."""
         live = list(layout["live"])
-        if not live:
-            return filepath, None
-        if len(live) > 1:
-            name = ptk.FbxMedia.MERGED_TAKE
-            if name in parked:  # a parked take already bears it
-                name = None
-            report = ptk.FbxMedia.merge_takes(
-                filepath, scratch(), takes=live, name=name, keep=parked
-            )
-            return report["path"], report["take"]
-        drop = [
-            row["name"]
-            for row in layout["takes"]
-            if row["name"] not in live and row["name"] not in parked
-        ]
-        if not drop:
-            return filepath, live[0]
-        path = scratch()
-        ptk.FbxMedia.drop_takes(filepath, path, names=drop)
-        return path, live[0]
-
-    @classmethod
-    def _take_actions(
-        cls, actions: Iterable[Any], takes: Iterable[str]
-    ) -> Tuple[Dict[str, List[Tuple[Any, Any]]], List[Any]]:
-        """``({take: [(id, action)]}, unmatched)`` for actions the importer made.
-
-        It names each ``<id>|<take>`` (``<id>|<take>|<layer>`` where the layer
-        is named otherwise; Blender suffixes ``.001`` on a clash) and gives it
-        one slot of the animated ID's type -- which names the collection the
-        prefix resolves in, so an object and its mesh sharing a name never mix.
-        """
-        import re
-        import bpy
-
-        takes = sorted(set(takes), key=len, reverse=True)
-        found: Dict[str, List[Tuple[Any, Any]]] = {take: [] for take in takes}
-        unmatched: List[Any] = []
-        for action in actions:
-            slots = getattr(action, "slots", None)
-            id_type = slots[0].target_id_type if slots and len(slots) else "OBJECT"
-            pool = getattr(
-                bpy.data, cls._ANIMATED_ID_COLLECTIONS.get(id_type, ""), None
-            )
-            hit = None
-            for name in dict.fromkeys(
-                (action.name, re.sub(r"\.\d+$", "", action.name))
-            ):
-                for take in takes if pool is not None else ():
-                    marker = f"|{take}"
-                    at = name.find(marker)
-                    while at > 0 and hit is None:
-                        rest = name[at + len(marker) :]
-                        owner = pool.get(name[:at])
-                        if owner is not None and (not rest or rest.startswith("|")):
-                            hit = (take, owner)
-                        at = name.find(marker, at + 1)
-                    if hit:
-                        break
-                if hit:
-                    break
-            if hit:
-                found[hit[0]].append((hit[1], action))
-            else:
-                unmatched.append(action)
-        return found, unmatched
+        if len(live) < 2:
+            return filepath, live[0] if live else None
+        name = ptk.FbxMedia.MERGED_TAKE
+        if name in parked:  # a parked take already bears it
+            name = None
+        report = ptk.FbxMedia.merge_takes(
+            filepath, scratch(), takes=live, name=name, keep=parked
+        )
+        return report["path"], report["take"]
 
     @classmethod
     def _settle_takes(
         cls,
         filepath: str,
-        new_actions: List[Any],
-        play: Optional[str],
+        actions: Dict[str, Dict[Any, Any]],
         parked: List[str],
         log: logging.Logger,
     ) -> List[str]:
-        """After the import: every animated ID plays *play*'s action, and each
-        *parked* take is stashed WHOLE into Key Stash, its actions removed.
-
-        The importer assigned each ID the first stack (in file order) keying it
-        -- a parked take where it precedes the live one. Returns the parked
-        takes Key Stash took (one clip each).
-        """
-        by_take, unmatched = cls._take_actions(new_actions, [play] + parked)
-        # IDs hash by their pointer; a wrapper is fresh on every access, so
-        # never compare them by identity.
-        live = {owner for owner, _a in by_take.get(play, ())}
-        for owner, action in by_take.get(play, ()):
-            ad = owner.animation_data or owner.animation_data_create()
-            ad.action = action
-            ad.action_slot = action.slots[0]
-        for take in parked:  # keyed ONLY by a parked take: plays nothing
-            for owner, action in by_take[take]:
-                ad = owner.animation_data
-                if owner not in live and ad is not None and ad.action == action:
-                    ad.action = None
-
+        """Stash each *parked* take WHOLE into Key Stash, its *actions* (``{take:
+        {what it keys: the action}}``) removed; return the takes Key Stash took
+        (one clip each)."""
         import bpy
 
         stashed: List[str] = []
@@ -1612,16 +1481,13 @@ class _FbxUtilsInternal(object):
             )
         store = active() if active else None
         for take in parked:
+            keyed = actions.get(take) or {}
             if store is None:
-                for _owner, action in by_take[take]:
+                for action in keyed.values():
                     bpy.data.actions.remove(action)
                 continue
-            pairs = [
-                (o, a) for o, a in by_take[take] if isinstance(o, bpy.types.Object)
-            ]
-            others = [
-                o.name for o, _a in by_take[take] if not isinstance(o, bpy.types.Object)
-            ]
+            pairs = [(o, a) for o, a in keyed.items() if isinstance(o, bpy.types.Object)]
+            others = [o.name for o in keyed if not isinstance(o, bpy.types.Object)]
             if others:
                 log.warning(
                     f"FBX {os.path.basename(filepath)}: take {take!r} also keys "
@@ -1655,14 +1521,8 @@ class _FbxUtilsInternal(object):
                         obj.animation_data.action_slot = slot
             if clip is not None:
                 stashed.append(take)
-            for _owner, action in by_take[take]:
+            for action in keyed.values():
                 bpy.data.actions.remove(action)
-        if unmatched:
-            log.warning(
-                f"FBX {os.path.basename(filepath)}: action(s) "
-                f"{', '.join(sorted(a.name for a in unmatched))} match no take "
-                "and are left as the importer made them."
-            )
         return stashed
 
     @staticmethod
@@ -1703,23 +1563,19 @@ class _FbxUtilsInternal(object):
                 f"(stash=False): {why(left_out)}"
             )
 
-    # ---- import: the channels the importer drops ---------------------------
+    # ---- import: visibility and custom properties ---------------------------
     #
-    # Blender's FBX importer animates node transforms, shape keys and camera
-    # lenses and nothing else (``blen_read_animations``): a node's Visibility
-    # curve and every user-property curve -- Maya's extra attributes, the
-    # render effects' ``opacity`` / ``highlight`` among them -- were read and
-    # thrown away. They land where the Maya bridge's pull lands the same
-    # channels from its manifest, so a scene reads the same whichever door it
-    # came in by.
+    # A node's Visibility curve and every user-property curve -- Maya's extra
+    # attributes, the render effects' ``opacity`` / ``highlight`` among them --
+    # land where the Maya bridge's pull lands the same channels from its
+    # manifest, so a scene reads the same whichever door it came in by.
 
     @staticmethod
     def _dropped_channels(fbx, channels, filepath: str, log: logging.Logger):
-        """``(take keys, ktime per second)`` of the *channels* families
-        (:attr:`FbxUtils.IMPORT_CHANNELS`) *fbx* keys -- read before the
-        import, so the parsed file need not outlive it -- or ``None`` (nothing
-        asked, nothing keyed, or a read that trips: the import goes on,
-        warned)."""
+        """The take keys of the *channels* families (:attr:`FbxUtils.IMPORT_CHANNELS`)
+        *fbx* keys -- read before the import, so the parsed file need not outlive
+        it -- or ``None`` (nothing asked, nothing keyed, or a read that trips: the
+        import goes on, warned)."""
         families = set(channels or ())
         if fbx is None or not families:
             return None
@@ -1728,9 +1584,7 @@ class _FbxUtilsInternal(object):
                 ("Visibility",) if "visibility" in families else (),
                 user="properties" in families,
             )
-            if not any(keys.values()):
-                return None
-            return keys, _FbxUtilsInternal._read_ktime(fbx)
+            return keys if any(keys.values()) else None
         except Exception as error:  # noqa: BLE001 - never refuse the import
             log.warning(
                 f"FBX {os.path.basename(filepath)}: its visibility and "
@@ -1741,29 +1595,34 @@ class _FbxUtilsInternal(object):
             return None
 
     @staticmethod
-    def _channel_owners(objects) -> Callable[[str], Optional[Any]]:
+    def _channel_owners(objects, models=None) -> Callable[[str], Optional[Any]]:
         """``owner(target) -> object`` for ``ptk.FbxFile.take_keys`` targets
         among *objects* (what the import created): the object of that name,
-        else the one object bearing it with Blender's ``.001`` clash suffix.
-        ``None`` for a name the file repeats (``name#uid`` -- no keys beats
-        wrong keys), several objects could take, or none does (a bone)."""
+        else the one object bearing it with Blender's ``.001`` clash suffix. A
+        name the file repeats (``name#uid``) is told by its id in *models*
+        (``{a node's id: the object made of it}``). ``None`` for a name several
+        objects could take (no keys beats wrong keys), or none does (a bone)."""
         import re
 
         named: Dict[str, Any] = {}
         based: Dict[str, List[Any]] = {}
+        arrived: Set[Any] = set()
         for obj in objects:
             try:
                 name = obj.name
             except ReferenceError:
                 continue
+            arrived.add(obj)
             named[name] = obj
             based.setdefault(CoreUtils.strip_dup_suffix(name), []).append(obj)
 
         def owner(target: str) -> Optional[Any]:
             if target in named:
                 return named[target]
-            if re.search(r"#\d+$", target):
-                return None
+            repeated = re.search(r"#(-?\d+)$", target)
+            if repeated:
+                obj = (models or {}).get(int(repeated[1]))
+                return obj if obj in arrived else None
             hits = based.get(target, ())
             return hits[0] if len(hits) == 1 else None
 
@@ -1785,61 +1644,6 @@ class _FbxUtilsInternal(object):
                 return prop + letters[axes.index(leaf)]
         return prop
 
-    @staticmethod
-    def _visibility_steps(keys) -> List[Tuple[float, bool]]:
-        """``[(frame, visible)]`` reduced to what plays stepped: the first key,
-        each change and the last key (the curve's extent) -- a baked curve
-        keys every frame. A frame keyed twice holds the later value (a seam
-        between two takes, kept once as the merged file keeps it)."""
-        by_frame: Dict[float, bool] = {}
-        for frame, visible in keys:
-            by_frame[float(frame)] = bool(visible)
-        frames = sorted(by_frame)
-        steps: List[Tuple[float, bool]] = []
-        for frame in frames:
-            if not steps or steps[-1][1] != by_frame[frame]:
-                steps.append((frame, by_frame[frame]))
-        if frames and steps[-1][0] != frames[-1]:
-            steps.append((frames[-1], by_frame[frames[-1]]))
-        return steps
-
-    @staticmethod
-    def _inherited_visibility(own, objects) -> Dict[Any, List[Tuple[float, bool]]]:
-        """``{object: steps}`` for each of *objects* with no visibility curve of
-        its own under one or more ancestors with one (*own*, ``{object:
-        steps}``): visible while every such ancestor is.
-
-        Maya -- and FBX -- hide a node's whole subtree with it; Blender hides
-        no child with its parent, so a group's curve alone would leave every
-        mesh under it on screen. The bridge's Maya-side bake keys exactly
-        these objects (``_inherited_visibility_targets``: unkeyed, under a
-        keyed ancestor) and leaves an object's own curve as authored, as here.
-        """
-        import bisect
-
-        frames = {obj: [f for f, _v in steps] for obj, steps in own.items()}
-        inherited: Dict[Any, List[Tuple[float, bool]]] = {}
-        for obj in objects:
-            if obj in own:
-                continue
-            chain = []
-            parent = obj.parent
-            while parent is not None:
-                if parent in own:
-                    chain.append(parent)
-                parent = parent.parent
-            if not chain:
-                continue
-            track = []
-            for time in sorted({f for p in chain for f in frames[p]}):
-                visible = all(
-                    own[p][max(bisect.bisect_right(frames[p], time) - 1, 0)][1]
-                    for p in chain
-                )
-                track.append((time, visible))
-            inherited[obj] = _FbxUtilsInternal._visibility_steps(track)
-        return inherited
-
     @classmethod
     def _take_channels(
         cls,
@@ -1848,14 +1652,14 @@ class _FbxUtilsInternal(object):
         per_tick: float,
         frame_offset: float,
         unresolved: Set[str],
-        static: Dict[Any, Dict[str, Any]],
     ) -> Tuple[Dict[Any, list], Dict[Any, Dict[str, Dict[str, list]]]]:
         """``({object: visibility steps}, {object: channel records})`` of one
         take, from the ``take_keys`` *maps* it unites (each live take's, in
         file order: a frame two of them key holds the later one's key). Keys
         land on scene frames (*per_tick*, *frame_offset*); a target no object
-        takes joins *unresolved*; each keyed property's value as imported
-        joins *static*, to be put back once every take is keyed."""
+        takes joins *unresolved*."""
+        from blendertk.env_utils._node_landing import _NodeLanding
+
         visibility: Dict[Any, list] = {}
         properties: Dict[Any, Dict[str, Dict[str, list]]] = {}
         for chans in maps:
@@ -1874,18 +1678,12 @@ class _FbxUtilsInternal(object):
                     # channel. Keyed as a float, the static value put back
                     # below would leave the curve on a string property.
                     continue
-                snapshot = static.setdefault(obj, {})
-                if prop in obj.keys() and prop not in snapshot:
-                    value = obj[prop]
-                    snapshot[prop] = (
-                        value.to_list() if hasattr(value, "to_list") else value
-                    )
                 label = cls._channel_label(prop, component)
                 record = properties.setdefault(obj, {}).setdefault(label, {"keys": []})
                 record["keys"].extend(
                     [t * per_tick + frame_offset, v, m] for t, v, m in rows
                 )
-        steps = {o: cls._visibility_steps(k) for o, k in visibility.items()}
+        steps = {o: _NodeLanding.visibility_steps(k) for o, k in visibility.items()}
         return steps, properties
 
     @classmethod
@@ -1896,100 +1694,34 @@ class _FbxUtilsInternal(object):
         play: Optional[str],
         parked: List[str],
         created: List[Any],
-        new_actions: List[Any],
-        frame_offset: float,
+        landing: Any,
         filepath: str,
         log: logging.Logger,
+        hidden=(),
     ) -> None:
         """Land :meth:`_dropped_channels` on what the import created, in the
-        take structure it made: what plays -- the union of the live takes, as
-        the merged file holds them (``ptk.FbxMedia.merge_takes`` keeps every
-        key at its time, a seam once) -- into each object's playing action,
-        and each *parked* take into its own ``<object>|<take>`` action before
-        :meth:`_settle_takes` stashes it, so a take keying none of them gains
-        none. An object the importer gave no action in a take (nothing else
-        keyed it there) gets one, named as the importer names its own.
-
-        * ``Visibility`` -- stepped ``hide_viewport`` / ``hide_render`` keys
-          (``AnimUtils.replay_visibility``: the bridge's manifest replay),
-          inherited by every descendant without a curve of its own
-          (:meth:`_inherited_visibility`).
-        * a user property -- its custom property's fcurve, through
-          ``RenderEffects.apply_channel_records``: the landing the bridge
-          gives the same channels from its shot section (``opacity`` /
-          ``highlight`` as render-effect channels, any other as a float).
-
-        Static values are left as imported: keying writes each property it
-        keys, and a value only a parked take keys must not change the scene.
+        take structure it made (:meth:`_NodeLanding.play_channels` of *landing*): what
+        plays -- the union of the live takes, as the merged file holds them
+        (``ptk.FbxMedia.merge_takes`` keeps every key at its time, a seam once) -- into
+        each object's playing action, and each *parked* take into its own before
+        :meth:`_settle_takes` stashes it. *hidden*: the objects the file switches off.
         """
         if not dropped or (play is None and not parked):
             return
-        import bpy
-
-        from blendertk.anim_utils._anim_utils import AnimUtils
-        from blendertk.mat_utils.render_opacity.render_effects import RenderEffects
-
-        keys, ktime = dropped
         takes: Dict[str, List[Dict[Any, Any]]] = {}
         if play is not None:
-            takes[play] = [keys.get(t) or {} for t in layout["live"]]
+            takes[play] = [dropped.get(t) or {} for t in layout["live"]]
         for take in parked:
-            takes[take] = [keys.get(take) or {}]
-        owner = cls._channel_owners(created)
-        # The importer's own conversion (``_convert_fbx_time_to_blender_time``):
-        # the scene's integer rate it set from the file, the importer's offset.
-        per_tick = bpy.context.scene.render.fps / ktime
-        by_take, _unmatched = cls._take_actions(new_actions, list(takes))
-        static: Dict[Any, Dict[str, Any]] = {}
+            takes[take] = [dropped.get(take) or {}]
+        owner = cls._channel_owners(created, landing.objects)
+        per_tick = landing.nodes.fps / landing.nodes.ticks
         unresolved: Set[str] = set()
-        shown: Set[str] = set()
-        inheriting: Set[str] = set()
-        curves = 0
-        try:
-            for take, maps in takes.items():
-                visibility, properties = cls._take_channels(
-                    maps, owner, per_tick, frame_offset, unresolved, static
-                )
-                inherited = cls._inherited_visibility(visibility, created)
-                actions = {
-                    o: a
-                    for o, a in by_take.get(take, ())
-                    if isinstance(o, bpy.types.Object)
-                }
-                for obj in dict.fromkeys([*visibility, *inherited, *properties]):
-                    snapshot = static.setdefault(obj, {})
-                    for path in ("hide_viewport", "hide_render"):
-                        snapshot.setdefault(path, getattr(obj, path))
-                    action = actions.get(obj)
-                    if action is None:
-                        action = bpy.data.actions.new(f"{obj.name}|{take}")
-                        action.use_fake_user = True  # as the importer makes its own
-                        action.slots.new("OBJECT", "Slot")
-                    ad = obj.animation_data or obj.animation_data_create()
-                    held = (ad.action, ad.action_slot)
-                    ad.action = action
-                    ad.action_slot = action.slots[0]
-                    try:
-                        track = visibility.get(obj) or inherited.get(obj)
-                        if track:
-                            AnimUtils.replay_visibility(obj, track)
-                            (shown if obj in visibility else inheriting).add(obj.name)
-                        if obj in properties:
-                            curves += RenderEffects.apply_channel_records(
-                                obj, properties[obj]
-                            )
-                    finally:
-                        if take != play:  # a parked take plays nothing
-                            ad.action = held[0]
-                            if held[0] is not None and held[1] is not None:
-                                ad.action_slot = held[1]
-        finally:
-            for obj, snapshot in static.items():
-                for name, value in snapshot.items():
-                    if name in ("hide_viewport", "hide_render"):
-                        setattr(obj, name, value)
-                    else:
-                        obj[name] = value
+        shown, inheriting, curves = landing.play_channels(
+            created,
+            {take: cls._take_channels(maps, owner, per_tick, landing.offset, unresolved) for take, maps in takes.items()},
+            play=play,
+            hidden=hidden,
+        )
         parts = []
         if shown:
             parts.append(
@@ -2002,16 +1734,12 @@ class _FbxUtilsInternal(object):
             names = sorted(unresolved)
             parts.append(
                 f"{len(names)} target(s) no object here takes (a bone, or a name "
-                "repeated in the file): "
+                "several could take): "
                 + ", ".join(names[:8])
                 + (", ..." if len(names) > 8 else "")
             )
         if parts:
-            log.info(
-                f"FBX {os.path.basename(filepath)}: landed what Blender's importer "
-                "drops -- " + "; ".join(parts)
-            )
-
+            log.info(f"FBX {os.path.basename(filepath)}: landed " + "; ".join(parts))
 
     @staticmethod
     def _drop_format_settings(filepath, written) -> int:
@@ -2040,26 +1768,19 @@ class _FbxUtilsInternal(object):
         )
         return dropped
 
-    @staticmethod
-    def _hide_below(created) -> int:
-        """Hide what hangs under each hidden node of *created*, and keep all of it
-        out of a render; return how many objects that changed.
+    @classmethod
+    def _land_skinning(cls, methods: Dict[str, str], created, models) -> int:
+        """Deform each skin of *created* by the method its file states
+        (``ptk.FbxFile.skinning_methods``, *methods*); return how many that
+        changed. Blender's importer binds a skin and reads no method, so Maya's
+        dual-quaternion ones arrived linear: up to 4.9 cm off at a production
+        cable's tightest bend."""
+        from blendertk.rig_utils._rig_utils import RigUtils
 
-        A node's ``Visibility`` off hides its whole subtree in FBX, as in the
-        programs that write it; Blender's importer switches off the one object, in
-        the viewport alone, so what a hidden group holds was shown. A show/hide
-        curve is inherited the same way (:meth:`_inherited_visibility`).
-        """
-        arrived = set(created)
-        changed = 0
-        for obj in created:
-            if not obj.hide_viewport:
-                continue
-            for part in (obj, *obj.children_recursive):
-                if part in arrived and not (part.hide_viewport and part.hide_render):
-                    part.hide_viewport = part.hide_render = True
-                    changed += 1
-        return changed
+        owner = cls._channel_owners(created, models)
+        stated = {owner(name): method for name, method in methods.items()}
+        stated.pop(None, None)
+        return RigUtils.apply_skinning_methods(stated)
 
 
 class FbxUtils(_FbxUtilsInternal):
@@ -2869,8 +2590,29 @@ class FbxUtils(_FbxUtilsInternal):
         return FbxUtils.apply_takes(defs)
 
     @staticmethod
+    @contextlib.contextmanager
+    def corrected_writer():
+        """The scope ``bpy.ops.export_scene.fbx`` writes a right file in, whoever
+        calls it: :meth:`export`, and a script that calls the operator itself.
+
+        What hangs under a light or a camera stands where the scene has it, keys
+        included (``upstream_patches.TURNED_PARENTS``); a custom property FBX
+        cannot hold (a group, an ID pointer) is left out, not written as Python's
+        repr (``PROPERTY_REPRS``); a skin states the method it deforms by, dual
+        quaternion where its modifier preserves volume (``SKIN_METHODS``); and an
+        orthographic camera is as wide as it is here (``ORTHO_WRITTEN``).
+        """
+        with TURNED_PARENTS.applied(), PROPERTY_REPRS.applied():
+            with SKIN_METHODS.applied(), ORTHO_WRITTEN.applied():
+                yield
+
+    @staticmethod
     def export(
-        filepath=None, objects=None, selection_only=True, strict=False, **fbx_opts
+        filepath=None,
+        objects=None,
+        selection_only=True,
+        strict=False,
+        **fbx_opts,
     ):
         """Export to an FBX file — the consolidated counterpart of mayatk's ``FbxUtils.export``.
 
@@ -2900,11 +2642,10 @@ class FbxUtils(_FbxUtilsInternal):
         ``EMPTY`` -- forced, and said, over options that would drop it); a light the shadow record names as a
         plane's source passes a type filter without ``LIGHT``; and an animated
         write carries each shipped object's keyed ``hide_render`` as its FBX
-        ``Visibility`` curve, which the exporter does not write; and what hangs
-        under a light or a camera stands where the scene has it, keys included
-        (``upstream_patches.TURNED_PARENTS``); a custom property FBX cannot hold
-        (a group, an ID pointer) is left out, not written as Python's repr
-        (``upstream_patches.PROPERTY_REPRS``).
+        ``Visibility`` curve, which the exporter does not write, and plays each
+        mesh that deforms by more than an armature or its shape keys
+        (:meth:`state_deformation`). What the exporter writes wrong is written
+        right (:meth:`corrected_writer`).
 
         Returns:
             str: the written FBX path.
@@ -3040,10 +2781,14 @@ class FbxUtils(_FbxUtilsInternal):
                 ), FbxUtils._raw_write_scoped(
                     CoreUtils.selected_objects() if selection_only else ()
                 ):
-                    # What hangs under a light or a camera is written where the
-                    # scene has it (upstream_patches.TURNED_PARENTS), and no
-                    # custom property as Python's repr (PROPERTY_REPRS).
-                    with TURNED_PARENTS.applied(), PROPERTY_REPRS.applied():
+                    visibility = (
+                        _FbxUtilsInternal._visibility_curves(
+                            written, scene.frame_start, scene.frame_end
+                        )
+                        if opts.get("bake_anim")
+                        else {}
+                    )
+                    with FbxUtils.corrected_writer():
                         bpy.ops.export_scene.fbx(filepath=filepath, **opts)
                     # One rewrite of the file for what the exporter cannot
                     # write: the keyed visibility (_add_visibility_curves), and
@@ -3053,13 +2798,6 @@ class FbxUtils(_FbxUtilsInternal):
                     # per-shot clips are the write's contract, and the
                     # single-take file on disk saying otherwise must not pass
                     # as success.
-                    visibility = (
-                        _FbxUtilsInternal._visibility_curves(
-                            written, scene.frame_start, scene.frame_end
-                        )
-                        if opts.get("bake_anim")
-                        else {}
-                    )
                     if visibility or FbxUtils._pending_takes:
                         _FbxUtilsInternal._rewrite_animation(
                             filepath,
@@ -3081,11 +2819,46 @@ class FbxUtils(_FbxUtilsInternal):
                             shotless=not FbxUtils._pending_takes,
                             logger=logger,
                         )
+                        FbxUtils.state_deformation(filepath)
         if opts.get("use_custom_props"):
             _FbxUtilsInternal._drop_format_settings(filepath, written)
         return filepath
 
-    #: The curves Blender's FBX importer drops that :meth:`import_fbx` lands
+    @staticmethod
+    def state_deformation(filepath, logger=None) -> Dict[str, int]:
+        """Make each mesh that deforms by more than an armature or its shape keys
+        play in the FBX just written from this scene, as blend shapes keyed on every
+        frame.
+
+        FBX states no other deformer, so a mesh under a wave, a hook, a lattice or a
+        simulation was written once, as it stood, and landed frozen everywhere, with
+        nothing said; so did a mesh whose shape keys a modifier is applied over. Its
+        points are sampled over the scene's range (``Deformation``) and stated in the
+        file, or the mesh is named in a warning (``ptk.FbxMedia.play_deformation``).
+        Run by every animated :meth:`export`, and by Maya's conversion of a Blender
+        scene, which writes with the operator itself. Mirror of mayatk's.
+
+        Parameters:
+            filepath: The FBX just written, with animation, from the current scene.
+            logger: Where the outcome is said; this module's otherwise.
+
+        Returns:
+            ``{mesh: shapes}`` of the meshes that now play. Never raises: the file is
+            already written.
+        """
+        import bpy
+        from blendertk.anim_utils.deformation import Deformation
+
+        log = logger or logging.getLogger(__name__)
+        scene = bpy.context.scene
+        try:
+            moving, sample = Deformation.over(scene.frame_start, scene.frame_end)
+        except Exception:  # noqa: BLE001 - the write already happened
+            log.warning("The meshes an FBX would freeze could not be looked for.", exc_info=True)
+            return {}
+        return ptk.FbxMedia.play_deformation(filepath, moving, sample, take=scene.name, logger=log)
+
+    #: The curves beyond transforms, shapes and lenses that :meth:`import_fbx` lands
     #: (its ``channels``): ``"visibility"`` -- each node's ``Visibility``, as
     #: stepped ``hide_viewport`` / ``hide_render`` keys inherited down the
     #: hierarchy -- and ``"properties"`` -- every animated user property (a
@@ -3093,11 +2866,25 @@ class FbxUtils(_FbxUtilsInternal):
     #: any other) as its custom property's fcurve.
     IMPORT_CHANNELS = ("visibility", "properties")
 
+    #: What Blender's importer calls an option its older one had, ``None`` where it
+    #: has none. A caller made for that one (a scene a past release converts) still
+    #: gives them.
+    FORMER_IMPORT_OPTIONS = {
+        "use_subsurf": "import_subdivision",
+        "colors_type": "import_colors",
+        "use_image_search": None,
+    }
+
     @staticmethod
     def import_fbx(
-        filepath, stash=True, logger=None, channels=IMPORT_CHANNELS, **fbx_opts
+        filepath,
+        stash=True,
+        logger=None,
+        channels=IMPORT_CHANNELS,
+        adopt_rate=None,
+        **fbx_opts,
     ):
-        """Import an FBX file -- ALL of its animation (over ``bpy.ops.import_scene.fbx``).
+        """Import an FBX file -- ALL of its animation, and every node where the file says.
 
         Args:
             filepath: the ``.fbx`` to import (``$VARS`` expanded). Raises ``FileNotFoundError`` if
@@ -3109,11 +2896,19 @@ class FbxUtils(_FbxUtilsInternal):
                 staged comparison scene) that must not write Key Stash records.
             logger: Where the import reports (the INFO line, the warnings); default this
                 module's logger.
-            channels: Which of the curves the importer drops are landed
-                (:attr:`IMPORT_CHANNELS`, all by default); ``()`` lands none -- for a
-                caller that carries them another way (the Maya bridge, whose manifest
-                replays the source scene's own).
-            **fbx_opts: forwarded to ``bpy.ops.import_scene.fbx``.
+            channels: Which of :attr:`IMPORT_CHANNELS` are landed (all by default);
+                ``()`` lands none -- for a caller that carries them another way.
+            adopt_rate: Play the scene at the file's frame rate. By default only a scene
+                that holds nothing does (``EnvUtils.scene_has_content``); another keeps
+                its own, and the motion its speed: each key lands at the second it had.
+            **fbx_opts: ``use_anim`` (True), ``anim_offset`` (frames added to every key,
+                0.0: a curve keeps the frames it was authored on, as Maya's importer
+                does), ``global_scale`` (1.0), ``automatic_bone_orientation`` (False: a
+                bone points as its joint does; True points it at its children) and
+                ``use_custom_props`` (True). Any other is ``bpy.ops.wm.fbx_import``'s own
+                (``use_custom_normals``, ``ignore_leaf_bones``, ...); two of its older
+                importer's go by their names there, and ``use_image_search`` does nothing
+                (:attr:`FORMER_IMPORT_OPTIONS`).
 
         Returns:
             list: the objects created by the import (those newly added to ``bpy.data.objects``).
@@ -3121,56 +2916,52 @@ class FbxUtils(_FbxUtilsInternal):
         Raises:
             FileNotFoundError: *filepath* does not exist.
             ValueError: *channels* names a family :attr:`IMPORT_CHANNELS` does not.
+            RuntimeError: This Blender is older than 4.5, whose importer this runs.
 
-        No importer merges takes: Blender's makes an action per (take, object), hands each
-        object the FIRST take keying it and parks the rest under a fake user, so a Shots
+        Blender's importer (``bpy.ops.wm.fbx_import``, Blender 4.5 on) makes the meshes,
+        skins, shapes, materials and hierarchy, from a copy of the file that says nothing
+        of where a node stands or how it moves; those land from the file itself
+        (:class:`blendertk.env_utils._fbx_landing._FbxLanding`), which that importer reads
+        in part: pivots and the rotations about them, a frozen locator's offset, the order
+        a node turns in, the scale a joint sets aside (Maya's Segment Scale Compensate), a
+        skeleton bound at another size, a joint that slides, tangents, steps and whole
+        turns. A skin deforms by the method its file states,
+        Maya's dual quaternion by the Armature modifier's Preserve Volume
+        (:meth:`_land_skinning`). A hidden group's parts are hidden with it. A cloud-only
+        texture is named and not opened, which would download it.
+
+        No importer merges takes: each hands an object the FIRST take keying it, so a Shots
         Only file played its first shot and a whole-timeline take listed after its slices
-        played a slice. ``ptk.FbxFile.take_layout`` sorts the file's takes, and the importer
-        reads ONE file holding exactly what plays and what is parked:
+        played a slice. ``ptk.FbxFile.take_layout`` sorts the file's takes:
 
-        * no animation / one take -- the file as it is;
-        * covered (a whole-timeline take beside its slices) -- the covering take alone,
-          the slices dropped from a scratch copy;
-        * merged (one take per shot, per-object takes, gap-0 seams) -- the takes merged
-          into one (``ptk.FbxMedia.merge_takes``) in a scratch copy;
+        * no animation / one take -- it plays;
+        * covered (a whole-timeline take beside its slices) -- the covering take plays
+          alone;
+        * merged (one take per shot, per-object takes, gap-0 seams) -- the takes play as
+          one (``ptk.FbxMedia.merge_takes``, in a scratch copy);
         * conflicted (a clip library: takes keying the same channels differently) -- the
-          file's current take, plus every take agreeing with it, plays; each other take
-          rides the same scratch copy whole and is stashed after the import.
+          file's current take, plus every take agreeing with it, plays; each other take is
+          stashed whole.
 
-        No ``<object>|<take>`` action is left behind, the scratch copy is deleted, and one
-        INFO line says what happened. The twin of mayatk's ``FbxUtils.import_scene`` (same
-        ``stash`` / ``logger``), which plays the same takes through ``FBXImportSetTake``.
+        No ``<object>|<take>`` action is left behind, and one INFO line says what happened.
+        The twin of mayatk's ``FbxUtils.import_scene`` (same ``stash`` / ``logger``), which
+        plays the same takes through ``FBXImportSetTake``.
 
-        ``anim_offset`` defaults to 0.0 here, not Blender's 1.0: an imported curve keeps
-        the frames it was authored on, which is what Maya's own importer does.
+        *channels* land exactly where the Maya bridge's pull lands them, in the same take
+        structure: ``Visibility`` as stepped ``hide_viewport`` / ``hide_render`` keys (an
+        object's with those of every group above it, its own keys or none, as Maya shows
+        it), a custom property's fcurve through ``RenderEffects.apply_channel_records``.
 
-        Blender's importer animates transforms, shape keys and camera lenses only: a
-        node's ``Visibility`` and every custom-attribute curve (``opacity``,
-        ``highlight``) were read and dropped -- a production module keyed them on 558
-        channel-takes and none arrived. Each lands here (*channels*) exactly where the
-        Maya bridge's pull lands it, in the same take structure: stepped
-        ``hide_viewport`` / ``hide_render`` keys (a group's inherited by every
-        descendant without its own, as Maya shows them, and a hidden group's parts
-        hidden with it), a custom property's fcurve
-        through ``RenderEffects.apply_channel_records``.
-
-        Every sibling armature binds its meshes here, which the stock importer does not do
-        (``env_utils.upstream_patches.SIBLING_ARMATURES``) -- so this wrapper is the only
-        supported way to import an FBX that carries more than one skeleton. Keys arrive
-        as they were set, too: the stock importer makes every one linear, so easing,
-        steps and whole turns were lost (``upstream_patches.KEY_INTERPOLATION``).
-        What hangs under a locator that was frozen in place stands where the file
-        says, not moved by the locator's offset again (``upstream_patches.NODE_OFFSETS``).
-        A setting of the format itself that a file states as a person's property
-        (``ptk.FbxFile.own_properties``: Maya's importer makes such attributes) is
-        read as the setting it is (``upstream_patches.NODE_SETTINGS``), and is no
-        custom property here. A cloud-only texture is named and not opened, which
-        would download it.
+        An ASCII file, or one too damaged for our reader, is imported by Blender's importer
+        alone, its takes and places read by that importer's rules; a warning says so.
         """
-        import bpy
+        from blendertk.env_utils._env_utils import EnvUtils
+        from blendertk.env_utils._fbx_landing import _FbxLanding
+        from blendertk.node_utils.data_nodes import DataNodes
 
         log = logger or logging.getLogger(__name__)
         filepath = os.path.abspath(os.path.expandvars(filepath))
+        base = os.path.basename(filepath)
         if not os.path.isfile(filepath):
             raise FileNotFoundError(f"FBX not found: {filepath}")
         channels = tuple(channels or ())
@@ -3180,97 +2971,96 @@ class FbxUtils(_FbxUtilsInternal):
                 f"Unknown FBX import channel(s) {unknown}; "
                 f"expected any of {FbxUtils.IMPORT_CHANNELS}."
             )
-        # Blender's importer defaults this to 1.0, so a curve authored at frames
-        # 1-10 arrives at 2-11 and every Maya -> Blender -> Maya hop drifts a frame
-        # further (measured on a production module: 3845/4738 -> 3846/4739 ->
-        # 3847/4740). Maya's importer shifts nothing, so 0.0 is what makes the two
-        # agree. A caller that wants the shift still passes it.
-        fbx_opts.setdefault("anim_offset", 0.0)
+        use_anim = bool(fbx_opts.pop("use_anim", True))
+        offset = float(fbx_opts.pop("anim_offset", 0.0))
+        scale = float(fbx_opts.pop("global_scale", 1.0))
+        align = bool(fbx_opts.pop("automatic_bone_orientation", False))
+        properties = bool(fbx_opts.pop("use_custom_props", True))
+        for former, name in FbxUtils.FORMER_IMPORT_OPTIONS.items():
+            if former in fbx_opts:
+                value = fbx_opts.pop(former)
+                if name:
+                    fbx_opts.setdefault(name, value)
+
         fbx, layout = _FbxUtilsInternal._take_layout(filepath, log)
-        # Read now, so the parsed file (its every curve decoded) is not held
-        # through the import.
         dropped = _FbxUtilsInternal._dropped_channels(
-            fbx if layout and fbx_opts.get("use_anim", True) else None,
-            channels,
-            filepath,
-            log,
+            fbx if use_anim else None, channels, filepath, log
         )
-        del fbx
-        alternatives = list(layout["stash"]) if layout else []
+        skinning = fbx.skinning_methods() if fbx is not None else {}
+        alternatives = list(layout["stash"]) if layout and use_anim else []
         parked = alternatives if stash else []
+        created, landing, play = None, None, None
+        if adopt_rate is None:
+            adopt_rate = not EnvUtils.scene_has_content()
+        fps = None if adopt_rate else EnvUtils.scene_settings()["fps"]
         with ptk.TempArtifacts("btk_fbx_takes", policy="scoped") as scratch:
-            source, play = filepath, None
             if layout is not None:
                 try:
-                    source, play = _FbxUtilsInternal._take_source(
-                        filepath,
-                        layout,
-                        parked,
-                        lambda: scratch.path(extension=".fbx"),
+                    ticks = _FbxUtilsInternal._read_ktime(fbx)
+                    source = filepath
+                    if use_anim:
+                        source, play = _FbxUtilsInternal._take_source(
+                            filepath, layout, parked, lambda: scratch.path(extension=".fbx")
+                        )
+                    nodes = (
+                        ptk.FbxNodes(fbx, ticks, fps)
+                        if source == filepath
+                        else ptk.FbxNodes.load(source, ticks, fps)
+                    )
+                    created, landing = _FbxLanding.build(
+                        source,
+                        nodes,
+                        fbx_opts,
+                        properties=properties,
+                        align_bones=align,
+                        global_scale=scale,
+                        anim_offset=offset,
+                        logger=log,
                     )
                 except (ValueError, OSError) as error:  # never refuse the import
                     log.warning(
-                        f"FBX {os.path.basename(filepath)}: its takes could not be "
-                        f"combined ({error}); it imports as written, each object "
-                        "playing the first take that keys it."
+                        f"FBX {base}: {error}; it imports as Blender's importer alone "
+                        "reads it."
                     )
-                    layout, parked, alternatives = None, [], []
-            before = set(bpy.data.objects)
-            before_actions = set(bpy.data.actions)
-            before_images = set(bpy.data.images)
-            # Same contract as export above: io_scene_fbx reads context internally
-            # (it selects the imported objects), so a window must be in context —
-            # driven bare from tentacle's Qt event-pump timer, context.window is
-            # None and the op raises. A light in the file no longer aborts the
-            # whole import (upstream_patches.LIGHT_SHADOWS).
-            with CoreUtils.window_context_override(), SIBLING_ARMATURES.applied(), NODE_OFFSETS.applied():
-                with NODE_SETTINGS.applied(), KEY_INTERPOLATION.applied(), LIGHT_SHADOWS.applied():
-                    with _FbxUtilsInternal._cloud_images_named():
-                        bpy.ops.import_scene.fbx(filepath=source, **fbx_opts)
-            created = [o for o in bpy.data.objects if o not in before]
-        for image in bpy.data.images:
-            # The importer spells a texture through the FBX's own folder
-            # (``<fbx folder>/../../maps/wall.png``), so the file went missing
-            # with that folder: named where it is.
-            if image not in before_images and ".." in image.filepath and not image.filepath.startswith("//"):
-                image.filepath = os.path.normpath(image.filepath)
-        from blendertk.node_utils.data_nodes import DataNodes
-
-        for obj in created:
-            for name in ptk.FbxFile.own_properties(obj.keys()):
-                del obj[name]
-        _FbxUtilsInternal._hide_below(created)
+                    layout, dropped, parked, alternatives = None, None, [], []
+            del fbx
+        if landing is not None:
+            takes = [play, *parked] if play is not None else []
+            landing.stand(takes)
+            landing.play(takes)
+        else:
+            created = _FbxLanding.read(
+                filepath,
+                use_anim=use_anim,
+                anim_offset=offset,
+                global_scale=scale,
+                use_custom_props=properties,
+                **fbx_opts,
+            )
+        hidden = {o for o in created if o.hide_viewport}
+        _FbxLanding.hide_below(created)
+        _FbxUtilsInternal._land_skinning(
+            skinning, created, landing.objects if landing else {}
+        )
         DataNodes.conceal(created)
-        if dropped and layout is not None:
+        if dropped:
             # Before the takes settle: a parked take's curves ride its stash.
             try:
                 _FbxUtilsInternal._land_channels(
-                    dropped,
-                    layout,
-                    play,
-                    parked,
-                    created,
-                    [a for a in bpy.data.actions if a not in before_actions],
-                    float(fbx_opts["anim_offset"]),
-                    filepath,
-                    log,
+                    dropped, layout, play, parked, created, landing, filepath, log, hidden
                 )
             except Exception as error:  # noqa: BLE001 - never refuse the import
                 log.warning(
-                    f"FBX {os.path.basename(filepath)}: its visibility and "
-                    f"custom-property curves could not be landed ({error}).",
+                    f"FBX {base}: its visibility and custom-property curves could not "
+                    f"be landed ({error}).",
                     exc_info=True,
                 )
         stashed: List[str] = []
         if parked:
             stashed = _FbxUtilsInternal._settle_takes(
-                filepath,
-                [a for a in bpy.data.actions if a not in before_actions],
-                play,
-                parked,
-                log,
+                filepath, landing.actions, parked, log
             )
-        if layout is not None:
+        if layout is not None and use_anim:
             _FbxUtilsInternal._log_takes(
                 filepath,
                 layout,
@@ -3282,16 +3072,12 @@ class FbxUtils(_FbxUtilsInternal):
         try:
             FbxUtils._adopt_lod_heights(filepath, created, log)
         except Exception as error:  # noqa: BLE001 - never refuse the import
-            log.warning(f"FBX {os.path.basename(filepath)}: its LOD switch heights were not read ({error}).")
+            log.warning(f"FBX {base}: its LOD switch heights were not read ({error}).")
         # What a reader says of the file (ptk.FbxMedia.report): each record its
         # note names and it lacks, or records with no note, a warning; a plain
         # file, the usual import, at DEBUG; a file holding all its note names,
         # nothing.
-        ptk.HandoffRecord.say(
-            lambda: ptk.FbxMedia.report(filepath),
-            log,
-            f"FBX {os.path.basename(filepath)}",
-        )
+        ptk.HandoffRecord.say(lambda: ptk.FbxMedia.report(filepath), log, f"FBX {base}")
         return created
 
     @staticmethod

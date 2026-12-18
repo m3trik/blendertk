@@ -4,7 +4,7 @@
 Shared rules (packs; Claude Code loads them, other agents read them first): [docs](.claude/rules/docs.md) · [principles](.agents/packs/principles.md) · [python](.agents/packs/python.md)
 <!-- /packs -->
 
-**Role**: Blender 4.x+ utils (dev/test on **5.1 / Python 3.13**): the Blender host library and
+**Role**: Blender 4.5+ utils (dev/test on **5.1 / Python 3.13**): the Blender host library and
 each tool's Blender API half, as mayatk is Maya's; tentacle's shared panels call it through
 `self.tk`.
 

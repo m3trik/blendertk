@@ -16,7 +16,7 @@ import os
 import re
 from contextlib import contextmanager
 from functools import wraps
-from typing import Any, Callable
+from typing import Any, Callable, List
 
 import pythontk as ptk
 
@@ -1355,6 +1355,35 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
                         vl.objects.active = active
                     except RuntimeError:  # left the layer inside the block
                         pass
+
+    @staticmethod
+    def frame_step(note: Callable[[Any], None]) -> bool:
+        """Step the scene one frame and back, handing *note* the dependency graph Blender
+        evaluates the step with (``frame_change_post``; ``None`` where it gives none), so it
+        can read what changed with the frame alone. The step starts from the current frame
+        made current again, so a pending edit is no change of the frame's.
+
+        Returns:
+            bool: Whether *note* was handed anything: a graph that cannot be asked was not.
+        """
+        import bpy
+
+        scene = bpy.context.scene
+        here, part = scene.frame_current, scene.frame_subframe
+        called: List[bool] = []
+
+        def handler(_scene, depsgraph=None):
+            called.append(True)
+            note(depsgraph)
+
+        scene.frame_set(here, subframe=part)  # current before the step that is measured
+        bpy.app.handlers.frame_change_post.append(handler)
+        try:
+            scene.frame_set(here + 1, subframe=part)
+        finally:
+            bpy.app.handlers.frame_change_post.remove(handler)
+            scene.frame_set(here, subframe=part)
+        return bool(called)
 
     @staticmethod
     @contextmanager

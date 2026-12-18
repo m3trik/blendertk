@@ -358,9 +358,9 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
         written Lua script path.
 
         A group ships its subtree, as mayatk's export-selection does: *objects* go through
-        :meth:`blendertk.BlenderExportMixin.scope_closure` under *params*' Scope (only ``SCOPE`` is
-        read; Visible Only keeps hidden children out). Blender's FBX exporter writes exactly the
-        objects it is given, so a group handed straight to this API used to ship the Empty alone.
+        :meth:`blendertk.BlenderExportMixin.scope_closure` under *params*' Scope (Visible Only keeps
+        hidden children out). Blender's FBX exporter writes exactly the objects it is given, so a
+        group handed straight to this API used to ship the Empty alone.
         The panel's scope has already closed its list; closing it again is a no-op."""
         if not objects:
             raise ValueError("No objects specified for sending.")
@@ -1209,7 +1209,7 @@ class RizomUVBridge(ptk.LoggingMixin, _RizomUVBridgeInternal):
     def _purge_import_orphans(self):
         """Remove the material/image datablocks the FBX import created that are now unused.
 
-        The round-trip only needs UVs, but ``import_scene.fbx`` also creates material (and image)
+        The round-trip only needs UVs, but the FBX import also creates material (and image)
         datablocks; once the imported objects are gone these are 0-user orphans that would otherwise
         accumulate in the .blend on every run. Purge only what THIS import added (diffed against the
         pre-import snapshot) -- never the user's own orphan data. Materials first so their images

@@ -1474,6 +1474,105 @@ class AnimUtils(_AnimUtilsInternal):
             )
         return out
 
+    #: KeyCurve infinity -> a Cycles modifier's mode (``_KEY_CURVE_CYCLES`` reversed).
+    _CYCLES_OF_INFINITY = {mode: name for name, mode in _KEY_CURVE_CYCLES.items()}
+    #: KeyCurve interpolation -> a keyframe's; ``stepnext`` only a last key's,
+    #: which draws no span (one between two keys is refused).
+    _INTERPOLATION_OF_KEY = {
+        "bezier": "BEZIER",
+        "linear": "LINEAR",
+        "step": "CONSTANT",
+        "stepnext": "CONSTANT",
+    }
+
+    @staticmethod
+    def set_key_curves(curves) -> list:
+        """Make each host-free :class:`pythontk.KeyCurve` the whole of its fcurve
+        (the writing half of :meth:`get_key_curves`).
+
+        A key's handles become the control points ``KeyCurve.control_points``
+        places -- a weighted curve's own, an unweighted one's a third of the
+        span out along its slope -- so a ``bezier`` span plays the cubic the
+        curve describes, whichever host keyed it; ``linear`` and ``step`` spans
+        are ``LINEAR`` and ``CONSTANT``, as is a ``stepnext`` one that holds.
+        A key whose two handles lie on one line is ``ALIGNED``, any other
+        ``FREE``. Infinity is the fcurve's extrapolation, a repeat a Cycles
+        modifier's mode.
+
+        Parameters:
+            curves: ``{fcurve: KeyCurve}``, the curve in the fcurve's frames
+                and units.
+
+        Returns:
+            The fcurves left as they were: their curve has no key, or a shape
+            Blender's keys cannot state (a ``stepnext`` span that moves, a span drawn
+            through samples, one end extending linearly and the other held).
+        """
+        cycles = AnimUtils._CYCLES_OF_INFINITY
+        left = []
+        for fc, curve in curves.items():
+            keys = curve.keys
+            plain = {m for m in (curve.pre_infinity, curve.post_infinity) if m not in cycles}
+            if (
+                not keys
+                or len(plain) > 1
+                or any(k.samples for k in keys[:-1])
+                # A step to the next key's value: a step states it where it holds.
+                or any(
+                    k.interpolation == "stepnext" and abs(nxt.value - k.value) > 1e-9 * max(1.0, abs(k.value))
+                    for k, nxt in zip(keys, keys[1:])
+                )
+            ):
+                left.append(fc)
+                continue
+            n = len(keys)
+            # The control points of each span: the out handle of its first key,
+            # the in handle of its last.
+            outs, ins = [None] * n, [None] * n
+            for i in range(n - 1):
+                _p0, outs[i], ins[i + 1], _p3 = curve.control_points(i)
+
+            def end_handle(k, vector, span):
+                # An end's outer handle: its own vector (a weighted curve's) or
+                # its slope a third of the neighboring span out (an unweighted one's).
+                dx, dy = vector
+                if not curve.weighted or abs(dx) <= 1e-12:
+                    third = (span or 3.0) / 3.0 * (1.0 if dx >= 0 else -1.0)
+                    dy, dx = (dy / dx * third if abs(dx) > 1e-12 else 0.0), third
+                return (k.time + dx, k.value + dy)
+
+            first_span = keys[1].time - keys[0].time if n > 1 else 0.0
+            last_span = keys[-1].time - keys[-2].time if n > 1 else 0.0
+            ins[0] = end_handle(keys[0], keys[0].in_handle or (-1.0, 0.0), first_span)
+            if ins[0][0] > keys[0].time:
+                ins[0] = (2 * keys[0].time - ins[0][0], 2 * keys[0].value - ins[0][1])
+            outs[-1] = end_handle(keys[-1], keys[-1].out_handle or (1.0, 0.0), last_span)
+            if outs[-1][0] < keys[-1].time:
+                outs[-1] = (2 * keys[-1].time - outs[-1][0], 2 * keys[-1].value - outs[-1][1])
+            pts = fc.keyframe_points
+            pts.clear()
+            pts.add(n)
+            for kp, k, (lx, ly), (rx, ry) in zip(pts, keys, ins, outs):
+                kp.co = (k.time, k.value)
+                kp.interpolation = AnimUtils._INTERPOLATION_OF_KEY[k.interpolation]
+                kp.type = "BREAKDOWN" if k.breakdown else "KEYFRAME"
+                ax, ay, bx, by = lx - k.time, ly - k.value, rx - k.time, ry - k.value
+                aligned = not k.broken and abs(ax * by - ay * bx) <= 1e-9 * max(
+                    1.0, abs(ax * by), abs(ay * bx)
+                )
+                kp.handle_left_type = kp.handle_right_type = "ALIGNED" if aligned else "FREE"
+                kp.handle_left = (lx, ly)
+                kp.handle_right = (rx, ry)
+            fc.extrapolation = "LINEAR" if "linear" in plain else "CONSTANT"
+            for mod in [m for m in fc.modifiers if m.type == "CYCLES"]:
+                fc.modifiers.remove(mod)
+            if curve.pre_infinity in cycles or curve.post_infinity in cycles:
+                mod = fc.modifiers.new("CYCLES")
+                mod.mode_before = cycles.get(curve.pre_infinity, "NONE")
+                mod.mode_after = cycles.get(curve.post_infinity, "NONE")
+            fc.update()
+        return left
+
     @staticmethod
     def shift_key_values(edits) -> int:
         """Offset key VALUES in place: ``{fcurve: [(time, delta), ...]}`` (mirror of mayatk).
@@ -1581,13 +1680,13 @@ class AnimUtils(_AnimUtilsInternal):
     @contextmanager
     def evaluable_override(objects):
         """Yield with *objects* evaluated by the depsgraph at ANY frame: revealed
-        (``CoreUtils.visible_override``) and their animated ``hide_viewport`` /
-        ``hide_render`` keys muted, then the view layer updated once.
+        (``CoreUtils.visible_override``) and the keys and drivers on their
+        ``hide_viewport`` / ``hide_render`` muted, then the view layer updated once.
 
         Blender does not evaluate a hidden object, so its ``matrix_world``
         freezes at the last frame it was seen -- and a static reveal alone is
-        undone by the next ``frame_set``, because the hide keys write the flag
-        back. Measured on a production pull: every rig record "diverged" by
+        undone by the next ``frame_set``, because the hide keys (or drivers)
+        write the flag back. Measured on a production pull: every rig record "diverged" by
         exactly its own travel, on three runs, whatever the constraint was,
         because the rig internals are hidden with keyed visibility. Wrap any
         per-frame sampling of objects that may be hidden in this.
@@ -1610,6 +1709,15 @@ class AnimUtils(_AnimUtilsInternal):
             if fc.data_path in ("hide_viewport", "hide_render") and not fc.mute:
                 fc.mute = True
                 muted.append(fc)
+        # Found again by path at the end: the work inside may remove one.
+        driven = []
+        for obj in CoreUtils.get_objects(objects):
+            anim = getattr(obj, "animation_data", None)
+            for path in ("hide_viewport", "hide_render") if anim else ():
+                fc = anim.drivers.find(path)
+                if fc is not None and not fc.mute:
+                    fc.mute = True
+                    driven.append((obj, path))
         try:
             with CoreUtils.visible_override(objects):
                 bpy.context.view_layer.update()
@@ -1620,6 +1728,13 @@ class AnimUtils(_AnimUtilsInternal):
                     fc.mute = False
                 except ReferenceError:
                     continue
+            for obj, path in driven:
+                try:
+                    fc = obj.animation_data.drivers.find(path) if obj.animation_data else None
+                except ReferenceError:
+                    continue
+                if fc is not None:
+                    fc.mute = False
 
     @staticmethod
     def remove_fcurve(action, slot, fc) -> bool:
@@ -1714,10 +1829,8 @@ class AnimUtils(_AnimUtilsInternal):
         carry non-flat motion. Returns ``False`` when Blender is unavailable.
 
         Keyed motion only, read without touching the scene: mayatk's also counts a
-        node wired to time (an expression, a simulation, a cache). Blender states
-        that wiring only through its dependency graph, which answers on a frame
-        step; the conversion that must not miss it asks that way, in its own
-        throwaway scene (mayatk's Blender-side templates, ``_reads_time``).
+        node wired to time (an expression, a simulation, a cache), which Blender
+        states only on a frame step (:meth:`scene_reads_time`).
         """
         try:
             import bpy
@@ -1726,6 +1839,23 @@ class AnimUtils(_AnimUtilsInternal):
         return any(
             _AnimUtilsInternal._slot_fcurves(action) for action in bpy.data.actions
         )
+
+    @staticmethod
+    def scene_reads_time() -> bool:
+        """Whether anything in the scene changes with the frame: Blender's own answer,
+        the data-blocks its dependency graph re-evaluates when only the frame moves (a
+        keyed channel, a driver that reads the frame, a simulation, a cache, a modifier
+        that runs on time).
+
+        A constraint, a driver between two properties and an armature with no key are
+        not among them: where nothing reads time each holds one pose, and a write of
+        the scene is a still, however long its playback range (a bake of a skinned rig
+        with no key keyed every bone, 90 curves on 10 joints). It steps one frame and
+        returns (``CoreUtils.frame_step``). A graph that cannot be asked counts as moving.
+        """
+        seen: List[int] = []
+        asked = CoreUtils.frame_step(lambda graph: seen.append(len(graph.updates) if graph is not None else 1))
+        return not asked or any(seen)
 
     @staticmethod
     def get_current_frame():
@@ -3171,7 +3301,12 @@ class AnimUtils(_AnimUtilsInternal):
 
     @staticmethod
     def reduce_to_extremes(
-        objects=None, value_tolerance=0.001, stats=None, max_error=None, on_delete=None
+        objects=None,
+        value_tolerance=0.001,
+        stats=None,
+        max_error=None,
+        on_delete=None,
+        baked_only=False,
     ):
         """Reduce baked fcurves to their shape-defining keys and refit the handles —
         mirror of ``mtk.AnimUtils.reduce_to_extremes``.
@@ -3190,7 +3325,9 @@ class AnimUtils(_AnimUtilsInternal):
         ``max_error`` bounds that deviation (None = 1% of each curve's own
         amplitude; 0 keeps the extrema alone).  Returns the reduced fcurves.
         ``on_delete(fcurve, frames)`` hears the frames of the tweens removed, per fcurve
-        (what the shot system releases its claims on).
+        (what the shot system releases its claims on). ``baked_only`` reduces only the
+        curves keyed on every frame (``ptk.MathUtils.keyed_every_frame``); an author's
+        keys stay as they were set.
         """
         import bpy
 
@@ -3202,6 +3339,10 @@ class AnimUtils(_AnimUtilsInternal):
         reduced, removed, worst_error = [], 0, 0.0
         for _o, action, slot in _AnimUtilsInternal._owned_actions(pool):
             for fc in list(_AnimUtilsInternal._slot_fcurves(action, slot)):
+                if baked_only and not ptk.MathUtils.keyed_every_frame(
+                    *AnimUtils.key_arrays(fc)
+                ):
+                    continue
                 before = set(AnimUtils.key_times(fc)) if on_delete is not None else None
                 result = _AnimUtilsInternal._reduce_fcurve_to_extremes(
                     fc, value_tolerance, max_error
@@ -3422,6 +3563,7 @@ class AnimUtils(_AnimUtilsInternal):
         # optimized, and nothing is printed.
         recursive=True,
         quiet=False,
+        baked_only=False,
     ):
         """Remove redundant animation data — mirror of ``mtk.AnimUtils.optimize_keys``.
 
@@ -3449,6 +3591,11 @@ class AnimUtils(_AnimUtilsInternal):
         removed outright, BEFORE it goes, while the fcurve still resolves to its owner.
         ``progress_callback(done, total, name)`` hears each animated object as it starts
         (mayatk's).
+
+        ``baked_only`` touches only the curves keyed on every frame (a bake's samples, its
+        still frames dropped or not: ``ptk.MathUtils.keyed_every_frame``) and leaves an
+        author's keys as they were set, a held or flat curve included: what an import
+        thins after a bake.
         """
         extremes = value_tolerance < 0
         if extremes:
@@ -3469,6 +3616,10 @@ class AnimUtils(_AnimUtilsInternal):
                 progress_callback(i, len(owned), o.name)
             static_removed = 0
             for fc in list(_AnimUtilsInternal._slot_fcurves(action, slot)):
+                if baked_only and not ptk.MathUtils.keyed_every_frame(
+                    *AnimUtils.key_arrays(fc)
+                ):
+                    continue  # an author's keys: none of this call's
                 pts = fc.keyframe_points
                 s["curves_before"] += 1
                 s["keys_before"] += len(pts)

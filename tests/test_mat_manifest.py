@@ -370,6 +370,19 @@ try:
             "opacity from the gray image": [stated("opacity", rgb)],
             "a normal map": [stated("normal", rgb)],
             "a bump listed before the normal map under it": [stated("bump", rgba), stated("normal", rgb)],
+            "a map tiled, turned and moved, beside one that is not": [
+                stated("baseColor", rgba, uv={"scale": [4.0, 2.0], "rotation": 30.0, "offset": [0.25, 0.1]}),
+                stated("normal", rgb),
+            ],
+            "a map on another UV set, and one tiled there": [
+                stated("baseColor", rgba),
+                stated("emission", rgb, uv={"set": "map2"}),
+                stated("normal", rgb, uv={"set": "map2", "scale": [2.0, 2.0]}),
+            ],
+            "one image tiled two ways": [
+                stated("roughness", rgb, output="g", uv={"scale": [8.0, 8.0]}),
+                stated("metallic", rgb, output="b"),
+            ],
         }
         for label, maps in cases.items():
             mat, tree, refused, read = wired(f"wire {label}", maps)

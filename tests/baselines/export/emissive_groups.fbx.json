@@ -53,7 +53,7 @@
      0.8
     ],
     "SpecularFactor": 0.25,
-    "TransparencyFactor": 1.0,
+    "TransparencyFactor": 0.0,
     "TransparentColor": [
      0.0,
      0.0,
@@ -99,7 +99,7 @@
      0.8
     ],
     "SpecularFactor": 0.25,
-    "TransparencyFactor": 1.0,
+    "TransparencyFactor": 0.0,
     "TransparentColor": [
      0.0,
      0.0,

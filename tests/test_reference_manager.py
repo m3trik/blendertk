@@ -485,7 +485,6 @@ try:
     from blendertk.env_utils.maya_bridge._scene_import import (
         MayaSceneImport,
         BAKE_SOURCE_EXTENSIONS,
-        BAKE_SOURCE_SUFFIX,
     )
     import pythontk as _ptk_types
 
@@ -836,7 +835,7 @@ try:
     # (read for one release; new bakes record the source on their own scene).
     fake_bake = os.path.join(tmp, "fake_bake.blend")
     open(fake_bake, "w").close()
-    with open(fake_bake + BAKE_SOURCE_SUFFIX, "w") as _fh:
+    with open(fake_bake + MayaSceneImport.BAKE_SOURCE_SUFFIX, "w") as _fh:
         json.dump({"source": os.path.join(scan_ws, "a.ma")}, _fh)
     check(
         "bake_source reads back a legacy sidecar",
@@ -887,7 +886,7 @@ try:
             "the bake's own scene points back at the .fbx source (no sidecar)",
             os.path.normcase(MayaSceneImport.bake_source(baked) or "")
             == os.path.normcase(fbx_src)
-            and not os.path.exists(baked + BAKE_SOURCE_SUFFIX),
+            and not os.path.exists(baked + MayaSceneImport.BAKE_SOURCE_SUFFIX),
             str(MayaSceneImport.bake_info(baked)),
         )
         check(
@@ -929,7 +928,7 @@ try:
         _old_store = ptk.TempArtifacts("btk_rm_rehome_test", policy="scoped")
         _old = _old_store.path(extension=".blend")
         shutil.copyfile(baked, _old)
-        with open(_old + BAKE_SOURCE_SUFFIX, "w") as _fh:
+        with open(_old + MayaSceneImport.BAKE_SOURCE_SUFFIX, "w") as _fh:
             json.dump({"source": fbx_src}, _fh)
         btk.remove_library(_blib)
         btk.link_blend_file(_old, link=True)
@@ -1339,7 +1338,7 @@ try:
     os.makedirs(_xr_dir, exist_ok=True)
     _xr_store = ptk.TempArtifacts("btk_rm_xdrive_test", policy="scoped")
     _xr_stock = (
-        _si_mod.MayaSceneImport.__dict__["bake_source"],
+        _ptk_types.ForeignSceneImport.__dict__["bake_source"],
         _si_mod.MayaSceneImport.__dict__["rehome_bake"],
     )
     try:
@@ -1359,8 +1358,9 @@ try:
             "engine: re-home of a bake on another drive than the open file (absolute)",
             len(_xr_moved) == 1
             and _xr_lib is not None
-            and os.path.normcase(bpy.path.abspath(_xr_lib.filepath))
-            == os.path.normcase(_xr_target),
+            # Relative when temp shares the drive (a run's TEMP on it): resolved.
+            and os.path.normcase(os.path.normpath(bpy.path.abspath(_xr_lib.filepath)))
+            == os.path.normcase(os.path.normpath(_xr_target)),
             getattr(_xr_lib, "filepath", None),
         )
     finally:

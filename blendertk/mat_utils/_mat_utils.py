@@ -2151,7 +2151,7 @@ class MatUtils(_MatUtilsInternal):
         return mat
 
     @staticmethod
-    def assign_mat(objects, material, create=True):
+    def assign_mat(objects, material, create=True, own=False):
         """Assign ``material`` to the given object(s) — whole-object assignment (all slots).
 
         Mirrors Maya's object-level assign; per-face assignment is an edit-mode workflow and is
@@ -2159,7 +2159,13 @@ class MatUtils(_MatUtilsInternal):
         material makes a standard one of that name (``create``, mayatk's behavior) or raises
         ``ValueError``. A raw ``bpy.data`` edit, so it pushes no undo step: a caller acting for
         the user wraps it (``CoreUtils.undo_chunk``) -- bulk callers stay cheap.
+
+        A linked duplicate shares its mesh's materials, so by default what one is given the
+        rest wear too. ``own=True`` leaves an object outside *objects* as it was: one sharing
+        its mesh is given the material in slots of its own (linked to the object).
         """
+        import bpy
+
         if isinstance(material, str):
             name = material
             material = _MatUtilsInternal._material_named(name, required=False)
@@ -2167,9 +2173,17 @@ class MatUtils(_MatUtilsInternal):
                 if not create:
                     raise ValueError(f"No material named '{name}'.")
                 material = MatUtils.create_mat("standard", name=name)
-        for o in ptk.make_iterable(objects):
+        objects = list(ptk.make_iterable(objects))
+        shared = {o.data for o in bpy.data.objects if o.data and o not in objects} if own else ()
+        for o in objects:
             data = getattr(o, "data", None)
             if data is None or not hasattr(data, "materials"):
+                continue
+            if data in shared:
+                if not data.materials:
+                    data.materials.append(None)
+                for slot in o.material_slots:
+                    slot.link, slot.material = "OBJECT", material
                 continue
             data.materials.clear()
             data.materials.append(material)

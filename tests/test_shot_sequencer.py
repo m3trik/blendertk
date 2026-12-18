@@ -2480,7 +2480,7 @@ def _run_sequencer_checks():
     # this shot's overhang: shot membership is per object, so it reaches the
     # seam scan on the strength of a SIBLING channel's content.  Holding it
     # freezes the next shot's own motion.  (mayatk parity: production case
-    # ``FAILED_CMPT_LOC``, member of "Step 2.1" through its opacity fade while
+    # ``PART_LOC``, member of "Step 2.1" through its opacity fade while
     # its translate curves start in the gap and run on into "Step 3.1".)
     st, sq, obs = fresh({"leadA": {48: 0, 63: 1, 66: 1}})
     lead = obs["leadA"]

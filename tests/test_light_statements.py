@@ -420,59 +420,109 @@ try:
     def entry(path, light_statement, **kw):
         return T.entry(path, light_statement, **kw)
 
-    # FBX route: nulls placed, rotation lost; the entry's aim turns each.
+    # Each node stands where the file has it; the light is built on it.
     fresh()
     grp = empty("grp")
     grp.rotation_euler = (0.0, 0.0, math.radians(90))
     key = empty("asset:key", parent=grp)
     key.location = (0.0, 2.0, 0.0)
-    key.rotation_euler = (1.0, 0.5, 0.0)  # the exporter's reconciled turn
+    key.rotation_euler = (1.0, 0.5, 0.0)
     key.scale = (4.0, 4.0, 4.0)
     tag = empty("tag", parent=key)
     tag.location = (0.0, 0.0, 1.0)
-    fill = empty("fill.001")  # the importer's rename of a clash
+    fill = empty("fill.001")  # numbered by Blender: the scene held a "fill" already
     hid = empty("hid")
     ghost_light = light("stray", "POINT")
     bpy.context.view_layer.update()
     tag_world = tag.matrix_world.copy()
+    key_turn = key.matrix_world.to_3x3().normalized()
     sidecar = {
         "version": ptk.HandoffManifest.VERSION,
         "lights": [
             entry(["grp", "asset:key"], {"type": "RectLight", "intensity": 2.0, "normalize": True,
-                                         "width": 1.0, "height": 0.5},
-                  aim=[0.0, -1.0, 0.0], right=[1.0, 0.0, 0.0], axis_up="Y"),
+                                         "width": 1.0, "height": 0.5}),
             entry(["fill"], statement(intensity=4.0)),
             entry(["hid"], statement(), hidden=True),
             entry(["gone"], statement()),
         ],
     }
     imported = [grp, key, tag, fill, hid, ghost_light]
-    built, notices = MayaSceneImport.build_lights(sidecar, imported)
+    # What the landing made of each node of the file; the stray light is of none.
+    nodes = {"grp": "|grp", "asset:key": "|grp|asset:key", "tag": "|grp|asset:key|tag", "fill.001": "|fill", "hid": "|hid", "stray": "|stray"}
+    built, notices = MayaSceneImport.build_lights(sidecar, imported, nodes)
     bpy.context.view_layer.update()
     names = sorted(o.name for o in built)
     check("each statement is built on the node of its path", names == ["asset:key", "fill.001", "hid"], names)
     keyl = bpy.data.objects["asset:key"]
-    down = keyl.matrix_world.to_3x3() @ __import__("mathutils").Vector((0, 0, -1))
-    xaxis = keyl.matrix_world.to_3x3() @ __import__("mathutils").Vector((1, 0, 0))
-    check("a Y-up aim straight down turns the light to Blender's -Z", near(list(down.normalized()), [0.0, 0.0, -1.0], 1e-4), list(down))
-    check("its right sets the roll", near(list(xaxis.normalized()), [1.0, 0.0, 0.0], 1e-4), list(xaxis))
-    check("the aimed light keeps its place", near(list(keyl.matrix_world.translation), [-2.0, 0.0, 0.0], 1e-4), list(keyl.matrix_world.translation))
-    check("the aimed light is at unit scale, its plate the world size",
+    check("the light is turned as its node was", near([list(r) for r in keyl.matrix_world.to_3x3().normalized()], [list(r) for r in key_turn], 1e-4))
+    check("it keeps its place", near(list(keyl.matrix_world.translation), [-2.0, 0.0, 0.0], 1e-4), list(keyl.matrix_world.translation))
+    check("it is at unit scale, its plate the world size",
           near(list(keyl.matrix_world.to_scale()), [1.0, 1.0, 1.0], 1e-4)
           and near(keyl.data.size, 1.0) and near(keyl.data.size_y, 0.5), (list(keyl.matrix_world.to_scale()), keyl.data.size))
-    check("a child of the aimed light stays where it stood",
+    check("a child of it stays where it stood",
           near([list(r) for r in tag.matrix_world], [list(r) for r in tag_world], 1e-4))
-    check("a renamed node meets its path", bpy.data.objects["fill.001"].type == "LIGHT")
+    check("an object Blender numbered is the node the landing made it of", bpy.data.objects["fill.001"].type == "LIGHT")
     check("a hidden entry is built hidden in viewport and render",
           bpy.data.objects["hid"].hide_viewport and bpy.data.objects["hid"].hide_render)
     check("a statement whose node did not arrive is reported", any("gone" in n and "did not arrive" in n for n in notices), notices)
     check("a light with no statement is reported and left", any("stray" in n and "no statement" in n for n in notices)
           and near(ghost_light.data.energy, 10.0), notices)
 
+    # A keyed scale comes down with the node's own, and still plays.
+    fresh()
+    scene = bpy.context.scene
+    grown = empty("grown")
+    for frame, size in ((1, 2.0), (11, 6.0)):
+        grown.scale = (size, size, size)
+        grown.keyframe_insert("scale", frame=frame)
+    scene.frame_set(1)
+    MayaSceneImport.build_lights({"version": ptk.HandoffManifest.VERSION, "lights": [entry(["grown"], statement())]}, [grown])
+    seen = {frame: (scene.frame_set(frame), round(bpy.data.objects["grown"].matrix_world.to_scale().x, 4))[1] for frame in (1, 11)}
+    check("a keyed scale plays from one", seen == {1: 1.0, 11: 3.0}, seen)
+
+    # A Maya scene's own lights shine where they shine in Maya, through its file alone: an
+    # area light under a turned group, and a spot that turns.
+    import tempfile as _tempfile
+    from mathutils import Matrix, Vector
+
+    fresh()
+    path = os.path.join(_tempfile.mkdtemp(prefix="btk_light_ma_"), "lit.ma")
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write('''//Maya ASCII 2025 scene
+requires maya "2025";
+currentUnit -l centimeter -a degree -t film;
+createNode transform -n "rig";
+    setAttr ".r" -type "double3" 0 90 0 ;
+createNode transform -n "plate" -p "rig";
+    setAttr ".r" -type "double3" -90 0 0 ;
+    setAttr ".s" -type "double3" 50 25 1 ;
+createNode areaLight -n "plateShape" -p "plate";
+createNode transform -n "spot";
+createNode spotLight -n "spotShape" -p "spot";
+createNode animCurveTA -n "spot_rx";
+    setAttr -s 2 ".ktv[0:1]"  1 0 11 -90;
+connectAttr "spot_rx.o" "spot.rx";
+''')
+    MayaSceneImport().import_scene(path)
+    here = Matrix(((1, 0, 0), (0, 0, -1), (0, 1, 0)))  # Maya's world, y up, as Blender's
+
+    def shines(name, frame, axis=(0, 0, -1)):
+        bpy.context.scene.frame_set(frame)
+        obj = bpy.data.objects[name]
+        return obj.type == "LIGHT" and list(obj.matrix_world.to_3x3().normalized() @ Vector(axis))
+
+    for name, frame, axis, maya in (
+        ("plate", 1, (0, 0, -1), (0, -1, 0)),  # straight down
+        ("plate", 1, (1, 0, 0), (0, 0, -1)),  # its long side, turned with the group
+        ("spot", 1, (0, 0, -1), (0, 0, -1)),
+        ("spot", 11, (0, 0, -1), (0, -1, 0)),
+    ):
+        got = shines(name, frame, axis)
+        check(f"{name} at {frame}: its {axis} is Maya's {maya}", got and near(got, list(here @ Vector(maya)), 1e-4), got)
+
     # From the sidecar file, as the bake template reads it.
     fresh()
     import json as _json
-    import tempfile as _tempfile
 
     node = empty("lamp")
     path = os.path.join(_tempfile.mkdtemp(prefix="btk_light_statements_"), "x.fbx.manifest.json")
@@ -482,47 +532,6 @@ try:
     check("the sidecar's path is read", [o.name for o in built] == ["lamp"] and notices == [], notices)
     built, notices = MayaSceneImport.build_lights(path + ".missing", [])
     check("a missing sidecar builds nothing, quietly", built == [] and notices == [])
-
-    # USD route, end to end in Blender: the importer's lights are set, each once.
-    fresh()
-    scratch_dir = _tempfile.mkdtemp(prefix="btk_light_usd_")
-    grp = empty("lgt")
-    pt = light("key", "POINT", loc=(1.0, 0.0, 2.0), parent=grp)
-    pt.data.energy, pt.data.shadow_soft_size = 40.0, 0.1
-    sp = light("rim", "SPOT", loc=(0.0, 3.0, 1.0), parent=grp)
-    sp.data.energy, sp.data.spot_size, sp.data.spot_blend = 25.0, math.radians(50), 0.0
-    ar = light("fill", "AREA", loc=(-2.0, 0.0, 1.0))
-    ar.data.shape, ar.data.size, ar.data.size_y = "RECTANGLE", 2.0, 0.5
-    ar.data.energy = 60.0
-    sn = light("sun", "SUN")
-    sn.data.energy = 2.0
-    mesh = bpy.data.objects.new("floor", bpy.data.meshes.new("floor"))
-    bpy.context.scene.collection.objects.link(mesh)
-    pairs, _ = LS.read()
-    stated = {o.name: st for o, st in pairs}
-    from blendertk.env_utils.usd import UsdUtils
-
-    usd = os.path.join(scratch_dir, "payload.usd")
-    # As a bridge writes it: one prim per object, no root prim (the hand-off's options).
-    UsdUtils.export(usd, objects=list(bpy.context.scene.objects), **UsdUtils.INTERCHANGE_EXPORT_OPTIONS)
-    sidecar = {
-        "version": ptk.HandoffManifest.VERSION,
-        "lights": [
-            entry(UsdUtils.export_prim_path(o).strip("/").split("/"), st) for o, st in pairs
-        ],
-    }
-    with open(usd + ".manifest.json", "w", encoding="utf-8") as fh:
-        _json.dump(sidecar, fh)
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    got = MayaSceneImport(log_level="WARNING").import_payload(usd, reduce_keys=False)
-    lights_now = [o for o in bpy.data.objects if o.type == "LIGHT"]
-    check("each light arrives once on the USD route", sorted(o.name for o in lights_now) == ["fill", "key", "rim", "sun"],
-          sorted(o.name for o in bpy.data.objects))
-    again = {o.name: st for o, st in LS.read()[0]}
-    for name in ("key", "rim", "fill", "sun"):
-        check(f"the USD route's {name} reads back its statement",
-              name in again and same_statement(stated[name], again[name], 1e-4),
-              (stated.get(name), again.get(name)))
 
     # ------------------------------------------------------------- the bridge's writer
 
@@ -536,56 +545,44 @@ try:
     dark.data.energy = 0.0
     oval = light("Oval", "AREA")
     oval.data.shape = "ELLIPSE"
-    entries, notices = LS.entries(aim=True)
+    entries, notices = LS.entries()
     by = {"|".join(e["path"]): e for e in entries}
-    check("an FBX entry is keyed by the object names, root to node", "grp.001|Key" in by, sorted(by))
+    check("an entry is keyed by the object names, root to node", "grp.001|Key" in by, sorted(by))
     e = by.get("grp.001|Key", {})
-    check("an FBX entry carries the light's aim and roll in Blender's axes",
-          near(e.get("aim", []), [0.0, 1.0, 0.0], 1e-5) and near(e.get("right", []), [1.0, 0.0, 0.0], 1e-5)
-          and e.get("axis_up") == "Z", e)
     check("a light off in renders is hidden", by.get("Off", {}).get("hidden") is True)
     check("a light at energy 0 is hidden", by.get("Dark", {}).get("hidden") is True)
     check("a visible light is not marked hidden", "hidden" not in e)
     check("a light it cannot state is left out and said", "Oval" not in by and any("Oval" in n for n in notices), notices)
-    entries, _ = LS.entries([key], path=lambda o: UsdUtils.export_prim_path(o).strip("/").split("/"))
-    check("a USD entry is keyed by the prim names, with no aim",
-          entries and entries[0]["path"] == ["grp_001", "Key"] and "aim" not in entries[0], entries)
 
-    # MayaBridge writes the section by its carrier, and ships the lights.
+    # MayaBridge writes the section, and ships the lights.
     from blendertk.env_utils.maya_bridge._maya_bridge import MayaBridge
 
     bridge = MayaBridge(maya_path="C:/fake/maya.exe")
-    for ext, want in ((".fbx", ["grp.001", "Key"]), (".usd", ["grp_001", "Key"])):
-        payload = os.path.join(scratch_dir, "send" + ext)
-        bridge._write_manifest([grp, key], payload, include_lights=True)
-        with open(payload + ".manifest.json", encoding="utf-8") as fh:
-            written = _json.load(fh)
-        got = [e["path"] for e in written.get("lights", [])]
-        check(f"the {ext[1:].upper()} send states its light by the carrier's spelling", got == [want], got)
-        os.remove(payload + ".manifest.json")
-    bridge._write_manifest([grp, key], os.path.join(scratch_dir, "bare.fbx"), include_lights=False)
-    with open(os.path.join(scratch_dir, "bare.fbx.manifest.json"), encoding="utf-8") as fh:
-        check("a send without lights states none", "lights" not in _json.load(fh))
-    types = bridge._fbx_options({})["object_types"]
-    check("the Maya send's FBX writes its lights by default", "LIGHT" in types, types)
-    check("a send that turns lights off writes none", "LIGHT" not in bridge._fbx_options({"INCLUDE_LIGHTS": False})["object_types"])
+    scratch_dir = _tempfile.mkdtemp(prefix="btk_light_send_")
+
+    def stated(**params):
+        return bridge._manifest_sections([grp, key], os.path.join(scratch_dir, "send.ma"), bridge.merge_params(params))
+
+    got = [e["path"] for e in stated().get("lights", [])]
+    check("the send states its light by its names, root to node", got == [["grp.001", "Key"]], got)
+    check("a send without lights states none", "lights" not in stated(INCLUDE_LIGHTS=False))
     from blendertk.env_utils.unity_bridge._unity_bridge import UnityBridge
 
-    check("an asset bridge still ships no lights", "LIGHT" not in UnityBridge()._fbx_options({})["object_types"])
-    check("the Maya send's USD writes its lights", bridge._usd_options({}).get("export_lights") is True)
+    for wanted in (False, True):
+        types = UnityBridge()._fbx_options({"INCLUDE_LIGHTS": wanted})["object_types"]
+        check(f"an asset bridge ships lights where it is asked to ({wanted})", ("LIGHT" in types) is wanted, types)
     # The carrier states each light by the FBX convention, from the statement
-    # its sidecar sends: a carrier opened alone reads the light the receiver
-    # builds from the sidecar (which still wins: it builds every light it meets).
+    # the hand-off sends: a file opened alone reads the same light.
     carrier = os.path.join(scratch_dir, "carrier.fbx")
-    bridge._export_fbx([grp, key], carrier, {"EMBED_TEXTURES": False})
-    sent = LS.entries([key], aim=True)[0][0]
+    bridge._export_fbx([grp, key], carrier, {"EMBED_TEXTURES": False, "INCLUDE_LIGHTS": True})
+    sent = LS.entries([key])[0][0]
     carrier_file = ptk.FbxFile.load(carrier, raw_payloads=False)
     carried = {light["name"]: light["rows"] for light in carrier_file.lights()}.get("Key", {})
     sent_rows = ptk.MeshConvert.fbx_light_values(
         ptk.LightStatement.punctual(sent["light"]), carrier_file.meters_per_unit()
     )
     check(
-        "the Maya send's carrier states its light as the sidecar does, by the FBX convention",
+        "an FBX states its light as the hand-off does, by the FBX convention",
         all(
             abs(carried.get(name, 0.0) - sent_rows[name]) <= 1e-6 * max(abs(sent_rows[name]), 1.0)
             for name in ("Intensity", "OuterAngle")

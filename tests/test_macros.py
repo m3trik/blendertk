@@ -382,17 +382,30 @@ try:
         check("m_grid toggles the floor grid + axes off, returning the applied state", False, "no VIEW_3D")
 
     # 10e. m_cycle_background walks BACKGROUND_CYCLE — mayatk's table step for step (only
-    # step 0's label differs: Blender shows the theme background where Maya shows its
-    # gradient), so the same chord gives the same look in both DCCs. The gray values are
-    # DISPLAY (sRGB) values; background_color is an RNA COLOR (scene-linear) property, so
-    # writing them raw would draw a markedly lighter gray than Maya does.
+    # step 0 differs: Blender shows the user's theme background where Maya shows its
+    # factory gradient), so the same chord gives the same look in both DCCs. The gray
+    # values are DISPLAY (sRGB) values; background_color is an RNA COLOR (scene-linear)
+    # property, so writing them raw would draw a markedly lighter gray than Maya does.
+    # The gray gradient is the theme's (a viewport draws no gradient of its own): the
+    # theme's own background is kept, given back when the cycle moves on, and never
+    # leaves the preferences marked changed.
     reset_scene()
     _area, space = M._view3d()
     if space:
         shading = space.shading
+        prefs = bpy.context.preferences
+        grads = M._theme_gradients()
+        GRAY = M.BACKGROUND_CYCLE[1][1]
+
+        def theme():
+            return (grads.background_type,
+                    tuple(round(v, 3) for v in grads.high_gradient),
+                    tuple(round(v, 3) for v in grads.gradient))
+
         check("BACKGROUND_CYCLE mirrors mayatk's table (parity pin)",
               M.BACKGROUND_CYCLE == (
                   ("Theme", None),
+                  ("Gray Gradient", ((0.618, 0.618, 0.618), (0.052, 0.052, 0.052))),
                   ("Black", (0.0, 0.0, 0.0)),
                   ("Dark Gray", (0.36, 0.36, 0.36)),
                   ("Mid Gray", (0.5, 0.5, 0.5)),
@@ -400,15 +413,59 @@ try:
                   ("White", (1.0, 1.0, 1.0)),
               ), str(M.BACKGROUND_CYCLE))
 
+        # A user theme that is not the factory one, so a restore can't pass by luck.
+        grads.background_type = "RADIAL"
+        grads.high_gradient = (0.3, 0.2, 0.1)
+        grads.gradient = (0.1, 0.05, 0.0)
+        own = theme()
+        prefs.is_dirty = False
+
+        shading.background_type = "THEME"
+        check("m_cycle_background(Theme) -> Gray Gradient shows it through the theme",
+              M.m_cycle_background() == "Gray Gradient"
+              and shading.background_type == "THEME"
+              and grads.background_type == "LINEAR"
+              and all(abs(a - b) <= 1 / 255 for a, b in
+                      zip(GRAY[0] + GRAY[1], tuple(grads.high_gradient) + tuple(grads.gradient))),
+              str(theme()))
+        check("borrowing the theme leaves the preferences unchanged-flagged",
+              prefs.is_dirty is False)
+        check("the gray gradient is guarded on quit (persistent exit_pre handler)",
+              M._return_theme_on_exit in bpy.app.handlers.exit_pre
+              # persistent() marks by presence: the attribute is set to None.
+              and hasattr(M._return_theme_on_exit, "_bpy_persistent"))
+        check("Gray Gradient -> Black gives the theme its own background back",
+              M.m_cycle_background() == "Black" and theme() == own
+              and M._theme_stash is None, str(theme()))
+
+        shading.background_type = "THEME"
+        M.m_cycle_background()  # -> Gray Gradient
+        M._return_theme_on_exit(True)
+        check("the exit_pre handler gives the theme back", theme() == own, str(theme()))
+
+        # Preferences saved by hand while the gray gradient showed: it is the theme now,
+        # with nothing kept. It still reads as the gray step, and leaving it falls back
+        # to the factory background rather than keeping the gray one forever.
+        M._write_theme(grads, ("LINEAR",) + GRAY)
+        M._theme_stash = None
+        check("a gray theme with nothing kept still resolves to the gray step",
+              M.m_cycle_background() == "Black")
+        check("...and leaving it restores the factory background",
+              theme() == ("SINGLE_COLOR", (0.239, 0.239, 0.239), (0.188, 0.188, 0.188)),
+              str(theme()))
+        grads.background_type, grads.high_gradient, grads.gradient = own
+
         shading.background_type = "THEME"
         labels = [M.m_cycle_background() for _ in M.BACKGROUND_CYCLE]
         lap = [lbl for lbl, _ in M.BACKGROUND_CYCLE[1:]] + [M.BACKGROUND_CYCLE[0][0]]
         check("m_cycle_background visits every step and wraps back to the start",
               labels == lap, str(labels))
-        check("a full lap lands back on the theme background",
-              shading.background_type == "THEME", shading.background_type)
+        check("a full lap lands back on the theme background, the user's own",
+              shading.background_type == "THEME" and theme() == own,
+              f"{shading.background_type} {theme()}")
 
-        check("m_cycle_background(Theme) -> Black turns the theme off",
+        M.m_cycle_background()  # -> Gray Gradient
+        check("m_cycle_background(Gray Gradient) -> Black turns the theme off",
               M.m_cycle_background() == "Black" and shading.background_type == "VIEWPORT")
         M.m_cycle_background()  # -> Dark Gray
         check("display values are stored scene-linear, not written raw",
@@ -425,8 +482,11 @@ try:
         # World/HDRI backgrounds aren't a step at all -> treated as the app default.
         shading.background_type = "WORLD"
         check("a world background is step 0 (the app default)",
-              M.m_cycle_background() == "Black")
+              M.m_cycle_background() == "Gray Gradient")
+        M._return_theme()
         shading.background_type = "THEME"
+        grads.background_type, grads.high_gradient, grads.gradient = (
+            M.FACTORY_THEME_BACKGROUND)
     else:
         check("m_cycle_background visits every step and wraps back to the start", False, "no VIEW_3D")
 

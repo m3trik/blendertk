@@ -510,8 +510,8 @@ try:
     # built from this list can never offer a file the gate then rejects.
     formats = HierarchySync.get_supported_formats()
     check(
-        "get_supported_formats lists exactly the gate's formats (.blend, .fbx)",
-        set(formats) == {".blend", ".fbx"},
+        "get_supported_formats lists exactly the gate's formats (.blend, .fbx, .ma, .mb)",
+        set(formats) == {".blend", ".fbx", ".ma", ".mb"},
         str(formats),
     )
 
@@ -609,6 +609,51 @@ try:
             not cdiff.get("missing") and not cdiff.get("extra"),
         )
         os.remove(collide_temp)
+
+    # ------------------------------------------------------------------ a Maya scene as reference
+    # The team's .ma is compared with the open scene: converted as the Reference Manager
+    # converts one, with no Maya, and held as any other reference is.
+    maya_ref = os.path.join(tmp, "master.ma")
+    with open(maya_ref, "w") as fh:
+        fh.write(
+            '//Maya ASCII 2025 scene\nrequires maya "2025";\ncurrentUnit -l centimeter -a degree -t ntsc;\n'
+            'createNode transform -n "MaGrp";\ncreateNode transform -n "MaKept" -p "MaGrp";\n'
+            'createNode transform -n "MaLost" -p "MaGrp";\n\tsetAttr ".t" -type "double3" 0 100 0 ;\n'
+        )
+    from blendertk.env_utils.hierarchy_sync.hierarchy_sync_session import HierarchySyncSession
+
+    reset()
+    ma_grp = empty("MaGrp")
+    empty("MaKept", parent=ma_grp)
+    ma_session = HierarchySyncSession()
+    ma_diff = ma_session.analyze(maya_ref) and ma_session.diff_result
+    check(
+        "a .ma reference is compared by its paths",
+        bool(ma_diff) and list(ma_diff.get("missing", [])) == ["MaGrp|MaLost"] and not ma_diff.get("extra"),
+        detail=str(ma_diff and {k: ma_diff.get(k) for k in ("missing", "extra")}),
+    )
+    staged_ma = (ma_session._cached_reference_import or {}).get("temp_blend")
+    check("its converted file is the session's to remove", bool(staged_ma) and os.path.isfile(staged_ma))
+    ma_session.release_reference()
+    check("and goes with the reference", bool(staged_ma) and not os.path.exists(staged_ma))
+
+    class _Told:
+        def __init__(self):
+            self.seen = []
+
+        def __getattr__(self, level):
+            return lambda msg: self.seen.append((level, msg))
+
+    told = _Told()
+    broken = os.path.join(tmp, "not_a_scene.mb")
+    with open(broken, "wb") as fh:
+        fh.write(b"not a Maya scene")
+    check(
+        "one that cannot be converted is said, and no reference",
+        HierarchySync.stage_reference_blend(broken, logger=told) == (None, None)
+        and any(lvl == "error" and "not_a_scene.mb" in msg for lvl, msg in told.seen),
+        detail=str(told.seen),
+    )
 
     # ------------------------------------------------------------------ FBX staging: every take
     # The worker imports through FbxUtils.import_fbx, so a split file stages ALL its animation

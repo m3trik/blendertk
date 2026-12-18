@@ -73,6 +73,17 @@ _SIMILAR_FLAG_ORDER = (
 class _EditUtilsInternal(object):
     """Internal helpers for EditUtils."""
 
+    #: ``decimate``'s former symmetry switch: an object axis now.
+    _former_symmetry = staticmethod(
+        ptk.Deprecation.values(
+            {True: "x", False: None},
+            what="EditUtils.decimate symmetry",
+            remove_in="0.34.0",
+            since="2026-12-14",
+            reason="A symmetry is the object axis it is held about: 'x', 'y', 'z' or None.",
+        )
+    )
+
     @staticmethod
     def _meshes(objects):
         """The meshes among *objects* (objects or their names)."""
@@ -181,7 +192,9 @@ class _EditUtilsInternal(object):
     @staticmethod
     def _collapse(obj, ratio, triangulate, symmetry, vgroup=None):
         """A Decimate (COLLAPSE) modifier last on *obj*'s stack, keeping
-        *ratio* of its faces; *vgroup* limits it to that group's vertices."""
+        *ratio* of its faces, symmetric about *symmetry* (an object axis,
+        ``"x"``; ``None``: not held); *vgroup* limits it to that group's
+        vertices."""
         mod = obj.modifiers.new(name="Decimate", type="DECIMATE")
         mod.decimate_type = "COLLAPSE"
         mod.ratio = max(0.0, min(1.0, ratio))
@@ -191,7 +204,7 @@ class _EditUtilsInternal(object):
             mod.vertex_group_factor = 1.0  # 0 disables the weighting entirely
         if symmetry:
             mod.use_symmetry = True
-            mod.symmetry_axis = "X"
+            mod.symmetry_axis = symmetry.upper()
         return mod
 
     @staticmethod
@@ -952,7 +965,7 @@ class EditUtils(_EditUtilsInternal):
         unit: str = "percent",
         deviation: Optional[float] = None,
         preserve_quads: bool = True,
-        symmetry: bool = False,
+        symmetry: Optional[str] = None,
         apply: bool = True,
         delete_history: bool = True,
         note: Optional[Callable[[str], Any]] = None,
@@ -969,9 +982,12 @@ class EditUtils(_EditUtilsInternal):
         mesh that came out other than as asked is said in one sentence (``note``; the log when
         ``None``).
 
-        ``preserve_quads`` keeps quads (skips collapse-triangulate); ``symmetry`` reduces
-        symmetrically about X. ``apply`` bakes the modifier (destructive, matching Maya's
-        ``replaceOriginal``); pass ``False`` to keep it live, at the count found.
+        ``preserve_quads`` keeps quads (skips collapse-triangulate); ``symmetry`` is the object
+        axis the reduction is held symmetric about (``ptk.MeshReduction.SYMMETRY_AXES``: ``"x"``
+        mirrors across the plane through the object's origin that its Y and Z axes span; ``None``:
+        not held; ``True``, the former switch, is ``"x"`` with a deprecation notice). ``apply``
+        bakes the modifier (destructive, matching Maya's ``replaceOriginal``); pass ``False`` to
+        keep it live, at the count found.
 
         **Mode-aware** (like :meth:`crease_edges`): a mesh that is in **Edit Mode** is decimated only
         across its **selected components** — the mayatk twin's "handed faces, reduce those" — with
@@ -993,6 +1009,7 @@ class EditUtils(_EditUtilsInternal):
             o for o in meshes if o.mode == "EDIT"
         ]  # read BEFORE the worker leaves Edit Mode
         limit = ptk.MeshReduction.check_limit(deviation)
+        symmetry = ptk.MeshReduction.check_symmetry(_EditUtilsInternal._former_symmetry(symmetry))
         whole = target is not None and unit == "percent" and isinstance(target, (int, float)) and target >= 100.0
         if target is None and limit is None:
             raise ValueError("State a target or a max deviation; none given.")

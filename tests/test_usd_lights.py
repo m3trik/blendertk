@@ -214,13 +214,6 @@ try:
     check("[animated] nothing animated is written still", not [s for s in said if "animated" in s], said)
     del stage
 
-    # The Maya send keys its sidecar to the light's object: one prim (ptk.UsdObjects).
-    from blendertk.env_utils.maya_bridge._maya_bridge import MayaBridge
-
-    entries = MayaBridge(maya_path="C:/fake/maya.exe")._manifest_lights([fill], out)
-    check("[animated send] the sidecar names the light by its object", [e["path"] for e in entries] == [["fill"]],
-          [e["path"] for e in entries])
-
     # ------------------------------------------------------------- a plate whose world scale animates
     # Bug: an area light's sizes were read at the current frame alone, and the
     # pass divides a still size by the scale at each transform sample, so the

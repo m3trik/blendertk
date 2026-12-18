@@ -4,6 +4,7 @@
 
 - ``AnimUtils``: key-timing math over ``fcurve.keyframe_points``.
 - ``ScaleKeys``, ``StaggerKeys``, ``SegmentKeys``: keys scaled, staggered, and read as segments.
+- ``Deformation``: the meshes an FBX would freeze (a wave, a hook, a simulation), found and sampled for the write.
 - ``PlayblastExporter``: playblast capture and export.
 - :mod:`.blendshape_animator`, :mod:`.key_stash`, :mod:`.shots`, :mod:`.smart_bake`: morph animation, parked keys,
   shots, and the bake before export.

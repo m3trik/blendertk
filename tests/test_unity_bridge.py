@@ -213,6 +213,30 @@ try:
         closed == {"UnityGroup", "VisibleCube"},
         f"{sorted(closed)}",
     )
+    # Added: 2026-12-16. What a rig build made for itself was written as if a person
+    # had made it. One something hangs under keeps that in its place.
+    helpers = {}
+    for name in ("Cube.space", "Holds.space", "Held.frame"):
+        helpers[name] = bpy.data.objects.new(name, None)
+        bpy.context.scene.collection.objects.link(helpers[name])
+        helpers[name]["rig_graph"] = "space"
+        helpers[name].parent = group
+    helpers["Held.frame"].parent = helpers["Holds.space"]
+    hung = bpy.data.objects.new("Hung", None)
+    bpy.context.scene.collection.objects.link(hung)
+    hung.parent = helpers["Holds.space"]
+    sent = {
+        mode: {o.name for o in BridgeHost.scope_closure([group], {"SCOPE": "selected", "RIG_MODE": mode})}
+        for mode in ("auto", "rig")
+    }
+    for obj in (*helpers.values(), hung):
+        bpy.data.objects.remove(obj)
+    check(
+        "a rig build's own helpers stay home, unless the rig goes with them",
+        sent["auto"] == {"UnityGroup", "VisibleCube", "Holds.space", "Hung"}
+        and sent["rig"] == sent["auto"] | {"Cube.space", "Held.frame"},
+        sent,
+    )
 
     # ---- end-to-end: real FBX export -> copy into a temp Unity project -------
     # Drives _preflight/_produce/_deliver directly (the exact steps send() runs via

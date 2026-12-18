@@ -71,6 +71,10 @@ ADAPTERS = (
         _adapter("blendertk.mat_utils.texture_path_editor", "TexturePathEditor"),
     ),
     (
+        "ForeignSceneHost",  # MayaSceneImport.SCENE_HOST
+        _adapter("blendertk.env_utils.maya_bridge._scene_import", "_SceneHost"),
+    ),
+    (
         "TransferHost",
         _adapter(
             "blendertk.uv_utils.texture_combine._transfer_host", "BlenderTransferHost"

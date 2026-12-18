@@ -696,6 +696,28 @@ try:
     check("a level is no group to add to, and no levels is no count",
           all(refusals) and len(levels_of(group)) == 4, refusals)
 
+    # A part deviation per level: each level is finished with its own, and
+    # the levels added below a group's own with the last.
+    reset()
+    with mock.patch.object(btk.LodUtils, "_drop_broken_parts", return_value=(0, 0)) as dropped:
+        (group,) = btk.LodUtils.generate([ball_of()], targets=[50, 25], deviation=None, part_deviation=[4.0, 16.0])
+    parts = [call.args[3] for call in dropped.call_args_list]
+    check("each level is held to its own part deviation",
+          len(levels_of(group)) == 3 and parts == [4.0, 16.0], parts)
+    with mock.patch.object(btk.LodUtils, "_drop_broken_parts", return_value=(0, 0)) as dropped:
+        btk.LodUtils.add_levels(group, 1, deviation=None, part_deviation=[4.0, 16.0])
+    parts = [call.args[3] for call in dropped.call_args_list]
+    check("the added levels take the last part deviation", parts == [16.0], parts)
+    reset()
+    ball = ball_of()
+    try:
+        btk.LodUtils.generate([ball], targets=[50, 25, 12], part_deviation=[4.0, 16.0])
+        refused = ""
+    except ValueError as error:
+        refused = str(error)
+    check("a part deviation list out of step with the levels is refused, nothing changed",
+          "2 part deviations for 3 levels" in refused and ball.name == "ball" and ball.parent is None, refused)
+
     # Custom normals cannot follow a level's new faces: a level's are rebuilt
     # from its own faces, soft under NORMAL_ANGLE; LOD0 keeps its own.
     reset()

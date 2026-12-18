@@ -12,7 +12,7 @@ target = bpy.utils.user_resource("SCRIPTS", path="addons/modules", create=True)
 subprocess.check_call([sys.executable, "-m", "pip", "install", "--target", target, "blendertk"])
 ```
 
-Then restart Blender. That per-user folder is one Blender already reads, so nothing is written into Blender's own install. Blender 4.x and later.
+Then restart Blender. That per-user folder is one Blender already reads, so nothing is written into Blender's own install. Blender 4.x and later; reading an FBX needs 4.5 or later.
 
 ## Calling it
 
@@ -28,16 +28,31 @@ Every class is at the package root, and so are the `*_utils` classes' methods: `
 
 ## The Maya bridge
 
-`MayaBridge` sends the selection to a fresh Maya, or writes Maya's own scene format with no Maya window; `MayaSceneImport` brings a Maya scene in the other way. Both find the Maya install on their own (`maya_path` sets it).
+`MayaBridge` sends the selection to a fresh Maya, or writes the scene as a `.ma`; `MayaSceneImport` brings a Maya scene in the other way. Blender writes and reads a `.ma` itself, with no Maya on the computer; the rest finds the Maya install on its own (`maya_path` sets it).
 
 ```python
 bridge = btk.MayaBridge()
 bridge.send()                               # the selection, in a fresh interactive Maya
-bridge.save_as("C:/out/asset.ma")           # the whole scene as a .ma, through a headless mayapy
+bridge.save_as("C:/out/asset.ma")           # the whole scene as a .ma, with no Maya installed
 btk.MayaSceneImport().import_scene("C:/in/shot.ma", rig_mode="rig")
+
 ```
 
-`rig_mode="rig"` rebuilds the scene's constraints and drivers where Blender can build them and bakes the rest; the default, `"auto"`, bakes what drives the scene. The lights arrive as lights, and the scene's units, frame rate and ranges come along.
+A `.ma` is read whole (its rig, materials, shots and lights) from its own text: nothing else runs and nothing is downloaded. What only Maya can work out is named in the log with the fix: a mesh whose modeling history was never deleted arrives as it was before those steps, and an object HumanIK or a plug-in drives stands still until its keys are baked in Maya.
+
+A scene that already holds work keeps its frame rate, and what comes in keeps its speed: at 24 frames a second, a key from frame 30 of a 30 fps scene lands on frame 24. An empty scene takes Maya's rate and range. A scene that is linked instead of imported plays by its frame numbers, as Blender plays any linked file, so link it into a scene of its own rate.
+
+An FBX, a USD or a glTF is Blender's own to read and needs no bridge: `btk.SceneImport().import_scene("C:/in/prop.fbx")` brings it in under the same frame-rate rule, its baked keys thinned. `MayaSceneImport` takes those files too and hands them to it.
+
+A `.mb` is Maya's own binary, so a headless Maya saves it as one, with mayatk where it is found (`btk.MayaSceneImport().toolkit.fetch()` downloads it once, about 6 MB, into a private folder and installs it in neither app); save it as a `.ma` yourself to open it without either.
+
+From a command line, one file in and one out: `python -m blendertk shot.ma shot.blend` (`MayaSceneImport().convert_file`). `--rig-mode rig` keeps its rigs as rigs, and `--fetch` downloads what a `.mb` needs and this computer lacks. mayatk has the same [the other way](https://github.com/m3trik/mayatk/blob/main/docs/USER_GUIDE.md#the-blender-bridge).
+
+An FBX is read through Blender's own importer, which needs Blender 4.5 or later.
+
+`rig_mode="rig"` rebuilds the scene's constraints and drivers where Blender can build them, checks them against Maya, and bakes the rest; the default, `"auto"`, bakes what drives the scene. A rebuilt rig's controls arrive drawn at their size, so they can be seen and moved. A baked rig's controls, constraints and IK handles drive nothing once its motion is keys, so they are dropped. An animator's keys arrive as Maya keyed them, tangents, weights, steps and cycles included, and keys set in Blender go back to Maya as they were set; only what a bake keyed on every frame is thinned. The lights arrive as lights, and the scene's units, frame rate and ranges come along. A mesh under a deformer only Maya works out (a wave, a lattice, a simulation) arrives playing as blend shapes where Maya saved the `.ma` for the bridge; one that cannot, such as a deformer after the skin, is named in the log. A group that takes nothing from its parent, under one both turned and scaled unevenly, stands sheared in Maya; Blender's own transform holds no shear, so that group's place comes off while what it carries stays right.
+
+Each conversion stands alone. A scene that came from Maya goes back as the Blender scene it is: a key as a key, a rig rebuilt where the file can state it, and the rest as keyed joints. Nothing is kept of the Maya scene it came from, so what only Maya holds (construction history, a deformer Blender has no like of) is not in the file that returns.
 
 ## Driving Blender from outside
 

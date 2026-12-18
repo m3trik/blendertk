@@ -2,7 +2,7 @@
 [![PyPI](https://img.shields.io/pypi/v/blendertk.svg)](https://pypi.org/project/blendertk/)
 [![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![Blender](https://img.shields.io/badge/Blender-4.x+-orange.svg)](https://www.blender.org/)
-[![Tests](https://img.shields.io/badge/Tests-9008%20passed-brightgreen.svg)](../tests/)
+[![Tests](https://img.shields.io/badge/Tests-9139%20passed-brightgreen.svg)](../tests/)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2C%20Linux-lightgrey.svg)
 
 # blendertk
@@ -55,7 +55,7 @@ target = bpy.utils.user_resource("SCRIPTS", path="addons/modules", create=True)
 subprocess.check_call([sys.executable, "-m", "pip", "install", "--target", target, "blendertk"])
 ```
 
-Then restart Blender. That per-user folder is one Blender already reads, so nothing is written into Blender's own install. Blender 4.x and later.
+Then restart Blender. That per-user folder is one Blender already reads, so nothing is written into Blender's own install. Blender 4.x and later; reading an FBX needs 4.5 or later.
 <!-- /embed -->
 
 ## For scripts and agents

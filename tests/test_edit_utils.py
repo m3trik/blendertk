@@ -58,6 +58,106 @@ try:
         any(m.type == "DECIMATE" for m in o.modifiers),
     )
 
+    # decimate symmetry: an object axis (the modifier's, in object space); True is the former X
+    def decimate_mod(o):
+        return next((m for m in o.modifiers if m.type == "DECIMATE"), None)
+
+    for asked, axis in (("y", "Y"), ("Z", "Z")):
+        reset()
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2)
+        o = bpy.context.active_object
+        btk.decimate(o, target=70.0, symmetry=asked, apply=False)
+        mod = decimate_mod(o)
+        check(
+            f"decimate symmetry={asked!r} holds the modifier about {axis}",
+            mod is not None and mod.use_symmetry and mod.symmetry_axis == axis,
+            f"{mod and (mod.use_symmetry, mod.symmetry_axis)}",
+        )
+    reset()
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2)
+    o = bpy.context.active_object
+    import warnings
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        btk.decimate(o, target=70.0, symmetry=True, apply=False)
+    mod = decimate_mod(o)
+    check(
+        "decimate symmetry=True is the former switch: about X, with a notice",
+        mod is not None and mod.use_symmetry and mod.symmetry_axis == "X"
+        and any("symmetry" in str(w.message) for w in caught),
+        f"{mod and (mod.use_symmetry, mod.symmetry_axis)} {[str(w.message) for w in caught]}",
+    )
+    reset()
+    bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=2)
+    o = bpy.context.active_object
+    n0 = faces(o)
+    try:
+        btk.decimate(o, target=50.0, symmetry="w")
+        refused = ""
+    except ValueError as error:
+        refused = str(error)
+    check(
+        "decimate refuses a symmetry that is no object axis, before anything changes",
+        "object axis" in refused and faces(o) == n0 and not o.modifiers,
+        refused,
+    )
+
+    def mirrored_sphere(axis, seed=1):
+        """A UV sphere whose every point is moved at random, each move mirrored
+        across the plane normal to *axis*: symmetric about that object axis alone."""
+        import random
+
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=24)
+        o = bpy.context.active_object
+        points = [tuple(v.co) for v in o.data.vertices]
+        index = {tuple(round(c, 4) for c in p): i for i, p in enumerate(points)}
+        rng = random.Random(seed)
+        moved = list(points)
+        for i, point in enumerate(points):
+            if point[axis] < -1e-5:
+                continue
+            step = [rng.uniform(-0.12, 0.12) for _ in range(3)]
+            if abs(point[axis]) <= 1e-5:
+                step[axis] = 0.0
+            moved[i] = tuple(c + s for c, s in zip(point, step))
+            if point[axis] > 1e-5:
+                twin = list(point)
+                twin[axis] = -twin[axis]
+                step[axis] = -step[axis]
+                moved[index[tuple(round(c, 4) for c in twin)]] = tuple(c + s for c, s in zip(twin, step))
+        for i, point in enumerate(moved):
+            o.data.vertices[i].co = point
+        o.rotation_euler = (0.17, 0.35, 0.52)  # turned and moved: the axis stays the object's
+        o.location = (3.0, 2.0, 1.0)
+        return o
+
+    def mirrored_share(o, axis, tolerance=0.01):
+        cell = lambda p: tuple(round(c / tolerance) for c in p)
+        points = [tuple(v.co) for v in o.data.vertices]
+        cells = {cell(p) for p in points}
+        near = [(0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+
+        def mirrored(point):
+            twin = list(point)
+            twin[axis] = -twin[axis]
+            at = cell(twin)
+            return any(tuple(a + b for a, b in zip(at, step)) in cells for step in near)
+
+        return sum(mirrored(p) for p in points) / len(points)
+
+    for axis, name in enumerate("xyz"):
+        reset()
+        held, loose = mirrored_sphere(axis), mirrored_sphere(axis)
+        btk.decimate(held, target=40.0, symmetry=name)
+        btk.decimate(loose, target=40.0)
+        share, without = mirrored_share(held, axis), mirrored_share(loose, axis)
+        check(
+            f"decimate symmetry={name!r} keeps a mesh symmetric about its own {name.upper()}",
+            share > 0.9 and share > without,
+            f"{share:.3f} mirrored, {without:.3f} without",
+        )
+
     # dissolve_coplanar: a flat subdivided grid collapses coplanar faces -> fewer faces
     reset()
     bpy.ops.mesh.primitive_plane_add()

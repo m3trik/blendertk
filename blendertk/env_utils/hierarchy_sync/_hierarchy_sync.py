@@ -4,7 +4,7 @@
 
 Diffs the current scene's object hierarchy against a reference object set (in practice, a
 ``.blend`` linked in as a library — Blender's closest analog of Maya's namespace-sandboxed
-reference import; an ``.fbx`` reference is first converted to a throwaway ``.blend`` by
+reference import; an ``.fbx`` or a Maya scene is first converted to a throwaway ``.blend`` by
 :func:`stage_reference_blend` so the pipeline stays format-agnostic; see
 ``hierarchy_sync_session.HierarchySyncSession`` for how the library is staged/torn down),
 then repairs drift: create stub Empties for missing nodes, quarantine extras, fix reparented /
@@ -848,7 +848,7 @@ class HierarchySync(ptk.LoggingMixin):
 
     @classmethod
     def get_supported_formats(cls) -> List[str]:
-        """Extensions (``.blend``, ``.fbx``) a reference may have (mirror of mayatk's
+        """Extensions (``.blend``, ``.fbx``, ``.ma``, ``.mb``) a reference may have (mirror of mayatk's
         ``NamespaceSandbox.get_supported_formats``).
 
         The one place the panel asks before offering a file: the reference
@@ -856,15 +856,18 @@ class HierarchySync(ptk.LoggingMixin):
         :meth:`stage_reference_blend` gates on it, so a format staged here shows
         up there without a second, drifting copy.
         """
-        return [".blend", ".fbx"]
+        from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
+
+        return [".blend", ".fbx", *MayaSceneImport.SCENE_EXTENSIONS]
 
     @staticmethod
     def stage_reference_blend(reference_path: str, logger=None):
         """Return a ``.blend`` path to link as the reference, converting other scene formats.
 
-        A ``.blend`` reference is staged directly. Any other supported scene format (currently
-        ``.fbx``) is converted to a throwaway temp ``.blend`` **in a fresh headless Blender**
-        (:data:`_FBX_STAGE_WORKER` via :class:`~blendertk.env_utils.blender_connection.BlenderConnection`)
+        A ``.blend`` reference is staged directly. Any other supported format is converted to a
+        throwaway temp ``.blend`` **in a fresh headless Blender** (an ``.fbx``:
+        :data:`_FBX_STAGE_WORKER` via :class:`~blendertk.env_utils.blender_connection.BlenderConnection`;
+        a Maya scene: ``MayaSceneImport.convert_file``, as the Reference Manager converts one)
         so the whole linked-library Diff/Pull pipeline stays format-agnostic (an FBX reference becomes
         indistinguishable from a ``.blend`` one). mayatk imports FBX straight into an isolating Maya
         namespace; Blender object names are global to a ``.blend``, so importing the FBX into the
@@ -874,7 +877,7 @@ class HierarchySync(ptk.LoggingMixin):
         never mutates the user's scene.
 
         Args:
-            reference_path: the reference ``.blend`` or ``.fbx``.
+            reference_path: the reference, of one of :meth:`get_supported_formats`.
             logger: optional ``ptk`` logger for progress/error reporting.
 
         Returns:
@@ -900,6 +903,7 @@ class HierarchySync(ptk.LoggingMixin):
 
         import bpy
         from blendertk.env_utils.blender_connection import BlenderConnection
+        from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
 
         _log(
             "progress",
@@ -921,6 +925,13 @@ class HierarchySync(ptk.LoggingMixin):
             except OSError:
                 pass
             return None, None
+
+        if ext in MayaSceneImport.SCENE_EXTENSIONS:
+            try:
+                MayaSceneImport().convert_file(reference_path, temp_blend)
+            except Exception as e:  # noqa: BLE001 — as below: reported, never raised
+                return _fail(f"Could not convert {os.path.basename(reference_path)}: {e}")
+            return temp_blend, temp_blend
 
         # Blender ignores PYTHONPATH: the worker imports through FbxUtils.import_fbx
         # (every take's animation), so hand it the roots that make the toolkit importable.

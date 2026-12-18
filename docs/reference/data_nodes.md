@@ -40,7 +40,7 @@ state.
 | Writer stamp | the scene file spelled from its own project | the same, except a UNC path keeps its leading `\\`: a forward-slash `//` reads as Blender's file-relative prefix |
 | Files written since the last save (`ptk.PendingFiles`: a bake's lightmaps wait in a session folder until the save) | committed at `kBeforeSave` of the open scene; an autosave or a `.ma` export is a copy and commits nothing; dropped at `kAfterOpen` / `kAfterNew` | committed in `save_pre`, after the records are re-spelled (the target does not exist yet, so a stamp naming it would read as a gone file's). `save_pre` cannot tell a Save As from a Save Copy (both hand it the new path while `bpy.data.filepath` is still the old one), so both commit as a fork: nothing over a file the open one reads, a taken name moved to the next free one. After a copy, the open file keeps the records the commit wrote (its maps are home, no longer in the session): a copy can cost the open file a name, never a map. Dropped at `load_post`: an open, a revert, or File ▸ New |
 | Before-export hook | `kBeforeExport` republishes opted-in records for any FBX export | **none** -- `bpy.app.handlers` has no FBX-export event, so a plain File ▸ Export ships whatever the carrier holds; producers also publish at authoring time (`FbxUtils.publish_authored`), and `enable_export_producer` records the opt-in for parity |
-| Stagers (`FbxUtils.STAGERS`) | one-way migrations (an old shadow plane's keyed fade, `lightmap_folder_hints`) | the same. The Scene Exporter stages them all; a hand-off bridge runs only the rows it names (`export_stagers`). Session stagers (the shadow preview) `prepare` in every bracket and before a publish outside one, but `finish` only when a bracket closes |
+| Stagers (`FbxUtils.STAGERS`) | one-way migrations (an old shadow plane's keyed fade, `lightmap_folder_hints`) | the same. The Scene Exporter and every hand-off bridge stage them all. Session stagers (the shadow preview) `prepare` in every bracket and before a publish outside one, but `finish` only when a bracket closes |
 | Crossing a carrier's non-record properties | value and curve move | the value moves; the curve does not |
 
 ## What the export carries
@@ -127,7 +127,9 @@ through Blender's own routes:
 
 `DataNodes.OWNERS` names the Blender owners (`ShotStore`, `KeyStash`,
 `EmissiveGroups`); there is no bake-session owner -- a Blender bake parks
-nothing beside its record. An emissive group's faces wear its copies, plain
+nothing beside its record. `SubstanceEngine` keeps nothing beside its record
+either: its row gives the store the record it declares, the mesh last sent to
+Painter. An emissive group's faces wear its copies, plain
 materials a make-local carries with the mesh; its hand-off payload (per copy
 its group, base material, strength and emission keys) crosses a bridge.
 

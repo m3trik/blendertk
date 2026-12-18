@@ -325,6 +325,9 @@ class BlenderTestRunner:
                 f"TIMEOUT {suite.name}: no result after {self.suite_timeout}s "
                 "(process killed)"
             )
+            # Where it stopped: what hangs once in a while is found by nothing else.
+            for line in stdout.splitlines()[-5:]:
+                self._print_detail(f"  last said: {line}")
             return False, 0, 1, False
         return self._verdict(suite, stdout.splitlines(), stderr)
 
@@ -364,8 +367,11 @@ class BlenderTestRunner:
                 timeout=self.suite_timeout,
                 env=env,
             )
-        except subprocess.TimeoutExpired:
-            return "", "", True
+        except subprocess.TimeoutExpired as expired:
+            said = expired.stdout or ""
+            if isinstance(said, bytes):  # undecoded, off Windows
+                said = said.decode("utf-8", "replace")
+            return said, "", True
         return proc.stdout or "", proc.stderr or "", False
 
     def _keep_session(self, tag: str = "") -> Any:

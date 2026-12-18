@@ -7,8 +7,8 @@ selected template for these tokens, shows only the matching widgets, and substit
 values into the template before launching Maya (via :func:`StrUtils.replace_delimited`).
 
 Export-affecting knobs (``INCLUDE_MATERIALS`` / ``APPLY_UNIT_SCALE`` / ``INCLUDE_ANIMATION`` /
-``TRIANGULATE``) are read by :class:`MayaBridge` to configure the
-Blender-side FBX export; import-affecting knobs (``CLEAR_SCENE`` / ``FRAME_VIEW``) are substituted
+``TRIANGULATE``) are read by :class:`MayaBridge` as it writes the
+scene to send; import-affecting knobs (``CLEAR_SCENE`` / ``FRAME_VIEW``) are substituted
 into the Maya import template. Each template references the subset it exposes.
 
 Counterpart of :mod:`mayatk.env_utils.blender_bridge.parameters` (the Maya->Blender direction).
@@ -33,7 +33,6 @@ PARAMS: "dict[str, AttributeSpec]" = {
     # Shared across every hand-off bridge (uitk owns the one spec);
     # resolved by the DCC bridge-slots base.
     "SCOPE": _BridgeParams.scope_spec(default=DEFAULTS["SCOPE"]),
-    "CARRIER": _BridgeParams.carrier_spec(default=DEFAULTS["CARRIER"]),
     "INCLUDE_MATERIALS": AttributeSpec(
         key="INCLUDE_MATERIALS",
         label="Include Materials",
@@ -79,7 +78,7 @@ PARAMS: "dict[str, AttributeSpec]" = {
         default=DEFAULTS["APPLY_UNIT_SCALE"],
         tooltip=(
             "Bake Blender units (m) into the payload so Maya reads the correct real-world\n"
-            "size (FBX: apply_unit_scale; USD: the layer is written in centimeters).\n"
+            "size.\n"
             "Off preserves the raw numeric values."
         ),
     ),
@@ -101,11 +100,10 @@ PARAMS: "dict[str, AttributeSpec]" = {
             "memberships, markers, locked gaps and the samples planted on shot bounds)\n"
             "and the Emissive Groups (slots, defaults, face membership) -- rebuilt 1:1 on\n"
             "the far side.\n\n"
-            "FBX and USD have no place of their own for them, so they travel as data in\n"
-            "the file's header (with the materials). Memberships are scoped to what is\n"
-            "sent; the shots themselves always cross. A scene that already has shots or\n"
-            "groups gains the sent ones beside its own instead of losing them, and\n"
-            "anything renamed or re-slotted on the way is named in the log.\n\n"
+            "Memberships are scoped to what is sent; the shots themselves always cross.\n"
+            "A scene that already has shots or groups gains the sent ones beside its own\n"
+            "instead of losing them, and anything renamed or re-slotted on the way is\n"
+            "named in the log.\n\n"
             "Turn it off for a pure asset hand-off, or when the scene's data is not the\n"
             "receiving scene's business."
         ),

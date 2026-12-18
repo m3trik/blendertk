@@ -111,7 +111,7 @@ class _GraphCollectorInternal:
 
     @classmethod
     def _image(cls, image, map_types: Dict[str, Optional[str]], files: bool) -> Dict[str, Any]:
-        import bpy
+        from blendertk.mat_utils._mat_utils import MatUtils
 
         entry: Dict[str, Any] = {}
         if map_types.get(image.name):
@@ -122,7 +122,7 @@ class _GraphCollectorInternal:
         if image.packed_file:
             entry["stored"] = True
         if files and image.filepath:
-            entry["file"] = bpy.path.abspath(image.filepath, library=image.library).replace("\\", "/")
+            entry["file"] = MatUtils._abspath(image).replace("\\", "/")
         return entry
 
     @staticmethod

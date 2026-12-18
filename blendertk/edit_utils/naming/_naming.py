@@ -204,23 +204,25 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
 
         plan = []
         for old_name, new_name in pairs:
-            if retain_suffix:
-                new_name = ptk.retain_suffix(old_name, new_name, valid_suffixes)
-            new_name = cls.strip_illegal_chars(new_name)
-            # Collapse the separator residue that strip/replace formatting
-            # leaves behind (removing a token from 'a__tok__tokB' yields
-            # 'a____B'). An explicit '__' typed in the pattern is honored.
-            # Mirrors mayatk's Naming.rename.
-            if collapse_padding and "__" not in to:
-                collapsed = ptk.collapse_delimiter_runs(new_name)
-                if collapsed:
-                    new_name = collapsed
+            if new_name != old_name:  # a name the pattern left alone stays as it is
+                if retain_suffix:
+                    new_name = ptk.retain_suffix(old_name, new_name, valid_suffixes)
+                new_name = cls.strip_illegal_chars(new_name)
+                # Collapse the separator residue that strip/replace formatting
+                # leaves behind (removing a token from 'a__tok__tokB' yields
+                # 'a____B'). An explicit '__' typed in the pattern is honored.
+                # Mirrors mayatk's Naming.rename.
+                if collapse_padding and "__" not in to:
+                    collapsed = ptk.collapse_delimiter_runs(new_name)
+                    if collapsed:
+                        new_name = collapsed
             obj = name_to_obj.get(old_name)
             if obj is not None:
                 plan.append((obj, old_name, new_name))
 
         if not plan and objects:
-            cls.logger.warning(f"No objects matched '{fltr}'.")
+            # No period: after a pattern it reads as part of it.
+            cls.logger.warning(f"No objects matched '{fltr}'")
             return [o.name for o in objects]
 
         title = f"Rename{f' — matching {fltr!r}' if fltr else ''}"
