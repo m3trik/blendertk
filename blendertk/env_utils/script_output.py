@@ -37,7 +37,6 @@ transcript) — **observably**: the reason is logged. Module API mirrors mayatk'
 """
 
 import sys
-import json
 import threading
 from typing import Optional
 
@@ -269,12 +268,9 @@ class ScriptConsole:
     @classmethod
     def _load_state(cls) -> dict:
         path = cls._state_path()
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                state = json.load(f)
-            return state if isinstance(state, dict) else {}
-        except Exception:  # missing/corrupt/unreadable → default hidden
-            return {}
+        # missing/corrupt/unreadable → default hidden
+        state = ptk.FileUtils.read_json(path) if path else None
+        return state if isinstance(state, dict) else {}
 
     @classmethod
     def _save_state(cls, visible: bool, height: Optional[int] = None) -> None:
@@ -286,8 +282,7 @@ class ScriptConsole:
         if height:
             state["height"] = int(height)
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(state, f)
+            ptk.FileUtils.write_json(path, state, indent=None)
         except Exception:
             pass  # persistence is best-effort; never break the console over it
 

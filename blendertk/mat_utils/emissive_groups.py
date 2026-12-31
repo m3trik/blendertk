@@ -37,6 +37,7 @@ from typing import Any, Dict, List, Optional, Sequence
 import pythontk as ptk
 
 from blendertk.core_utils._core_utils import CoreUtils
+from blendertk.core_utils.fcurves import Fcurves
 from blendertk.node_utils.data_nodes import DataNodes
 
 FaceMap = Dict[str, List[int]]
@@ -57,7 +58,7 @@ class _BlenderEmissiveGroupsInternal:
     #: is said (:meth:`extra_warnings`), its fix to delete it.
     PROXY_MARKER = "emissiveGroupProxy"
     #: Material settings a copy keeps in step with its base, beside its nodes.
-    SETTINGS = ("surface_render_method", "blend_method", "use_backface_culling", "alpha_threshold")
+    SETTINGS = ("surface_render_method", "use_backface_culling", "alpha_threshold")
     #: Node properties that are the editor's (where a node sits, how it is
     #: drawn), never the material's: left out of what a copy keeps in step.
     EDITOR_PROPS = frozenset(
@@ -180,7 +181,7 @@ class _BlenderEmissiveGroupsInternal:
     @classmethod
     def _fcurve(cls, material: str):
         """The fcurve keying *material*'s emission scalar, or ``None``: its node
-        tree's, read slot-aware and legacy-safe (``CoreUtils.animating_fcurves``)."""
+        tree's, read slot-aware (``CoreUtils.animating_fcurves``)."""
         mat = cls._mat(material)
         socket = cls._socket(material)
         tree = getattr(mat, "node_tree", None)
@@ -599,11 +600,7 @@ class BlenderEmissiveGroups(_BlenderEmissiveGroupsInternal, ptk.PureEmissiveGrou
         if fc is None:
             self.set_emission(material, self.emission(material) * factor)
             return
-        for k in fc.keyframe_points:
-            k.co[1] *= factor
-            k.handle_left[1] *= factor
-            k.handle_right[1] *= factor
-        fc.update()
+        Fcurves.map_values(fc, factor)
 
     # Tint ----------------------------------------------------------------
 

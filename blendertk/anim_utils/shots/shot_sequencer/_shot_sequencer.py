@@ -16,7 +16,7 @@ DCC swaps versus the Maya original (by design, not gaps):
     * **Keys move in place.** Maya needs ``keyframe option='over'`` and a
       tangent-preserving cut-and-recreate fallback; writing
       ``keyframe_point.co[0]`` has no neighbour clamp and the point's
-      interpolation/handles travel with it, so :meth:`move_curve_keys` /
+      interpolation/handles travel with it, so :meth:`_commit_curve_move` /
       :meth:`recreate_curve_keys` collapse to one direct move.
     * **Audio = VSE sound strips.** Maya's keyed carrier tracks become strips
       (``AudioUtils.shift_clips_in_range``); a strip's position *is* its keyed
@@ -45,8 +45,10 @@ DCC swaps versus the Maya original (by design, not gaps):
       (``scene_edit``'s handle), the twin of Maya discarding an empty chunk.
 """
 
+import bisect
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+import math
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from pythontk import KeyCurve, ShotPlanner, ShotStore
 from pythontk import ShotSequencer as _ShotSequencerCore
@@ -128,7 +130,7 @@ class _ShotSequencerInternal(object):
         ]
 
     @staticmethod
-    def _fcurve_moves_in(
+    def _curve_moves_in(
         fc, start, end, value_tolerance: float = 1e-4, evaluated: bool = False
     ) -> bool:
         """True when *fc* has keys inside ``[start, end]`` whose values vary by
@@ -150,7 +152,7 @@ class _ShotSequencerInternal(object):
     ) -> bool:
         """True when any transform channel of *obj* varies by > *value_tolerance* in ``[start, end]``."""
         return any(
-            _ShotSequencerInternal._fcurve_moves_in(
+            _ShotSequencerInternal._curve_moves_in(
                 fc, start, end, value_tolerance, evaluated=evaluated
             )
             for fc in _ShotSequencerInternal._transform_fcurves(obj)
@@ -183,23 +185,6 @@ class _ShotSequencerInternal(object):
         if i1 <= i0:
             return None
         return i0
-
-    @classmethod
-    def _same_value(cls, fc, t_a: float, t_b: float, eps: float = _SLOP) -> bool:
-        """Whether *fc*'s keys at *t_a* and *t_b* hold the same value (to
-        ``1e-6``, relative above 1) -- a pose already waiting at *t_b*."""
-        ia, ib = cls._key_index_at(fc, t_a, eps), cls._key_index_at(fc, t_b, eps)
-        if ia is None or ib is None:
-            return False
-        a, b = fc.keyframe_points[ia].co[1], fc.keyframe_points[ib].co[1]
-        return abs(a - b) <= 1e-6 * max(1.0, abs(a), abs(b))
-
-    @classmethod
-    def _any_key_at(cls, curves, frame: float, eps: float = _SLOP) -> bool:
-        """Whether any fcurve of *curves* holds a key within *eps* of *frame*:
-        the ``seam_keyed`` question ``ShotStore.enclosing_bounds`` asks of the
-        curves a landing rides on (mirror of mayatk's)."""
-        return any(cls._key_index_at(fc, frame, eps) is not None for fc in curves)
 
     @staticmethod
     def _retime_fcurve(
@@ -289,20 +274,238 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         """A Blender scene is reachable (``bpy`` importable); else bounds only."""
         return _ShotSequencerInternal._scene() is not None
 
-    def _curve_exists(self, curve: str) -> bool:
-        """A ledger key resolves to a live fcurve (:meth:`_fcurve_for_key`);
-        without a scene nothing is known gone."""
-        if not self._scene_available():
-            return True
-        return _ShotSequencerInternal._fcurve_for_key(curve) is not None
+    def _curve_for_key(self, key: str):
+        """The live fcurve a ledger key names (:meth:`_fcurve_for_key`); without
+        a scene nothing is known gone, so the key stands."""
+        return self._fcurve_for_key(key) if self._scene_available() else key
 
-    def _move_content_keys(
-        self, objects, env_lo, env_hi, delta, lo_open=False, hi_closed=False
-    ) -> None:
-        """Move the envelope's keyed content (:meth:`_batch_move_keys`)."""
-        self._batch_move_keys(
-            objects, env_lo, env_hi, delta, lo_open=lo_open, hi_closed=hi_closed
+    def _keyed_curves(self, objects) -> list:
+        """``(ledger key, fcurve)`` of *objects*, linked duplicates' shared
+        ones once (:meth:`_named_fcurves`)."""
+        return [
+            (self._fc_key(name, fc), fc)
+            for name, fc in self._named_fcurves(sorted(objects or ()))
+        ]
+
+    def _object_curves(self, obj: str, attr: Optional[str] = None) -> list:
+        """:meth:`_fcurves_of`, each beside its ledger key."""
+        return [(self._fc_key(obj, fc), fc) for fc in self._fcurves_of(obj, attr)]
+
+    def _content_curves(self, obj: str) -> list:
+        """*obj*'s transform channels, each beside its ledger key."""
+        o = self._object(obj)
+        curves = [] if o is None else self._transform_fcurves(o)
+        return [(self._fc_key(obj, fc), fc) for fc in curves]
+
+    @staticmethod
+    def _curve_label(key: str, fc) -> str:
+        """``<action>.<data path>``: the ledger's key names a slot by number."""
+        return f"{getattr(fc.id_data, 'name', '?')}.{fc.data_path}"
+
+    def _object_key_times(self, obj: str, window=None) -> List[float]:
+        return sorted(
+            {
+                round(t, 6)
+                for fc in self._fcurves_of(obj, None)
+                for t in self._key_times(fc, window)
+            }
         )
+
+    @staticmethod
+    def _points_in(fc, lo: float, hi: float) -> list:
+        """*fc*'s keyframe points inside ``[lo, hi]``, those alone read: a baked
+        curve holds thousands."""
+        points = fc.keyframe_points
+        first = bisect.bisect_left(points, lo, key=lambda k: k.co.x)
+        last = bisect.bisect_right(points, hi, key=lambda k: k.co.x)
+        return [points[i] for i in range(first, last)]
+
+    @classmethod
+    def _key_times(cls, fc, window=None) -> List[float]:
+        if window is None:
+            return AnimUtils.key_times(fc)
+        return [kp.co.x for kp in cls._points_in(fc, *window)]
+
+    @classmethod
+    def _key_values(cls, fc, lo: float, hi: float) -> List[float]:
+        return [kp.co.y for kp in cls._points_in(fc, lo, hi)]
+
+    @classmethod
+    def _key_shapes(cls, fc, lo: float, hi: float) -> List[Tuple[bool, str, str]]:
+        """A half is level by where its handle sits, whatever its type; an AUTO
+        / AUTO_CLAMPED handle is Blender's derived tangent."""
+
+        def half(kp, side: str) -> str:
+            if abs(getattr(kp, side)[1] - kp.co[1]) <= _POSE_TOL:
+                return "level"
+            derived = getattr(kp, f"{side}_type") in _DERIVED_HANDLES
+            return "derived" if derived else "set"
+
+        return [
+            (
+                kp.interpolation in _FLAT_SPAN_INTERPOLATIONS,
+                half(kp, "handle_left"),
+                half(kp, "handle_right"),
+            )
+            for kp in cls._points_in(fc, lo, hi)
+        ]
+
+    @staticmethod
+    def _holds_past(fc, last: bool) -> bool:
+        """CONSTANT extrapolation: one setting for both sides."""
+        return fc.extrapolation == "CONSTANT"
+
+    @staticmethod
+    def _repeats_keys(fc) -> bool:
+        """A Cycles modifier that is on and cycles on a side: the one modifier
+        that plays the keys again."""
+        return any(
+            m.type == "CYCLES"
+            and not m.mute
+            and (m.mode_before != "NONE" or m.mode_after != "NONE")
+            for m in fc.modifiers
+        )
+
+    @staticmethod
+    def _plays(fc, frames: List[float]) -> List[float]:
+        return [float(fc.evaluate(t)) for t in frames]
+
+    @staticmethod
+    def _open_curves(curves) -> list:
+        """Not one whose action is linked from another file: Blender moves no
+        key of it, and the next load takes back whatever else was written there."""
+        return [fc for fc in curves if fc.id_data.is_editable]
+
+    @staticmethod
+    def _cut_keys(fc, lo: float, hi: float) -> bool:
+        if ShotSequencer._keeps_keys(fc):
+            return False
+        times = AnimUtils.key_times(fc)
+        i0, i1 = AnimUtils.window_indices(times, lo, hi)
+        cut = False
+        for i in range(i1 - 1, i0 - 1, -1):
+            try:
+                fc.keyframe_points.remove(fc.keyframe_points[i])
+                cut = True
+            except (RuntimeError, TypeError):
+                break  # locked or library-linked curve -- leave it as it was
+        if cut:
+            fc.update()
+        return cut
+
+    def _copy_keys(self, key: str, fc, times: list, delta: float) -> int:
+        """Whole records (:attr:`_COPIED_KEY_PROPS`: value, both handles and
+        their types, interpolation, easing, key type)."""
+        wanted = set(times)
+        records = [
+            self._key_record(kp) for kp in fc.keyframe_points if kp.co[0] in wanted
+        ]
+        self._clear_destination(fc, times, delta, ledger=self.ledger, ledger_key=key)
+        for rec in records:
+            kp = self._insert_in_place(fc, rec["co"][0] + delta, rec["co"][1])
+            self._write_record(kp, rec, delta)
+        fc.update()
+        return len(records)
+
+    @classmethod
+    def _write_record(cls, kp, rec: dict, delta: float = 0.0) -> None:
+        """Give *kp* what *rec* (:meth:`_key_record`) read, *delta* frames on."""
+        for name in cls._COPIED_KEY_PROPS[3:]:
+            setattr(kp, name, rec[name])
+        # Types before positions: a positioned (FREE / ALIGNED) handle
+        # keeps what is written to it, a derived one re-derives.
+        for side in cls._COPIED_KEY_PROPS[:3]:
+            setattr(kp, side, (rec[side][0] + delta, rec[side][1]))
+
+    def _remember_keys(self, fc, _beside):
+        """Every key's: one put in frees the curve's derived handles first."""
+        props = self._COPIED_KEY_PROPS
+        was = {name: AnimUtils._key_array(fc, name) for name in props}
+
+        def as_it_was() -> None:
+            times = AnimUtils.key_times(fc)
+            at = [self._nearest_index(times, t, _KEY_MERGE) for t in was["co"][:, 0]]
+            there = [i for i, j in enumerate(at) if j is not None]
+            for name in props:
+                now = AnimUtils._key_array(fc, name)
+                now[[at[i] for i in there]] = was[name][there]
+                fc.keyframe_points.foreach_set(name, now.ravel())
+            fc.update()
+
+        return as_it_was
+
+    def _insert_pins(self, wanted) -> Tuple[List[Tuple[str, float]], int]:
+        """The respace pin's writer (:meth:`_insert_shape_keys`), called only
+        for a curve with a frame it can pin (:meth:`_pinnable`): it freezes the
+        curve's derived handles first, which a curve already pinned must not
+        pay on every edit.  A key within Blender's merge distance of a frame is
+        put ON it, as the respace pin does (BTK-SHOTS-7).  An eased segment
+        cannot be split: it is keyed, and each part takes the ease that plays
+        nearest it (:meth:`_keep_ease`)."""
+        inserted: List[Tuple[str, float]] = []
+        moved = 0
+        for key, fc, frames in wanted:
+            poses, parts = self._ease_parts(fc, AnimUtils.key_times(fc), frames)
+            for frame, value in poses.items():  # an ease is keyed, not split
+                times = AnimUtils.key_times(fc)
+                if self._key_held_pose(fc, frame, None, times, None, value):
+                    inserted.append((key, frame))
+            for part in parts:
+                self._keep_ease(fc, *part)
+            frames = [t for t in frames if self._pinnable(fc, t)]
+            if not frames:
+                continue
+            before = AnimUtils.key_times(fc)
+            new = self._insert_shape_keys(
+                fc, frames, ledger=self.ledger, ledger_key=key
+            )
+            inserted.extend((key, t) for t in new)
+            if not new and AnimUtils.key_times(fc) != before:
+                moved += 1
+        return inserted, moved
+
+    def _motion_segments(
+        self, nodes, shot, ignore, motion_rate, ignore_holds
+    ) -> List[Dict[str, Any]]:
+        """:class:`~blendertk.SegmentKeys`, the port of Maya's."""
+        from blendertk.anim_utils.segment_keys import SegmentKeys
+
+        return SegmentKeys.collect_segments(
+            nodes,
+            split_static=True,
+            ignore=ignore,
+            time_range=(shot.start, shot.end),
+            ignore_holds=ignore_holds,
+            ignore_visibility_holds=True,
+            motion_only=True,
+            motion_rate=motion_rate,
+        )
+
+    def _audio_events(self) -> dict:
+        """The VSE sound strips."""
+        from blendertk.audio_utils._audio_utils import AudioUtils
+
+        return AudioUtils.read_all_events()
+
+    def _is_gap_hold(self, fc, t: float, claim) -> bool:
+        """Still ``CONSTANT``, on the key the claim describes (by value and
+        left handle; a format-1 claim by its easing)."""
+        kp = self._key_at(fc, t)
+        return kp.interpolation == "CONSTANT" and self.ledger.is_same_key(
+            claim, kp.easing, kp.co[1], in_half=self._handle_snapshot(kp)[2]
+        )
+
+    def _take_back_hold(self, fc, t: float, claim) -> None:
+        """The interpolation as it was, and derived handles free to derive
+        again: no longer a seam, nothing holds them (format 2, maintainer
+        2026-10-11)."""
+        kp = self._key_at(fc, t)
+        kp.interpolation = self._own_interpolation(claim[1])
+        held = str(claim[0]).split("|")
+        if claim.in_half is not None and len(held) == 2:
+            if any(kind in _NEIGHBOUR_HANDLES for kind in held):
+                kp.handle_left_type, kp.handle_right_type = held
+        fc.update()
 
     def _move_audio_sequence(self, seq: Dict[str, Any], delta: float) -> None:
         """Shift one VSE sound strip (a strip's position IS its keyed state)."""
@@ -312,58 +515,20 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
             seq["start"], seq["end"], delta, names=[seq["obj"]]
         )
 
-    def _object_key_probe(self, obj: str):
-        """``frame -> bool`` over *obj*'s fcurves (:meth:`_any_key_at`)."""
-        curves = self._fcurves_of(obj, None)
-        return lambda frame: _ShotSequencerInternal._any_key_at(curves, frame)
-
-    def _ledger_curves(self, obj: str, attr: Optional[str] = None) -> List[str]:
-        """The ledger's keys for *obj*'s curves: the fcurves driving *attr*,
-        or every one on *obj* (:meth:`_ShotSequencerInternal._fc_key`)."""
-        return [
-            _ShotSequencerInternal._fc_key(obj, fc) for fc in self._fcurves_of(obj, attr)
-        ]
-
-    def _animator_times_in(self, obj: str, attr: Optional[str], window) -> List[float]:
-        """The animator's key times on *obj*'s (*attr*'s) fcurves inside *window*."""
-        found: List[float] = []
-        for fc in self._fcurves_of(obj, attr):
-            found.extend(self._animator_key_times(obj, fc, window))
-        return found
+    def _curves_keyed_in(self, objects, window) -> list:
+        """``(object, times, plays)`` for each fcurve of *objects* the animator
+        keyed inside *window*: those key times, and the value it plays at a
+        frame (mirror of mayatk's)."""
+        if _ShotSequencerInternal._scene() is None:
+            return []
+        out = []
+        for name, fc in self._named_fcurves(sorted(objects or ())):
+            times = self._animator_key_times(self._fc_key(name, fc), fc, window)
+            if times:
+                out.append((name, times, fc.evaluate))
+        return out
 
     # ---- Blender-specific behavior (differs from mayatk; kept deliberately) --
-
-    def slide_shot(
-        self,
-        shot_id: int,
-        new_start: float,
-        direction: str = "downstream",
-        _enforce: bool = True,
-    ) -> float:
-        """Slide a shot intact to *new_start*, rippling only in *direction*.
-
-        The shared orchestration (:meth:`pythontk.ShotSequencer.slide_shot`)
-        with one Blender difference: *new_start* is snapped BEFORE the clamp
-        and the no-op test, so a sub-frame request that rounds back onto the
-        shot's own start moves nothing (mayatk ripples the unsnapped delta).
-
-        Returns:
-            The start the shot landed on, as pythontk's: the asked start,
-            short of it where a neighbor held it, the shot's own with no room.
-        """
-        shot = self.shot_by_id(shot_id)
-        if shot is None:
-            raise ValueError(f"No shot with id {shot_id}")
-        old_start, old_end = shot.start, shot.end
-        new_start = self._clamp_slide_start(shot, self.store.snap(new_start), direction)
-        # The closing rule, as pythontk's: a frame short of a neighbour whose
-        # pose differs from the one landing beside it.
-        new_start = self._closing_slide_start(shot, new_start, direction)
-        delta = new_start - old_start
-        if abs(delta) < _EPS:
-            return old_start
-        self._slide(shot, old_start, old_end, new_start, delta, direction, _enforce)
-        return self.shot_by_id(shot_id).start
 
     def split_shot(
         self,
@@ -465,7 +630,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         no longer there -- members, the hidden / pinned / locked sets and the
         edit claims (``<object>|<path>|<index>``) alike.  The store follows it
         (``ShotStore.follow_renames``: by ``session_uid``, and across
-        sessions through the action slot); a name that resolves to nothing is
+        sessions by what the file's save held); a name that resolves to nothing is
         kept as stored (``assess`` surfaces deletions).
 
         Returns ``True`` if anything was re-pointed.
@@ -498,304 +663,6 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
             if BlenderShotsHost._key_stale(key, owners):
                 return self._follow_store_renames()
         return False
-
-    # ---- per-object segment collection (timeline track data) -------------
-
-    def collect_object_segments(
-        self,
-        shot_id: int,
-        ignore: Optional[str] = None,
-        motion_rate: float = 1e-3,
-        ignore_holds: bool = True,
-    ) -> List[Dict[str, Any]]:
-        """Collect per-object animation segments within a shot's range.
-
-        Each dict has ``"obj"``, ``"curves"``, ``"keyframes"``, ``"start"``,
-        ``"end"``, ``"duration"`` and ``"segment_range"`` — the sequencer
-        track data.  Motion/hold splitting is :class:`~blendertk.SegmentKeys`
-        (the port of Maya's ``SegmentKeys.collect_segments``); auto-discovers
-        keyed transforms when the shot has none.
-
-        Parameters:
-            shot_id: The shot whose objects and range to query.
-            ignore: Channel label(s) to exclude.
-            motion_rate: Per-frame rate-of-change threshold.
-            ignore_holds: If True (default), flat-key hold spans are excluded
-                so only actual motion is shown.  When False, trailing holds are
-                absorbed into adjacent motion segments and hold-only objects
-                produce a single segment spanning all keys.
-        """
-        shot = self.shot_by_id(shot_id)
-        if shot is None:
-            return []
-        nodes = self._shot_nodes(shot)
-        if not nodes:
-            # The system's own fill, not a hand edit (the manifest's
-            # edited_by_hand reads past it); unresolved members stay (mayatk).
-            discovered = self._find_keyed_transforms(shot.start, shot.end)
-            if discovered:
-                self.store.add_system_members(shot.shot_id, discovered)
-                nodes = self._shot_nodes(shot)
-            if not nodes:
-                return []
-
-        from blendertk.anim_utils.segment_keys import SegmentKeys
-
-        segments = SegmentKeys.collect_segments(
-            nodes,
-            split_static=True,
-            ignore=ignore,
-            time_range=(shot.start, shot.end),
-            ignore_holds=ignore_holds,
-            ignore_visibility_holds=True,
-            motion_only=True,
-            motion_rate=motion_rate,
-        )
-        # A member that MOVES in the shot but produced no segment -- its
-        # motion sits below ``motion_rate`` (a slow drift), which
-        # ``SegmentKeys.collect_segments`` drops under ignore_holds=True --
-        # still gets one span-of-keys track.  A member whose keys in range
-        # are all flat gets none: keys are not animation (mirror of mayatk;
-        # see :meth:`_find_keyed_transforms`).
-        if ignore_holds and nodes:
-            covered = {s["obj"] for s in segments}
-            scene = _ShotSequencerInternal._scene()
-            if scene is not None:
-                moving = []
-                for n in nodes:
-                    if n in covered:
-                        continue
-                    obj = _ShotSequencerInternal._object(n)
-                    if obj is None:
-                        continue
-                    fcurves = _ShotSequencerInternal._transform_fcurves(obj)
-                    if any(
-                        _ShotSequencerInternal._fcurve_moves_in(
-                            fc, shot.start, shot.end
-                        )
-                        for fc in fcurves
-                    ):
-                        moving.append(n)
-                        continue
-                    # A FEW value-less keys of the animator's OWN are marks
-                    # (the lone key Move to Shot just brought here) and draw
-                    # as stepped points; many are a bake, which draws
-                    # nothing, and the system's bound samples are never
-                    # marks (see _animator_marks).  Mirrors mayatk.
-                    marks = self._animator_marks(n, fcurves, shot)
-                    if 0 < len(marks) <= self.ISOLATED_KEY_LIMIT:
-                        segments.extend(self._point_segment(n, t) for t in marks)
-                segments.extend(
-                    self._span_segments(scene, moving, shot.start, shot.end)
-                )
-        return segments
-
-    #: A flat member with this many keys in a shot (or fewer) shows them as
-    #: stepped points; more is a bake, which draws nothing.
-    ISOLATED_KEY_LIMIT = 4
-
-    def _animator_marks(self, obj_name: str, fcurves, shot) -> List[float]:
-        """The keys of *fcurves* inside *shot* that are the animator's own marks.
-
-        Mirror of mayatk's: the samples the system planted for a bound (the
-        ledger's claims, :meth:`_animator_key_times`) are left out, and so is
-        an unclaimed key ON a bound that provably holds nothing
-        (:meth:`_sample_is_redundant`) -- the shape a released bound sample
-        takes.  mayatk's docstring carries the production measurement.
-        """
-        marks: set = set()
-        for fc in fcurves:
-            for t in self._animator_key_times(obj_name, fc, (shot.start, shot.end)):
-                if abs(t - shot.start) <= _SLOP or abs(t - shot.end) <= _SLOP:
-                    idx = _ShotSequencerInternal._key_index_at(fc, t)
-                    if idx is not None and self._sample_is_redundant(
-                        fc, idx, terminal=False
-                    ):
-                        continue
-                marks.add(float(t))
-        return sorted(marks)
-
-    @staticmethod
-    def _span_segments(scene, names, lo: float, hi: float) -> List[dict]:
-        """One keyed-span segment per object in *names* within ``[lo, hi]``.
-
-        The backfill primitive (an object with keys but no motion segment) —
-        same dict shape as :meth:`collect_object_segments`.  Missing objects
-        are skipped.
-        """
-        out: List[dict] = []
-        for name in names:
-            obj = _ShotSequencerInternal._object(name)
-            if obj is None:
-                continue
-            # Any key in range, as mayatk's ``keyframe -query`` over the node.
-            curves = list(AnimUtils.get_fcurves(obj))
-            times_set: set = set()
-            for fc in curves:
-                kt = AnimUtils.key_times(fc)
-                i0, i1 = AnimUtils.window_indices(kt, lo - _EPS, hi + _EPS)
-                times_set.update(round(t, 6) for t in kt[i0:i1])
-            times = sorted(times_set)
-            if not times:
-                continue
-            out.append(
-                {
-                    "obj": name,
-                    "curves": curves,
-                    "keyframes": times,
-                    "start": times[0],
-                    "end": times[-1],
-                    "duration": times[-1] - times[0],
-                    "segment_range": (times[0], times[-1]),
-                }
-            )
-        return out
-
-    # ---- unified sequence model (anim + audio) ---------------------------
-
-    def _collect_audio_sequences(
-        self, start: float, end: float
-    ) -> List[Dict[str, Any]]:
-        """Audio strips overlapping ``[start, end]`` as sequence dicts.
-
-        Each dict carries ``{"kind": "audio", "obj": <strip name>, "start", "end"}``.
-        Every call reads fresh so external VSE edits are never masked.
-        """
-        from blendertk.audio_utils._audio_utils import AudioUtils
-
-        sequences: List[Dict[str, Any]] = []
-        for tid, events in AudioUtils.read_all_events().items():
-            for ev_start, ev_end in events:
-                if ev_end < start or ev_start > end:
-                    continue
-                sequences.append(
-                    {"kind": "audio", "obj": tid, "start": ev_start, "end": ev_end}
-                )
-        return sequences
-
-    def _drop_claimed_seam_copy(self, seq, target: float, seam: float, eps=_SLOP):
-        """Cut the key a head landing claims (mirror of mayatk's): on each
-        fcurve of *seq* whose own key lands exactly on *seam*, the stationary
-        key already sitting there -- the source's closing-pose copy a leading
-        room's split left. The block's own key at the source frame stays, so
-        no fcurve is emptied; a two-key one (that key and the seam pose) is
-        the common on/off shape, and a "never below two keys" guard left its
-        seam pose to be pushed a frame into the destination."""
-        src = seam - (target - seq["start"])
-        if not seq["start"] - eps <= src <= seq["end"] + eps:
-            return
-        times = seq.get("times")
-        if times and not any(abs(t - src) <= eps for t in times):
-            return
-        for fc in self._fcurves_of(seq["obj"], seq.get("attr")):
-            if _ShotSequencerInternal._key_index_at(fc, src, eps) is None:
-                continue
-            idx = _ShotSequencerInternal._key_index_at(fc, seam, eps)
-            if idx is None:
-                continue
-            fc.keyframe_points.remove(fc.keyframe_points[idx])
-            fc.update()
-            self.ledger.release(_ShotSequencerInternal._fc_key(seq["obj"], fc), seam)
-
-    # ---- shot fit / trim / extend ----------------------------------------
-
-    def _key_extent(
-        self, shot, probe_outside: bool, reach: Optional[float] = None
-    ) -> tuple:
-        """Where *shot*'s content sits, as the keys tell it -- the one scan behind
-        :meth:`fit_shot_to_content` and the plain drag's clamp in
-        :meth:`resize_shot_bounds`.  Mirrors mayatk's (its docstring carries the
-        production cases).
-
-        Returns ``(inner_start, inner_end, outer_start, outer_end, on_bound)``.
-        The outer probe reads the shot's own envelope only.  Content is MOTION:
-        a curve that never moves inside the probed window holds no bound.
-        ``on_bound`` lists the UNCLAIMED keys sitting exactly on a bound that
-        are provably redundant (:meth:`_sample_is_redundant`) -- a disowned
-        pin -- which hold nothing and are cut once a bound moves past them.
-        *reach* (frames) is the explicit "extend to the keys I set" probe:
-        BOTH gaps, each cut at *reach* from the bound, the leading one up to
-        (never on) the previous shot's end; a neighbour's span is never read.
-        """
-        inner_start = inner_end = None
-        outer_start = outer_end = None
-        on_bound: list = []
-        if not shot.objects:
-            return inner_start, inner_end, outer_start, outer_end, on_bound
-        ordered = self.sorted_shots()
-        idx = next(i for i, s in enumerate(ordered) if s.shot_id == shot.shot_id)
-        head_is_open = idx == 0
-        prev_end = ordered[idx - 1].end if idx > 0 else None
-        tail_ceiling = ordered[idx + 1].start if idx + 1 < len(ordered) else None
-        if probe_outside:
-            lo = -1e9 if head_is_open else shot.start
-            hi = 1e9 if tail_ceiling is None else tail_ceiling
-            if reach is not None:
-                lo = max(shot.start - reach, -1e9 if prev_end is None else prev_end)
-                hi = min(shot.end + reach, hi)
-        else:
-            lo, hi = shot.start, shot.end
-        for name in self._shot_nodes(shot):
-            obj = _ShotSequencerInternal._object(name)
-            # Every curve on the member, as mayatk's scan reads every animCurve
-            # on the node -- the movers carry them all (:meth:`_move_keys`), so
-            # trim/fit must see the same keys or a custom property's motion
-            # would ride a ripple past a bound that ignored it.
-            for fc in AnimUtils.get_fcurves(obj):
-                if not _ShotSequencerInternal._fcurve_moves_in(fc, lo, hi):
-                    continue
-                for t in self._animator_key_times(name, fc):
-                    if shot.start <= t <= shot.end:
-                        if abs(t - shot.start) <= _SLOP or abs(t - shot.end) <= _SLOP:
-                            i = _ShotSequencerInternal._key_index_at(fc, t)
-                            if i is not None and self._sample_is_redundant(fc, i):
-                                on_bound.append((name, fc, t))
-                                continue
-                        inner_start = t if inner_start is None else min(inner_start, t)
-                        inner_end = t if inner_end is None else max(inner_end, t)
-                        continue
-                    if not probe_outside:
-                        continue
-                    if t < shot.start:
-                        if reach is not None:
-                            if t < lo - _SLOP or (
-                                prev_end is not None and t <= prev_end + _SLOP
-                            ):
-                                continue  # out of reach, or the previous shot's fencepost
-                        elif not head_is_open:
-                            continue  # the leading gap is the previous shot's
-                        outer_start = t if outer_start is None else min(outer_start, t)
-                    elif tail_ceiling is None or t < tail_ceiling - _EPS:
-                        if reach is not None and t > hi + _SLOP:
-                            continue
-                        outer_end = t if outer_end is None else max(outer_end, t)
-        return inner_start, inner_end, outer_start, outer_end, on_bound
-
-    def _cut_passed_bound_keys(
-        self, on_bound, old_start, old_end, new_start, new_end
-    ) -> int:
-        """Cut the redundant on-bound keys (:meth:`_key_extent`) a bound has just
-        moved past, so their frames are clear before anything ripples onto them."""
-        cut = 0
-        for name, fc, t in on_bound:
-            passed = (abs(t - old_end) <= _SLOP and new_end < t - _SLOP) or (
-                abs(t - old_start) <= _SLOP and new_start > t + _SLOP
-            )
-            if not passed or len(fc.keyframe_points) <= 2:
-                continue
-            i = _ShotSequencerInternal._key_index_at(fc, t)
-            if i is None:
-                continue
-            try:
-                fc.keyframe_points.remove(fc.keyframe_points[i])
-                fc.update()
-            except (RuntimeError, TypeError):
-                continue  # locked/linked curve -- leave it as it was
-            cut += 1
-            # A gap hold's step claim on it goes too, or what ripples onto the
-            # frame inherits it (mirror of mayatk's).
-            self.ledger.release(_ShotSequencerInternal._fc_key(name, fc), t)
-        return cut
 
     # ---- automatic shot detection ----------------------------------------
 
@@ -866,58 +733,9 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 [(t, t + delta) for t in times[i0:i1]],
             )
 
-    def _batch_move_keys(
-        self,
-        objects,
-        env_lo,
-        env_hi,
-        delta,
-        lo_open: bool = False,
-        hi_closed: bool = False,
-    ) -> None:
-        """Shift every key of *objects* inside the envelope by *delta*.
-
-        Takes the same window (bounds plus fencepost flags) as the plan
-        path's writer, so the two movers cannot disagree about which shot
-        owns a shared sample.  Each fcurve's keys in the window go through
-        :meth:`move_curve_keys`, as mayatk's do: the landing zone is cleared
-        first (flat holds absorbed, posed keys pushed aside) -- a raw window
-        shift interleaved a moved shot's keys with a shared curve's gap keys
-        already sitting where it landed -- and the claims ride along.
-        """
-        if not objects or abs(delta) < _EPS:
-            return
-        lo = (env_lo + _SLOP) if lo_open else (env_lo - _SLOP)
-        hi = (env_hi + _SLOP) if hi_closed else (env_hi - _SLOP)
-        for name, fc in self._named_fcurves(objects):
-            times = AnimUtils.key_times(fc)
-            i0, i1 = AnimUtils.window_indices(times, lo, hi, hi_closed)
-            if i1 <= i0:
-                continue
-            self.move_curve_keys(
-                fc,
-                list(times[i0:i1]),
-                delta,
-                ledger=self.ledger,
-                ledger_key=_ShotSequencerInternal._fc_key(name, fc),
-            )
-
-    @staticmethod
-    def _shift_audio(old_start: float, old_end: float, delta: float) -> None:
-        """Shift VSE sound strips whose start falls in ``[old_start, old_end]`` by *delta*."""
-        if abs(delta) < _EPS:
-            return
-        from blendertk.audio_utils._audio_utils import AudioUtils
-
-        AudioUtils.shift_clips_in_range(old_start, old_end, delta)
-
     @staticmethod
     def _shift_audio_envelope(
-        env_lo: float,
-        env_hi: float,
-        delta: float,
-        lo_open: bool = False,
-        hi_closed: bool = False,
+        env_lo: float, env_hi: float, delta: float, lo_open: bool = False
     ) -> None:
         """``shift_audio`` strategy for ``ShotApply.apply`` (half-open envelope).
 
@@ -930,7 +748,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         if abs(delta) < _EPS:
             return
         hi = env_hi if env_hi < ShotPlanner.UNBOUNDED else env_lo + 1.0e7
-        hi += _AUDIO_UPPER_MARGIN if hi_closed else -_AUDIO_UPPER_MARGIN
+        hi -= _AUDIO_UPPER_MARGIN
         lo = env_lo + _AUDIO_UPPER_MARGIN if lo_open else env_lo
         if hi <= lo:
             return
@@ -940,7 +758,8 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
 
     @staticmethod
     def _keyed_transform_times() -> dict:
-        """Map every object's name to the key times on its transform channels.
+        """Map every object's name to the first and last key time of each of
+        its transform channels (mirror of mayatk's).
 
         Content channels only (``is_transform_path``: transform channels
         and the render-effect properties), so a marker's custom property
@@ -951,9 +770,12 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
             return {}
         keyed: dict = {}
         for obj in scene.objects:
-            times: list = []
-            for fc in _ShotSequencerInternal._transform_fcurves(obj):
-                times.extend(AnimUtils.key_times(fc) or [])
+            times = [
+                fc.keyframe_points[i].co.x
+                for fc in _ShotSequencerInternal._transform_fcurves(obj)
+                if len(fc.keyframe_points)
+                for i in (0, -1)
+            ]
             if times:
                 keyed[obj.name] = times
         return keyed
@@ -1036,10 +858,9 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
             if rtype not in _DERIVED_HANDLES:
                 copy.handle_right = (co[0] + roff[0], co[1] + roff[1])
             fc.update()
-            facing = []
-            if rtype in _DERIVED_HANDLES:
-                facing.append((frame, "handle_right", roff))
-            if shared and ltype in _DERIVED_HANDLES:
+            # An authored one too: an ALIGNED handle turns with a derived one.
+            facing = [(frame, "handle_right", roff)]
+            if shared:
                 facing.append((original, "handle_left", loff))
             if not any(cls._handle_moved(fc, t, side, off) for t, side, off in facing):
                 return
@@ -1126,102 +947,11 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         i = cls._key_index_at(fc, t, eps)
         return None if i is None else fc.keyframe_points[i]
 
-    def _plan_curves(self, plan) -> list:
-        """``[(ledger key, fcurve, [time, ...]), ...]`` for every curve *plan* moves:
-        the writer's own set (:meth:`_content_objects`), not the moving shots'
-        members (mirror of mayatk's, which carries the production case); a
-        conflict on any of them is refused."""
-        if not any(move.moves for move in plan.moves.values()):
-            return []
-        names = self._content_objects()
-        out: list = []
-        for name, fc in self._named_fcurves(sorted(names)):
-            times = AnimUtils.key_times(fc)
-            if times:
-                key = _ShotSequencerInternal._fc_key(name, fc)
-                out.append((key, fc, sorted(times)))
-        return out
-
-    def _pin_keyless_seams(self, opened) -> int:
-        """Key the preceding shot's own pose on every KEYLESS seam *opened*
-        pulls apart (``[(prev_id, shot_id, boundary, new_start), ...]``,
-        :meth:`_opened_seams`) without changing what the curve plays, and
-        claim each pin as that shot's end, ``stays``.
-
-        Mirror of mayatk's ``_pin_keyless_seams`` (the one rule, maintainer
-        2026-10-10: an op on one shot never changes what another plays inside
-        its own span; the rule in ``ShotPlanner.keyless_seam``).  The writer
-        is the respace pin's (:meth:`_insert_shape_keys`: derived handles
-        frozen where they sit, the segment split exactly; a hold declined),
-        called only where :meth:`_pinnable` says it has a key to put.  Every
-        content fcurve is offered (:meth:`_content_objects`), not the two
-        shots' members: a segment can cross the seam from a key shots away
-        (mayatk's docstring carries the production ramp).
-
-        Returns the number of pins inserted.
-        """
-        pinned = 0
-        named = None
-        for prev_id, shot_id, boundary, _new_start in opened:
-            if self.shot_by_id(prev_id) is None or self.shot_by_id(shot_id) is None:
-                continue
-            if named is None:  # read once, only when a seam opens
-                named = self._named_fcurves(self._content_objects())
-            for obj_name, fc in named:
-                if not ShotPlanner.keyless_seam(
-                    AnimUtils.key_times(fc), boundary, _SLOP
-                ) or not self._pinnable(fc, boundary):
-                    continue
-                key = _ShotSequencerInternal._fc_key(obj_name, fc)
-                for t in self._insert_shape_keys(
-                    fc, [boundary], ledger=self.ledger, ledger_key=key
-                ):
-                    self.ledger.record_key(key, t, prev_id, "end", stays=True)
-                    pinned += 1
-        return pinned
-
-    def _pose_collisions(self, plan, retimes=()):
-        """``(conflicts, merges)`` of the keys *plan* lands on one frame
-        (mirror of mayatk's): ``conflicts`` ``[(label, frame, values), ...]``
-        where two different poses meet, ``merges`` ``[(fcurve, frame, movers,
-        still, ledger key), ...]`` where they agree -- the first mover
-        survives, the rest are cut -- every refusal's analysis.
-
-        *retimes* names the gaps a later stage RESCALES into their new width:
-        a key strictly inside one lands strictly inside the new gap, disjoint
-        from every shot, so it cannot collide with a shot's sample (analyzed
-        with the rest, a shrinking gap's key read as landing on the next shot
-        and refused the respace).  Open intervals: a shot's own bookend ON a
-        bound is still analyzed.
-        """
-        windows = ShotPlanner.move_windows(plan)
-        if not windows:
-            return [], []
-        deferred = [(g.lo, g.hi) for g in retimes]
-        conflicts: list = []
-        merges: list = []
-        for key, fc, keyed in self._plan_curves(plan):
-            times = [t for t in keyed if not any(lo < t < hi for lo, hi in deferred)]
-            for dest, movers, still in ShotPlanner.key_collisions(windows, times):
-                vals = {}
-                for t in movers + still:
-                    kp = self._key_at(fc, t)
-                    if kp is not None:
-                        vals[t] = float(kp.co[1])
-                if not vals:
-                    continue
-                if max(vals.values()) - min(vals.values()) > _POSE_TOL:
-                    label = f"{getattr(fc.id_data, 'name', '?')}.{fc.data_path}"
-                    conflicts.append((label, float(dest), sorted(vals.values())))
-                else:  # lossless: keep one mover, clear what it lands on
-                    merges.append((fc, float(dest), list(movers), list(still), key))
-        return conflicts, merges
-
     @classmethod
     def _merge_handles(cls, merges, held_steps=None) -> list:
         """``[(fcurve, frame, left offset, right offset, interpolation), ...]``
-        a lossless merge puts on the key it keeps, for each ``(fcurve, frame,
-        movers, still, key)`` of *merges*: the left handle of the EARLIEST key
+        a lossless merge puts on the key it keeps, for each ``(key,
+        fcurve, frame, movers, still)`` of *merges*: the left handle of the EARLIEST key
         landing on the frame, the right handle and interpolation (the segment
         after it) of the LATEST, read before anything moves (mirror of
         mayatk's ``_merge_halves``, which carries the measurements).  The
@@ -1230,7 +960,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         hold claims (*held_steps*: ``(ledger key, time) -> bool``) is left to
         the hold's own release."""
         held: list = []
-        for fc, dest, movers, still, key in merges:
+        for key, fc, dest, movers, still in merges:
             if held_steps is not None and held_steps(key, movers[0]):
                 continue
             times = movers + still
@@ -1242,54 +972,9 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
             held.append((fc, dest, left, right, last.interpolation))
         # A run of auto keys is solved together: freed where they sit, the
         # curve's other keys play on around the merge.
-        for fc in {m[0].as_pointer(): m[0] for m in merges}.values():
+        for fc in {key: fc for key, fc, *_rest in merges}.values():
             cls._freeze_derived_handles(fc)
         return held
-
-    def _poses_differ(self, pairs, objects=None) -> List[bool]:
-        """Per ``(frame_a, frame_b)`` of *pairs*: whether any content fcurve
-        -- or *objects*' (``[(obj, attr or None), ...]``) -- plays a different
-        value at the two frames, beyond :data:`_POSE_TOL`, keyed or not
-        (``fcurve.evaluate``; mirror of mayatk's) -- the pythontk hook behind
-        the gap-0 closing rule."""
-        if _ShotSequencerInternal._scene() is None or not pairs:
-            return [False] * len(pairs)
-        if objects is None:
-            fcs = [
-                fc for _name, fc in self._named_fcurves(sorted(self._content_objects()))
-            ]
-        else:
-            fcs = [fc for obj, attr in objects for fc in self._fcurves_of(obj, attr)]
-        return [
-            any(
-                abs(float(fc.evaluate(a)) - float(fc.evaluate(b))) > _POSE_TOL
-                for fc in fcs
-            )
-            for a, b in pairs
-        ]
-
-    def _gaps_keyed(self, windows) -> List[bool]:
-        """Per ``(start, end)`` window: whether a content fcurve -- the curves
-        a respace retimes (:meth:`_retime_gaps`) -- keys a frame inside it
-        that is not one of the system's bound samples (``edit_ledger``).  The
-        pythontk hook behind the respace's closing rule (mirror of
-        mayatk's)."""
-        out = [False] * len(windows)
-        if _ShotSequencerInternal._scene() is None or not windows:
-            return out
-        led = self.ledger
-        for name, fc in self._named_fcurves(sorted(self._content_objects())):
-            times = AnimUtils.key_times(fc)
-            key = None
-            for i, (lo, hi) in enumerate(windows):
-                if out[i] or hi <= lo:
-                    continue
-                i0, i1 = AnimUtils.window_indices(times, lo, hi)
-                if i1 <= i0:
-                    continue
-                key = key or _ShotSequencerInternal._fc_key(name, fc)
-                out[i] = any(not led.owns_key(key, t) for t in times[i0:i1])
-        return out
 
     def _retime_closing_gaps(self, retimes) -> int:
         """The pythontk hook behind a slide's closed gap: the shrink stage
@@ -1328,9 +1013,9 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         def _noop():
             return None
 
-        # The first scene hook of every whole-shot move (the plan writer's and
-        # ``_move_shot_content``'s): the claims it reads -- and the moves after
-        # it remap -- are keyed by object name, so a rename is followed first.
+        # The first scene hook of every whole-shot move: the claims it reads --
+        # and the moves after it remap -- are keyed by object name, so a rename
+        # is followed first.
         self._follow_store_renames()
         windows = ShotPlanner.move_windows(plan)
         if not windows:
@@ -1340,17 +1025,12 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         conflicts, merges = self._pose_collisions(plan, retimes)
         if conflicts:
             raise ShotBoundaryConflict(conflicts)
-        losers = [
-            (fc, t, key)
-            for fc, _d, movers, still, key in merges
-            for t in movers[1:] + still
-        ]
         merged = self._merge_handles(merges, self.ledger.owns_step)
 
         # ---- keyless seams: pin the preceding shot's own pose first --------
         # (mirror of mayatk's): a seam the split opens with NO key on it is a
         # segment both shots share; pinned, the capture below copies it.
-        self._pin_keyless_seams(self._opened_seams(plan))
+        pins = self._pin_keyless_seams(self._opened_seams(plan))
 
         # ---- splits: capture while the shared sample still exists ---------
         # Over every content fcurve, not the following shot's members (mirror
@@ -1377,6 +1057,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 next_move = None
             if content_fcurves is None:
                 content_fcurves = self._named_fcurves(self._content_objects())
+            parted = self._parted(plan, prev_id, shot_id)
             for obj_name, fc in content_fcurves:
                 kp = self._key_at(fc, boundary)
                 if kp is None:
@@ -1391,15 +1072,18 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 ):
                     continue  # it rides the following shot's own window
                 times = AnimUtils.key_times(fc) or []
-                if not any(t > boundary + _SLOP for t in times):
+                before = any(t < boundary - _SLOP for t in times) or self._runs_past(fc, False)
+                after = any(t > boundary + _SLOP for t in times) or self._runs_past(fc, True)
+                if not (after or (parted and before)):
                     continue  # nothing after: the curve holds the pose on
                 # Shared wherever the PRECEDING shot plays into it -- a key
                 # before it, however far back (mirror of mayatk's, the one
                 # rule).  With nothing before it the sample was never shared
                 # -- it is the following shot's opening pose alone, so it
                 # travels with that shot instead of being duplicated and left
-                # behind on a curve its neighbour has no stake in.
-                shared = any(t < boundary - _SLOP for t in times)
+                # behind on a curve its neighbour has no stake in -- unless the
+                # two part: then both play it (:meth:`_parted`).
+                shared = before or parted
                 key = _ShotSequencerInternal._fc_key(obj_name, fc)
                 key_t = float(kp.co[0])
                 if shared and self.ledger.owns_key(key, key_t):
@@ -1434,15 +1118,8 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         # A cut key's claims go with it: the move remaps only the keys it
         # finds, so a claim left on the frame is inherited by whatever lands
         # there next (mirror of mayatk's).
-        for fc, t, key in losers:
-            kp = self._key_at(fc, t)
-            if kp is not None and len(fc.keyframe_points) > 1:
-                try:
-                    fc.keyframe_points.remove(kp)
-                    fc.update()
-                except RuntimeError:
-                    continue  # locked or library-linked curve — leave it as it was
-                self.ledger.release(key, t)
+        for key, fc, t in self._pins_landed_on(plan, pins) + self._merge_losers(merges):
+            self._cut_sample(fc, t, self.ledger, key, keep=1)
 
         if not captures and not merged:
             return _noop
@@ -1492,31 +1169,9 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 if not shared and keyed:
                     # Only now does a carried sample leave its old frame, and
                     # only once the new start holds a pose (mirror of mayatk).
-                    self._cut_carried_sample(fc, original, value, led, key)
+                    self._cut_carried_sample(key, fc, original, value)
 
         return _finish
-
-    def _cut_carried_sample(self, fc, t: float, value: float, ledger, key) -> None:
-        """Cut the carried seam sample left at *t* once its re-key is down.
-
-        Only a key still holding the carried pose (*value*) is cut -- anything
-        else there now is not the sample -- and never a curve's last key.  Its
-        claims go with it, as with every key the system cuts (mirror of
-        mayatk's ``_cut_carried_sample``).
-        """
-        kp = self._key_at(fc, t)
-        if kp is None or abs(float(kp.co[1]) - value) > _POSE_TOL:
-            return
-        if len(fc.keyframe_points) <= 1:
-            return
-        landed = float(kp.co[0])
-        try:
-            fc.keyframe_points.remove(kp)
-            fc.update()
-        except RuntimeError:
-            return  # locked or library-linked curve — leave it as it was
-        if ledger is not None:
-            ledger.release(key, landed)
 
     def _apply_plan(self, plan, retime_gaps: bool = False) -> None:
         """Commit *plan* with the Blender key + audio writers.
@@ -1558,7 +1213,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 self.ledger.record_key(
                     _ShotSequencerInternal._fc_key(name, fc), frame, owner, edge
                 )
-        hold_slopes = self._hold_moved_boundary_handles(plan, content)
+        hold_slopes = self._hold_moved_slopes(plan, content)
         finish = self._reconcile_boundaries(plan, retimes)
         if retimes:
             self._retime_gaps(retimes, content, after_move=False)
@@ -1574,13 +1229,13 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
             self._retime_gaps(retimes, content, after_move=True)
         hold_slopes()
 
-    def _hold_moved_boundary_handles(self, plan, content):
+    def _hold_moved_slopes(self, plan, content):
         """Snapshot the derived handles of every fcurve a run *plan* moves
         has derived handles on its ends, and return the restore, which puts
         back -- FREE, where they sat relative to their keys -- every handle of
         a curve on which one came out re-derived.
 
-        Mirror of mayatk's ``_hold_moved_boundary_slopes`` (the plan writer's
+        Mirror of mayatk's ``_hold_moved_slopes`` (the plan writer's
         form of the drag's tangent hold): a shot moved away from a key it does
         not take along re-derives the handle facing its own content (measured
         2026-10-11 on a production curve, Maya: "B06_1" 0.003 to 0.1 off over
@@ -1632,6 +1287,9 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         2026-10-12, the shot after a one-key shot played 0.06 off).  Keys at
         *steps* (a gap hold's) are left alone (BACKLOG 2026-10-11, the held
         tail).  What :meth:`_put_back_handles` restores."""
+        derived = cls._derived_points(fc)
+        if not len(derived):
+            return []
         times = AnimUtils.key_times(fc)
         kps = fc.keyframe_points
         ends = []
@@ -1647,15 +1305,12 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         if not any(kind in _NEIGHBOUR_HANDLES for kind in ends):
             return []
         held = []
-        for kp in kps:
-            t = kp.co[0]
+        for i in derived:
+            kp, t = kps[i], times[i]
             delta = next((d for a, b, d in spans if a <= t <= b), None)
             if delta is None and not whole:
                 continue
-            if (
-                kp.handle_left_type in _NEIGHBOUR_HANDLES
-                or kp.handle_right_type in _NEIGHBOUR_HANDLES
-            ) and not any(abs(t - s) <= _SLOP for s in steps):
+            if not any(abs(t - s) <= _SLOP for s in steps):
                 held.append((t + (delta or 0.0),) + cls._handle_snapshot(kp)[2:])
         return held
 
@@ -1665,10 +1320,11 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         its handles sat relative to it (:meth:`_free_handles`) once any handle
         still derived no longer does -- a handle set outright since (a pin's
         split) is its own.  Returns the number of points put back."""
+        times, kps = AnimUtils.key_times(fc), fc.keyframe_points
         points = [
-            (kp, left, right)
+            (kps[i], left, right)
             for t, left, right in held
-            if (kp := cls._key_at(fc, t)) is not None
+            if (i := cls._nearest_index(times, t, _SLOP)) is not None
         ]
         if not any(
             max(
@@ -1720,43 +1376,8 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
             )
         return pinned
 
-    def _pin_bound_keys(self, pins: Dict[str, list]) -> int:
-        """Key each fcurve on the bound frames *pins* names (``{fc_key:
-        [(frame, shot_id, edge), ...]}``) without changing what it plays, and
-        claim every key inserted for its bound -- the pythontk hook that stops
-        a gap hold where it has to (``ShotSequencer._enforce_gap_holds``).
-
-        The respace pin's writer (:meth:`_insert_shape_keys`) under its rules,
-        called only for a curve with a frame it can pin: the writer freezes
-        the curve's derived handles first, which a curve already pinned must
-        not pay on every edit.  A key within Blender's merge distance of a
-        bound is put ON it, as the respace pin does (BTK-SHOTS-7): that moves
-        a seam too, so it counts.  Returns the number of keys inserted or put
-        on a bound.
-        """
-        changed = 0
-        for key, bounds in pins.items():
-            fc = _ShotSequencerInternal._fcurve_for_key(key)
-            if fc is None:
-                continue
-            owners: dict = {}
-            for frame, shot_id, edge in bounds:
-                owners.setdefault(float(frame), (shot_id, edge))
-            frames = [t for t in sorted(owners) if self._pinnable(fc, t)]
-            if not frames:
-                continue
-            before = AnimUtils.key_times(fc)
-            inserted = self._insert_shape_keys(
-                fc, frames, ledger=self.ledger, ledger_key=key
-            )
-            for t in inserted:
-                shot_id, edge = owners[float(t)]
-                self.ledger.record_key(key, t, shot_id, edge)
-            changed += len(inserted) or int(AnimUtils.key_times(fc) != before)
-        return changed
-
     def _pin_bound_poses(
-        self, objects, window, pins, attr=None, crossing: bool = False
+        self, objects, window, pins, attr=None, crossing=False, cut=False, moving=False
     ) -> int:
         """Key the pose each of *objects*' (*attr*'s) fcurves plays on every
         bound frame *pins* names (``[(frame, shot_id, edge), ...]``), on the
@@ -1765,8 +1386,10 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         ``ShotSequencer._hold_neighbour_poses``).  Mirror of mayatk's: the
         respace pin's writer where the curve has shape on the bound
         (:meth:`_insert_shape_keys`), the held or extrapolated pose keyed
-        outright where it has none (:meth:`_key_held_pose`), every key
-        claimed for its bound, ``stays``.  Returns the number of keys put in.
+        outright where it has none (:meth:`_key_held_pose`; an end's too where
+        *cut*, the keys inside *window* about to be deleted, takes the key
+        that closes its hold), every key claimed for its bound, ``stays``.
+        Returns the number of keys put in.
         """
         lo, hi = window
         pinned = 0
@@ -1781,8 +1404,11 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                     crossing and times and times[0] < lo and times[-1] > hi
                 ):
                     continue  # nothing of this curve leaves, nor runs across
+                if moving and (self._plays_one_pose(fc, times) or self._keeps_keys(fc)):
+                    continue  # one pose whatever moves, or none of its keys do
                 key = _ShotSequencerInternal._fc_key(obj, fc)
                 steps = self.ledger.step_times(key)
+                poses, parts = self._ease_parts(fc, times, [float(p[0]) for p in pins])
                 for frame, shot_id, edge in pins:
                     frame = float(frame)
                     times = AnimUtils.key_times(fc)
@@ -1794,15 +1420,27 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                         if not any(abs(frame - t) <= _SLOP for t in steps):
                             self._freeze_derived_handles(fc)
                         continue
+                    last = max([t for t in times if t < frame], default=frame)
+                    if moving and edge == "end" and any(abs(last - t) <= _SLOP for t in steps):
+                        continue  # the gap's hold keeps it, wherever the shot goes
                     put = bool(
                         self._pinnable(fc, frame)
                         and self._insert_shape_keys(
                             fc, [frame], ledger=self.ledger, ledger_key=key
                         )
-                    ) or self._key_held_pose(fc, frame, edge, times)
+                    ) or self._key_held_pose(
+                        fc,
+                        frame,
+                        None if moving else edge,
+                        times,
+                        window if cut else None,
+                        poses.get(frame),
+                    )
                     if put:
                         self.ledger.record_key(key, frame, shot_id, edge, stays=True)
                         pinned += 1
+                for part in parts:
+                    self._keep_ease(fc, *part)
         return pinned
 
     def _freeze_left_behind(self, objects, window, attr=None) -> int:
@@ -1841,37 +1479,167 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         return held
 
     @classmethod
-    def _key_held_pose(cls, fc, frame: float, edge: str, times: list) -> bool:
+    def _hold_loses_its_end(cls, fc, frame: float, times: list, cut) -> bool:
+        """Whether the hold *fc* plays at *frame*, between two of its keys
+        *times*, is one no longer once the keys inside the window *cut* are
+        deleted: its far key is among them, its near key does not step, and
+        the next key left is not on the same level (mirror of mayatk's), or
+        none is and the curve goes on past its last in a line."""
+        i = bisect.bisect_right(times, frame) - 1
+        left = bisect.bisect_right(times, cut[1])
+        if not cut[0] <= times[i + 1] <= cut[1]:
+            return False
+        if left == len(times):
+            steps = fc.keyframe_points[i].interpolation == "CONSTANT"
+            return not steps and not cls._holds_past(fc, True)
+        return not cls._is_hold(
+            fc.keyframe_points[i], fc.keyframe_points[left], _POSE_TOL
+        )
+
+    @classmethod
+    def _key_held_pose(
+        cls,
+        fc,
+        frame: float,
+        edge: Optional[str],
+        times: list,
+        cut=None,
+        eased: Optional[float] = None,
+    ) -> bool:
         """Key on *fc* at *frame* the value it holds there with no shape to
-        split -- a hold, or constant extrapolation -- for a ``"start"`` bound
-        inside or past its keys, or an ``"end"`` bound before its first
-        (mirror of mayatk's).  True when a key went in."""
+        split -- a hold, or the level or line it goes on in past an end -- for a
+        ``"start"`` bound inside or past its keys, or an ``"end"`` bound before
+        its first, or inside a hold the window *cut* takes the far key of;
+        ``None``: either bound (mirror of mayatk's).  *eased*: the value inside
+        an eased segment, keyed for any (:meth:`_ease_parts`).  True when a key
+        went in."""
         if not times:
             return False
-        if times[0] < frame < times[-1]:
-            if edge != "start":
-                return False
-        elif frame > times[-1]:
-            if edge != "start" or fc.extrapolation != "CONSTANT" or len(fc.modifiers):
-                return False
-        elif edge != "end" or fc.extrapolation != "CONSTANT" or len(fc.modifiers):
-            return False
-        value = fc.evaluate(frame)
         before = [i for i, t in enumerate(times) if t < frame]
-        held = bool(before) and (
-            fc.keyframe_points[before[-1]].interpolation == "CONSTANT"
-        )
+        end = None  # the end key it goes on from
+        if eased is not None:
+            pass
+        elif times[0] < frame < times[-1]:
+            if edge == "end":
+                if cut is None or not cls._hold_loses_its_end(fc, frame, times, cut):
+                    return False
+                # It goes on past the bound as the last key cut did.
+                before = [i for i, t in enumerate(times) if t <= cut[1]]
+        elif edge == ("end" if before else "start") or cls._repeats_keys(fc):
+            return False  # its own tail or head, or a cycle
+        else:
+            end = times[-1] if before else times[0]
+        value = cls._keyed_value(fc, frame) if eased is None else eased
+        slope = 0.0 if end is None else (value - cls._keyed_value(fc, end)) / (frame - end)
+        # It goes on as the hold did: a linear one made a curve would take the
+        # next key's handle, which it had ignored.
+        kind = fc.keyframe_points[before[-1]].interpolation if before else "BEZIER"
         cls._freeze_derived_handles(fc)  # every other key keeps its slopes
         try:
             kp = cls._insert_in_place(fc, frame, value)
         except (RuntimeError, TypeError):
             return False  # locked or library-linked curve -- left as it was
-        kp.interpolation = "CONSTANT" if held else "BEZIER"
-        kp.handle_left_type = kp.handle_right_type = "FREE"
-        kp.handle_left = (frame - 1.0, value)
-        kp.handle_right = (frame + 1.0, value)
-        fc.update()
+        back, on = (-1.0, -slope), (1.0, slope)
+        points = [(kp, back, on)]
+        if end is not None:
+            # Straight from the end key: its handle on that side was never read,
+            # so it may point anywhere, and an ease would bend a line.
+            key = cls._key_at(fc, end)
+            if slope:
+                if before and kind not in cls._SPLITTABLE:
+                    key.interpolation = "LINEAR"
+                # By its own slope: a linear end key goes on from the key before it.
+                kind = "BEZIER"
+            points.append((key, None, on) if before else (key, back, None))
+        kp.interpolation = kind
+        cls._free_handles(fc, points)
         return True
+
+    @staticmethod
+    def _keyed_value(fc, t: float) -> float:
+        """What *fc*'s keys alone play at *t*: keyed with what its modifiers add,
+        a pose would have them added twice."""
+        on = [m for m in fc.modifiers if not m.mute]
+        for m in on:
+            m.mute = True
+        try:
+            return float(fc.evaluate(t))
+        finally:
+            for m in on:
+                m.mute = False
+
+    @classmethod
+    def _ease_parts(cls, fc, times: list, frames: list) -> tuple:
+        """What *fc*, keyed at *times*, plays in each eased segment that keys at
+        *frames* cut, read before the first goes in: ``({frame: value}, [(from,
+        to, handles, [(frame, value), ...]), ...])``, one part for each stretch
+        between two keys (:meth:`_keep_ease`)."""
+        poses, parts, cuts = {}, [], {}
+        for t in sorted(set(frames)):
+            i = bisect.bisect_left(times, t) - 1
+            if not 0 <= i < len(times) - 1:
+                continue
+            if min(t - times[i], times[i + 1] - t) > _KEY_MERGE:
+                cuts.setdefault(i, []).append(t)
+        for i, inside in cuts.items():
+            a, b = fc.keyframe_points[i], fc.keyframe_points[i + 1]
+            if (
+                a.interpolation in ("CONSTANT", *cls._SPLITTABLE)
+                or abs(a.co[1] - b.co[1]) <= _POSE_TOL
+            ):
+                continue
+            poses.update((t, cls._keyed_value(fc, t)) for t in inside)
+            for lo, hi in zip([times[i], *inside], [*inside, times[i + 1]]):
+                whole = range(math.floor(lo) + 1, math.ceil(hi))
+                played = [(t, cls._keyed_value(fc, t)) for t in whole]
+                parts.append((lo, hi, cls._rest_of_ease(fc, lo, hi), played))
+        return poses, parts
+
+    @classmethod
+    def _keep_ease(cls, fc, lo: float, hi: float, rest: tuple, played: list) -> None:
+        """Between two keys, *lo* and *hi*, one of them just put into an eased
+        segment, which cannot be split: the ease over that part alone, eased at
+        whichever end, or one curve, with its handles as they are or *rest*: what
+        stays nearest what the segment *played* there (``[(frame, value),
+        ...]``)."""
+
+        def write(kind, easing, *ends) -> float:
+            # Looked up again each time: an update moves the points in memory,
+            # and a point held over it is written to no one's.
+            a, b = cls._key_at(fc, lo), cls._key_at(fc, hi)
+            a.interpolation, a.easing = kind, easing
+            (a.handle_right_type, a.handle_right), (b.handle_left_type, b.handle_left) = ends
+            fc.update()
+            return max((abs(cls._keyed_value(fc, t) - v) for t, v in played), default=0.0)
+
+        a, b = cls._key_at(fc, lo), cls._key_at(fc, hi)
+        if a is None or b is None:
+            return  # a locked curve took no key
+        kind, easing = a.interpolation, a.easing
+        ends = (
+            (a.handle_right_type, tuple(a.handle_right)),
+            (b.handle_left_type, tuple(b.handle_left)),
+        )
+        ways = [(kind, way, *ends) for way in (easing, "EASE_IN", "EASE_OUT", "EASE_IN_OUT")]
+        ways += [("BEZIER", easing, *ends), ("BEZIER", easing, *(("FREE", at) for at in rest))]
+        off = [write(*way) for way in ways]
+        write(*ways[off.index(min(off))])
+
+    @classmethod
+    def _rest_of_ease(cls, fc, lo: float, hi: float) -> tuple:
+        """The handles, right of *lo* and left of the key at *hi*, of one curve
+        that plays about what the eased segment they are in does from *lo* on:
+        its slopes at both ends, each two thirds of the way to where they
+        meet."""
+        step = 0.01
+        a, a1, b1, b = (cls._keyed_value(fc, t) for t in (lo, lo + step, hi - step, hi))
+        leaves, lands = (a1 - a) / step, (b - b1) / step
+        span, bend = hi - lo, leaves - lands
+        meet = (b - a - lands * span) / bend if abs(bend) > 1e-9 else 0.0
+        if not 0.0 < meet < span:
+            meet = span / 2.0  # an S, or a line: a third of the way each
+        out, back = 2.0 * meet / 3.0, 2.0 * (span - meet) / 3.0
+        return (lo + out, a + leaves * out), (hi - back, b - lands * back)
 
     @classmethod
     def _pinnable(cls, fc, t: float, tol: float = 1e-4) -> bool:
@@ -1904,15 +1672,40 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         :meth:`_insert_shape_keys`, so only for a curve a shot bound crosses.
         Returns the number of points frozen.
         """
-        return cls._free_handles(
-            fc,
-            [
-                (kp,) + cls._handle_snapshot(kp)[2:]
-                for kp in fc.keyframe_points
-                if kp.handle_left_type in _NEIGHBOUR_HANDLES
-                or kp.handle_right_type in _NEIGHBOUR_HANDLES
-            ],
+        at = cls._derived_points(fc)
+        if len(at):
+            sides = ("handle_left", "handle_right")
+            where = {side: AnimUtils._key_array(fc, side) for side in sides}
+            for side in sides:
+                kinds = AnimUtils._key_array(fc, side + "_type")
+                kinds[at] = cls._handle_kind("FREE")
+                fc.keyframe_points.foreach_set(side + "_type", kinds)
+            for side in sides:
+                fc.keyframe_points.foreach_set(side, where[side].ravel())
+            fc.update()
+        return len(at)
+
+    @staticmethod
+    def _handle_kind(name: str) -> int:
+        """The number a bulk read gives the handle type *name*."""
+        import bpy
+
+        kinds = bpy.types.Keyframe.bl_rna.properties["handle_left_type"].enum_items
+        return kinds[name].value
+
+    @classmethod
+    def _derived_points(cls, fc):
+        """The indices of *fc*'s points with a neighbour-derived handle
+        (:data:`_NEIGHBOUR_HANDLES`), read in bulk: a curve frozen once has none,
+        and every key put in asks."""
+        import numpy as np
+
+        derived = [cls._handle_kind(name) for name in _NEIGHBOUR_HANDLES]
+        left, right = (
+            np.isin(AnimUtils._key_array(fc, f"handle_{side}_type"), derived)
+            for side in ("left", "right")
         )
+        return np.flatnonzero(left | right)
 
     #: Interpolations a key can be inserted INTO without changing the curve:
     #: a bezier splits exactly (de Casteljau), a straight line trivially.  An
@@ -2016,7 +1809,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         kps = fc.keyframe_points
         a, b = kps[i], kps[i + 1]
         if a.interpolation == "LINEAR":
-            kp = kps.insert(t, fc.evaluate(t))
+            kp = kps.insert(t, cls._keyed_value(fc, t))
             kp.interpolation = "LINEAR"
             kp.handle_left_type = kp.handle_right_type = "VECTOR"
             return True
@@ -2032,7 +1825,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         q01, q12, q23 = lerp(p0, p1), lerp(p1, p2), lerp(p2, p3)
         r0, r1 = lerp(q01, q12), lerp(q12, q23)
         split = lerp(r0, r1)  # left half P0 q01 r0 S, right half S r1 q23 P3
-        if abs(split[1] - fc.evaluate(t)) > max(tol, 1e-3):
+        if abs(split[1] - cls._keyed_value(fc, t)) > max(tol, 1e-3):
             return False
         a_t, b_t = float(p0[0]), float(p3[0])
         kp = kps.insert(t, split[1])  # stales a / b: re-found by time below
@@ -2110,216 +1903,32 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
             )
         return moved
 
-    #: Frames a displaced key is pushed clear of the arriving cluster; one
-    #: frame is the quantum of an animation timeline (mirrors mayatk).
-    _PUSH_CLEARANCE = 1.0
-
     @classmethod
-    def _is_contiguous_run(cls, crv, times: list, eps: float = 1e-3) -> bool:
-        """True when *times* is EVERY point of *crv* between its first and last.
-
-        A contiguous run is a clip -- a continuous region of the timeline.  A
-        sparse set is hand-picked key dots with others deliberately left
-        between them, occupying discrete frames only.  (Mirrors mayatk.)
-        """
-        if not times:
-            return False
-        kt = AnimUtils.key_times(crv)
-        idx: set = set()
-        for t in times:
-            i0, i1 = AnimUtils.window_indices(kt, t - eps, t + eps)
-            idx.update(range(i0, i1))
-        if not idx:
-            return False
-        return len(idx) == max(idx) - min(idx) + 1
-
-    @classmethod
-    def _absorb_holds(cls, crv, times: list, eps: float, ledger, ledger_key: str):
-        """Remove every flat HOLD at *times*; return the times that stayed.
-
-        A hold carries no pose -- both neighbors already sit at its value --
-        so removing it cannot change what the curve plays, and the frames
-        between two clips are exactly where holds pile up.  Never removes
-        below two points.
-        """
-        kept = []
-        removed = False
-        for t in sorted(times, reverse=True):  # highest first: removal renumbers
-            kt = AnimUtils.key_times(crv)
-            i0, i1 = AnimUtils.window_indices(kt, t - eps, t + eps)
-            if i0 >= i1:
-                continue  # already gone; keeping it would be a phantom
-            idx = i0
-            if len(crv.keyframe_points) > 2 and cls._sample_is_redundant(crv, idx):
-                crv.keyframe_points.remove(crv.keyframe_points[idx])
-                if ledger is not None and ledger_key:
-                    ledger.release(ledger_key, t)
-                removed = True
-            else:
-                kept.append(t)
-        if removed:
-            crv.update()  # removals re-sort the point list
-        kept.sort()
-        return kept
-
-    @classmethod
-    def _clear_destination(
+    def _hold_interior_tangents(
         cls,
-        crv,
+        fc,
         times: list,
         delta: float,
-        eps: float = 1e-3,
+        eps: float = _SLOP,
         ledger=None,
-        ledger_key: str = "",
-    ) -> None:
-        """Make room on *crv* for ``times + delta``, without losing a pose.
-
-        Mirror of mayatk's.  A cluster dropped on occupied frames used to land
-        INTERLEAVED with what was already there -- the arriving motion and the
-        old poses sharing one span, playing as neither.  Now the landing zone
-        is cleared first: flat HOLDS are absorbed, and whatever carries a pose
-        is PUSHED clear -- in the direction of travel, by ONE delta, as a
-        single rigid block grown to a fixpoint first, so the displaced
-        material keeps its timing instead of being torn where it straddled the
-        edge of the landing zone -- or, when it is one key whose pose already
-        waits where the push would lay it, merged into that key.
-
-        CONTIGUOUS RUNS ONLY -- see the mayatk twin.  A sparse selection
-        occupies discrete frames, so the span between its first and last
-        arrival is not a region a stationary key can block.
+        ledger_key: Optional[str] = None,
+    ) -> Callable[[], int]:
+        """The run's derived handles, held as the plan writer's are: a run slid
+        away from a key it leaves behind re-derives its end handles, and under
+        ``CONT_ACCEL`` smoothing the run with them.  An earlier note judged
+        that residue unmeasurable (seven of eight shapes byte-identical, the
+        eighth 0.016 off); on a production curve a shot slid alone 4 frames
+        played 0.0009 off with no smoothing and 0.0001 with ``CONT_ACCEL``
+        (2026-10-11), where the plan path, holding, was exact.  The run's own
+        points only (:meth:`_held_handles`), a gap hold's left alone.
         """
-        if not cls._is_contiguous_run(crv, times, eps):
-            return
-        kt = AnimUtils.key_times(crv)
-        if not kt:
-            return
-        moving = sorted(times)
-        moving_idx: set = set()
-        for t in moving:
-            i0, i1 = AnimUtils.window_indices(kt, t - eps, t + eps)
-            moving_idx.update(range(i0, i1))
-        stationary = [kt[i] for i in range(len(kt)) if i not in moving_idx]
-        if not stationary:
-            return
-
-        lo = moving[0] + delta
-        hi = moving[-1] + delta
-        blocking = [t for t in stationary if lo - eps <= t <= hi + eps]
-        if not blocking:
-            return
-
-        displaced = cls._absorb_holds(crv, blocking, eps, ledger, ledger_key)
-        if not displaced:
-            crv.update()
-            return
-
-        # One delta for the whole block, decided by the member that has to
-        # travel furthest to clear the arrival.  Growing the block never
-        # changes it: a leftward push only reaches EARLIER keys, a rightward
-        # one only later, so the deciding member is already in.
-        if delta < 0:
-            push = lo - cls._PUSH_CLEARANCE - displaced[-1]
-        else:
-            push = hi + cls._PUSH_CLEARANCE - displaced[0]
-        if abs(push) < eps:
-            crv.update()
-            return
-
-        # A LONE displaced key the push would lay exactly onto a stationary key
-        # of the SAME value merges into it instead (mirror of mayatk): that
-        # pose already waits there, while pushing both shifts what follows --
-        # a key dragged onto a contiguous seam pushed the old seam pose onto
-        # the neighbour's identical opening pose, and that pose a frame late.
-        # Alone, because the rest of a block are still pushed by the same
-        # delta, PAST the key the merged one joined: 50 (5), 55 (8) ahead of
-        # 56 (5) came out 56 (5), 61 (8), the return to 5 after the 8 gone.
-        if len(displaced) == 1 and len(crv.keyframe_points) > 2:
-            d = displaced[0]
-            idx = cls._key_index_at(crv, d, eps)
-            if (
-                idx is not None
-                and any(abs(s - (d + push)) <= eps for s in stationary)
-                and cls._same_value(crv, d, d + push, eps)
-            ):
-                crv.keyframe_points.remove(crv.keyframe_points[idx])
-                crv.update()
-                if ledger is not None and ledger_key:
-                    ledger.release(ledger_key, d)
-                return
-
-        # Grow to a fixpoint: anything the block would land on travels WITH it.
-        # Seeded with every candidate already CONSIDERED, not just the
-        # survivors: an absorbed key is still in the `stationary` snapshot, and
-        # re-offering it would be adopted into the block as a phantom.
-        taken = set(blocking)
-        for _ in range(len(stationary)):
-            d_lo = displaced[0] + push - eps
-            d_hi = displaced[-1] + push + eps
-            reached = [t for t in stationary if t not in taken and d_lo <= t <= d_hi]
-            if not reached:
-                break
-            taken.update(reached)
-            kept = cls._absorb_holds(crv, reached, eps, ledger, ledger_key)
-            if kept:
-                displaced.extend(kept)
-                displaced.sort()
-
-        cls._commit_curve_move(
-            crv, displaced, push, eps=eps, ledger=ledger, ledger_key=ledger_key
-        )
-
-    @classmethod
-    def move_curve_keys(
-        cls,
-        crv,
-        times: list,
-        delta: float,
-        plug=None,
-        eps: float = 1e-3,
-        ledger=None,
-        ledger_key: str = "",
-    ) -> None:
-        """Shift the keys of fcurve *crv* at *times* by *delta* (handles travel too).
-
-        Public for the same two consumers as mayatk's (shot moves and the
-        Shot Sequencer panel's key drags, ``SequencerHost.commit_curve_moves``).  *plug* is accepted for signature parity
-        (Maya needs the driven plug when ``cutKey`` deletes the curve node;
-        a Blender fcurve survives with zero points).
-
-        The landing zone is CLEARED first (:meth:`_clear_destination`): keys
-        already there are absorbed when they are flat holds and pushed aside
-        when they carry a pose.
-
-        *ledger* + *ledger_key* carry the shot system's claims along with the
-        keys.  Maya derives the key from the animCurve node name; an fcurve
-        has no name, so the caller supplies it (:meth:`_fc_key`).
-
-        The run's derived handles are held as the plan writer's are (mayatk's
-        ``_hold_interior_tangents``): a run slid away from a key it leaves
-        behind re-derives its end handles, and under ``CONT_ACCEL`` smoothing
-        the run with them.  An earlier note judged that residue unmeasurable
-        (seven of eight shapes byte-identical, the eighth 0.016 off); on a
-        production curve a shot slid alone 4 frames played 0.0009 off with
-        no smoothing and 0.0001 with ``CONT_ACCEL`` (2026-10-11), where the
-        plan path, holding, was exact.  Snapshot before the landing zone is
-        cleared, the run's own points only (:meth:`_held_handles`).
-        """
-        if not times or abs(delta) < _EPS:
-            return
         held = cls._held_handles(
-            crv,
+            fc,
             [(min(times) - eps, max(times) + eps, delta)],
             ledger.step_times(ledger_key) if ledger is not None and ledger_key else (),
             whole=False,
         )
-        cls._clear_destination(
-            crv, times, delta, eps=eps, ledger=ledger, ledger_key=ledger_key
-        )
-        cls._commit_curve_move(
-            crv, times, delta, eps=eps, ledger=ledger, ledger_key=ledger_key
-        )
-        if held:
-            cls._put_back_handles(crv, held)
+        return lambda: cls._put_back_handles(fc, held)
 
     @classmethod
     def _commit_curve_move(
@@ -2327,28 +1936,21 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         crv,
         times: list,
         delta: float,
-        eps: float = 1e-3,
+        eps: float = _SLOP,
         ledger=None,
         ledger_key: str = "",
-    ) -> None:
-        """The raw shift, with the destination assumed already clear.
-
-        Split out because the collision handling has to move keys too (that
-        is what "push out of the way" is) and must not recurse into its own
-        clearing pass.
-        """
-        if not times or abs(delta) < _EPS:
-            return
+    ) -> bool:
+        """Each point moves in place, its handles with it."""
         kt = AnimUtils.key_times(crv)
         idx: set = set()
         for t in times:
             i0, i1 = AnimUtils.window_indices(kt, t - eps, t + eps)
             idx.update(range(i0, i1))
         if not idx:
-            return
+            return False
         moved_times = [kt[i] for i in sorted(idx)]
         lo_i, hi_i = min(idx), max(idx)
-        if len(idx) == hi_i - lo_i + 1:  # cf. _is_contiguous_run
+        if len(idx) == hi_i - lo_i + 1:
             # Contiguous run — one bulk window shift.
             AnimUtils.shift_keys_in_window(crv, kt[lo_i], kt[hi_i], delta)
         else:
@@ -2364,6 +1966,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
             crv.update()
         if ledger is not None and ledger_key:
             ledger.remap(ledger_key, [(t, t + delta) for t in moved_times])
+        return True
 
     @staticmethod
     def _overwrite_landed(crv, moved, ledger=None, ledger_key: str = "") -> int:
@@ -2389,11 +1992,10 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         cls,
         crv,
         pairs: list,
-        plug=None,
-        eps: float = 1e-3,
+        eps: float = _SLOP,
         ledger=None,
         ledger_key: str = "",
-    ) -> None:
+    ) -> bool:
         """Move the keys named by ``[(old_time, new_time), ...]`` on *crv*.
 
         Two-pass (match against PRE-move positions, then write) so a later pair
@@ -2402,7 +2004,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         """
         pairs = sorted(p for p in pairs if abs(p[1] - p[0]) >= _EPS)
         if not pairs:
-            return
+            return False
         kt = AnimUtils.key_times(crv)
         targets = []
         claimed: set = set()
@@ -2412,18 +2014,20 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 if i in claimed:
                     continue
                 claimed.add(i)
-                targets.append((crv.keyframe_points[i], new_t))
+                targets.append((crv.keyframe_points[i], old_t, new_t))
                 break
-        for kp, new_t in targets:
+        for kp, _old_t, new_t in targets:
             d = new_t - kp.co[0]
             kp.co[0] = new_t
             kp.handle_left[0] += d
             kp.handle_right[0] += d
         if targets:
-            cls._overwrite_landed(crv, [kp for kp, _t in targets], ledger, ledger_key)
+            landed = [kp for kp, _old_t, _new_t in targets]
+            cls._overwrite_landed(crv, landed, ledger, ledger_key)
             crv.update()
             if ledger is not None and ledger_key:
-                ledger.remap(ledger_key, pairs)
+                ledger.remap(ledger_key, [pair for _kp, *pair in targets])
+        return bool(targets)
 
     # ---- per-object keyframe editing -------------------------------------
 
@@ -2439,119 +2043,6 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
 
             return list(SequencerHost.curves_for_attr(obj, attr))
         return list(AnimUtils.get_fcurves(o))
-
-    def _animator_key_times(self, obj_name: str, fc, window=None) -> List[float]:
-        """*fc*'s key times that are the animator's own: the samples the
-        system planted for a shot bound (the ledger's claims, keyed by
-        :meth:`_ShotSequencerInternal._fc_key`) are left out.  *window* is an
-        optional ``(lo, hi)`` range.  Mirrors mayatk, whose docstring carries
-        the production case (a pinned end that would not trim).
-        """
-        kt = AnimUtils.key_times(fc)
-        if window is not None:
-            i0, i1 = AnimUtils.window_indices(kt, *window)
-            kt = kt[i0:i1]
-        system = self.ledger.key_times(_ShotSequencerInternal._fc_key(obj_name, fc))
-        return [t for t in kt if not any(abs(t - k) <= self.ledger.eps for k in system)]
-
-    def move_attribute_keys(
-        self,
-        obj: str,
-        attr: Optional[str],
-        delta: float,
-        times: Optional[List[float]] = None,
-        window: Optional[tuple] = None,
-    ) -> int:
-        """Shift keys of *obj* by *delta* frames -- one attribute's, or all.
-
-        Mirror of mayatk's: the key-level primitive a key selection's Move to
-        Shot sends.  *attr* narrows the fcurves to the channel labeled so
-        (``curves_for_attr``); ``None`` takes every fcurve on the object.
-        *times* names the keys outright (matched within a frame tolerance);
-        otherwise every key inside *window* moves.  A key a behavior wrote
-        is none of them, named or not: its build places it
-        (``ShotSequencer.looks_on``).  Every fcurve goes through
-        :meth:`move_curve_keys`, so handles travel, the landing zone is
-        cleared, and the ledger's claims ride along.
-
-        Returns:
-            The number of keys moved.
-        """
-        if abs(delta) < _EPS:
-            return 0
-        eps = 1e-3
-        moved = 0
-        for fc in self._fcurves_of(obj, attr):
-            key = _ShotSequencerInternal._fc_key(obj, fc)
-            present, correction = self._named_keys(fc, times, window, eps)
-            present = [t for t in present if not self.ledger.owns_authored(key, t)]
-            if not present:
-                continue
-            self.move_curve_keys(
-                fc,
-                present,
-                delta + correction,
-                eps=eps,
-                ledger=self.ledger,
-                ledger_key=key,
-            )
-            moved += len(present)
-        return moved
-
-    def copy_attribute_keys(
-        self,
-        obj: str,
-        attr: Optional[str],
-        delta: float,
-        times: Optional[List[float]] = None,
-        window: Optional[tuple] = None,
-    ) -> int:
-        """Copy keys of *obj* *delta* frames on -- one attribute's, or all --
-        the originals left where they are (mirror of mayatk's).
-
-        Names its keys as :meth:`move_attribute_keys` does
-        (:meth:`_named_keys`); what Copy to Shot sends.  Each copy carries the
-        whole key record (:attr:`_COPIED_KEY_PROPS`: value, both handles and
-        their types, interpolation, easing, key type) and is the animator's
-        key: a claim the shot system holds on a source key stays on that key.
-        The landing zone is cleared first, as a move clears it
-        (:meth:`_clear_destination`).
-
-        Returns:
-            The number of keys copied.
-        """
-        if abs(delta) < _EPS:
-            return 0
-        eps = 1e-3
-        copied = 0
-        for fc in self._fcurves_of(obj, attr):
-            present, correction = self._named_keys(fc, times, window, eps)
-            if not present:
-                continue
-            d = delta + correction
-            wanted = set(present)
-            records = [
-                self._key_record(kp) for kp in fc.keyframe_points if kp.co[0] in wanted
-            ]
-            self._clear_destination(
-                fc,
-                present,
-                d,
-                eps=eps,
-                ledger=self.ledger,
-                ledger_key=_ShotSequencerInternal._fc_key(obj, fc),
-            )
-            for rec in records:
-                kp = self._insert_in_place(fc, rec["co"][0] + d, rec["co"][1])
-                for name in self._COPIED_KEY_PROPS[3:]:
-                    setattr(kp, name, rec[name])
-                # Types before positions: a positioned (FREE / ALIGNED) handle
-                # keeps what is written to it, a derived one re-derives.
-                kp.handle_left = (rec["handle_left"][0] + d, rec["handle_left"][1])
-                kp.handle_right = (rec["handle_right"][0] + d, rec["handle_right"][1])
-            fc.update()
-            copied += len(records)
-        return copied
 
     #: What a copied key carries: its position and handles (offset by the
     #: copy), then every setting -- written in this order.
@@ -2577,94 +2068,6 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         for name in cls._COPIED_KEY_PROPS[:3]:
             rec[name] = tuple(rec[name])
         return rec
-
-    @staticmethod
-    def _named_keys(fc, times: Optional[List[float]], window: Optional[tuple], eps):
-        """``(present, correction)``: the key times of *fc* a move or a copy
-        names -- *times* matched within *eps*, else every key inside *window*,
-        else all -- and the shift that puts the first named one exactly where
-        the caller placed it.
-
-        The curve can answer with a key a fraction of a frame from the time
-        the caller named (a near-duplicate left by an earlier move).  Sending
-        THAT key by the caller's delta lands it the same fraction off its
-        target, and for a Move to Shot the target IS the destination's first
-        frame: the key ends up just before it, in the gap, owned and drawn by
-        nothing.  See mayatk's twin.
-        """
-        kt = AnimUtils.key_times(fc)
-        if times is None:
-            if window is None:
-                return list(kt), 0.0
-            i0, i1 = AnimUtils.window_indices(kt, window[0] - eps, window[1] + eps)
-            return list(kt[i0:i1]), 0.0
-        pairs = []
-        for t in times:
-            i0, i1 = AnimUtils.window_indices(kt, t - eps, t + eps)
-            pairs.extend((t, f) for f in kt[i0:i1])
-        if not pairs:
-            return [], 0.0
-        named_t, found_t = min(pairs, key=lambda p: p[1])
-        return [f for _t, f in pairs], named_t - found_t
-
-    def _point_clip_curves(
-        self,
-        obj: str,
-        t: float,
-        attr_name: Optional[str] = None,
-        shot=None,
-        eps: float = 1e-3,
-    ) -> list:
-        """The fcurves a point clip of *obj* at *t* stands for -- the pythontk
-        hook behind ``move_stepped_keys`` (mirror of mayatk's).
-
-        *attr_name* (a sub-row clip): that channel's fcurves
-        (``curves_for_attr``: a ``translateX``-style label or a ``data_path``
-        substring).  Otherwise the fcurves the mark was drawn from: the
-        content channels (:meth:`_transform_fcurves`) whose key at *t* is one
-        of the marks *shot* shows (:meth:`_animator_marks`), CONSTANT or not --
-        it used to be every fcurve keyed at *t*, channels the mark never drew
-        and the system's bound samples included.  Without *shot*, the content
-        channels with an animator's key at *t*.
-        """
-        o = _ShotSequencerInternal._object(obj)
-        if o is None:
-            return []
-        if attr_name:
-            from blendertk.anim_utils.shots.shot_sequencer.sequencer_host import (
-                SequencerHost,
-            )
-
-            return list(SequencerHost.curves_for_attr(obj, attr_name))
-        out = []
-        for fc in _ShotSequencerInternal._transform_fcurves(o):
-            if shot is None:
-                marks = self._animator_key_times(obj, fc, (t - eps, t + eps))
-            else:
-                marks = self._animator_marks(obj, [fc], shot)
-            if any(abs(m - t) <= eps for m in marks):
-                out.append(fc)
-        return out
-
-    def _move_point_key(
-        self, obj: str, curve, old_time: float, new_time: float, eps: float = 1e-3
-    ) -> None:
-        """Move *curve*'s key at *old_time* to *new_time* -- the pythontk hook
-        behind ``move_stepped_keys``.  A keyframe's interpolation travels with
-        its point (:meth:`move_curve_keys`), so a CONSTANT key stays one, and
-        the ledger's claims ride along.  A key a behavior wrote stays: its
-        build places it (``ShotSequencer.looks_on``)."""
-        key = _ShotSequencerInternal._fc_key(obj, curve)
-        if self.ledger.owns_authored(key, old_time):
-            return
-        self.move_curve_keys(
-            curve,
-            [old_time],
-            new_time - old_time,
-            eps=eps,
-            ledger=self.ledger,
-            ledger_key=key,
-        )
 
     def _scale_keys(
         self, objects, old_start, old_end, new_start, new_end, hold_looks=False
@@ -2731,112 +2134,6 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
     # the boundary that justified them moves.  A hold the animator put in is
     # never claimed and therefore never taken back.
 
-    def _gap_hold_seams(self) -> Dict[str, list]:
-        """``{fc_key: [seam_time, ...]}`` — where gap holds belong now.
-
-        The seam is the last key before the NEXT shot's start (envelope rule):
-        a bounds-only shrink strands keys in the gap, and stepping the last
-        key INSIDE the bounds while stranded keys interpolate beyond it puts a
-        permanent hold on a mid-content key.
-
-        A LIST per curve, not one time: shot objects are routinely shared, so
-        one fcurve is commonly the seam of several gaps and every one of them
-        has to hold.
-
-        An fcurve with NO key inside the pre-gap shot is skipped entirely.
-        Content is per OBJECT, so every fcurve on a keyed object reaches
-        here -- including ones whose first key lands in the gap and whose
-        motion runs on into the NEXT shot.  Such a curve has no pre-gap value
-        to hold, and its first key is the next shot's lead-in, not this shot's
-        overhang.  (Mirrors mayatk; see its twin for the production case.)
-        """
-        seams: Dict[str, list] = {}
-        sorted_s = self.sorted_shots()
-        if len(sorted_s) < 2 or _ShotSequencerInternal._scene() is None:
-            return seams
-        # The scene's CONTENT, not each shot's member list: a gap must hold
-        # on every curve that crosses it, and membership is a motion label
-        # -- an object posed once in a shot is not listed there, while its
-        # curve still interpolates across the gap toward its next key.
-        # Every fcurve, not just transforms -- Maya steps every animCurve on
-        # the object, so custom-prop and visibility channels hold through the
-        # gap too -- and each once (a linked duplicate's is shared).
-        named = self._named_fcurves(self._content_objects())
-        for i in range(len(sorted_s) - 1):
-            pre, nxt = sorted_s[i], sorted_s[i + 1]
-            if nxt.start - pre.end < _EPS:
-                continue
-            lo, hi = pre.start - _SLOP, nxt.start - _SLOP
-            for name, fc in named:
-                times = AnimUtils.key_times(fc)
-                i0, i1 = AnimUtils.window_indices(times, lo, hi)
-                if i1 <= i0:
-                    continue
-                if float(times[i0]) > pre.end + _SLOP:
-                    continue  # starts inside the gap: lead-in, not overhang
-                last_t = float(times[i1 - 1])
-                key = _ShotSequencerInternal._fc_key(name, fc)
-                got = seams.setdefault(key, [])
-                # Two shots can share a seam; record it once so the claim
-                # count matches the number of held keys.
-                if not any(abs(last_t - t) <= _SLOP for t in got):
-                    got.append(last_t)
-        return seams
-
-    def _release_gap_holds(self, seams: Dict[str, list]) -> int:
-        """Undo every claimed hold *seams* no longer asks for.
-
-        The CLAIM goes whatever the scene says, so a curve that has since been
-        deleted or re-interpolated by hand cannot leave a permanent entry
-        behind -- once a rename is ruled out: a renamed owner's claims are
-        re-keyed first (:meth:`_follow_unresolved_claims`), not forgotten.
-        The WRITE is only taken back where the key is still the one the hold
-        made (``ShotEditLedger.is_same_key``) and still ``CONSTANT`` — an
-        animator who changed it since, or pasted a key over it, owns it now.
-        """
-        led = self.ledger
-        self._follow_unresolved_claims(led.stepped_curves())
-        restored = 0
-        for key in led.stepped_curves():
-            fc = _ShotSequencerInternal._fcurve_for_key(key)
-            if fc is None:
-                led.forget_curve(key)
-                continue
-            want = seams.get(key, ())
-            for t in led.step_times(key):
-                if any(abs(t - w) <= _SLOP for w in want):
-                    continue  # still a seam — the hold still belongs here
-                claim = led.claimed_step(key, t)
-                types = led.release_step(key, t)
-                if types is None:
-                    continue
-                idx = _ShotSequencerInternal._key_index_at(fc, t)
-                if idx is None:
-                    continue  # the key is gone; the claim went with it
-                kp = fc.keyframe_points[idx]
-                if kp.interpolation != "CONSTANT":
-                    continue  # re-authored since — not ours to take back
-                left_now = self._handle_snapshot(kp)[2]
-                if not led.is_same_key(claim, kp.easing, kp.co[1], in_half=left_now):
-                    continue  # written over or re-posed since — the animator's
-                later = [
-                    k for k in AnimUtils.key_times(fc) if k > float(kp.co[0]) + _SLOP
-                ]
-                if self._hold_runs_through_shots(
-                    float(kp.co[0]), min(later) if later else None
-                ):
-                    continue  # other shots play this hold: it stays, unclaimed
-                kp.interpolation = self._own_interpolation(types[1])
-                types_held = str(claim[0]).split("|")
-                if claim.in_half is not None and len(types_held) == 2:
-                    # The hold froze derived handles: no longer a seam, they
-                    # derive again (format 2, maintainer 2026-10-11).
-                    if any(h in _NEIGHBOUR_HANDLES for h in types_held):
-                        kp.handle_left_type, kp.handle_right_type = types_held
-                fc.update()
-                restored += 1
-        return restored
-
     #: Blender's keyframe interpolations: what a hold's claim restores.
     _INTERPOLATIONS = (
         "CONSTANT", "LINEAR", "BEZIER", "SINE", "QUAD", "CUBIC", "QUART",
@@ -2881,6 +2178,9 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 kp = fc.keyframe_points[idx]
                 if kp.interpolation == "CONSTANT":
                     continue
+                if idx == 0 and self._key_lead_in(fc, key, t):
+                    idx = _ShotSequencerInternal._key_index_at(fc, t)
+                    kp = fc.keyframe_points[idx]
                 # Ledger format 2 (maintainer 2026-10-11): derived handles are
                 # frozen where they sit -- the left one re-derived from the
                 # next shot's every move and re-shaped the held shot's last
@@ -2909,286 +2209,19 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 fc.update()
         return held
 
-    @classmethod
-    def _sample_is_redundant(cls, fc, idx: int, terminal: bool = True) -> bool:
-        """True when removing point *idx* cannot change what *fc* plays.
-
-        *terminal* admits the curve's first/last point to the test (see
-        :meth:`_terminal_sample_is_redundant`); the marker scan turns it off
-        -- a flat member's bookend on a bound is the animator's own mark to
-        draw (mirror of mayatk).
-
-        Two conditions, and equal values alone is NOT one of them:
-
-        1. the point sits in a flat plateau — both immediate neighbors carry
-           its value; and
-        2. the segment its removal leaves behind is flat too.
-
-        (2) is what a released boundary sample satisfies: it was created as a
-        duplicate of the pose across the seam, on a curve that was already
-        holding.  Anything else carries shape, and shape is never cut to tidy
-        up — with BEZIER neighbors the middle point is what PINS the plateau,
-        so absorbing it bows the surviving segment and recomputes both AUTO
-        handles with it, silently editing a curve the drag never touched.
-
-        A classmethod because :meth:`move_curve_keys` asks the same question
-        of the keys a move is about to land on (mirrors mayatk).
-        """
-        pts = fc.keyframe_points
-        if idx < 0 or idx >= len(pts) or len(pts) < 2:
+    def _key_lead_in(self, fc, key: str, t: float) -> bool:
+        """Key the start of the shot *fc*'s first key, at *t*, is in, where the
+        curve runs up to that key in a line: Blender goes on before a first key
+        that steps in a level, in that shot and every one before it.  True when a
+        key went in."""
+        shot = [s for s in self.sorted_shots() if s.start < t - _KEY_MERGE][-1:]
+        if not shot or not self._runs_past(fc, False):
             return False
-        if idx == 0 or idx == len(pts) - 1:
-            if not terminal:
-                return False
-            # No neighbour on one side.  The hold beyond a terminal point is
-            # shape only while something can differ there: under CONSTANT
-            # extrapolation the curve holds its terminal value forever, so a
-            # terminal point that duplicates its one neighbour across a flat
-            # span changes nothing by going.  Mirrors mayatk: this is where
-            # the LAST shot's end samples ended up -- never redundant by the
-            # plateau test, never cut, and once disowned they pinned every
-            # trailing trim of the last shot.
-            return cls._terminal_sample_is_redundant(fc, idx)
-        prev, nxt = pts[idx - 1], pts[idx + 1]
-        here = pts[idx].co[1]
-        if abs(prev.co[1] - here) > _POSE_TOL or abs(nxt.co[1] - here) > _POSE_TOL:
-            return False
-
-        # (a) The surviving segment runs prev -> next and takes its shape from
-        # PREV's interpolation, plus the two handles that face into it.
-        if prev.interpolation not in _FLAT_SPAN_INTERPOLATIONS and not (
-            abs(prev.handle_right[1] - prev.co[1]) <= _POSE_TOL
-            and abs(nxt.handle_left[1] - nxt.co[1]) <= _POSE_TOL
-        ):
-            return False
-        # (b) And no surviving point may be RESHAPED by the cut.
-        return not (cls._reshaped_by_cut(prev) or cls._reshaped_by_cut(nxt))
-
-    @staticmethod
-    def _reshaped_by_cut(kp) -> bool:
-        """True when a neighbour's derived handle would re-derive off level.
-
-        mayatk's condition (b): a derived tangent is computed from the keys on
-        BOTH sides of its own, so removing a neighbour re-computes it --
-        including the half facing away from the cut, which is how the damage
-        hid in production (a step out-tangent passed the span test while the
-        spline in-tangent marched across four unrelated drags).  An AUTO /
-        AUTO_CLAMPED handle is Blender's derived tangent; a level one is safe,
-        since the neighbour it gains carries the removed point's own value.
-        """
-        for side, handle in (
-            ("handle_left_type", "handle_left"),
-            ("handle_right_type", "handle_right"),
-        ):
-            if (
-                getattr(kp, side) in _DERIVED_HANDLES
-                and abs(getattr(kp, handle)[1] - kp.co[1]) > _POSE_TOL
-            ):
-                return True
-        return False
-
-    @classmethod
-    def _terminal_sample_is_redundant(cls, fc, idx: int) -> bool:
-        """The first/last point case of :meth:`_sample_is_redundant`:
-        CONSTANT extrapolation beyond it, its one neighbour carrying its
-        value, and the span between them playing flat."""
-        if getattr(fc, "extrapolation", "CONSTANT") != "CONSTANT":
-            return False
-        pts = fc.keyframe_points
-        last = idx == len(pts) - 1
-        here = pts[idx]
-        neighbour = pts[idx - 1] if last else pts[idx + 1]
-        if abs(neighbour.co[1] - here.co[1]) > _POSE_TOL:
-            return False
-        earlier, later = (neighbour, here) if last else (here, neighbour)
-        if earlier.interpolation not in _FLAT_SPAN_INTERPOLATIONS and not (
-            abs(earlier.handle_right[1] - earlier.co[1]) <= _POSE_TOL
-            and abs(later.handle_left[1] - later.co[1]) <= _POSE_TOL
-        ):
-            return False
-        # mayatk's condition (4): the surviving neighbour is not re-derived.
-        return not cls._reshaped_by_cut(neighbour)
-
-    def _reconcile_boundary_keys(
-        self, bounds: Optional[Dict[int, tuple]] = None, follow: bool = True
-    ) -> Tuple[int, int]:
-        """Make every claimed boundary sample follow — or leave — its bound.
-
-        Mirror of mayatk's: the sample follows a bound that moved -- unless it
-        holds nothing (a flat plateau, provably), when it is cut instead --
-        is dropped when the key is already gone, and is cut only where that is
-        provably a no-op; otherwise it is disowned and left where it is.
-
-        *bounds* (``{shot_id: (start, end)}``) narrows the pass to those shots
-        and resolves their claims against the bounds given instead of the ones
-        the store holds — the PENDING form
-        (:meth:`_reconcile_pending_bounds`), for an edit that has not written
-        its new bounds yet.
-
-        *follow* ``False`` never MOVES a sample (the Ctrl edge drag: the bound
-        moves and nothing else does -- a followed pin re-times its ramp, and
-        can slide past another key); one whose bound moved is cut when
-        provably redundant and disowned in place otherwise.  A claim made
-        ``stays`` (a split's seam pin, :meth:`_pin_keyless_seams`) takes that
-        rule under every gesture.
-
-        Returns ``(moved, removed)``.
-        """
-        if _ShotSequencerInternal._scene() is None:
-            return 0, 0
-        led = self.ledger
-        if bounds is None:
-            # This pass forgets a claim it cannot resolve: a renamed owner's
-            # are re-keyed first (:meth:`_follow_unresolved_claims`).
-            self._follow_unresolved_claims(led.keyed_curves())
-        moved = removed = 0
-        for key in led.keyed_curves():
-            records = [
-                rec
-                for rec in led.key_records(key)
-                if bounds is None or rec[1] in bounds
-            ]
-            if not records:
-                continue  # nothing here belongs to the shots named in *bounds*
-            fc = _ShotSequencerInternal._fcurve_for_key(key)
-            if fc is None:
-                if bounds is None:
-                    led.forget_curve(key)
-                continue
-            for t, owner, edge in records:
-                shot = self.shot_by_id(owner) if owner >= 0 else None
-                bound = None
-                if edge in ("start", "end"):
-                    if bounds is not None:
-                        bound = bounds[owner][0 if edge == "start" else 1]
-                    elif shot is not None:
-                        bound = shot.start if edge == "start" else shot.end
-                # Gone first: a sample deleted ON its bound -- where the system
-                # makes them -- would otherwise keep its claim for the next key
-                # to land there (mirror of mayatk's).
-                idx = _ShotSequencerInternal._key_index_at(fc, t)
-                if idx is None:
-                    led.release(key, t)  # the key is gone, and every claim with it
-                    continue
-                if bound is not None and abs(bound - t) <= _SLOP:
-                    continue  # still on its bound
-                occupied = (
-                    bound is not None
-                    and _ShotSequencerInternal._key_index_at(fc, bound) is not None
-                )
-                key_t = float(fc.keyframe_points[idx].co[0])
-                given_up = bound is not None and (
-                    (edge == "end" and key_t > bound + _SLOP)
-                    or (edge == "start" and key_t < bound - _SLOP)
-                )
-                if (
-                    occupied
-                    and (given_up or not led.key_stays(key, t))
-                    and any(
-                        abs(rt - bound) <= _SLOP and (ro, re) == (owner, edge)
-                        for rt, ro, re in led.key_records(key)
-                    )
-                    and len(fc.keyframe_points) > 2
-                ):
-                    # Superseded: the bound already has its own sample claimed
-                    # for this very edge, pinned before the bound moved -- this
-                    # one is a duplicate fencepost (a ``stays`` one too, once it
-                    # sits on frames the shot gave up; mirror of mayatk's:
-                    # disowned in place it became the gap's last key, and the
-                    # gap hold moved onto it, or the neighbour rippled onto it).
-                    try:
-                        fc.keyframe_points.remove(fc.keyframe_points[idx])
-                        fc.update()
-                    except (RuntimeError, TypeError):
-                        pass  # locked/linked curve — leave it as it was
-                    else:
-                        removed += 1
-                        led.release(key, t)
-                        continue
-                # A seam pin is the shot's own pose: disowned in place, as
-                # follow=False leaves every sample; and a sample in a flat
-                # plateau holds nothing at the new bound either, so it is cut
-                # below instead of carried (mirror of mayatk's).
-                if (
-                    follow
-                    and bound is not None
-                    and not occupied
-                    and not led.key_stays(key, t)
-                    and not self._sample_is_redundant(fc, idx)
-                ):
-                    kp = fc.keyframe_points[idx]
-                    d = bound - kp.co[0]
-                    kp.co[0] = bound
-                    kp.handle_left[0] += d
-                    kp.handle_right[0] += d
-                    fc.update()
-                    led.remap(key, [(t, bound)])
-                    moved += 1
-                    continue
-                if self._sample_is_redundant(fc, idx) and len(fc.keyframe_points) > 2:
-                    try:
-                        fc.keyframe_points.remove(fc.keyframe_points[idx])
-                        fc.update()
-                    except (RuntimeError, TypeError):
-                        pass  # locked/linked curve — leave it as it was
-                    else:
-                        removed += 1
-                        led.release(key, t)  # cut: every claim goes with it
-                        continue
-                led.release_key(key, t)  # kept: disowned; a hold on it stays
-        return moved, removed
-
-    # ---- shot lifecycle (delete / merge / split / pad) --------------------
-
-    def _cut_shot_content(self, shot_id: int) -> int:
-        """Delete every key inside *shot_id*'s owned window.
-
-        The window comes from :meth:`_shot_envelope`, so a sample shared with
-        a contiguous NEIGHBOR stays with the neighbour that owns it.  Sound
-        strips are out of scope: they are a separate store, and clearing whole
-        strips would take more than the shot.
-
-        Returns the number of fcurves keys were cut from.
-        """
-        shot = self.shot_by_id(shot_id)
-        env = self._shot_envelope(shot_id)
-        if shot is None or env is None or _ShotSequencerInternal._scene() is None:
-            return 0
-        lo, hi, lo_open, _hi_closed = env
-        # The LAST shot's envelope runs to +INF so its trailing content belongs
-        # to it.  Right ownership for a delete too, but the sentinel itself
-        # must not reach the key walk -- cap it the way the audio shifter does.
-        if hi >= ShotPlanner.UNBOUNDED:
-            hi = lo + 1.0e7
-        # A closing sample shared with a flush next shot is that shot's
-        # opening pose, and the next shot's alone once this one is gone: it
-        # stays, and the closing rule decides how the next shot lands
-        # (mirror of mayatk's, maintainer 2026-10-11).
-        window = (lo + _SLOP if lo_open else lo - _SLOP, hi - _SLOP)
-        led = self.ledger
-        cut = 0
-        for name, fc in self._named_fcurves(list(shot.objects)):
-            times = AnimUtils.key_times(fc)
-            i0, i1 = AnimUtils.window_indices(times, window[0], window[1])
-            if i1 <= i0:
-                continue
-            removed = 0
-            for i in range(i1 - 1, i0 - 1, -1):
-                try:
-                    fc.keyframe_points.remove(fc.keyframe_points[i])
-                    removed += 1
-                except (RuntimeError, TypeError):
-                    break  # locked/linked curve
-            if not removed:
-                # Nothing came off (a locked curve): neither counted nor
-                # released, as mayatk skips a curve its cutKey refused --
-                # its keys still stand, and so do their claims.
-                continue
-            fc.update()
-            cut += 1
-            key = _ShotSequencerInternal._fc_key(name, fc)
-            led.release(key, window[0], window[1])
-        return cut
+        start = float(shot[0].start)
+        put = self._key_held_pose(fc, start, None, AnimUtils.key_times(fc))
+        if put:
+            self.ledger.record_key(key, start, shot[0].shot_id, "start", stays=True)
+        return put
 
     def scale_shot_keys(
         self,
@@ -3256,14 +2289,8 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
                 offset = snap[3] if side == "right" else snap[2]
                 held.append((fc, dest, side, offset, src.interpolation))
                 self._freeze_derived_handles(fc)
-                if use_stack and len(fc.keyframe_points) > 1:
-                    doomed = self._key_at(fc, stack)  # a fresh wrapper, post-freeze
-                    try:
-                        fc.keyframe_points.remove(doomed)
-                        fc.update()
-                    except (RuntimeError, TypeError):
-                        continue  # locked or library-linked curve
-                    self.ledger.release(key, stack)
+                if use_stack:
+                    self._cut_sample(fc, stack, self.ledger, key, keep=1)
 
         def restore() -> int:
             done = 0
@@ -3280,39 +2307,3 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
             return done
 
         return restore
-
-    def _trailing_content_extent(self, shot) -> float:
-        """Last frame of *shot*'s content past its end (keys and strips).
-
-        Keys owned by OTHER shots are excluded (shared objects), matching
-        the outer-content probe in :meth:`fit_shot_to_content`.  Audio past
-        the last shot's end has no other owner, so every trailing strip
-        counts.  Returns ``shot.end`` when nothing trails.
-        """
-        extent = shot.end
-        if _ShotSequencerInternal._scene() is None:
-            return extent
-        other_spans = [
-            (s.start - _EPS, s.end + _EPS)
-            for s in self.store.shots
-            if s.shot_id != shot.shot_id
-        ]
-
-        def _owned_elsewhere(t: float) -> bool:
-            return any(lo <= t <= hi for lo, hi in other_spans)
-
-        for name in self._shot_nodes(shot):
-            obj = _ShotSequencerInternal._object(name)
-            if obj is None:
-                continue
-            for fc in AnimUtils.get_fcurves(obj):
-                for t in AnimUtils.key_times(fc):
-                    if t > extent and not _owned_elsewhere(t):
-                        extent = t
-        from blendertk.audio_utils._audio_utils import AudioUtils
-
-        for events in AudioUtils.read_all_events().values():
-            for _ev_start, ev_end in events:
-                if ev_end > extent:
-                    extent = ev_end
-        return extent

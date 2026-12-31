@@ -115,7 +115,9 @@ class ReferenceManager(ptk.LoggingMixin, _ReferenceManagerInternal):
     NATIVE_EXTENSIONS = (".blend",)
     #: Foreign (cross-DCC) rows: baked to a ``.blend`` through the maya_bridge before
     #: they can be linked or opened (:meth:`bake_scene`). ``.ma``/``.mb`` go through a
-    #: headless Maya first; ``.fbx`` and USD are already the bake's own input.
+    #: headless Maya first; ``.fbx`` and USD are already the bake's own input. Spelled out,
+    #: not read off the bridge's importer (its ``SCENE_EXTENSIONS`` and ``DIRECT_EXTENSIONS``,
+    #: which the test holds these to): that is loaded where a row is baked, not to list rows.
     FOREIGN_EXTENSIONS = (".ma", ".mb", ".fbx", *ptk.USD_EXTENSIONS)
     #: Rows Unlink and Import brings in with no reference behind them.
     IMPORT_EXTENSIONS = FOREIGN_EXTENSIONS
@@ -143,7 +145,7 @@ class ReferenceManager(ptk.LoggingMixin, _ReferenceManagerInternal):
     @classmethod
     def selected_reference_paths(cls, extensions=None) -> List[str]:
         """The files behind the selected objects' linked libraries, each once, in
-        selection order -- what the Mesh Converter's "From FBX references" toggle
+        selection order -- what the File Converter's "From FBX references" toggle
         reads. An object answers for its own library, its override's reference's, or
         the linked collection it instances; a library reading a bake answers its
         bake's source (:meth:`bake_source`: a .ma, an .fbx, a USD). Mirror of mayatk's.
@@ -496,8 +498,8 @@ class ReferenceManager(ptk.LoggingMixin, _ReferenceManagerInternal):
 
     def bake_scene(self, path: str, **kwargs) -> str:
         """Bake the foreign scene *path* to a cached ``.blend`` and return it
-        (``MayaSceneImport.bake_scene``: ``via``, ``rig_mode``, ``progress``,
-        ``project``, ...)."""
+        (``MayaSceneImport.bake_scene``: ``project``, ``progress``, each of
+        ``MayaSceneImport.OPTIONS``, ...)."""
         return self._importer()().bake_scene(path, **kwargs)
 
     def import_scene(self, path: str, **kwargs) -> list:

@@ -136,16 +136,7 @@ if __name__ == "__main__":
         print("===RESULT: PASS=== (skipped)")
         raise SystemExit(0)
 
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(
-        unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
-    )
-    # Report the tally in the harness's (ok/attempted) form. run_tests.py parses
-    # stdout for this sentinel and records a suite that omits it as FAILED
-    # however green its assertions were -- which is exactly what this file did
-    # on its first run, as the only suite under tests/ lacking it. Skips are
-    # neither passes nor failures, so they leave the ratio entirely.
-    _attempted = result.testsRun - len(result.skipped)
-    _ok = _attempted - len(result.failures) - len(result.errors)
-    _tally = f"{_ok}/{_attempted}" if _attempted else "skipped"
-    print(f"===RESULT: {'PASS' if result.wasSuccessful() else 'FAIL'}=== ({_tally})")
+    sys.path.insert(0, HERE)
+    from run_tests import report_suite
+
+    report_suite(__name__)

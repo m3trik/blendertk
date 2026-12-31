@@ -104,7 +104,7 @@ try:
     check("list_libraries reports the linked file", rec is not None and rec["exists"])
 
     # selected_reference_paths: the file behind the selected instance's library -- what
-    # the Mesh Converter's "From FBX references" toggle reads.
+    # the File Converter's "From FBX references" toggle reads.
     _instance = next(
         o
         for o in bpy.data.objects
@@ -482,10 +482,7 @@ try:
     from blendertk.env_utils import reference_manager as _rm_mod
     from blendertk.env_utils.reference_manager import ReferenceManager
     from blendertk.env_utils.maya_bridge import _scene_import as _si_mod
-    from blendertk.env_utils.maya_bridge._scene_import import (
-        MayaSceneImport,
-        BAKE_SOURCE_EXTENSIONS,
-    )
+    from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
     import pythontk as _ptk_types
 
     def _norm(p):
@@ -766,7 +763,8 @@ try:
     )
     check(
         "engine: the foreign set matches the bridge's bakeable sources",
-        set(ReferenceManager.FOREIGN_EXTENSIONS) == set(BAKE_SOURCE_EXTENSIONS),
+        set(ReferenceManager.FOREIGN_EXTENSIONS)
+        == {*MayaSceneImport.SCENE_EXTENSIONS, *MayaSceneImport.DIRECT_EXTENSIONS},
     )
     check(
         "engine: every foreign row imports without a link",

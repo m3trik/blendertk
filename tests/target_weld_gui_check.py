@@ -61,20 +61,8 @@ def _run():
         )
 
         win = bpy.context.window_manager.windows[0]
-        modal = getattr(win, "modal_operators", None)
-        if (
-            modal is None
-        ):  # pre-4.2 API — activation not raising is the best signal we have
-            check(
-                "modal handler running (API unavailable — activation did not raise)",
-                True,
-            )
-        else:
-            check(
-                "modal handler running on the window",
-                any(op.bl_idname == "BTK_OT_target_weld" for op in modal),
-                f"modal={[op.bl_idname for op in modal]}",
-            )
+        modal = [op.bl_idname for op in win.modal_operators]
+        check("modal handler running on the window", "BTK_OT_target_weld" in modal, f"modal={modal}")
 
         # Exercise the POST_PIXEL draw handler with real redraws (a draw-time exception
         # would traceback to the console; reaching the next check proves the op survived).

@@ -61,6 +61,12 @@ class _AnimationTasksMixin(_TaskDataMixin):
         if self.run.optimize_keys_level:
             log_parts.append("optimize_keys will run next")
         self.logger.info(", ".join(log_parts) + ".")
+        if result.declined:
+            told = [f"{key} ({reason})" for key, reason in result.declined.items()]
+            self.logger.warning(
+                "Smart bake could not bake these, and the file may ship them still: "
+                + ", ".join(self._truncate_obj_entries(told))
+            )
 
     def optimize_keys(self, level=True):
         """Remove redundant animation data from all exported objects, at *level*.
@@ -191,180 +197,82 @@ class _AnimationTasksMixin(_TaskDataMixin):
         if mode is None:  # OFF — as optimize_keys: the panel filters its own OFF
             return None  # row out, so this is a headless caller's falsy value
 
-        # Never clip a span another task claimed, whatever the selected source
-        # measured.
-        resolved, source = self._covering_range(*self._bake_range_for_mode(mode))
-        if resolved is None:
-            self.logger.debug(
-                f"Nothing to measure for bake range mode {mode!r}. Skipping."
-            )
+        found = self._bake_range_to_set(mode)
+        if found is None:
             return None
-
-        start, end = int(math.floor(resolved[0])), int(math.ceil(resolved[1]))
+        start, end, source = found
         self._set_frame_range(start, end)
         self.logger.info(f"Set bake range to {start}-{end} ({source}).")
         return None
 
-    def _bake_range_for_mode(self, mode: str) -> Tuple[Optional[Tuple], str]:
-        """What Bake Range *mode* (a token) measures, and what it measured --
-        the one reading :meth:`set_bake_animation_range` sets. Mirror of
-        mayatk's."""
-        if mode == "auto":
-            resolved = self._bake_range_from_shots()
-            if resolved is not None:
-                return resolved, "shot union"
-            return self._bake_range_from_keys(), "animated extent (no shots declared)"
-        if mode == "keys":
-            return self._bake_range_from_keys(), "animated extent"
-        return self._bake_range_from_scene(), "scene frame range"
-
     def export_data_node(self):
-        """Publish the scene records and ship the carrier (default on).
+        """State the scene's records in the file, on its data node (default on).
 
         The ONE publish of an export (mirror of mayatk's ``export_data_node``):
         every producer in ``FbxUtils.PRODUCERS`` runs here, in dependency
         order, with the run's decisions as INPUT -- the export set, the
-        writer's options -- and the ``data_export`` Empty is committed once.
-        Blender has no before-export event, so this task is the only refresh
-        point (producers also publish at authoring time, which is what a
-        non-exporter write ships).  Then the carrier joins the export set so
-        its custom properties ride into the FBX as user properties
-        (``use_custom_props`` + Empty-inclusive ``object_types``, which the
-        write forces whenever it ships the carrier); the mesh-only object sets
-        would otherwise omit it.
+        writer's options -- and the scene is only read. The write puts what it states
+        in the file, whatever the export set holds.
         """
-        from blendertk.env_utils.fbx_utils import FbxUtils
-
-        # Stage the write NOW (mirror of mayatk's: a preview that must stand
-        # down, an old scene's migration): the checks after this task and the
-        # hierarchy baseline the write records see the same scene, and the
-        # producers read the staged scene. The write's bracket stages again
-        # (idempotent) and finishes after the write; a run that stops before
-        # it (a declined check, an empty export set, a cancel) never reaches
-        # it, so the finish is also a deferred restore, run on every exit --
-        # finishing twice is safe.
-        table = FbxUtils.stage()
-        self.stage_deferred_restore(
-            "export_stagers", lambda: FbxUtils._run_stagers("finish", table)
-        )
-        # Carriers that already exist join the export set BEFORE the publish:
-        # the producers read the set. A carrier the publish creates joins
-        # after it.
-        self._include_data_export_node()
+        self._data_node_ships = True
         # The render effects of what ships claim the frames they key before
         # the publish cuts them per take (``RenderEffects.export_record``).
         self._cover_effect_frames()
 
         self._scene_snapshot = self._publish_scene_records()
-        self._include_data_export_node()
         self._log_data_node_summary()
 
-    def _include_data_export_node(self):
-        """Fold the ``data_export`` carrier into the export set.
+    def _stage_session(self) -> None:
+        """Stage the session stagers for the whole run, before it reads the
+        scene (mirror of mayatk's).
 
-        Idempotent; a no-op when the scene has no carrier.  Shared by
-        :meth:`export_data_node` and :meth:`apply_declared_takes` (mirror of
-        mayatk's ``_include_data_export_node``).  A hidden carrier is folded in
-        as it is: the write shows it for itself and hides it again after
-        (``FbxUtils._carriers_shippable``, lifted from here 2026-10-05 so every
-        writer ships it the same way). A carrier the publish removed -- an
-        import's leftover (``ptk.SceneStoreBase.migrate``) -- leaves the set
-        with it: a removed object raises on its first read.
+        A shadow preview hides its plane, so an export set read first left the
+        plane out, and the hidden-geometry check refused the run over it. They
+        stay prepared through the checks and the write, whichever task
+        publishes.
         """
-        from blendertk.node_utils.data_nodes import DataNodes
+        self._stage_write(())
 
-        live = self._live_objects()
-        if len(live) != len(self.objects or []):
-            self.objects = live
-        carrier = DataNodes.get_export_node(create=False)
-        if carrier is None:
-            self.logger.debug("No data_export carrier in scene — nothing to include.")
-            return
-        if carrier not in (self.objects or []):
-            self.objects = list(self.objects or []) + [carrier]
-            self.logger.info("data_export carrier added to the export set.")
-
-    def _publish_scene_records(self, only=None):
-        """``FbxUtils.publish`` with THIS run's context (mirror of mayatk's).
-
-        Never raises -- a record that cannot be produced is logged and left as
-        stored.
-
-        Outside the write's bracket the publish PREPARES the session stagers
-        (the shadow preview stands down so no producer reads it), and a run
-        that stops before its write -- a declined check, an empty export set,
-        a cancel -- never reaches the bracket that finishes them; so their
-        finish is staged here too, as a deferred restore.  A completed run
-        finishes them twice, which a stager's ``finish`` tolerates (it undoes
-        what its ``prepare`` recorded, and the first pass consumed that).
-
-        The context carries the export set as its ``scope`` (mirror of
-        mayatk's): an export-scoped record (the lightmaps, the shadow planes)
-        names only the objects the write ships, so the post-write embed never
-        ships the maps of one left out. The file's own copy of each narrowed
-        record is put back after the run (``ExportSnapshot.restore_scene_wide``)
-        -- and a transient record (the materials, which name this run's staged
-        maps) is cleared there, the file never holding one.
+    def _stage_write(self, names=None) -> None:
+        """``FbxUtils.stage`` for the rest of the run, before the write's
+        bracket opens (mirror of mayatk's): its finish is a deferred restore
+        too, for a run that stops before that bracket. A completed run finishes
+        twice, which a stager's ``finish`` tolerates (it undoes what its
+        ``prepare`` recorded, and the first pass consumed that).
         """
         from blendertk.env_utils.fbx_utils import FbxUtils
-        from blendertk.node_utils.data_nodes import DataNodes
 
-        try:
-            ctx = FbxUtils.export_context(
-                # The FBX's ``rendering`` record states the lighting recipe with
-                # this run's choices, as the GLB's does.
-                rendering=self.run.rendering,
-                scope=tuple(o.name for o in self._live_objects()) or None,
-                # Most Detailed Only: the levels the write leaves out ship no record.
-                omit=self.lod_omitted(),
-                # Whether the write carries animation is its options' (the
-                # preset's bake_anim), never the scene's.
-                animated=FbxUtils._writer_animates(
-                    "fbx", getattr(self, "write_options", None)
-                ),
-                # Exclude Audio: the deliverable carries no audio record.
-                excluded=self.run.excluded_records,
-                # Its notes are this run's report (``_log_snapshot_notes``):
-                # the assembly logs none of them too.
-                reported=True,
-            )
-            if not FbxUtils._export_depth:
-                staged = dict(FbxUtils._session_stagers)
-                self.stage_deferred_restore(
-                    "export_stagers",
-                    lambda: FbxUtils._run_stagers("finish", staged),
-                )
-            # The range this run's write bakes is set LAST
-            # (set_bake_animation_range), after this publish: the producers
-            # read the one predicted (FbxUtils._planning) -- an
-            # audio cue in a shotless file counts from where its one take
-            # starts (2026-11-05: a "keys" Bake Range baked 0-100 and the
-            # cues counted from the scene range's 20).
-            with FbxUtils._planning(self._predicted_bake_range()):
-                snapshot = FbxUtils.publish(ctx, only=only)
-            if snapshot is not None and snapshot.scene_wide:
-                self.stage_deferred_restore(
-                    "scene_wide_records",
-                    lambda: snapshot.restore_scene_wide(DataNodes),
-                )
-                narrowed = [
-                    key
-                    for key in snapshot.scene_wide
-                    if not ptk.SceneRecords.resolve(key).transient
-                    and key not in ctx.excluded
-                ]
-                if narrowed:
-                    self.logger.info(
-                        "Narrowed to the export set: "
-                        f"{', '.join(narrowed)} (the file keeps its whole copy)."
-                    )
-            return snapshot
-        except Exception:  # noqa: BLE001 - the write goes on; say what ships
-            self.logger.warning(
-                "Scene records not published; the carrier ships as last stored.",
-                exc_info=True,
-            )
-            return None
+        # Every stager's, whichever call stages it (first wins).
+        self.stage_deferred_restore(
+            "export_stagers", lambda: FbxUtils._run_stagers("finish", FbxUtils.stagers())
+        )
+        FbxUtils.stage(names)
+
+    def _publish_records(self, **stated):
+        """``FbxUtils.publish`` over the export set, its context stating
+        *stated* too, on the scene staged for that write (mirror of mayatk's).
+
+        The range this run's write bakes is set LAST
+        (:meth:`set_bake_animation_range`), after this publish: the producers
+        read the one predicted (``FbxUtils._planning``) -- an audio cue in a
+        shotless file counts from where its one take starts (2026-11-05: a
+        "keys" Bake Range baked 0-100 and the cues counted from the scene
+        range's 20).
+        """
+        from blendertk.env_utils.fbx_utils import FbxUtils
+
+        ctx = FbxUtils.export_context(
+            scope=self._live_objects() or None,
+            # Whether the write carries animation is its options' (the
+            # preset's bake_anim), never the scene's.
+            animated=FbxUtils._writer_animates(
+                "fbx", getattr(self, "write_options", None)
+            ),
+            **stated,
+        )
+        self._stage_write()
+        with FbxUtils._planning(self._predicted_bake_range()):
+            return FbxUtils.publish(ctx)
 
     def _predicted_bake_range(self) -> Optional[Tuple[int, int]]:
         """The range this run's write will bake over, before anything sets it:
@@ -378,17 +286,8 @@ class _AnimationTasksMixin(_TaskDataMixin):
             return None
         if mode is None:
             return None
-        resolved, _source = self._bake_range_for_mode(mode)
-        required = self._required_range_coverage
-        if required:
-            resolved = (
-                required
-                if resolved is None
-                else (min(resolved[0], required[0]), max(resolved[1], required[1]))
-            )
-        if resolved is None:
-            return None
-        return int(math.floor(resolved[0])), int(math.ceil(resolved[1]))
+        found = self._bake_range_to_set(mode)
+        return None if found is None else found[:2]
 
     def _set_frame_range(self, start, end) -> None:
         """Set the scene's frame range for the export, staging its restore.
@@ -461,9 +360,9 @@ class _AnimationTasksMixin(_TaskDataMixin):
         (``ExportRun.from_tasks`` arms this task on every FBX write, so
         *enabled* is the dispatcher's ``True``). Publishes the scene records
         once when no task has this run, then arms ``FbxUtils`` with the takes
-        the shot store declares (``ptk.ShotStore.declared_takes``), folding the
-        carrier into the export selection with them (a scene declaring none is
-        a true no-op). The write realizes them by replacing its baked
+        the shot store declares (``ptk.ShotStore.declared_takes``), and the file
+        states the records with them (a scene declaring none is a true
+        no-op). The write realizes them by replacing its baked
         scene-range AnimStack with one stack per take (see ``fbx_utils``'
         module docstring for the divergence from Maya's exporter-state
         mechanism), and the GLB is converted from that file: its clips are
@@ -486,12 +385,10 @@ class _AnimationTasksMixin(_TaskDataMixin):
 
         count = FbxUtils.apply_takes_from_node()
         if count:
-            # The carrier ships WITH the clips, never instead of them (mirror
-            # of mayatk's ordering, and load-bearing for the same reason now
-            # that this task is default-on): included unconditionally, it
-            # handed the carrier back to a user who had deliberately unchecked
-            # "Export Scene Data Node", on a scene with no shots at all.
-            self._include_data_export_node()
+            # The data node ships WITH the clips, never instead of them (mirror of
+            # mayatk's): its record names each shot by take name, so a run that never
+            # named its task states it only once takes were realized.
+            self._data_node_ships = True
             # Armed takes are sticky FbxUtils state consumed by EVERY write
             # until reset — stage the clear deferred (post-write) so nothing
             # leaks into a later export this session (mirror of mayatk's
@@ -577,12 +474,14 @@ class _AnimationTasksMixin(_TaskDataMixin):
                     f"Restored pre-bake scene state (session '{session}')."
                 )
             else:
-                # The session stays in the manifest until a restore completes,
-                # so a manual retry is possible.
+                # A refused session stays in the manifest, so a manual retry is
+                # possible, once what stopped it is seen to; one with nothing
+                # left to restore is gone from it.
+                stays = session in SmartBake.list_sessions()
+                retry = f" Then retry with SmartBake.restore('{session}')." if stays else ""
                 self.logger.warning(
                     f"SmartBake restore failed for session '{session}' — "
-                    "constraints/drivers may still be muted; retry with "
-                    f"SmartBake.restore('{session}')."
+                    f"constraints/drivers may still be muted. {' '.join(restore.warnings)}{retry}"
                 )
         except Exception as e:  # noqa: BLE001 -- a restore never raises
             self.logger.error(f"SmartBake restore failed: {e}")

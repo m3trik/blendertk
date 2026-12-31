@@ -13,6 +13,7 @@ scene borrow and its restore, the file naming, the registry -- runs for real.
 import os
 import sys
 import traceback
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -56,6 +57,7 @@ try:
             "container": (render.ffmpeg.format, render.ffmpeg.codec),
             "camera": scene.camera.name if scene.camera else None,
         })
+        scene.frame_set(scene.frame_end)  # it walks them
         if render.image_settings.file_format == "FFMPEG":
             with open(render.filepath, "wb") as f:
                 f.write(b"movie")
@@ -105,6 +107,13 @@ try:
     scene.render.filepath = "//keep_me"
     scene.render.image_settings.file_format = "PNG"
     camera_before = scene.camera
+    posed = bpy.data.objects.new("posed", None)
+    scene.collection.objects.link(posed)
+    for frame, x in ((1, 0.0), (20, 5.0)):
+        posed.location.x = x
+        posed.keyframe_insert("location", index=0, frame=frame)
+    scene.frame_set(7, subframe=0.25)
+    posed.location.x = 9.0  # by hand, and not keyed
     tmp = ptk.TempArtifacts.scoped("btk_playblast_test")
     try:
         out = tmp.dir_path()
@@ -131,10 +140,24 @@ try:
               and (scene.render.resolution_x, scene.render.resolution_y) == (640, 480)
               and scene.render.image_settings.file_format == "PNG"
               and scene.camera == camera_before)
+        check("...what was set by hand and not keyed too, and the part of a frame it stood at",
+              (posed.location.x, scene.frame_subframe) == (9.0, 0.25), (posed.location.x, scene.frame_subframe))
         bad = PlayblastExporter(camera="NoSuchCam").export(out, name="bad", targets=["png_sequence"],
                                                            range_mode="custom", start=1, end=2)
         check("a missing camera fails its target, not the run",
               not bad[0].ok and "NoSuchCam" in bad[0].error, str(bad[0].error))
+
+        if os.name == "nt":  # a reader blocks no rename elsewhere
+            numbered = os.path.join(out, "late0001-0250.mp4")
+            with open(numbered, "wb") as f:
+                f.write(b"movie")
+            with open(numbered, "rb") as reader, mock.patch(
+                "time.sleep", side_effect=lambda _: reader.close()
+            ):
+                BlenderPlayblastHost._adopt_movie(os.path.join(out, "late.mp4"), 0)
+                met = reader.closed
+            check("a movie Blender numbered is taken once a program reading it lets go",
+                  met and os.path.isfile(os.path.join(out, "late.mp4")) and not os.path.exists(numbered))
 
         # ---- the default range, the view, padding, OpenEXR and the other movies
         scene.use_preview_range = True

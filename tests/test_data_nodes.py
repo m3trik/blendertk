@@ -46,8 +46,9 @@ try:
             del scene[key]
 
     # --- the carrier is plumbing: out of the viewport, in every file ---------------
-    # It stayed visible because a selection write ships only what it can select;
-    # every writer has shown it for itself since 2026-10-05 (2026-12-06).
+    # It stayed visible because a selection write ships only what it can select; a
+    # writer states the records in the file itself, whatever the scene's node is
+    # (2026-12-26), and leaves that as it is.
     import tempfile as _tempfile
 
     from blendertk.env_utils.fbx_utils import FbxUtils
@@ -60,19 +61,20 @@ try:
         carrier.hide_viewport and not carrier.visible_get(),
     )
     carrier.hide_viewport = False
-    DataNodes.write(DELIVERABLE, "x", "1")
+    ptk.SceneRecords.AUDIO.save(DataNodes, {"cues": []})
     check("a record's write leaves it as it is shown", not carrier.hide_viewport)
     with _tempfile.TemporaryDirectory() as _dir:
         bpy.ops.mesh.primitive_cube_add()
         cube = bpy.context.active_object
-        for how, objects in (("selection", [cube, carrier]), ("whole scene", None)):
-            carrier.hide_viewport = False
+        for how, objects, hidden in (("selection", [cube, carrier], False), ("whole scene", None, True)):
+            carrier.hide_viewport = hidden
             path = os.path.join(_dir, "carried.fbx")
             FbxUtils.export(path, objects=objects, selection_only=objects is not None, use_custom_props=True)
             check(
-                f"a {how} write ships one saved visible, and hides it",
-                DataNodes.EXPORT in ptk.FbxFile.load(path).object_names("Model")
-                and carrier.hide_viewport,
+                f"a {how} write ships its records, the scene's node {'hidden' if hidden else 'shown'} and left so",
+                ptk.FbxFile.load(path).object_names("Model").count(DataNodes.EXPORT) == 1
+                and ptk.FbxMedia.record(path, ptk.SceneRecords.AUDIO.key) is not None
+                and carrier.hide_viewport is hidden,
             )
         reset()
         bpy.ops.mesh.primitive_cube_add()
@@ -287,6 +289,69 @@ try:
         and "shot_store" not in bpy.context.scene.keys(),
     )
 
+    # A person can group under the old Empty: removing it dropped what hung there
+    # by its offset, keys included. It stays, bare, until nothing does.
+    # Fixed: 2026-12-25
+    reset()
+
+    def _grouped(name, key):
+        above = bpy.data.objects.new(name, None)
+        below = bpy.data.objects.new("grouped", None)
+        for obj in (above, below):
+            bpy.context.scene.collection.objects.link(obj)
+        above.location, above[key] = (0.0, 5.0, 0.0), "[1]"
+        below.parent = above
+        for frame, x in ((1, 1.0), (10, 4.0)):
+            below.location = (x, 0.0, 2.0)
+            below.keyframe_insert("location", frame=frame)
+        return above, below
+
+    def _where(obj):
+        places = []
+        for frame in (1, 10):
+            bpy.context.scene.frame_set(frame)
+            places.append([round(v, 4) for v in obj.matrix_world.translation])
+        return places
+
+    legacy, grouped = _grouped(DataNodes.INTERNAL, "smart_bake_sessions")
+    _there = _where(grouped)
+    DataNodes.write(PRIVATE, "probe", "x")
+    check(
+        "the fold leaves what is grouped under the old Empty where it was",
+        _where(grouped) == _there == [[1.0, 5.0, 2.0], [4.0, 5.0, 2.0]],
+        (_there, _where(grouped)),
+    )
+    check(
+        "...the Empty bare, its record in the scene",
+        grouped.parent is legacy
+        and list(legacy.keys()) == []
+        and DataNodes.read(PRIVATE, "smart_bake_sessions") == "[1]",
+        list(legacy.keys()),
+    )
+    bpy.data.objects.remove(grouped, do_unlink=True)
+    DataNodes.write(PRIVATE, "probe", "y")
+    check(
+        "...and the next write removes it once nothing hangs there",
+        bpy.data.objects.get(DataNodes.INTERNAL) is None
+        and DataNodes.read(PRIVATE, "smart_bake_sessions") == "[1]",
+    )
+    # The same where another file's carriers go once its library is local.
+    from blendertk.node_utils.data_nodes import _Carrier as _FoldCarrier
+
+    for _name, _scope, _settle in (
+        (DataNodes.INTERNAL, PRIVATE, DataNodes._drop_legacy_carrier),
+        (f"{DataNodes.EXPORT}.001", DELIVERABLE, lambda found: DataNodes._delete_carrier(found[DELIVERABLE])),
+    ):
+        reset()
+        _above, _below = _grouped(_name, "probe")
+        _there = _where(_below)
+        _settle({_scope: _FoldCarrier({"probe": "[1]"}, [_above])})
+        check(
+            f"a merged file's {_name} leaves what is grouped under it where it was",
+            _where(_below) == _there and list(_above.keys()) == [],
+            (_there, _where(_below)),
+        )
+
     # --- a LINKED module's carriers are the library's, never this file's -----------
     # Measured 2026-09-18: bpy.data.objects.get(name) returns a library object when
     # the file has no local one, so the fold adopted a linked module's private
@@ -401,11 +466,12 @@ try:
     )
     check("...and a migrated file has nothing left to move", DataNodes.migrate() == [])
     DataNodes.remove(DELIVERABLE, ptk.SceneRecords.LIGHTMAPS.key)
-    # A carrier a plain append numbered beside the file's own
-    # (``data_export.001``) is refreshed by nothing: holding no record a
-    # reader takes (an old key) it goes at the migration; holding a value
-    # beside its records, it stays. REGRESSION (2026-10-28, mayatk's
-    # ``data_export1`` failed a production deliverable). Added: 2026-10-28
+    # A carrier a plain append numbered beside the file's own (``data_export.001``)
+    # is its module's: no migration removes or edits it, and a file states what
+    # stands of it (``ptk.StoredEntries.composed``). REGRESSION (2026-10-28, mayatk's
+    # ``data_export1``, which every export shipped, failed a production deliverable;
+    # it was then dropped at the open and at every export, the entries of its nodes
+    # with it). Added: 2026-10-28; Changed: 2026-12-26
     def _appended_copy(**props):
         obj = bpy.data.objects.new("data_export.001", None)
         bpy.context.scene.collection.objects.link(obj)
@@ -413,43 +479,39 @@ try:
             obj[key] = value
         return obj
 
-    _appended_copy(
-        lightmap_metadata='{"version": 1, "objects": []}', handoff='{"version": 1}'
-    )
+    _wall = bpy.data.objects.new("WALL", bpy.data.meshes.new("WALL"))
+    bpy.context.scene.collection.objects.link(_wall)
+    _lit = ptk.SceneRecords.LIGHTMAPS
+    _module_text = _lit.make({"objects": [{"name": "WALL", "map": "W.exr"}, {"name": "GONE"}]}).text
+    _copy = _appended_copy(**{_lit.key: _module_text, "lightmap_metadata": '{"version": 1}', "handoff": '{"version": 1}'})
+    _stands = DataNodes.dump_export_nodes(decode=False)
     DataNodes.migrate()
+    _stated = FbxUtils.publish().written
     check(
-        "migrate removes a copy an append left holding nothing a reader takes",
-        bpy.data.objects.get("data_export.001") is None
-        and DataNodes.get_export_node(create=False) is not None,
+        "a module's carrier stays whole through a migration and an export",
+        DataNodes.dump_export_nodes(decode=False) == _stands and _copy.name in _stands,
+        (_stands, DataNodes.dump_export_nodes(decode=False)),
     )
-    _kept = _appended_copy(handoff='{"version": 1}', emissive_glow=0.5)
-    DataNodes.migrate()
     check(
-        "...and keeps one holding a value beside its records",
-        bpy.data.objects.get("data_export.001") is not None,
+        "...and the file states what stands of it, under the current key",
+        [e["name"] for e in _lit.stored_in(_stated)["objects"]] == ["WALL"]
+        and "lightmap_metadata" not in _stated,
+        _stated,
     )
-    bpy.data.objects.remove(_kept, do_unlink=True)
-    # A copy is a carrier by its shape, not its name alone: a user's mesh
-    # named as a numbered copy survives, while the real copy (an Empty) beside
-    # it goes. REGRESSION (review, 2026-11-03): ``_leftover_carriers`` took
-    # every local object named ``data_export.<N>``, and holding no record, a
-    # MESH ``data_export.001`` was deleted at load and at every export commit.
-    # Added: 2026-11-03
+    # A copy is a carrier by its shape, not its name alone: a user's mesh named as a
+    # numbered copy is none. REGRESSION (review, 2026-11-03): it was deleted at load
+    # and at every export commit. Added: 2026-11-03
     _mesh_obj = bpy.data.objects.new(
-        "data_export.001", bpy.data.meshes.new("data_export_mesh")
+        "data_export.002", bpy.data.meshes.new("data_export_mesh")
     )
     bpy.context.scene.collection.objects.link(_mesh_obj)
-    _copy = _appended_copy(lightmap_metadata='{"version": 1, "objects": []}')
-    _copy_name = _copy.name
-    DataNodes.migrate()
     check(
-        "migrate keeps a mesh named like a copy and removes the real copy beside it",
-        bpy.data.objects.get("data_export.001") is not None
-        and bpy.data.objects.get("data_export.001").type == "MESH"
-        and bpy.data.objects.get(_copy_name) is None,
-        (_copy_name, [o.name for o in bpy.data.objects]),
+        "a mesh named like a copy is no carrier",
+        _mesh_obj not in DataNodes.get_export_nodes() and _copy in DataNodes.get_export_nodes(),
+        [o.name for o in DataNodes.get_export_nodes()],
     )
-    bpy.data.objects.remove(_mesh_obj, do_unlink=True)
+    for _o in (_mesh_obj, _copy, _wall):
+        bpy.data.objects.remove(_o, do_unlink=True)
 
     # --- the record layer over the store --------------------------------------------
     reset()
@@ -852,6 +914,20 @@ try:
     def _abs(base, spelled):
         return os.path.normcase(os.path.normpath(os.path.join(base, spelled)))
 
+    import importlib.util
+
+    from blendertk.node_utils import data_nodes
+
+    # A reload: an older copy's hook counted as this one's, so what an import brought was
+    # noted in the copy.
+    found = importlib.util.spec_from_file_location("_older_data_nodes", data_nodes.__file__)
+    older = importlib.util.module_from_spec(found)
+    found.loader.exec_module(older)
+    older.DataNodes.install_path_rebase()
+    DataNodes.ensure_path_rebase()
+    updated = [fn for fn in bpy.app.handlers.depsgraph_update_post if fn.__name__ == "_after_update"]
+    check("a reloaded module takes the hook over", updated == [DataNodes._after_update], updated)
+
     DataNodes.install_path_rebase()
     DataNodes.install_path_rebase()  # idempotent: one pair, not two
     _pre = [
@@ -921,6 +997,115 @@ try:
         _copied == {"in.exr": "sourceimages/lm", "lib.exr": "../../library/lm"},
         str(_copied),
     )
+    # Bug: a save within one (an add-on that backs up at each save) took what the Save
+    # Copy around it was to hand back: the open file kept the copy's spellings. Fixed: 2026-12-29
+    _proj_c, _made = os.path.join(_root, "backups"), []
+    os.makedirs(os.path.join(_proj_c, "scenes"))
+    open(os.path.join(_proj_c, "workspace.mel"), "w").close()
+    _within = os.path.join(_proj_c, "scenes", "within.blend")
+
+    def _backs_up(*_):
+        if not _made:
+            _made.append(_within)
+            bpy.ops.wm.save_as_mainfile(filepath=_within, copy=True)
+
+    bpy.app.handlers.save_pre.append(_backs_up)
+    try:
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(_proj_b, "scenes", "around.blend"), copy=True)
+    finally:
+        bpy.app.handlers.save_pre.remove(_backs_up)
+    check(
+        "a Save Copy another tool saves a file in leaves the open file's spellings too",
+        _made == [_within] and ptk.SceneRecords.LIGHTMAP_DIRS.load(DataNodes) == _copied,
+        str(ptk.SceneRecords.LIGHTMAP_DIRS.load(DataNodes)),
+    )
+    for _path, _proj in ((_within, _proj_c), (os.path.join(_proj_b, "scenes", "around.blend"), _proj_b)):
+        bpy.ops.wm.open_mainfile(filepath=_path)
+        _read = ptk.SceneRecords.LIGHTMAP_DIRS.load(DataNodes)
+        check(
+            f"...and {os.path.basename(_path)} is spelled for its own project",
+            _abs(_proj, _read["in.exr"]) == os.path.normcase(_maps) and not os.path.isabs(_read["in.exr"]),
+            str(_read),
+        )
+    bpy.ops.wm.open_mainfile(filepath=os.path.join(_proj_a, "scenes", "copy.blend"))
+    # Bug: what another tool did as it was told of a save spoiled the records: one that
+    # saved the open file, one told first that moved it, opened another or left the list,
+    # after which Blender skips the next one, ours. Fixed: 2026-12-29
+    def _with_tool(event, tool, act, first=True):
+        """*act* with *tool* told of *event* once: before our hook, or after it."""
+        handlers, told = getattr(bpy.app.handlers, event), []
+
+        def once(*_):
+            if not told:
+                told.append(True)
+                tool()
+
+        handlers.insert(0, once) if first else handlers.append(once)
+        try:
+            act()
+        finally:
+            if once in handlers:
+                handlers.remove(once)
+        return once
+
+    def _spelled_for(proj):
+        """Whether the open file's records reach their folders from *proj*."""
+        read = ptk.SceneRecords.LIGHTMAP_DIRS.load(DataNodes)
+        return {k: _abs(proj, v) for k, v in read.items()} == {
+            "in.exr": os.path.normcase(_maps),
+            "lib.exr": os.path.normcase(_lib),
+        }
+
+    _open_a, _beside = os.path.join(_proj_a, "scenes", "copy.blend"), os.path.join(_proj_b, "scenes", "beside.blend")
+
+    def _copy_out():
+        bpy.ops.wm.save_as_mainfile(filepath=_beside, copy=True)
+
+    _with_tool("save_pre", bpy.ops.wm.save_mainfile, _copy_out, first=False)
+    check("a Save Copy another tool saves the open file in leaves its spellings", _spelled_for(_proj_a))
+    bpy.ops.wm.open_mainfile(filepath=_beside)
+    check("...and the copy is spelled for its own project", _spelled_for(_proj_b))
+
+    bpy.ops.wm.open_mainfile(filepath=_open_a)
+    _with_tool("save_post", lambda: bpy.ops.wm.open_mainfile(filepath=_within), _copy_out)
+    check("a file another tool opens after a Save Copy keeps its own records", _spelled_for(_proj_c))
+
+    for _act, _said in ((_copy_out, "Save Copy"), (bpy.ops.wm.save_mainfile, "save")):
+        bpy.ops.wm.open_mainfile(filepath=_open_a)
+        _post = bpy.app.handlers.save_post
+
+        def _leaves(*_):
+            _post.remove(_leaves)
+
+        _post.insert(0, _leaves)
+        _act()
+        check(f"a {_said} our hook was not told the end of: the records still resolve", _spelled_for(DataNodes.project_root()))
+        bpy.ops.wm.open_mainfile(filepath=_within)
+        bpy.ops.wm.save_mainfile()
+        bpy.ops.wm.open_mainfile(filepath=_within)
+        check("...and another file saved after it is spelled for its own project", _spelled_for(_proj_c))
+
+    _moved_on = os.path.join(_proj_a, "scenes", "moved_on.blend")
+    DataNodes.remove_path_rebase()
+    _with_tool(
+        "save_post",
+        lambda: bpy.ops.wm.save_as_mainfile(filepath=_moved_on),
+        lambda: (DataNodes.install_path_rebase(), bpy.ops.wm.save_mainfile()),
+    )
+    check("a save another tool, there before our hook, goes on from into another project", _spelled_for(_proj_a))
+    bpy.ops.wm.open_mainfile(filepath=_moved_on)
+    check("...on disk too", _spelled_for(_proj_a))
+    bpy.ops.wm.open_mainfile(filepath=_open_a)
+    # Bug: the open file's project was asked of bpy, so reading a record without Blender
+    # (a front end of its own) raised. Fixed: 2026-12-29
+    _bpy, sys.modules["bpy"] = sys.modules["bpy"], None
+    try:
+        _nowhere = DataNodes.project_root()
+    except ImportError as error:
+        _nowhere = error
+    finally:
+        sys.modules["bpy"] = _bpy
+    check("without Blender no file is open, so no project is the scene's", _nowhere is None, repr(_nowhere))
     # A save that FAILS moves nothing: save_pre re-spelled the records for its
     # target, and the file still open is spelled back (save_post_fail).
     _before_fail = ptk.SceneRecords.LIGHTMAP_DIRS.load(DataNodes)
@@ -978,6 +1163,66 @@ try:
         and not DataNodes.written_here("scenes/first.blend"),
         str(_writers.load(DataNodes)),
     )
+    # Bug: a writer that is gone reads as the file renamed, so once the version a
+    # Save As left was archived the new one took its maps for its own, and a
+    # re-bake deleted them (mirror of mayatk's test). Fixed: 2026-12-24
+    from blendertk.light_utils.lightmap_baker.lightmap_records import LightmapRecords as _LMR
+
+    _left = ptk.SceneRecords.SAVED_FROM
+    _v1, _v2 = (os.path.join(_proj_a, "scenes", f"room_v{n}.blend") for n in (1, 2))
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.wm.save_as_mainfile(filepath=_v1)
+    _writers.save(DataNodes, {"a.exr": DataNodes.writer_stamp()})
+    bpy.ops.wm.save_as_mainfile(filepath=_v2)
+    _held = _left.load(DataNodes)
+    check(
+        "a Save As notes the file it leaves behind",
+        list((_held or {}).values()) == ["scenes/room_v1.blend"],
+        str(_held),
+    )
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(_proj_b, "scenes", "c.blend"), copy=True)
+    try:
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(_proj_a, "no such folder", "r.blend"))
+        check("a save into a folder that is not there fails", False)
+    except RuntimeError:
+        pass
+    check(
+        "...a Save Copy and a save that fails change nothing of it",
+        _left.load(DataNodes) == _held,
+        str(_left.load(DataNodes)),
+    )
+    os.remove(_v1)
+    check(
+        "the old version archived, its maps are still its own",
+        not _LMR.wrote("a.exr") and _LMR.foreign_writer("a.exr") == "scenes/room_v1.blend",
+        str(_writers.load(DataNodes)),
+    )
+    bpy.ops.wm.save_as_mainfile(filepath=_v2)  # which adopts what is gone
+    bpy.ops.wm.open_mainfile(filepath=_v2)
+    check("...and after a save and a reopen", not _LMR.wrote("a.exr"), str(_writers.load(DataNodes)))
+    _writers.save(DataNodes, {"b.exr": DataNodes.writer_stamp()})
+    bpy.ops.wm.save_as_mainfile(filepath=_v2)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    _renamed = os.path.join(_proj_a, "scenes", "room.blend")
+    os.rename(_v2, _renamed)
+    bpy.ops.wm.open_mainfile(filepath=_renamed)
+    check("a file renamed outside is still the one that wrote its maps", _LMR.wrote("b.exr"))
+    # Moved to another folder of its project too; the save there writes it down.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    _moved = os.path.join(_proj_a, "scenes", "old", "room.blend")
+    os.makedirs(os.path.dirname(_moved), exist_ok=True)
+    os.rename(_renamed, _moved)
+    bpy.ops.wm.open_mainfile(filepath=_moved)
+    check("...and one moved outside", _LMR.wrote("b.exr"), str(_writers.load(DataNodes)))
+    bpy.ops.wm.save_mainfile()
+    with open(_v2, "wb") as _fh:
+        _fh.write(b"BLENDER")  # the first name is back
+    check(
+        "...for good once saved",
+        _writers.load(DataNodes)["b.exr"] == "scenes/old/room.blend" and _LMR.wrote("b.exr"),
+        str(_writers.load(DataNodes)),
+    )
+    os.remove(_v2)
     # A Save COPY of a file never saved: the open file stays unsaved, so its
     # stamps stay ``""`` -- put back exactly once the copy is written. Blender
     # cannot tell a Save Copy from a Save As before the write (``save_pre`` gets
@@ -1056,60 +1301,84 @@ try:
     )
     # A module's own-named ``data_export`` parented under its group is the
     # module's, never the scene's (``ptk.SceneStoreBase.is_scene_carrier``,
-    # mayatk's ``DataNodes._resolve``). Blender's names are unique, so with no
-    # root-level carrier the scene's cannot be made beside it: the write is
-    # REFUSED, said with its fix, and the module's node is never written.
+    # mayatk's ``DataNodes._resolve``). Blender's names are unique, so the scene's
+    # own makes room beside it: the module's takes the number Blender gives a
+    # copy, which every reader knows a module's by, and nothing of it is written.
     # Measured before (Blender 5.1): ``write(DELIVERABLE, "probe", "scene")``
-    # wrote onto the module's carrier, its probe then "scene".
-    # Added: 2026-11-08
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    _module = bpy.data.objects.new("Module", None)
-    _modules_carrier = bpy.data.objects.new(DataNodes.EXPORT, None)
-    for _o in (_module, _modules_carrier):
-        bpy.context.scene.collection.objects.link(_o)
-    _modules_carrier.parent = _module
-    _modules_carrier["probe"] = "module"
+    # wrote onto the module's carrier (2026-11-08); refused instead, every
+    # export of a file holding a delivery grouped under an Empty stopped
+    # (2026-12-25).
+    def _module_scene():
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        module = bpy.data.objects.new("Module", None)
+        carrier = bpy.data.objects.new(DataNodes.EXPORT, None)
+        for obj in (module, carrier):
+            bpy.context.scene.collection.objects.link(obj)
+        carrier.parent = module
+        carrier["probe"] = "module"
+        return carrier
+
+    def _carrier_state():
+        return {o.name: (o.parent and o.parent.name, dict(o.items())) for o in bpy.data.objects if o.name != "Module"}
+
+    _found_state = {DataNodes.EXPORT: ("Module", {"probe": "module"})}
+    _numbered = f"{DataNodes.EXPORT}.001"
+    _modules_carrier = _module_scene()
     check(
         "a module's parented data_export is not the scene's carrier",
         DataNodes.get_export_node(create=False) is None
         and DataNodes.read(DELIVERABLE, "probe") is None,
     )
-    _refusal = None
-    try:
-        DataNodes.write(DELIVERABLE, "probe", "scene")
-    except DataNodes.WriteRefused as _e:
-        _refusal = str(_e)
-    except Exception as _e:  # noqa: BLE001 -- any other raise is the failure
-        _refusal = f"wrong error: {_e!r}"
     check(
-        "...a write is refused, saying the fix",
-        bool(_refusal)
-        and "Module" in _refusal
-        and "rename or unparent" in _refusal.lower(),
-        _refusal,
+        "...nor renamed by a read",
+        _carrier_state() == _found_state,
+        _carrier_state(),
+    )
+    bpy.ops.ed.undo_push(message="as it was")
+    _made = DataNodes.write(DELIVERABLE, "probe", "scene")
+    check(
+        "...a write makes the scene's own beside it, the module's numbered and as it was",
+        _made == DataNodes.EXPORT
+        and _carrier_state()
+        == {DataNodes.EXPORT: (None, {"probe": "scene"}), _numbered: ("Module", {"probe": "module"})}
+        and DataNodes.read(DELIVERABLE, "probe") == "scene",
+        _carrier_state(),
     )
     check(
-        "...and the module's carrier is never written",
-        _modules_carrier.get("probe") == "module"
-        and len([o for o in bpy.data.objects if o.name.startswith(DataNodes.EXPORT)]) == 1,
-        _modules_carrier.get("probe"),
+        "...and both are listed, the scene's own first",
+        [o.name for o in DataNodes.get_export_nodes()] == [DataNodes.EXPORT, _numbered]
+        and set(DataNodes.dump_export_nodes()) == {DataNodes.EXPORT, _numbered},
+        [o.name for o in DataNodes.get_export_nodes()],
     )
-    _snap = ptk.ExportSnapshot.publish(
-        DataNodes,
-        {ptk.SceneRecords.SHOTS: {"fps": 24.0, "shots": []}},
-        ptk.ExportContext(mode=ptk.ExportContext.AUTHORING),
-    )
+    bpy.ops.ed.undo_push(message="published")
+    bpy.ops.ed.undo()
+    check("...one undo takes both back", _carrier_state() == _found_state, _carrier_state())
+
+    # An export states its records in the file: the scene's nodes stay as they are.
+    _modules_carrier = _module_scene()
+    _shots = {ptk.SceneRecords.SHOTS: lambda ctx: ptk.SceneRecords.SHOTS.make({"fps": 24.0, "shots": []})}
+    _written = ptk.ExportSnapshot.assemble(_shots, ptk.ExportContext()).compose(DataNodes)
     check(
-        "...a publish says it as a note, never raises, writes nothing",
-        ptk.SceneRecords.SHOTS.key in _snap.failed
-        and any("rename or unparent" in n.lower() for ns in _snap.noted.values() for n in ns)
-        and set(_modules_carrier.keys()) == {"probe"},
-        f"failed={_snap.failed} noted={_snap.noted} keys={list(_modules_carrier.keys())}",
+        "...an export states its records and makes, renames and edits no node",
+        ptk.SceneRecords.SHOTS.key in _written and _carrier_state() == _found_state,
+        (_written, _carrier_state()),
     )
+    # A linked module's is its library's: never renamed, and no name to make
+    # room for, a library's names being its own.
+    _module_scene()
+    _grouped_lib = os.path.join(_proj_a, "scenes", "grouped_module.blend")
+    bpy.data.libraries.write(_grouped_lib, {bpy.data.objects["Module"], bpy.data.objects[DataNodes.EXPORT]})
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    with bpy.data.libraries.load(_grouped_lib, link=True) as (_src, _dst):
+        _dst.objects = list(_src.objects)
+    for _o in _dst.objects:
+        bpy.context.scene.collection.objects.link(_o)
+    DataNodes.write(DELIVERABLE, "probe", "scene")
     check(
-        "...and nothing discards the module's carrier",
-        DataNodes.discard_if_empty(DELIVERABLE) is False
-        and bpy.data.objects.get(DataNodes.EXPORT) is _modules_carrier,
+        "...a linked module's carrier is never touched",
+        [(o.name, o.library is None, o.get("probe")) for o in DataNodes.get_export_nodes()]
+        == [(DataNodes.EXPORT, True, "scene"), (DataNodes.EXPORT, False, "module")],
+        [(o.name_full, o.get("probe")) for o in DataNodes.get_export_nodes()],
     )
     bpy.ops.wm.read_factory_settings(use_empty=True)
     _paths.cleanup()

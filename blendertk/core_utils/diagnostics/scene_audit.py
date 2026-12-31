@@ -266,11 +266,9 @@ class SceneAnalyzer:
         """``opaque`` / ``masked`` / ``blend``: whether the Principled Alpha is used,
         and how the material renders it.
 
-        Blender 4.2+ reads ``surface_render_method`` (Blended sorts and blends,
-        Dithered alpha-tests) -- a pre-4.2 file keeps a stale ``blend_method`` that
-        the new setting never writes back, so it is not consulted there. Before 4.2,
-        ``blend_method`` decides: Blend blends, Clip / Hashed alpha-test, Opaque
-        renders (and exports) opaque even with the Alpha linked.
+        ``surface_render_method`` decides (Blended sorts and blends, Dithered
+        alpha-tests), a file saved before it had one included: Blender gives such a
+        material the one its old blend mode stands for.
         """
         from blendertk.mat_utils._mat_utils import _MatUtilsInternal
 
@@ -278,13 +276,7 @@ class SceneAnalyzer:
         alpha = node.inputs.get("Alpha") if node is not None else None
         if alpha is None or (not alpha.is_linked and alpha.default_value >= 0.999):
             return "opaque"
-        method = getattr(material, "surface_render_method", None)
-        if method is not None:
-            return "blend" if method == "BLENDED" else "masked"
-        legacy = getattr(material, "blend_method", "OPAQUE")
-        return {"BLEND": "blend", "CLIP": "masked", "HASHED": "masked"}.get(
-            legacy, "opaque"
-        )
+        return "blend" if material.surface_render_method == "BLENDED" else "masked"
 
     @staticmethod
     def _visible(obj, view_layer) -> bool:
@@ -481,6 +473,7 @@ class SceneAnalyzer:
 
         from blendertk.core_utils._core_utils import _CoreUtilsInternal
         from blendertk.core_utils.units import Units
+        from blendertk.env_utils._env_utils import EnvUtils
 
         from blendertk.mat_utils._mat_utils import _MatUtilsInternal
 
@@ -499,7 +492,8 @@ class SceneAnalyzer:
         # excluded from the scene's default layer (its objects read un-modified)
         depsgraph = _CoreUtilsInternal._evaluated_depsgraph()
         to_cm = Units.metres_per("internal") * 100.0  # 1 BU = 1 m under system None
-        objects = list(scene.objects) if pool is None else cls._resolve_pool(pool)
+        own = EnvUtils.without_held_references(scene.objects)
+        objects = own if pool is None else cls._resolve_pool(pool)
         owners = {o.as_pointer() for o in objects}
 
         meshes: Dict[int, Dict[str, Any]] = {}
@@ -595,7 +589,7 @@ class SceneAnalyzer:
         readers: Dict[str, set] = {}
         if collect_textures:
             worn_materials: Dict[int, Any] = {}
-            for obj in scene.objects:
+            for obj in own:
                 if obj.type == "MESH" and obj.data is not None:
                     for slot in obj.material_slots:
                         if slot.material:
@@ -768,7 +762,8 @@ class SceneAnalyzer:
 
     @staticmethod
     def _collect_overview() -> Dict[str, Any]:
-        """Scene-wide facts: the file, units and time setup, and an object census."""
+        """Scene-wide facts: the file, units and time setup, and an object census of
+        the scene's own."""
         import bpy
         from blendertk.env_utils._env_utils import EnvUtils
 
@@ -778,14 +773,22 @@ class SceneAnalyzer:
             size_mb = os.path.getsize(path) / 2**20 if path else 0.0
         except OSError:
             size_mb = 0.0
+        objects = EnvUtils.without_held_references(scene.objects)
+        # the libraries of a held reference, which nothing of the scene reads
+        held = {o.library for o in scene.objects} - {o.library for o in objects} - {None}
+
+        def own(blocks) -> List[Any]:
+            return [b for b in blocks if b.library not in held and not b.is_runtime_data]
+
         types: Dict[str, int] = {}
-        for obj in scene.objects:
+        for obj in objects:
             types[obj.type] = types.get(obj.type, 0) + 1
-        meshes = [o for o in scene.objects if o.type == "MESH" and o.data]
+        meshes = [o for o in objects if o.type == "MESH" and o.data]
         units = scene.unit_settings
-        libraries = [lib.filepath for lib in bpy.data.libraries]
+        linked = [lib for lib in bpy.data.libraries if lib not in held]
+        libraries = [lib.filepath for lib in linked]
         missing = []
-        for lib in bpy.data.libraries:
+        for lib in linked:
             try:
                 if not os.path.isfile(bpy.path.abspath(lib.filepath)):
                     missing.append(lib.filepath)
@@ -798,26 +801,26 @@ class SceneAnalyzer:
             f"scale {units.scale_length:g})",
             "settings": EnvUtils.scene_settings(scene),
             "counts": {
-                "objects": len(scene.objects),
+                "objects": len(objects),
                 "mesh_objects": len(meshes),
                 "mesh_data": len({o.data.as_pointer() for o in meshes}),
                 "armatures": types.get("ARMATURE", 0),
                 "bones": sum(
                     len(o.data.bones)
-                    for o in scene.objects
+                    for o in objects
                     if o.type == "ARMATURE" and o.data
                 ),
                 "curves": types.get("CURVE", 0) + types.get("CURVES", 0),
                 "empties": types.get("EMPTY", 0),
                 "lights": types.get("LIGHT", 0),
                 "cameras": types.get("CAMERA", 0),
-                "materials": len([m for m in bpy.data.materials if m.users]),
+                "materials": len([m for m in own(bpy.data.materials) if m.users]),
                 "images": len(
-                    [i for i in bpy.data.images if i.source in ("FILE", "TILED")]
+                    [i for i in own(bpy.data.images) if i.source in ("FILE", "TILED")]
                 ),
-                "actions": len(bpy.data.actions),
-                "shape_keys": len(bpy.data.shape_keys),
-                "collections": len(bpy.data.collections),
+                "actions": len(own(bpy.data.actions)),
+                "shape_keys": len(own(bpy.data.shape_keys)),
+                "collections": len(own(bpy.data.collections)),
             },
             "libraries": libraries,
             "missing_libraries": missing,

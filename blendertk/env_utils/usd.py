@@ -19,10 +19,10 @@ scratch text layer, runs every pass on it and packages it with
 ``pythontk.UsdzPackager``. The zero-dep floor (sniffing/packaging) lives in
 ``pythontk.file_utils.usd``.
 
-Option names drift across Blender majors (4.x ↔ 5.x renamed several ``usd_export``
-kwargs), so kwargs are filtered against the operator's live RNA properties — an
-option this Blender doesn't know is dropped with a log line instead of faulting the
-export (the same resilience contract as ``fbx_utils._translate_fbx_options``).
+Option names drift across Blender versions, so kwargs are filtered against the
+operator's live RNA properties — an option this Blender doesn't know is dropped with a
+log line instead of faulting the export (the same resilience contract as
+``fbx_utils._translate_fbx_options``).
 
 ``import bpy`` is deferred into the call bodies so resolving the package surface
 never requires a running Blender.
@@ -50,7 +50,7 @@ _EXPORT_DEFAULTS = {
     "selected_objects_only": True,
     "export_materials": True,
     "generate_preview_surface": True,
-    "export_textures": True,
+    "export_textures_mode": "NEW",
     "relative_paths": True,
     "use_instancing": True,
     "export_animation": False,
@@ -74,13 +74,23 @@ class _UsdUtilsInternal(object):
     """Internal helpers for UsdUtils."""
 
     @staticmethod
-    def _carrier_subtrees():
-        """Every ``data_export`` carrier and the objects under it: what no
-        USD write ships (a USD stage states the records in its own layer)."""
+    def _left_out():
+        """What no USD write ships: ``(objects, private)``, the objects the
+        selection leaves out and, among them, the Empties an older file or an
+        import keeps private records on. A ``data_export`` carrier goes with
+        what is under it (a USD stage states the records in its own layer); a
+        private one alone, what a person grouped under it being theirs: it
+        ships under the Empty, whose properties are then taken out of the
+        file, as ``ptk.FbxMedia.drop_private`` takes them out of an FBX."""
+        import bpy
+
         from blendertk.node_utils.data_nodes import DataNodes
 
-        carriers = DataNodes.get_export_nodes()
-        return carriers, {o for c in carriers for o in [c, *c.children_recursive]}
+        private = [
+            o for o in bpy.data.objects if DataNodes.is_carrier(o.name, ptk.Scope.PRIVATE)
+        ]
+        carriers = {o for c in DataNodes.get_export_nodes() for o in [c, *c.children_recursive]}
+        return carriers.union(private), private
 
     @staticmethod
     def _uv_orders(objects):
@@ -146,8 +156,6 @@ class _UsdUtilsInternal(object):
         are its plate under its world scale. Its statement is read at each
         frame of *frame_range* (``ptk.UsdLightPass.samples_of``), the scene's
         frame put back after. A light whose statement holds still has none."""
-        import bpy
-
         from blendertk.light_utils.light_statements import LightStatements
         from blendertk.xform_utils._xform_utils import XformUtils
 
@@ -157,16 +165,13 @@ class _UsdUtilsInternal(object):
         objects = [o for o in objects if animated(o) or o.name in moving]
         if not objects:
             return {}
-        scene = bpy.context.scene
-        now = scene.frame_current
         at = {o.as_pointer(): {} for o in objects}
-        try:
+        with CoreUtils.preserved_frame():
+            go = CoreUtils.frame_player()
             for frame in range(int(frame_range[0]), int(frame_range[1]) + 1):
-                scene.frame_set(frame)
+                go(frame)
                 for obj, statement in LightStatements.read(objects)[0]:
                     at[obj.as_pointer()][float(frame)] = statement
-        finally:
-            scene.frame_set(now)
         return {key: ptk.UsdLightPass.samples_of(by) for key, by in at.items() if by}
 
     @staticmethod
@@ -185,7 +190,7 @@ class _UsdUtilsInternal(object):
             if not (o.hide_viewport or o.hide_render or eye):
                 continue
             state.append((o, o.hide_viewport, o.hide_render, eye))
-            o.hide_viewport = False
+            CoreUtils.reveal(o)
             o.hide_render = False
             if eye:
                 o.hide_set(False)
@@ -278,6 +283,49 @@ class _UsdUtilsInternal(object):
                 part = UsdUtils.export_prim_path(obj, root_prim_path)
                 carried.setdefault(skeleton, {})[part] = UsdUtils.sanitize_prim_name(obj.parent_bone)
         return carried
+
+    @staticmethod
+    def _places(filepath: str, bones: bool = False) -> Dict[str, str]:
+        """``{prim path: where its object stands}`` (``DataNodes.places``) of the layer
+        at *filepath*, by the name the writer states each prim's object by; with *bones*,
+        ``{skeleton path/joint: where its bone stands}`` instead. An object of a name a
+        linked one shares is known by what is above it, the object it is parented to or
+        an Empty that shows its collection; where that tells none, as where two bones of
+        one parent are one joint path, it is left out."""
+        import bpy
+        from pxr import Usd
+
+        from blendertk.node_utils.data_nodes import DataNodes
+
+        here = set(CoreUtils.active_view_layer().objects)  # the rest only an Empty shows
+        named: Dict[str, List[Any]] = {}
+        for obj in bpy.data.objects:
+            named.setdefault(obj.name, []).append(obj)
+        stage = Usd.Stage.Open(filepath)
+        of: Dict[Any, Any] = {}  # each prim's object, else that of the prim above; False: which, none can tell
+        found: Dict[str, str] = {}
+        for prim in stage.TraverseAll():
+            path, above = prim.GetPath(), of.get(prim.GetPath().GetParentPath())
+            of[path] = above
+            name = prim.GetAttribute("userProperties:blender:object_name")
+            if name:
+                ones = named.get(name.Get(), [])
+                if len(ones) > 1:
+                    shown = above.instance_collection.all_objects[:] if above and above.instance_collection else ()
+                    ones = [o for o in ones if (not o.parent if o in shown else o.parent == above and (above or o in here))]
+                    ones = ones if above is not False else []
+                of[path] = ones[0] if len(ones) == 1 else False
+                if of[path] and not bones:
+                    found[str(path)] = DataNodes.places(of[path])[0]
+            rig = of[path]  # this prim's own where the writer made one prim of an armature and its bones
+            if bones and prim.GetTypeName() == "Skeleton" and rig and rig.type == "ARMATURE":
+                joints: Dict[str, List[Any]] = {}
+                for bone in rig.data.bones:
+                    chain = [bone, *bone.parent_recursive]
+                    joint = "/".join(UsdUtils.sanitize_prim_name(b.name) for b in reversed(chain))
+                    joints.setdefault(f"{path}/{joint}", []).append(bone)
+                found.update((at, DataNodes.places(rig, own[0])[0]) for at, own in joints.items() if len(own) == 1)
+        return found
 
     @staticmethod
     def _strip_materials_scope(imported: List[Any], usd_path: str, log: Any) -> List[Any]:
@@ -436,8 +484,8 @@ class _UsdUtilsInternal(object):
         """Deform each skin of *objects*, imported from the layer at *filepath*,
         by the method its prim states (``ptk.UsdLayers.skinning_methods``);
         return how many that changed. Blender's USD importer binds a skin and
-        reads no method. Matched by prim path, so a leaf name two prims share
-        stays told apart."""
+        reads no method. Matched by prim (:meth:`UsdUtils.prim_paths`), so a
+        leaf name two prims share stays told apart."""
         from blendertk.rig_utils._rig_utils import RigUtils
 
         methods = ptk.UsdLayers.skinning_methods(filepath)
@@ -447,8 +495,33 @@ class _UsdUtilsInternal(object):
         for path, data in ptk.UsdObjects.pairs(filepath, hidden=True).items():
             if data in methods:
                 methods[path] = methods.pop(data)
-        stated = {o: methods.get(UsdUtils.prim_path(o)) for o in objects}
+        stated = {o: methods.get(path) for o, path in UsdUtils.prim_paths(filepath, objects).items()}
         return RigUtils.apply_skinning_methods({o: m for o, m in stated.items() if m})
+
+    @staticmethod
+    def _by_points(filepath, objects, prims) -> List[str]:
+        """The one of *prims*, meshes of the layer at *filepath*, each of *objects* was imported
+        from, by its points. Of several with the same points any is given, once."""
+        import numpy as np
+        from pxr import Usd, UsdGeom
+
+        stage = Usd.Stage.Open(str(filepath))
+        stated = {
+            prim: np.array(UsdGeom.Mesh(stage.GetPrimAtPath(prim)).GetPointsAttr().Get(Usd.TimeCode.EarliestTime()) or [])
+            for prim in prims
+        }
+        told: List[str] = []
+        for obj in objects:
+            own = np.empty(len(obj.data.vertices) * 3, np.float32)
+            obj.data.vertices.foreach_get("co", own)
+            off = {
+                prim: np.abs(points.ravel() - own).max(initial=0.0) if points.size == own.size else np.inf
+                for prim, points in stated.items()
+                if prim not in told
+            }
+            if off:
+                told.append(min(off, key=off.get))
+        return told
 
     @staticmethod
     def _land_lights(filepath, objects) -> List[Any]:
@@ -600,8 +673,7 @@ class _UsdUtilsInternal(object):
         from pxr import UsdShade
 
         stage = context.get_stage()
-        prims = context.get_prim_map() if hasattr(context, "get_prim_map") else {}
-        for path, made in prims.items():
+        for path, made in context.get_prim_map().items():
             material = UsdShade.Material(stage.GetPrimAtPath(path))
             surface = material.ComputeSurfaceSource()[0] if material else None
             mode = surface.GetInput("opacityMode") if surface else None
@@ -623,45 +695,17 @@ class _UsdUtilsInternal(object):
                     glass.default_value = 0.0
         return True
 
-    #: Options an older Blender knows that a newer one does not, each with what
-    #: the newer one knows instead: its name and the value it takes there, or
-    #: None where it does without. The option sets spell both, so one set
-    #: serves every version (:meth:`_filter_op_options`).
-    VERSION_SPELLINGS = {
-        # 4.2 made it a mode: copy the files beside the layer, or keep their paths.
-        "export_textures": ("export_textures_mode", {True: "NEW", False: "KEEP"}),
-        # 5.0 dropped it: the writer skips a hidden object in every mode, and
-        # UsdUtils.export reveals the ones it writes (include_hidden).
-        "visible_objects_only": None,
-    }
-
     @staticmethod
     def _filter_op_options(op, options):
         """*options* restricted to kwargs *op* actually declares, a new dict.
 
-        Blender renames USD operator options between majors; a stale name must
+        Blender renames USD operator options between versions; a stale name must
         degrade to a logged drop, not fault the whole export (mirror of the FBX
-        option-translation contract). A name another version knows
-        (:attr:`VERSION_SPELLINGS`) is handed over as this one spells it, unless
-        the caller spelled that too, or left out where this one does without:
-        neither is said. Never filters out ``filepath``.
+        option-translation contract). Never filters out ``filepath``.
         """
         known = {p.identifier for p in op.get_rna_type().properties}
-        spellings = _UsdUtilsInternal.VERSION_SPELLINGS
-        older = {newer[0]: name for name, newer in spellings.items() if newer}
-        kept, dropped, spelled = {}, [], {}
-        for key, value in options.items():
-            if key in known:
-                kept[key] = value
-            elif key in spellings and (spellings[key] is None or spellings[key][0] in known):
-                if spellings[key] is not None:
-                    name, values = spellings[key]
-                    spelled[name] = values[bool(value)]
-            elif older.get(key) in known and older[key] in options:
-                continue  # an older Blender, given its own spelling too
-            else:
-                dropped.append(key)
-        kept = dict(spelled, **kept)  # the caller's own spelling wins
+        kept = {key: value for key, value in options.items() if key in known}
+        dropped = [key for key in options if key not in known]
         if dropped:
             import logging
 
@@ -680,24 +724,21 @@ class UsdUtils(_UsdUtilsInternal):
     #: route's live-verified ``wm.usd_export`` kwargs, measured reason by reason in
     #: its conversion template: materials as ``UsdPreviewSurface``, the ORIGINAL
     #: texture files referenced rather than copied (a scratch payload's copied
-    #: ``textures/`` dir would be swept under the consumer; both spellings so the
-    #: RNA filter keeps the one this Blender knows), absolute paths (a deliverable
-    #: beside its scene overrides to relative), one prim per object and no
-    #: ``/root`` wrapper (flat parity with the FBX route's structure on the Maya
-    #: side), instancing flattened, hidden objects included. Mirror of mayatk's
+    #: ``textures/`` dir would be swept under the consumer), absolute paths (a
+    #: deliverable beside its scene overrides to relative), one prim per object and
+    #: no ``/root`` wrapper (flat parity with the FBX route's structure on the Maya
+    #: side), instancing flattened. Mirror of mayatk's
     #: ``UsdUtils.INTERCHANGE_EXPORT_OPTIONS`` in Blender's own names. Compose,
     #: never mutate: ``dict(UsdUtils.INTERCHANGE_EXPORT_OPTIONS, relative_paths=True)``.
     INTERCHANGE_EXPORT_OPTIONS = {
         "export_materials": True,
         "generate_preview_surface": True,
-        "export_textures_mode": "KEEP",  # 4.2+ / 5.x name
-        "export_textures": False,  # pre-4.2 name
+        "export_textures_mode": "KEEP",
         "relative_paths": False,
         "use_instancing": False,
         "export_animation": False,
         "merge_parent_xform": True,
         "root_prim_path": "",
-        "visible_objects_only": False,  # pre-5.x only; dropped elsewhere
         **_Y_UP_EXPORT_OPTIONS,
     }
 
@@ -743,6 +784,7 @@ class UsdUtils(_UsdUtilsInternal):
         return ptk.UsdFile.is_usd_file(filepath)
 
     @staticmethod
+    @CoreUtils.preserved_unkeyed()
     def export(
         filepath=None,
         objects=None,
@@ -753,6 +795,7 @@ class UsdUtils(_UsdUtilsInternal):
         apply_unit_scale=True,
         number_uv_sets=False,
         bones_as_transforms=False,
+        places: Optional[Dict[str, str]] = None,
         **usd_opts,
     ):
         """Export to a USD file — the counterpart of mayatk's ``UsdUtils.export``.
@@ -836,6 +879,9 @@ class UsdUtils(_UsdUtilsInternal):
                 nodes of a skin's joints alone (Unity's) has no bone to find.
                 For a deliverable; a hand-off keeps the armature an armature.
                 mayatk's writes such joints so in every file.
+            places: Filled with which object of the scene each prim is, a bone by
+                its ``Skeleton``'s path and its joint's: what a delivery's records
+                point by (``ptk.UsdDelivery.package``, *places*). mayatk's too.
             **usd_opts: overrides merged over the defaults, forwarded to
                 ``bpy.ops.wm.usd_export`` (unknown-to-this-Blender names are
                 dropped with a log line).
@@ -845,6 +891,8 @@ class UsdUtils(_UsdUtilsInternal):
             ``selection_only`` and nothing is selected to export.
         """
         import bpy
+
+        from blendertk.rig_utils._node_switches import NodeSwitches
 
         if not filepath:
             stem = (
@@ -876,6 +924,7 @@ class UsdUtils(_UsdUtilsInternal):
                     apply_unit_scale=apply_unit_scale,
                     number_uv_sets=number_uv_sets,
                     bones_as_transforms=bones_as_transforms,
+                    places=places,
                     **usd_opts,
                 )
                 return ptk.UsdzPackager.from_layer(layer, filepath)
@@ -929,11 +978,11 @@ class UsdUtils(_UsdUtilsInternal):
                 for o in ptk.make_iterable(objects)
             ]
             wanted = [o for o in wanted if o is not None]
-        dropped = _UsdUtilsInternal._carrier_subtrees()[1]
+        dropped, private = _UsdUtilsInternal._left_out()
         whole_scene = not selection_only
         if dropped:
             # The exporter has no exclusion but its selection: the write is of
-            # the objects meant, carriers and their subtrees left out.
+            # the objects meant, those left out.
             if wanted is None:
                 wanted = list(
                     CoreUtils.selected_objects()
@@ -997,7 +1046,10 @@ class UsdUtils(_UsdUtilsInternal):
                     else CoreUtils.active_view_layer().objects
                 )
                 renamed = _UsdUtilsInternal._name_data_apart(shipped)
-                bpy.ops.wm.usd_export(filepath=filepath, **opts)
+                # What hides them by keys would put the flag back at the first frame.
+                keys = NodeSwitches.lifted(hidden, NodeSwitches.FLAGS)
+                with keys, CoreUtils.frames_settled(scene, apart=True):  # each frame it samples is that frame
+                    bpy.ops.wm.usd_export(filepath=filepath, **opts)
                 if stage_unit is not None:  # first: the passes below read it
                     ptk.UsdLayers.state_unit(filepath, stage_unit)
                 if fold:
@@ -1005,12 +1057,22 @@ class UsdUtils(_UsdUtilsInternal):
                 # After the fold: it RENAMES prims, and these passes address
                 # them by path. Unconditional -- each is a no-op on a layer
                 # without the defect it repairs.
+                if private:  # an unselected parent is written, its properties too
+                    ptk.UsdLayers.drop_user_properties(
+                        filepath,
+                        [UsdUtils.export_prim_path(o, root_prim_path) for o in private],
+                        keep=("blender:",),  # what Blender's writer says of the prim itself
+                    )
                 ptk.UsdObjects.mark(filepath, UsdUtils.data_prim_paths(shipped, root_prim_path))
                 ptk.UsdLayers.pin_primvar_indices(filepath)
                 if number_uv_sets:
                     ptk.UsdLayers.number_uv_sets(filepath, _UsdUtilsInternal._uv_orders(shipped))
                 if opts.get("export_animation"):
                     ptk.UsdLayers.collapse_static_xforms(filepath)
+                # A linked object's marker holds the folder an older bake kept on it.
+                ptk.UsdLayers.restate_property(
+                    filepath, ptk.LightmapRecord.MARKER, ptk.LightmapRecord.folderless_marker
+                )
                 UsdUtils.mark_skinning_methods(filepath, wanted, root_prim_path)
                 ptk.UsdJoints.mark_containers(filepath, UsdUtils.CONTAINER_KEY)
                 if hidden:
@@ -1039,10 +1101,15 @@ class UsdUtils(_UsdUtilsInternal):
                         if opts.get("export_animation")
                         else None,
                     )
+                bones = _UsdUtilsInternal._places(filepath, bones=True) if places is not None else {}
+                moved = {}
                 if bones_as_transforms:  # last: it moves prims the passes above name
                     carried = _UsdUtilsInternal._carried_parts(shipped, root_prim_path)
                     if carried:
-                        ptk.UsdJoints.unfold(filepath, carried)
+                        moved = ptk.UsdJoints.unfold(filepath, carried)
+                if places is not None:
+                    places.update({moved.get(at, at): place for at, place in bones.items()})
+                    places.update(_UsdUtilsInternal._places(filepath))
             finally:
                 # Each restore guarded (logged, never raised): one that raises
                 # skipped the rest and hid the export's own error.
@@ -1284,6 +1351,37 @@ class UsdUtils(_UsdUtilsInternal):
         return "/" + "/".join(reversed(parts))
 
     @staticmethod
+    def prim_paths(filepath: str, objects) -> Dict[Any, str]:
+        """``{object: its prim's path}`` of *objects*, imported from the layer at *filepath*.
+
+        :meth:`prim_path`, but for a skinned mesh, which may hang where its prim does not:
+        Blender's importer hangs every one under its armature (measured on 5.3.1), or, before
+        that, one whose group it merged under nothing (5.1.2). Such a mesh is told by its name
+        among the prims the layer binds to a skeleton (``ptk.UsdJoints.skins``), several of one
+        name by their points: the importer numbers those in no order of the layer's.
+        """
+        paths = {obj: UsdUtils.prim_path(obj) for obj in objects}
+        skinned = [o for o in paths if any(m.type == "ARMATURE" for m in getattr(o, "modifiers", ()))]
+        if not skinned:
+            return paths
+        # An object whose data is a prim below it is told by its own.
+        data_of = ptk.UsdObjects.pairs(filepath, hidden=True)
+        object_of = {data: obj for obj, data in data_of.items()}
+        skins = [object_of.get(prim, prim) for prim in ptk.UsdJoints.skins(filepath)]
+        astray: Dict[str, List[Any]] = {}
+        for obj in skinned:
+            if paths[obj] not in skins:
+                astray.setdefault(re.sub(r"\.\d+$", "", obj.name), []).append(obj)
+        left = [prim for prim in skins if prim not in paths.values()]
+        for name, group in astray.items():
+            named = [prim for prim in left if prim.rpartition("/")[2] == name]
+            if len(named) > 1:
+                meshes = _UsdUtilsInternal._by_points(filepath, group, [data_of.get(prim, prim) for prim in named])
+                named = [object_of.get(prim, prim) for prim in meshes]
+            paths.update(zip(group, named))
+        return paths
+
+    @staticmethod
     def mark_skinning_methods(
         filepath: str, objects: Optional[List[Any]] = None, root_prim_path: str = ""
     ) -> int:
@@ -1425,8 +1523,7 @@ class UsdUtils(_UsdUtilsInternal):
                 invisible.add(path)
         count = 0
         data = ptk.UsdObjects.pairs(filepath, hidden=True)
-        for obj in objects:
-            path = UsdUtils.prim_path(obj)
+        for obj, path in UsdUtils.prim_paths(filepath, objects).items():
             path = data.get(path, path)
             if path in invisible:
                 obj.hide_viewport = True
@@ -1538,7 +1635,6 @@ class UsdUtils(_UsdUtilsInternal):
             opts.setdefault("set_frame_range", False)
         own = clock.get("fps", UsdUtils.DEFAULT_RATE)
         fps = own if adopt_rate and "fps" in clock else EnvUtils.scene_settings()["fps"]
-        _NodeLanding.keep_time(fps, own, log if "anim_start" in clock else None)
         # A layer stating LOD groups as variant sets (Unreal's, the Scene
         # Exporter's) imports one variant alone; expand them so every level
         # arrives (mirror of mayatk's). An object stated in two prims, as one
@@ -1553,6 +1649,7 @@ class UsdUtils(_UsdUtilsInternal):
         read = ptk.UsdJoints.blend_shapes_alone(told, plain_roots=True) or told
         joined = ptk.UsdObjects.joined(read, hidden=True)
         imported = UsdUtils.import_usd(joined or read, **opts)
+        _NodeLanding.keep_time(fps, own, log if "anim_start" in clock else None)  # once it is here: a layer that cannot be read changes nothing
         if joined or read != source:
             _UsdUtilsInternal._stream_from(source, joined or read, imported, read, own / fps)
         _UsdUtilsInternal._own_properties(imported)
@@ -1569,6 +1666,7 @@ class UsdUtils(_UsdUtilsInternal):
         _UsdUtilsInternal._free_reset_prims(told, imported, log)
         if own_animation:
             _UsdUtilsInternal._own_animation(given, imported, log, clean=clean_keys, read=told)
+        DataNodes.note_nodes(brought=imported)
         ptk.HandoffRecord.say(
             lambda: ptk.UsdDelivery.report(given),
             log,
@@ -1617,7 +1715,7 @@ class UsdUtils(_UsdUtilsInternal):
         if converts and "scale" in props:
             from blendertk.core_utils.units import Units
 
-            scene = float(f"{Units.metres_per('internal'):.7g}")  # a float32
+            scene = Units.metres_per("internal")
             opts["scale"] = float(opts.get("scale", props["scale"].default)) / scene
         before = set(bpy.data.objects)
         shown = _UsdUtilsInternal._import_hook(_UsdUtilsInternal._show_coverage)
@@ -1704,14 +1802,15 @@ class UsdUtils(_UsdUtilsInternal):
             # Bake INTO the action each object already has: with ``None`` the engine
             # creates a new one and ASSIGNS it, discarding whatever was there
             # (measured) -- and that visibility is exactly what would be lost.
-            anim_utils.bake_action_objects(
-                [
-                    (o, getattr(getattr(o, "animation_data", None), "action", None))
-                    for o in cached
-                ],
-                frames=range(int(start), int(end) + 1),
-                bake_options=options,
-            )
+            with CoreUtils.frames_settled(scene):
+                anim_utils.bake_action_objects(
+                    [
+                        (o, getattr(getattr(o, "animation_data", None), "action", None))
+                        for o in cached
+                    ],
+                    frames=range(int(start), int(end) + 1),
+                    bake_options=options,
+                )
         finally:
             # Each restore guarded (logged, never raised): one that raises
             # skipped the rest and hid the bake's own error.
@@ -1727,7 +1826,7 @@ class UsdUtils(_UsdUtilsInternal):
             # back only when it ends. Set even when unmoved, so the restored
             # visibility evaluates.
             with ptk.CoreUtils.teardown_guard(log, "frame"):
-                scene.frame_set(previous_frame)
+                CoreUtils.frame_player(scene)(previous_frame)
         if clean:
             from blendertk.anim_utils._anim_utils import AnimUtils
 

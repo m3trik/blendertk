@@ -116,7 +116,7 @@ class _SegmentKeysInternal(object):
 
     @staticmethod
     def _is_visibility_fcurve(fc) -> bool:
-        return "hide" in fc.data_path
+        return AnimUtils._is_visibility_fcurve(fc)
 
     @staticmethod
     def _get_active_animation_segments(
@@ -463,8 +463,9 @@ class SegmentKeys(_SegmentKeysInternal):
         translate directly.  With *remove_flat_at_dest* the destination window is
         first cleared of **flat** keys (value equal to the evaluated curve one
         frame either side) that are not themselves being moved, so an incoming
-        run can't collide with a stale hold key.  A key the shift lands on that it
-        does not move is REPLACED (two points never share a frame), as mayatk's.
+        run can't collide with a stale hold key; a locked fcurve keeps its own.  A key
+        the shift lands on that it does not move is REPLACED (two points never share a
+        frame), as mayatk's.
 
         *on_replace(fcurve, frames)* hears the keys removed (the pre-clean's and the
         landed-on ones) and *on_move(fcurve, pairs)* the ``(old, new)`` frames of the
@@ -485,7 +486,7 @@ class SegmentKeys(_SegmentKeysInternal):
                 continue
 
             removed = []
-            if remove_flat_at_dest and time_range is not None:
+            if remove_flat_at_dest and time_range is not None and not AnimUtils._is_locked(fc):
                 d0, d1 = AnimUtils.window_indices(kt, lo + offset, hi + offset)
                 victims = [
                     i

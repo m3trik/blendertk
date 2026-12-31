@@ -6,7 +6,7 @@ import sys, os, traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)            # blendertk/
 MONO = os.path.dirname(REPO)           # _scripts/
-for p in (REPO, os.path.join(MONO, "pythontk")):
+for p in (HERE, REPO, os.path.join(MONO, "pythontk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -19,7 +19,9 @@ def approx(a, b, tol=1e-3):
 
 try:
     import bpy
+    from scene_states import linked, put_away, tried
     import blendertk as btk
+    import pythontk as ptk
 
     def reset():
         bpy.ops.object.select_all(action="DESELECT")
@@ -75,38 +77,38 @@ try:
     reset()
     bpy.ops.mesh.primitive_cube_add(location=(0, 0, 0))
     src = bpy.context.active_object; src.name = "src"
-    linked = btk.mirror_instance(src, axis="x", pivot=(3.0, 0.0, 0.0))[0]
+    duplicate = btk.mirror_instance(src, axis="x", pivot=(3.0, 0.0, 0.0))[0]
     bpy.ops.mesh.primitive_cube_add(location=(0, 6, 0))
     solo = bpy.context.active_object; solo.name = "solo"
     solo.scale = (2, 2, 2); bpy.context.view_layer.update()
     src_x_before = round(min((src.matrix_world @ v.co).x for v in src.data.vertices), 4)
 
-    btk.freeze_transforms([linked, solo], location=False, rotation=False, scale=True)
-    check("freeze skips multi-user data (scale kept)", abs(abs(linked.scale.x) - 1.0) < 1e-4,
-          f"scale={tuple(round(v, 3) for v in linked.scale)}")
+    btk.freeze_transforms([duplicate, solo], location=False, rotation=False, scale=True)
+    check("freeze skips multi-user data (scale kept)", abs(abs(duplicate.scale.x) - 1.0) < 1e-4,
+          f"scale={tuple(round(v, 3) for v in duplicate.scale)}")
     check("freeze leaves the shared source geometry alone",
           approx(min((src.matrix_world @ v.co).x for v in src.data.vertices), src_x_before))
     check("freeze still bakes the rest of the batch (solo)", approx(solo.scale.x, 1.0),
           f"s={solo.scale.x:.3f}")
-    check("freeze skip keeps the data shared", linked.data is src.data)
+    check("freeze skip keeps the data shared", duplicate.data is src.data)
 
     # 4c. uninstance(freeze=True) breaks the link AND bakes in one step -> engine-safe
     # geometry (positive scale, own mesh) with both halves still in place. Breaking the
     # link alone leaves the negative scale on the transform, which is the whole problem.
-    linked_min_before = round(min((linked.matrix_world @ v.co).x for v in linked.data.vertices), 3)
-    linked_max_before = round(max((linked.matrix_world @ v.co).x for v in linked.data.vertices), 3)
-    check("uninstance alone leaves the transform untouched", min(linked.scale) < 0,
-          f"scale={tuple(round(v, 3) for v in linked.scale)}")
-    btk.uninstance(linked, freeze=True)
+    linked_min_before = round(min((duplicate.matrix_world @ v.co).x for v in duplicate.data.vertices), 3)
+    linked_max_before = round(max((duplicate.matrix_world @ v.co).x for v in duplicate.data.vertices), 3)
+    check("uninstance alone leaves the transform untouched", min(duplicate.scale) < 0,
+          f"scale={tuple(round(v, 3) for v in duplicate.scale)}")
+    btk.uninstance(duplicate, freeze=True)
     bpy.context.view_layer.update()
-    check("uninstance(freeze=True) forks the data", linked.data is not src.data)
+    check("uninstance(freeze=True) forks the data", duplicate.data is not src.data)
     check("uninstance(freeze=True) bakes the scale away",
-          all(approx(v, 1.0) for v in linked.scale), f"scale={tuple(round(v, 3) for v in linked.scale)}")
+          all(approx(v, 1.0) for v in duplicate.scale), f"scale={tuple(round(v, 3) for v in duplicate.scale)}")
     check("uninstance(freeze=True) keeps the geometry in place",
-          approx(min((linked.matrix_world @ v.co).x for v in linked.data.vertices), linked_min_before)
-          and approx(max((linked.matrix_world @ v.co).x for v in linked.data.vertices), linked_max_before),
-          f"x={min((linked.matrix_world @ v.co).x for v in linked.data.vertices):.3f}.."
-          f"{max((linked.matrix_world @ v.co).x for v in linked.data.vertices):.3f}")
+          approx(min((duplicate.matrix_world @ v.co).x for v in duplicate.data.vertices), linked_min_before)
+          and approx(max((duplicate.matrix_world @ v.co).x for v in duplicate.data.vertices), linked_max_before),
+          f"x={min((duplicate.matrix_world @ v.co).x for v in duplicate.data.vertices):.3f}.."
+          f"{max((duplicate.matrix_world @ v.co).x for v in duplicate.data.vertices):.3f}")
     check("uninstance(freeze=True) leaves the source geometry alone",
           approx(min((src.matrix_world @ v.co).x for v in src.data.vertices), src_x_before))
 
@@ -221,30 +223,15 @@ try:
         return o
 
     def look(o):
-        me = o.data
-        nm = o.matrix_world.to_3x3().inverted().transposed()
-        corners = me.corner_normals
-        normals = {
-            (p.index, me.loops[li].vertex_index): (nm @ _Vector(corners[li].vector)).normalized()
-            for p in me.polygons for li in p.loop_indices
-        }
-        fronts = {p.index: (nm @ p.normal).normalized() for p in me.polygons}
-        sharp = me.attributes.get("sharp_edge")
-        sharp_edges = {
-            frozenset(e.vertices) for e in me.edges if sharp and sharp.data[e.index].value
-        }
-        return normals, fronts, sharp_edges, me.has_custom_normals
+        """What a freeze must keep: the surface, the side each face shows, whether its normals are its own."""
+        read = btk.Components.get_surface_check, btk.Components.get_shape_check, btk.Components.get_world_triangles
+        return [reader(o) for reader in read] + [o.data.has_custom_normals]
 
     def same_look(before, after):
-        b_n, b_f, b_s, b_c = before
-        a_n, a_f, a_s, a_c = after
-        turned = [round(_math.degrees(b_n[k].angle(a_n[k], 0.0)), 2) for k in b_n]
-        turned = [t for t in turned if t > 0.01]
-        flipped = [f for f in b_f if b_f[f].dot(a_f[f]) < 0.999]
-        ok = not turned and not flipped and a_s == b_s and a_c == b_c
-        return ok, (f"{len(turned)} turned (max {max(turned, default=0)}), "
-                    f"{len(flipped)} fronts flipped, sharp same={a_s == b_s}, "
-                    f"custom {b_c}->{a_c}")
+        report = before[0].compare(after[0].reading, ptk.SurfaceLimits(normals=0.01))
+        flipped = before[1].compare(*after[2]).turned
+        ok = report.ok and report.matched == "number" and not flipped and after[3] == before[3]
+        return ok, f"{report}\n{len(flipped)} fronts flipped, custom {before[3]}->{after[3]}"
 
     for variant, scale in (
         ("unlocked", (-1, 1, 1)), ("custom", (-1, 1, 1)), ("custom", (-1, 2, 0.5))
@@ -652,19 +639,12 @@ try:
         wr.rotation_euler = _e
         wr.keyframe_insert("rotation_euler", frame=_f)
 
-    def _rot_at(o, f):
-        bpy.context.scene.frame_set(f)
-        return o.matrix_world.to_3x3().copy()
-
-    def _max_diff(a, b):
-        return max(abs(x - y) for ra, rb in zip(a, b) for x, y in zip(ra, rb))
-
-    _before = {f: _rot_at(wr, f) for f in (1, 10, 20)}
+    _before = btk.AnimUtils.get_motion_check(wr, frames=(1, 10, 20))
     _changed = btk.XformUtils.set_rotate_order(wr, "auto")
     check("set_rotate_order(auto): a Y turn gets a Y-first order",
           len(_changed) == 1 and wr.rotation_mode[0] == "Y", wr.rotation_mode)
     check("set_rotate_order(auto): every key keeps its pose",
-          all(_max_diff(_rot_at(wr, f), m) < 1e-4 for f, m in _before.items()))
+          (_moved := btk.AnimUtils.compare_motion(None, _before)).ok, str(_moved))
     bpy.context.scene.frame_set(10); _r10 = tuple(wr.rotation_euler)
     bpy.context.scene.frame_set(20); _r20 = tuple(wr.rotation_euler)
     check("set_rotate_order(auto): the turn moves one channel",
@@ -679,14 +659,10 @@ try:
     check("set_rotate_order(auto): a hinge and an unkeyed object are left alone",
           btk.XformUtils.set_rotate_order([hinge, still], "auto") == []
           and hinge.rotation_mode == "XYZ" and still.rotation_mode == "XYZ")
-    # matrix_world is stale until an evaluation, on BOTH sides of the change: read
-    # before one, the baseline is the cube's creation pose, not (0.3, 0.6, 0.9).
-    bpy.context.view_layer.update()
-    _m = still.matrix_world.copy()
+    _before = btk.AnimUtils.get_motion_check(still, frames=(20,))
     btk.XformUtils.set_rotate_order(still, "zyx")
-    bpy.context.view_layer.update()
     check("set_rotate_order: an unkeyed object keeps its pose in the new order",
-          still.rotation_mode == "ZYX" and _max_diff(still.matrix_world, _m) < 1e-5)
+          still.rotation_mode == "ZYX" and btk.AnimUtils.compare_motion(None, _before, ptk.MotionLimits(stray=1e-3)).ok)
 
     # ---- the pivot menu's operations (mayatk's names): None is the selection,
     # [] with nothing selected -- what tentacle's shared Pivot panel calls
@@ -751,6 +727,9 @@ try:
     bpy.context.scene.cursor.location = (0.0, 0.0, 0.0)
     check("bake_pivot: the 3D cursor becomes the origin",
           got == [pv_tgt] and approx(pv_tgt.location.x, 2.0), f"x={pv_tgt.location.x:.3f}")
+    pv_tgt.driver_add("location", 0).driver.expression = "2.0"
+    got = btk.XformUtils.bake_pivot([pv_tgt, pv_src], position=True)
+    check("bake_pivot: one that a driver places is left out of what it says it baked", got == [pv_src], str(got))
 
     # ---- transform panel ops (tentacle's composed TransformSlots) ----------------------
     reset()
@@ -1066,6 +1045,509 @@ try:
         o = posed("fz_named")
         btk.freeze_transforms(o, **kwargs)
         check(f"freeze_transforms {label}", frozen(o) == want, f"{frozen(o)}")
+
+    # ---- what is hidden, or in a collection the view layer leaves out, is worked on as the rest is
+    def off_center(name, x):
+        """A 2 m cube around world x + 4 whose origin is at x."""
+        bpy.ops.mesh.primitive_cube_add(size=2, location=(x, 0, 5))
+        o = bpy.context.active_object
+        o.name = name
+        for v in o.data.vertices:
+            v.co.x += 4
+        return o
+
+    def stands(o):
+        """(origin x, middle of the geometry x) in the world: these have no parent."""
+        xs = [(o.matrix_basis @ v.co).x for v in o.data.vertices]
+        return round(o.location.x, 3), round((min(xs) + max(xs)) / 2, 3)
+
+    for kind in ("hidden", "hide_viewport", "excluded", "not selectable"):
+        for label, tool, want in (
+            ("center_pivot", lambda pair: btk.center_pivot(pair), [(6.0, 6.0), (24.0, 24.0)]),
+            ("freeze_transforms", lambda pair: btk.freeze_transforms(pair), [(0.0, 6.0), (0.0, 24.0)]),
+            ("transfer_pivot", lambda pair: btk.transfer_pivot(pair[::-1]), [(20.0, 6.0), (20.0, 24.0)]),
+        ):
+            reset()
+            pair = [off_center("away1", 2), off_center("seen", 20)]
+            put_away(pair[0], kind)
+            try:
+                tool(pair)
+                got = [stands(o) for o in pair]
+            except Exception as e:
+                got = f"raised {type(e).__name__}: {e}"
+            check(f"{label}: an object put away ({kind}) and the one beside it", got == want, got)
+
+        reset()
+        o = off_center("away1", 0)
+        put_away(o, kind)
+        got = [p.name for p in btk.drop_to_grid([o])]
+        low = min((o.matrix_basis @ v.co).z for v in o.data.vertices)
+        check(f"drop_to_grid: an object put away ({kind})", got == ["away1"] and approx(low, 0.0), f"{got} {low}")
+
+    reset()
+    source, moved = off_center("source", 0), off_center("moved", 20)
+    btk.freeze_transforms(moved)
+    btk.transfer_pivot([source, moved])
+    check(
+        "transfer_pivot: the location kept for Un-Freeze goes, as with every move of an origin",
+        "btk_T_bake" not in moved and "btk_R_bake" in moved,
+        list(moved.keys()),
+    )
+
+    # ---- drop_to_grid leaves out what a lock holds, says so and does the rest (mayatk's _movable)
+    import contextlib, io
+
+    reset()
+    held, free = off_center("held", 0), off_center("free", 20)
+    held.lock_location[2] = True
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        got = btk.drop_to_grid([held, free])
+    check(
+        "drop_to_grid: a locked location holds, the rest is dropped",
+        got == [free] and approx(held.location.z, 5.0) and approx(free.location.z, 1.0),
+        f"{[o.name for o in got]} {held.location.z} {free.location.z}",
+    )
+    check("drop_to_grid: names what it left out", "held" in said.getvalue(), said.getvalue())
+    check("drop_to_grid: selects what it dropped", btk.selected_objects() == [free])
+
+    # ---- so it does with what a constraint or a driver places: it would be put back
+    for how in ("constrained", "driven"):
+        reset()
+        held, free, goal = off_center("held", 0), off_center("free", 20), off_center("goal", 40)
+        if how == "driven":
+            held.driver_add("location", 2).driver.expression = "7"
+        else:
+            held.constraints.new("COPY_LOCATION").target = goal
+        bpy.context.view_layer.update()
+        stood = held.location.copy()
+        said = tried(btk.drop_to_grid, [held, free])
+        check(f"drop_to_grid: a location that is {how} holds, the rest is dropped",
+              (held.location - stood).length < 1e-6 and approx(free.location.z, 1.0), f"{held.location} {free.location}")
+        check(f"drop_to_grid: and names what is {how}", "held" in said and "raised" not in said, said)
+
+    # ---- with nothing to work on, the selection stays
+    reset()
+    held, other = off_center("held", 0), off_center("other", 20)
+    held.lock_location[2] = True
+    for label, tool in (("center_pivot", btk.center_pivot), ("transfer_pivot", btk.transfer_pivot),
+                        ("freeze_transforms", btk.freeze_transforms), ("drop_to_grid", btk.drop_to_grid)):
+        btk.CoreUtils.select([other])
+        tool([held] if tool is btk.drop_to_grid else [])
+        check(f"{label}: with nothing to work on, the selection stays", btk.selected_objects() == [other],
+              btk.selected_objects())
+
+    # ---- world_align_pivot from Edit Mode leaves the person there
+    reset()
+    o = off_center("edited", 0)
+    o.rotation_euler.z = 0.5
+    bpy.ops.object.mode_set(mode="EDIT")
+    btk.XformUtils.world_align_pivot([o])
+    check(
+        "world_align_pivot: from Edit Mode, the mode comes back",
+        o.mode == "EDIT" and approx(o.rotation_euler.z, 0.0),
+        f"{o.mode} {o.rotation_euler.z}",
+    )
+    bpy.ops.object.mode_set(mode="OBJECT")
+
+    # ---- what a library holds is left as it is, and said: a change to it would be lost, and is not undone
+    for label, tool in (
+        ("freeze_transforms", lambda pair: btk.freeze_transforms(pair)),
+        ("center_pivot", lambda pair: btk.center_pivot(pair)),
+        ("drop_to_grid", lambda pair: btk.drop_to_grid(pair)),
+        ("set_rotate_order", lambda pair: btk.XformUtils.set_rotate_order(pair, "zyx")),
+    ):
+        reset()
+        pair = [linked(off_center("theirs", 2)), off_center("ours", 20)]
+
+        def stand():
+            return [(*o.location, o.rotation_mode, len(o.keys())) for o in pair]
+
+        was = stand()
+        said = tried(tool, pair)
+        now = stand()
+        check(f"{label}: a linked object is left as it is, the rest is done", now[0] == was[0] and now[1] != was[1], now)
+        check(f"{label}: and is named", "theirs" in said and "raised" not in said, said)
+
+    # --- keys, drivers and the NLA would put back what a freeze or a moved origin writes over them ---
+    def key(o, path, values, frame):
+        setattr(o, path, values)
+        o.keyframe_insert(path, frame=frame)
+
+    def travels(name, x):
+        """One off its center, that travels from frame 1 to 10; the time is at 1."""
+        o = off_center(name, x)
+        key(o, "location", (x, 0, 5), 1)
+        key(o, "location", (x + 4, 2, 5), 10)
+        bpy.context.scene.frame_set(1)
+        return o
+
+    def played(o):
+        """Where its points stand at three frames, the time back at 1."""
+        found = []
+        for frame in (4, 10, 1):
+            bpy.context.scene.frame_set(frame)
+            found += [c for v in o.data.vertices for c in o.matrix_world @ v.co]
+        return found
+
+    def same(a, b):
+        return len(a) == len(b) and all(approx(x, y) for x, y in zip(a, b))
+
+    for label, tool in (
+        ("center_pivot", lambda objects: btk.center_pivot(objects)),
+        ("reset_pivot", lambda objects: btk.XformUtils.reset_pivot(objects)),
+        ("transfer_pivot", lambda objects: btk.transfer_pivot([off_center("source", 40), *objects])),
+    ):
+        reset()
+        o = travels("travels", 0)
+        twin = off_center("twin", 20)
+        twin.animation_data_create().action = o.animation_data.action
+        twin.animation_data.action_slot = o.animation_data.action_slot
+        linked_twin = o.copy()  # of the same mesh, turned, with one under it
+        linked_twin.rotation_euler = (0, 0, 1)
+        bpy.context.scene.collection.objects.link(linked_twin)
+        under = off_center("under", 30)
+        under.parent = linked_twin
+        was, theirs, origin = played(o), played(twin), o.location.copy()
+        shared, hanging = played(linked_twin), played(under)
+        tool([o])
+        moved = (o.location - origin).length
+        now = played(o)
+        check(f"{label}: a keyed object plays as it did", same(was, now) and moved > 0.1, f"{moved} {was[:3]} {now[:3]}")
+        check(f"{label}: nor does another that plays the same action move", same(theirs, played(twin)))
+        check(f"{label}: a linked duplicate, keyed as well, plays as it did", same(shared, played(linked_twin)))
+        check(f"{label}: and so does what is under it", same(hanging, played(under)))
+
+        for how in ("driven", "in the NLA"):
+            reset()
+            o, free = travels("held", 0), off_center("free", 20)
+            ad = o.animation_data
+            if how == "driven":
+                ad.action = None
+                o.driver_add("location", 0).driver.expression = "frame * 0.5"
+            else:
+                ad.nla_tracks.new().strips.new("walk", 1, ad.action)
+                ad.action = None
+            bpy.context.scene.frame_set(1)
+            was, stood = played(o), free.location.copy()
+            said = tried(tool, [o, free])
+            check(f"{label}: one whose location is {how} plays as it did", same(was, played(o)))
+            check(f"{label}: and is named, the rest is done", "held" in said and "raised" not in said
+                  and (free.location - stood).length > 0.1, said)
+
+    for label, path, values, frozen, left_out in (
+        ("a keyed location", "location", ((0, 0, 5), (4, 2, 5)), {}, True),
+        ("a keyed turn that would swing", "rotation_euler", ((0, 0, 0), (1, 0, 0)), {"location": True}, True),
+        ("a keyed size that would skew", "scale", ((1, 1, 1), (1, 2, 1)), {"rotation": True}, True),
+        ("a keyed location outside of what is frozen", "location", ((0, 0, 5), (4, 2, 5)), {"scale": True}, False),
+        ("a keyed turn outside of what is frozen", "rotation_euler", ((0, 0, 0), (0, 0, 1)), {"scale": True}, False),
+    ):
+        reset()
+        o, free = off_center("held", 0), off_center("free", 20)
+        for each in (o, free):
+            each.rotation_euler, each.scale = (0.4, 0.2, 0), (2, 2, 2)
+        for frame, at in zip((1, 10), values):
+            key(o, path, at, frame)
+        bpy.context.scene.frame_set(1)
+        was = played(o)
+        said = tried(lambda pair: btk.freeze_transforms(pair, **frozen), [o, free])
+        check(f"freeze_transforms, {label}: plays as it did", same(was, played(o)))
+        stamped = [any(k.endswith("_bake") for k in each.keys()) for each in (o, free)]
+        check(f"freeze_transforms, {label}: left out {left_out}, the rest is done",
+              stamped == [not left_out, True] and ("held" in said) == left_out and "raised" not in said, (stamped, said))
+
+    # --- a live constraint goes on placing what a freeze writes into the mesh ---
+    for kind, frozen, left_out in (
+        ("COPY_LOCATION", {}, True),
+        ("COPY_LOCATION", {"scale": True}, False),
+        ("LIMIT_LOCATION", {"location": True}, True),
+        ("COPY_ROTATION", {"rotation": True}, True),
+        ("COPY_ROTATION", {"location": True}, True),
+        ("COPY_ROTATION", {"scale": True}, False),
+        ("DAMPED_TRACK", {}, True),
+        ("COPY_SCALE", {"scale": True}, True),
+        ("COPY_TRANSFORMS", {"scale": True}, True),
+        ("CHILD_OF", {}, False),
+        ("muted", {}, False),
+    ):
+        reset()
+        goal, held, free = travels("goal", 40), off_center("held", 0), off_center("free", 20)
+        for each in (held, free):
+            each.rotation_euler, each.scale = (0.4, 0.2, 0), (2, 2, 2)
+        con = held.constraints.new("COPY_LOCATION" if kind == "muted" else kind)
+        con.mute = kind == "muted"
+        if kind == "LIMIT_LOCATION":
+            con.use_max_z, con.max_z = True, 2.0
+        else:
+            con.target = goal
+        was = played(held)
+        said = tried(lambda pair: btk.freeze_transforms(pair, **frozen), [held, free])
+        label = f"freeze_transforms {frozen or 'all'}, constrained ({kind})"
+        check(f"{label}: plays as it did", same(was, played(held)))
+        stamped = [any(k.endswith("_bake") for k in each.keys()) for each in (held, free)]
+        check(f"{label}: left out {left_out}, the rest is done",
+              stamped == [not left_out, True] and ("held" in said) == left_out and "raised" not in said, (stamped, said))
+
+    # --- the keys set_rotate_order re-solves are the object's own, another that plays them keeps its turn ---
+    reset()
+    o, twin = off_center("turned", 0), off_center("twin", 20)
+    key(o, "rotation_euler", (0.3, 0.6, 0.9), 1)
+    key(o, "rotation_euler", (0.9, 0.1, 0.4), 10)
+    twin.animation_data_create().action = o.animation_data.action
+    twin.animation_data.action_slot = o.animation_data.action_slot
+    theirs = played(twin)
+    btk.XformUtils.set_rotate_order([o], "zyx")
+    check("set_rotate_order: another that plays the same action keeps its turn", same(theirs, played(twin)))
+
+    # --- Blender plays no keys on what it does not show: the turn it stands in is written too ---
+    reset()
+    o = off_center("away1", 0)
+    key(o, "rotation_euler", (0.3, 0.6, 0.9), 1)
+    key(o, "rotation_euler", (0.9, 0.1, 0.4), 10)
+    bpy.context.scene.frame_set(1)
+    put_away(o)
+    was = o.rotation_euler.to_matrix()
+    btk.XformUtils.set_rotate_order([o], "zyx")
+    off = max(abs(a - b) for one, other in zip(was, o.rotation_euler.to_matrix()) for a, b in zip(one, other))
+    check("set_rotate_order: a keyed object in an excluded collection stands as it did", off < 1e-5, off)
+
+    # --- muted keys pose nothing: the turn shown keeps, and the keys keep theirs for when they play again ---
+    reset()
+    o = off_center("muted", 0)
+    key(o, "rotation_euler", (0.3, 0.6, 0.9), 1)
+    key(o, "rotation_euler", (0.9, 0.1, 0.4), 10)
+    playing = played(o)[:24]
+    turns = btk.AnimUtils.get_fcurves(o)
+    at_ten = Matrix.Identity(3)
+    bpy.context.scene.frame_set(10)
+    at_ten = o.matrix_world.to_3x3()
+    for fc in turns:
+        fc.mute = True
+    o.rotation_euler = (0.9, 0.5, 0.2)
+    bpy.context.view_layer.update()
+    shown = o.matrix_world.to_3x3()
+
+    def turned(one, other):
+        return max(abs(a - b) for x, y in zip(one, other) for a, b in zip(x, y))
+
+    check("set_rotate_order(auto): muted keys choose no order", btk.XformUtils.set_rotate_order([o], "auto") == [])
+    btk.XformUtils.set_rotate_order([o], "zyx")
+    bpy.context.view_layer.update()
+    check("set_rotate_order: with its keys muted, an object stands as it did", o.rotation_mode == "ZYX"
+          and turned(shown, o.matrix_world.to_3x3()) < 1e-5, tuple(o.rotation_euler))
+    for fc in btk.AnimUtils.get_fcurves(o):
+        fc.mute = False
+    bpy.context.scene.frame_set(1)
+    bpy.context.scene.frame_set(10)
+    check("set_rotate_order: and its keys pose it as they did", turned(at_ten, o.matrix_world.to_3x3()) < 1e-5)
+    btk.AnimUtils.get_fcurves(o)[1].mute = True
+    said = tried(btk.XformUtils.set_rotate_order, [o], "xyz")
+    check("set_rotate_order: one with some of its turn muted is left out, and named",
+          o.rotation_mode == "ZYX" and "muted" in said, said)
+
+    # --- a turn is put back into a mesh whose keys go on playing it as it was ---
+    for path, values, restored in (
+        ("location", ((0, 0, 0), (4, 2, 0)), True),
+        ("rotation_euler", ((0, 0, 0), (0, 0, 1)), False),
+        ("scale", ((1, 1, 1), (1, 2, 1)), False),
+    ):
+        reset()
+        o, twin = off_center("held", 3), off_center("twin", 20)
+        o.rotation_euler, o.scale = (0, 0, 0.5), (2, 1, 1)
+        o.shape_key_add(name="Basis")
+        raised = o.shape_key_add(name="raised")
+        raised.value = 1.0
+        for point in raised.data:
+            point.co.z += 2
+        btk.freeze_transforms([o])
+        for frame, at in zip((1, 10), values):
+            key(o, path, at, frame)
+        twin.animation_data_create().action = o.animation_data.action
+        twin.animation_data.action_slot = o.animation_data.action_slot
+        bpy.context.scene.frame_set(1)
+
+        def shape(o=o):
+            found = []
+            for frame in (4, 10, 1):
+                bpy.context.scene.frame_set(frame)
+                drawn = o.evaluated_get(bpy.context.evaluated_depsgraph_get())
+                found += [c for v in drawn.data.vertices for c in drawn.matrix_world @ v.co]
+            return found
+
+        was, theirs = shape(), played(twin)
+        said = tried(btk.restore_transforms, [o])
+        check(f"restore_transforms, a keyed {path}: plays as it did, its shape keys too", same(was, shape()),
+              f"{was[:3]} {shape()[:3]} {said}")
+        check(f"restore_transforms, a keyed {path}: restored {restored}",
+              ("btk_T_bake" not in o) == restored and ("held" in said) == (not restored) and "raised" not in said, said)
+        check(f"restore_transforms, a keyed {path}: another that plays the same action stays", same(theirs, played(twin)))
+    for stored in (True, False):
+        reset()
+        o, other = off_center("flat", 0), off_center("solid", 5)
+        o.scale.z = 0.0 if stored else 1.0
+        btk.freeze_transforms([o, other], store=True)
+        o.scale.z = 1.0 if stored else 0.0
+        bpy.context.view_layer.update()
+        was, kept = played(o) + played(other), {k: list(v) for k, v in o.items() if k.endswith("_bake")}
+        said = tried(btk.restore_transforms, [o, other])
+        check(f"restore_transforms: one with a scale of zero ({stored=}) is left as it is, and named; the rest is done",
+              "raised" not in said and "flat" in said and same(was, played(o) + played(other)) and len(kept) == 3
+              and approx(other.location.x, 5) and kept == {k: list(v) for k, v in o.items() if k.endswith("_bake")}, said)
+    reset()
+    o = off_center("theirs", 3)
+    btk.freeze_transforms([o])
+    o = linked(o)
+    was = [tuple(v.co) for v in o.data.vertices]
+    said = tried(btk.restore_transforms, [o])
+    check("restore_transforms: what a library holds is left as it is, and named",
+          [tuple(v.co) for v in o.data.vertices] == was and "theirs" in said and "raised" not in said, said)
+
+    # --- linked duplicates keep their place, whichever comes first and whatever they hang under ---
+    for flip in (False, True):
+        reset()
+        one, group = off_center("one", 0), bpy.data.objects.new("group", None)
+        bpy.context.scene.collection.objects.link(group)
+        group.location, group.rotation_euler = (1, 2, 3), (0, 0.3, 0.4)
+        two = one.copy()
+        bpy.context.scene.collection.objects.link(two)
+        two.parent, two.location, two.rotation_euler = group, (10, 0, 0), (0, 0, 1)
+        bpy.context.view_layer.update()
+        was = played(one), played(two)
+        got = btk.center_pivot([two, one] if flip else [one, two])
+        now = played(one), played(two)
+        check(f"center_pivot: linked duplicates, one under a turned group, stay ({flip=})",
+              same(was[0], now[0]) and same(was[1], now[1]) and set(got) == {one, two} == set(btk.selected_objects()),
+              f"{was[1][:3]} {now[1][:3]} {got}")
+
+    # --- one not given, and held about its origin, moves with it: it is named ---
+    reset()
+    one, goal = off_center("one", 0), off_center("goal", 40)
+    two, three = one.copy(), one.copy()
+    two.name, three.name = "held", "free"
+    for each in (two, three):
+        bpy.context.scene.collection.objects.link(each)
+    two.constraints.new("COPY_LOCATION").target = goal
+    said = tried(btk.center_pivot, [one])
+    check("center_pivot: a constrained linked duplicate that was not given is named",
+          "held" in said and "free" not in said and "raised" not in said, said)
+    check("center_pivot: one that is given is not", "held" not in tried(btk.center_pivot, [one, two]))
+
+    # --- a size of zero cannot say where its linked duplicates go ---
+    reset()
+    flat, twin = off_center("flat", 0), off_center("solid", 20)
+    twin.data = flat.data
+    flat.scale.z = 0
+    for v in flat.data.vertices:
+        v.co.z += 3
+    bpy.context.view_layer.update()
+    was = played(twin)
+    said = tried(btk.center_pivot, [flat])
+    check("center_pivot: a flattened object with a linked duplicate is left out, and named",
+          same(was, played(twin)) and "flat" in said and "raised" not in said, said)
+    was += played(flat)
+    btk.center_pivot([flat, twin])
+    check("center_pivot: given with that duplicate, both stay and are centered",
+          same(was, played(twin) + played(flat)) and approx(sum(v.co.z for v in flat.data.vertices), 0))
+
+    # --- what is under an object whose origin moves stays where it was, sheared or keyed ---
+    for keyed in (False, True):
+        reset()
+        uneven = bpy.data.objects.new("uneven", None)
+        bpy.context.scene.collection.objects.link(uneven)
+        uneven.rotation_euler.z, uneven.scale = 0.5, (2, 1, 1)
+        o, kid = off_center("over", 0), off_center("under", 3)
+        o.parent, kid.parent = uneven, o
+        o.rotation_euler, kid.rotation_euler = (0.2, 0.3, 0), (0.4, 0, 0.6)
+        if keyed:
+            key(kid, "location", (3, 0, 0), 1)
+            key(kid, "location", (3, 4, 0), 10)
+        bpy.context.view_layer.update()
+        was, over = played(kid), played(o)
+        for given in ([o], [kid, o])[: 1 + (not keyed)]:  # keys are no part of a freeze
+            o.rotation_euler, kid.rotation_euler = (0.2, 0.3, 0), (0.4, 0, 0.6)
+            bpy.context.view_layer.update()
+            stood, turn = played(kid), tuple(kid.rotation_euler)
+            btk.XformUtils.freeze_transforms(given, location=True, rotation=True, scale=True, store=True)
+            check(f"freeze_transforms: all it froze stays selected ({keyed=}, both frozen: {kid in given})",
+                  set(btk.CoreUtils.selected_objects()) == set(given), f"{btk.CoreUtils.selected_objects()}")
+            check(f"freeze_transforms: what is under it stays ({keyed=}, both frozen: {kid in given})",
+                  same(stood, played(kid)), f"{stood[:3]} {played(kid)[:3]}")
+            btk.XformUtils.restore_transforms(given)
+            check(f"freeze_transforms: and is itself again when restored ({keyed=}, both frozen: {kid in given})",
+                  same(stood, played(kid)) and all(approx(a, b) for a, b in zip(turn, kid.rotation_euler)),
+                  f"{stood[:3]} {played(kid)[:3]} {turn} {tuple(kid.rotation_euler)}")
+        was, over = played(kid), played(o)
+        btk.XformUtils.center_pivot([o])
+        check(f"center_pivot: what is under it stays ({keyed=})", same(was, played(kid)), f"{was[:3]} {played(kid)[:3]}")
+        o.data.transform(Matrix.Translation((1, 2, 0)))
+        o.location -= o.matrix_basis.to_3x3() @ Vector((1, 2, 0))
+        kid.matrix_parent_inverse = Matrix.Translation((1, 2, 0)) @ kid.matrix_parent_inverse
+        bpy.context.view_layer.update()
+        last = off_center("last", 6)
+        last.parent, last.rotation_euler = kid, (0, 0.7, 0)
+        bpy.context.view_layer.update()
+        stood = played(last)
+        for given in ([kid, last, o], [o, kid, last]):
+            btk.XformUtils.center_pivot(given)
+            middles = [max(abs(sum(c) / 8) for c in zip(*(v.co for v in one.data.vertices))) for one in given]
+            check(f"center_pivot: three under one another, all given, stay ({keyed=}, {given[0].name} first)",
+                  same(was, played(kid)) and same(over, played(o)) and same(stood, played(last)) and max(middles) < 1e-3,
+                  f"{middles} {was[:3]} {played(kid)[:3]}")
+            for one in given:  # off its center again, in place
+                one.data.transform(Matrix.Translation((1, 2, 0)))
+                one.location -= one.matrix_basis.to_3x3() @ Vector((1, 2, 0))
+                for under in one.children:
+                    under.matrix_parent_inverse = Matrix.Translation((1, 2, 0)) @ under.matrix_parent_inverse
+                for fc in btk.AnimUtils.get_fcurves(one):
+                    fc.keyframe_points.foreach_set("co", [c for k in fc.keyframe_points for c in (
+                        k.co.x, k.co.y - (one.matrix_basis.to_3x3() @ Vector((1, 2, 0)))[fc.array_index])])
+                    fc.update()  # or the frames play as they were
+            bpy.context.view_layer.update()
+            was, over, stood = played(kid), played(o), played(last)
+
+    # --- so does what hangs from a bone, a vertex, three of them or along a curve ---
+    def holder(kind):
+        if kind == "BONE":
+            bpy.ops.object.armature_add(location=(3, 1, 2))
+            o = bpy.context.active_object
+            bone = o.pose.bones[0]
+            bone.rotation_mode, bone.rotation_euler = "XYZ", (0.5, 0, 0.3)
+        elif kind == "curve":
+            bpy.ops.curve.primitive_bezier_curve_add(location=(3, 1, 2))
+            o = bpy.context.active_object
+            o.data.transform(Matrix.Translation((2, 1, 0)))
+            key(o.data, "eval_time", 20, 1)
+            key(o.data, "eval_time", 60, 10)
+        else:
+            o = off_center("over", 3)
+        # A size that is uneven changes how a curve is walked along, and shears a bone.
+        o.rotation_euler, o.scale = (0.2, 0.3, 0.6), (2, 2, 2) if kind in ("BONE", "curve") else (2, 1, 1)
+        return o
+
+    for kind in ("BONE", "VERTEX", "VERTEX_3", "curve"):
+        for label, tool in (
+            ("freeze_transforms", lambda o: btk.freeze_transforms([o])),
+            ("center_pivot", lambda o: btk.center_pivot([o])),
+            ("restore_transforms", lambda o: btk.restore_transforms([o])),
+        ):
+            reset()
+            o, kid = holder(kind), off_center("under", 3)
+            kid.parent, kid.parent_type = o, "OBJECT" if kind == "curve" else kind
+            if kind == "BONE":
+                kid.parent_bone = o.pose.bones[0].name
+            kid.parent_vertices = (0, 3, 5)
+            kid.rotation_euler = (0.4, 0, 0.6)
+            key(kid, "location", (3, 0, 0), 1)
+            key(kid, "location", (3, 4, 0), 10)
+            bpy.context.scene.frame_set(1)
+            if label == "restore_transforms":
+                btk.freeze_transforms([o])
+            was, count = played(kid), len(bpy.data.objects)
+            before = o.matrix_basis.copy()
+            said = tried(tool, o)
+            check(f"{label}: what hangs from a parent by {kind} stays",
+                  same(was, played(kid)) and o.matrix_basis != before and len(bpy.data.objects) == count,
+                  f"{was[:3]} {played(kid)[:3]} {said}")
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")
     lines.append(traceback.format_exc())

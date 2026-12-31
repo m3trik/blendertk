@@ -377,6 +377,63 @@ try:
         len(ordered) == 11 and twist_bone not in ordered,
         f"chain len={len(ordered)}",
     )
+    # A rig from Maya may hold its chain under a bone that stands for a group: no deform bone,
+    # so no part of the chain the tool reads.
+    from blendertk.rig_utils._rig_utils import RigUtils as _RigUtils
+
+    held_arm = _RigUtils.create_armature("held_chain", collection=bpy.context.scene.collection)
+    bpy.context.view_layer.objects.active = held_arm
+    with _RigUtils._active_mode(held_arm, "EDIT"):
+        above = None
+        for bone_name in ("joints_GRP", "j0", "j1", "j2"):
+            made_bone = held_arm.data.edit_bones.new(bone_name)
+            made_bone.head, made_bone.tail = (0, 0, len(held_arm.data.edit_bones)), (0, 0, len(held_arm.data.edit_bones) + 1)
+            made_bone.parent, above = above, made_bone
+    held_arm.data.bones["joints_GRP"].use_deform = False
+    check(
+        "a chain held under a bone that deforms nothing is read from its first deform bone",
+        TubeRig._ordered_chain(held_arm) == ["j0", "j1", "j2"],
+        f"{TubeRig._ordered_chain(held_arm)}",
+    )
+    bpy.data.objects.remove(held_arm)
+    # An anchored tube made in Maya has a joint at each end, side by side under their group:
+    # no chain to walk, so they are found as Maya's tool finds them, by name (mayatk's
+    # ``for_node``). Found 2026-12-19: the tool read the start joint alone.
+    ends_arm = _RigUtils.create_armature("piston_RIG_GRP", collection=bpy.context.scene.collection)
+    ends_arm[TubeRig.DATA_ATTR] = '{"name": "piston_RIG", "strategy": "anchor"}'
+    bpy.context.view_layer.objects.active = ends_arm
+    with _RigUtils._active_mode(ends_arm, "EDIT"):
+        group_bone = ends_arm.data.edit_bones.new("piston_RIG_joints_GRP")
+        group_bone.head, group_bone.tail = (0, 0, 0), (0, 0, 1)
+        for at, bone_name in enumerate(("piston_RIG_start_jnt", "piston_RIG_end_jnt")):
+            made_bone = ends_arm.data.edit_bones.new(bone_name)
+            made_bone.head, made_bone.tail = (at * 4, 0, 0), (at * 4, 0, 1)
+            made_bone.parent = group_bone
+    ends_arm.data.bones["piston_RIG_joints_GRP"].use_deform = False
+    read = TubeRig._from_armature(ends_arm)
+    check(
+        "an anchored tube from Maya is read by its two end joints, start first",
+        read.rig_name == "piston_RIG" and read.joints == ["piston_RIG_start_jnt", "piston_RIG_end_jnt"],
+        f"{read.rig_name}: {read.joints}",
+    )
+    # Bug, fixed 2026-12-25: such a rig lands with its group an object of its own, the record on
+    # it, and was read by its armature's name, with no ends.
+    group = bpy.data.objects.new("ram_RIG_GRP", None)
+    bpy.context.scene.collection.objects.link(group)
+    group[TubeRig.DATA_ATTR] = '{"name": "ram_RIG", "strategy": "anchor"}'
+    own = _RigUtils.create_armature("own_arm", collection=bpy.context.scene.collection)
+    ends_arm.name, ends_arm.parent, own.parent = "ram_RIG_joints_GRP", group, group
+    del ends_arm[TubeRig.DATA_ATTR]
+    for end in ("start", "end"):
+        ends_arm.data.bones[f"piston_RIG_{end}_jnt"].name = f"ram_RIG_{end}_jnt"
+    read, other = TubeRig._from_armature(ends_arm), TubeRig._from_armature(own)
+    check(
+        "and by the record on the group that holds it, which names no other rig hung there",
+        (read.rig_name, read.joints, other.rig_name) == ("ram_RIG", ["ram_RIG_start_jnt", "ram_RIG_end_jnt"], "own"),
+        f"{read.rig_name}: {read.joints}; {other.rig_name}",
+    )
+    for made in (own, ends_arm, group):
+        bpy.data.objects.remove(made)
     tip_i, start_i = ring_vert(t, top=True), ring_vert(t, top=False)
     tip_a0, start_a0 = eval_angle(t, tip_i), eval_angle(t, start_i)
     roll_bone(b.armature, twist_bone, 90)
@@ -479,6 +536,40 @@ try:
         "b004: near-end follows the anchor MORE than the middle (monotonic falloff)",
         end_shift > mid_shift + 1.0,
         f"end={end_shift:.2f} mid={mid_shift:.2f}",
+    )
+
+    # A TUBE FROM MAYA: its end controls arrive as bones of the rig's armature (RIG_GRAPH
+    # 15.24), as a Blender rig keeps its controls; Constrain Ends finds and routes them.
+    reset()
+    tm = tube("FromMaya", depth=8.0)
+    rm = TubeRig(tm, rig_name="maya")
+    arm_m, bones_m = rm.create_joint_chain(rm.resolve_centerline(6), radius=0.5)
+    RigUtils.bind_armature(tm, arm_m, auto_weights=True)
+    lo, hi = eval_bounds(tm)
+    bpy.context.view_layer.objects.active = arm_m
+    with RigUtils._active_mode(arm_m, "EDIT"):
+        for end, z in (("start", lo.z), ("end", hi.z)):
+            made = arm_m.data.edit_bones.new(f"maya_{end}_CTRL")
+            made.head, made.tail = (0.0, 2.0, z), (0.0, 2.0, z + 1.0)
+    found = [rm._end_control(arm_m, bones_m, index) for index in (0, -1)]
+    check(
+        "a tube from Maya: its end controls are found as the bones they arrived as",
+        [getattr(f, "name", None) for f in found] == ["maya_start_CTRL", "maya_end_CTRL"],
+        f"{[getattr(f, 'name', None) for f in found]}",
+    )
+    a_far = empty("A_far", (0.0, 0.0, hi.z))
+    bpy.context.view_layer.update()
+    stood = (arm_m.matrix_world @ arm_m.pose.bones["maya_end_CTRL"].matrix).translation.copy()
+    rm.constrain_end_with_falloff(arm_m, bones_m, a_far, tm, falloff=3.0, bone_index=-1)
+    bpy.context.view_layer.update()
+    held = (arm_m.matrix_world @ arm_m.pose.bones["maya_end_CTRL"].matrix).translation.copy()
+    a_far.location.x += 5.0
+    bpy.context.view_layer.update()
+    followed = (arm_m.matrix_world @ arm_m.pose.bones["maya_end_CTRL"].matrix).translation - held
+    check(
+        "and Constrain Ends keeps the end control in place, then carries it with the anchor",
+        (held - stood).length < 1e-4 and (followed - Vector((5.0, 0.0, 0.0))).length < 1e-4,
+        f"held {(held - stood).length:.6f} followed {tuple(round(v, 4) for v in followed)}",
     )
 
     # CROSSED ANCHOR (mirror of mayatk's test_crossed_anchor_is_reassigned_to_its_own_end).

@@ -25,6 +25,7 @@ class DuplicateLinear:
     wildcard-scanned onto the flat ``btk.*`` namespace)."""
 
     @staticmethod
+    @CoreUtils.undoable
     @CoreUtils._object_mode
     def duplicate_linear(
         objects,

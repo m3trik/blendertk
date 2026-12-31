@@ -226,7 +226,7 @@ try:
     from blendertk.uv_utils._uv_utils import UvUtils as _UvUtils
 
     with (
-        _mock.patch.object(_UvUtils, "_is_bakeable_lightmap", return_value=False),
+        _mock.patch.object(_UvUtils, "_lightmap_faults", return_value=["6 faces overlap."]),
         _mock.patch.object(_UvUtils.logger, "warning") as _overlap_warn,
     ):
         btk.create_lightmap_uvs([cube], force=True)
@@ -336,7 +336,8 @@ try:
     # --- lightmaps v3 (2026-11-07): a lightmap layer off the second slot is
     # never published on faith (mirror of mayatk's) -- the export's producer
     # refuses the record, naming the object, its layer and the fix, and the
-    # bake's own publish clears the channel with the same words. --------------
+    # bake's own publish says the same words and leaves the scene its record,
+    # for when the layer is put back. -----------------------------------------
     first_layer = cube.data.uv_layers[0].name
     good_marker = cube[LightmapBaker.LIGHTMAP_INFO_PROP]
     LightmapRecords._write_marker(cube, dict(json.loads(good_marker), uv_set=first_layer))
@@ -345,7 +346,7 @@ try:
     _uv_said = [str(c.args[0] % c.args[1:]) if len(c.args) > 1 else str(c.args[0]) for c in _uv_warn.call_args_list]
     check(
         "a layer off the second slot publishes nothing, saying the fix",
-        (ptk.SceneRecords.LIGHTMAPS.read_text(btk.DataNodes) or "") == ""
+        ptk.SceneRecords.LIGHTMAPS.read_text(btk.DataNodes) == raw
         and any(f"{cube.name} ({first_layer!r} at index 0)" in m and LightmapRecords.UV_SET_FIX in m for m in _uv_said),
         _uv_said,
     )
@@ -376,19 +377,19 @@ try:
         and f"{cube.name} ('GoneLayer', which it no longer has)" in " ".join(_gone_ctx.notes),
         _gone_ctx.notes,
     )
-    # A hand-off ships the authored record as stored, so it vets that copy
-    # first (LightmapRecords.withheld, on the context FbxUtils.export_context
-    # builds): the write ships no lightmaps, says why, and the file keeps it.
+    # What the scene stored stands where a producer states nothing, so the
+    # producer refuses it (ptk.ExportContext.withhold): the write ships no
+    # lightmaps, says why, and the scene keeps its record.
     cube[LightmapBaker.LIGHTMAP_INFO_PROP] = good_marker
     LightmapRecords._publish()
     _stored = ptk.SceneRecords.LIGHTMAPS.read_text(btk.DataNodes)
     LightmapRecords._write_marker(cube, dict(json.loads(good_marker), uv_set=first_layer))
-    _hctx = btk.FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF, scope=(cube.name,))
-    _why = _hctx.withheld.get(ptk.SceneRecords.LIGHTMAPS.key, "")
+    _hctx = btk.FbxUtils.export_context(scope=(cube.name,))
     with btk.FbxUtils.export_prepared(_hctx) as _hsnap:
-        _during = ptk.SceneRecords.LIGHTMAPS.read_text(btk.DataNodes)
+        _during = _hsnap.written.get(ptk.SceneRecords.LIGHTMAPS.key)
+    _why = _hctx.withheld.get(ptk.SceneRecords.LIGHTMAPS.key, "")
     check(
-        "a hand-off ships none of a refused stored record, says why, puts it back",
+        "a write ships none of a refused stored record, says why, and leaves the scene its own",
         bool(_stored)
         and f"{cube.name} ({first_layer!r} at index 0)" in _why
         and not _during
@@ -1135,50 +1136,73 @@ try:
         f"types={types} compression={compression}",
     )
 
-    # A scene saved with Video (or Multi-Layer EXR) output. Blender 5.x gates
+    # A texel the renderer could not shade (infinite, or pinned at half float's
+    # ceiling: the hidden back of a pipe in a wall) is no light: it takes its lit
+    # neighbors', and never lights theirs.
+    hot_map = _exr_dead("hotSolo.exr", 0.9, 0)
+    himg = bpy.data.images.load(hot_map)
+    himg.colorspace_settings.name = "Non-Color"
+    hbuf = np.empty(len(himg.pixels), np.float32)
+    himg.pixels.foreach_get(hbuf)
+    hbuf.reshape(16, 16, 4)[7, 7, :3] = 1e38
+    hbuf.reshape(16, 16, 4)[8, 7, :3] = np.inf
+    himg.pixels.foreach_set(hbuf)
+    himg.save()
+    bpy.data.images.remove(himg)
+    atlas_baker._heal_dead_texels(hot_map)
+    himg = bpy.data.images.load(hot_map)
+    himg.colorspace_settings.name = "Non-Color"
+    hbuf = np.empty(len(himg.pixels), np.float32)
+    himg.pixels.foreach_get(hbuf)
+    bpy.data.images.remove(himg)
+    hrgb = hbuf.reshape(16, 16, 4)[..., :3]
+    check(
+        "per-object map: a texel the renderer could not shade takes its neighbors' light",
+        abs(float(hrgb.max()) - 0.9) < 0.01,
+        f"max={float(hrgb.max())}",
+    )
+
+    # A scene saved with Video (or Multi-Layer EXR) output. Blender gates
     # file_format by media_type, so pinning OPEN_EXR alone raised: the atlas fell
     # back to its unhealed tiles, every heal and intensity write was skipped, and
-    # the denoise kept the raw bake. 4.x has no media_type.
+    # the denoise kept the raw bake.
     out_settings = bpy.context.scene.render.image_settings
-    if hasattr(out_settings, "media_type"):
-        video_maps = {
-            a.name: _exr_dead("videoA.exr", 1.5, 8),
-            b.name: _exr_dead("videoB.exr", 0.8, 0),
-        }
-        video_raw = _exr_dead("videoRaw.exr", 0.9, 4)
-        out_prior = (out_settings.media_type, out_settings.file_format)
-        out_settings.media_type, out_settings.file_format = "VIDEO", "FFMPEG"
-        try:
-            packed_video = atlas_baker.pack_atlas(
-                video_maps, output_dir=tmp_dir, suffix="_VideoLM"
-            )
-            video_atlas = {p for p, _so in packed_video.values()}
-            types, compression = (
-                _exr_header(next(iter(video_atlas)))
-                if len(video_atlas) == 1
-                else ([], None)
-            )
-            check(
-                "video output scene: the atlas still assembles, half-float + ZIP",
-                len(video_atlas) == 1 and set(types) == {HALF} and compression == ZIP,
-                f"maps={len(video_atlas)} types={types} compression={compression}",
-            )
-            denoised = TextureBaker.denoise_images([video_raw])
-            check(
-                "video output scene: the denoise still runs",
-                set(denoised) == {video_raw},
-                f"{denoised}",
-            )
-            check(
-                "video output scene: its output settings come back unchanged",
-                (out_settings.media_type, out_settings.file_format)
-                == ("VIDEO", "FFMPEG"),
-                f"{out_settings.media_type} / {out_settings.file_format}",
-            )
-        finally:
-            out_settings.media_type, out_settings.file_format = out_prior
-    else:
-        lines.append("OK   (skipped) video output scene: no media_type before 5.0")
+    video_maps = {
+        a.name: _exr_dead("videoA.exr", 1.5, 8),
+        b.name: _exr_dead("videoB.exr", 0.8, 0),
+    }
+    video_raw = _exr_dead("videoRaw.exr", 0.9, 4)
+    out_prior = (out_settings.media_type, out_settings.file_format)
+    out_settings.media_type, out_settings.file_format = "VIDEO", "FFMPEG"
+    try:
+        packed_video = atlas_baker.pack_atlas(
+            video_maps, output_dir=tmp_dir, suffix="_VideoLM"
+        )
+        video_atlas = {p for p, _so in packed_video.values()}
+        types, compression = (
+            _exr_header(next(iter(video_atlas)))
+            if len(video_atlas) == 1
+            else ([], None)
+        )
+        check(
+            "video output scene: the atlas still assembles, half-float + ZIP",
+            len(video_atlas) == 1 and set(types) == {HALF} and compression == ZIP,
+            f"maps={len(video_atlas)} types={types} compression={compression}",
+        )
+        denoised = TextureBaker.denoise_images([video_raw])
+        check(
+            "video output scene: the denoise still runs",
+            set(denoised) == {video_raw},
+            f"{denoised}",
+        )
+        check(
+            "video output scene: its output settings come back unchanged",
+            (out_settings.media_type, out_settings.file_format)
+            == ("VIDEO", "FFMPEG"),
+            f"{out_settings.media_type} / {out_settings.file_format}",
+        )
+    finally:
+        out_settings.media_type, out_settings.file_format = out_prior
 
     solo_dead = atlas_baker.pack_atlas(
         {cube.name: _exr_dead("deadSolo.exr", 1.2, 4)},
@@ -2047,12 +2071,10 @@ try:
         bool(deps) and deps[0]["path"] is None and len(deps[0]["candidates"]) == 2,
         f"{deps}",
     )
-    own_dirs = dep_baker.__dict__["_texture_search_dirs"]
-    dep_baker._texture_search_dirs = classmethod(lambda cls: [stale_dir, moved_dir])
-    try:
+    with _mock.patch.object(
+        dep_baker.HOST, "texture_dirs", return_value=[stale_dir, moved_dir]
+    ):
         report = dep_baker.heal_lightmap_paths()
-    finally:
-        dep_baker._texture_search_dirs = own_dirs
     check(
         "heal refuses the ambiguous map and names it with its candidates",
         report["healed"] == []
@@ -2908,7 +2930,7 @@ try:
     mv_targets = LightmapBaker._targets([ex_a, mv_door])
     check(
         "a mesh the animation moves is no bake target, and is said",
-        mv_targets == (["ex_a"], [], ["mv_door"]),
+        mv_targets == (["ex_a"], [], [], ["mv_door"]),
         f"{mv_targets}",
     )
     check("what moves is no room", LightmapBaker._staying({"ex_a", "mv_door"}) == {"ex_a"})
@@ -3396,16 +3418,12 @@ try:
     fresh = os.path.join(par_dir, "Held_Lightmap.exr")
     with open(fresh, "wb") as fh:
         fh.write(b"new")
-    real_move = LightmapBaker.__dict__["_move_into_place"]
 
     def _held(source, destination):
         raise PermissionError("held open")
 
-    LightmapBaker._move_into_place = staticmethod(_held)
-    try:
+    with _mock.patch.object(LightmapBaker, "_move_into_place", staticmethod(_held)):
         landed = LightmapBaker._place(fresh, held_dir, set())
-    finally:
-        LightmapBaker._move_into_place = real_move
     with open(old_map, "rb") as fh:
         old_kept = fh.read() == b"old"
     check(
@@ -3671,7 +3689,7 @@ try:
     # A marker is an object property, so it rides every FBX; a folder on it put
     # the authoring machine's build setup on the deliverable. The folder lives
     # in the private LIGHTMAP_DIRS record now, and a marker baked before the
-    # move is lifted -- by a bake's migration, and by every export bracket.
+    # move is lifted by a bake's migration and by every export, once.
     bpy.ops.mesh.primitive_cube_add()
     hint_cube = bpy.context.active_object
     hint_cube.name = "hint_cube"
@@ -3711,18 +3729,11 @@ try:
         LightmapRecords.lightmap_dependencies(search_dirs=[], walk=False)[0]["found_by"]
         == LightmapBaker.FOUND_BY_HINT,
     )
-    stagers = btk.FbxUtils.stagers(["lightmap_folder_hints"])
-    check(
-        "every export bracket stages the lift, one way (no finish)",
-        "lightmap_folder_hints" in stagers
-        and callable(stagers["lightmap_folder_hints"][0])
-        and stagers["lightmap_folder_hints"][1] is None,
-        f"{stagers}",
-    )
     fbx_path = os.path.join(tmp_dir, "hint_cube.fbx")
     bpy.ops.object.select_all(action="DESELECT")
     hint_cube.select_set(True)
     with btk.FbxUtils.export_prepared():
+        moved_by = LightmapRecords.lightmap_dependencies(search_dirs=[], walk=False)[0]["found_by"]
         bpy.ops.export_scene.fbx(
             filepath=fbx_path, use_selection=True, use_custom_props=True
         )
@@ -3736,12 +3747,57 @@ try:
         f"dir in FBX: {b'dir' in fbx_bytes}",
     )
     check(
-        "...the folder moved into the private record, off the marker",
-        "dir" not in lifted
-        and LightmapRecords._folder_hints().get("hint_cube_lightmap.exr")
-        == legacy_info["dir"],
-        f"{lifted} {LightmapRecords._folder_hints()}",
+        "...the map still resolved, and the folder moved to the private record for good",
+        moved_by == LightmapBaker.FOUND_BY_HINT
+        and lifted == {k: v for k, v in legacy_info.items() if k != "dir"}
+        and LightmapRecords._folder_hints()
+        == {"hint_cube_lightmap.exr": legacy_info["dir"]},
+        f"{moved_by} {lifted} {LightmapRecords._folder_hints()}",
     )
+
+    # An interrupted move loses no folder: the record takes it first.
+    LightmapRecords._write_marker(hint_cube, legacy_info)
+    LightmapRecords._save_folder_hints({})
+    with _mock.patch.object(LightmapRecords, "_write_marker", side_effect=KeyboardInterrupt):
+        try:
+            LightmapRecords.migrate_folder_hints()
+        except KeyboardInterrupt:
+            pass
+    check(
+        "an interrupted move leaves the folder in the record, and a second one ends it",
+        LightmapRecords._folder_hints() == {"hint_cube_lightmap.exr": legacy_info["dir"]}
+        and LightmapRecords.migrate_folder_hints() == ["hint_cube"]
+        and json.loads(hint_cube[LightmapBaker.LIGHTMAP_INFO_PROP]) == lifted,
+        f"{LightmapRecords._folder_hints()}",
+    )
+
+    # A LINKED object's marker is its library's to move: left alone, read past.
+    # Bug: an export stripped it for the write. Added: 2026-12-24
+    hint_lib = os.path.join(tmp_dir, "hint_library.blend")
+    lib_cube = hint_cube.copy()
+    lib_cube.name = "hint_linked"
+    LightmapRecords._write_marker(lib_cube, legacy_info)
+    bpy.data.libraries.write(hint_lib, {lib_cube})
+    bpy.data.objects.remove(lib_cube)
+    with bpy.data.libraries.load(hint_lib, link=True) as (_hint_src, hint_dst):
+        hint_dst.objects = ["hint_linked"]
+    hint_linked = hint_dst.objects[0]
+    bpy.context.scene.collection.objects.link(hint_linked)
+    LightmapRecords._save_folder_hints({})
+    with btk.FbxUtils.export_prepared():
+        linked_in_write = dict(LightmapRecords._marker_info(hint_linked))
+        linked_reads = {name: path for name, _map, path in LightmapRecords._reads()}
+    check(
+        "an export leaves a linked object's old marker alone, and its map still resolves",
+        linked_in_write == legacy_info
+        and LightmapRecords._marker_info(hint_linked) == legacy_info
+        and LightmapRecords._folder_hints() == {}
+        and LightmapRecords.migrate_folder_hints() == []
+        and _same_dir(os.path.dirname(linked_reads.get("hint_linked") or ""), hint_dir),
+        f"{linked_in_write} {linked_reads} {LightmapRecords._folder_hints()}",
+    )
+    bpy.data.libraries.remove(hint_linked.library)
+    LightmapRecords._save_folder_hints({"hint_cube_lightmap.exr": legacy_info["dir"]})
     # A folder the record already holds for a map wins over a stale marker's.
     LightmapRecords._write_marker(hint_cube, dict(lifted, dir="//stale_folder"))
     check(
@@ -4038,25 +4094,55 @@ try:
             {sup_cube.name: _exr(os.path.join(sup_dir, "Renamed_Lightmap.exr"))}
         )
     _saved()
+    # Archived, the file a Save As left may still read its maps, and one renamed
+    # by a Save As and a delete looks the same. The price: a re-bake writes new
+    # maps and the old ones stay. Changed: 2026-12-24
+    _own = LightmapRecords._marker_info(sup_cube)["map"]
     check(
-        "a renamed file's own maps are still its own",
-        not os.path.isfile(os.path.join(sup_dir, copy_map)),
+        "after a Save As and a delete a re-bake writes a new map, the old one stays",
+        _own == "Renamed_Lightmap.exr"
+        and all(os.path.isfile(os.path.join(sup_dir, name)) for name in (copy_map, _own)),
+        f"{copy_map} {_own}",
     )
-    # 2026-10-21: a stamp naming a file that is gone read as this file's own
-    # only while nothing was there; a file back at the old name then owned the
-    # map. A save writes the ownership down.
-    _orphans = dict(LightmapRecords._writers(), **{"orphan.exr": "copy.blend"})
-    LightmapRecords._save_writers(_orphans)
     bpy.ops.wm.save_mainfile()
-    with open(os.path.join(sup_dir, "copy.blend"), "wb") as _fh:
-        _fh.write(b"BLENDER")  # the old name is back
     check(
-        "a save gives a gone file's maps to the file saved, for good",
-        LightmapRecords._writers().get("orphan.exr") == "renamed.blend"
-        and LightmapRecords.foreign_writer("orphan.exr") is None,
+        "...and a save leaves it the old file's",
+        LightmapRecords.foreign_writer(copy_map.lower()) == "copy.blend",
         f"{LightmapRecords._writers()}",
     )
-    os.remove(os.path.join(sup_dir, "copy.blend"))
+    # Renamed outside Blender, a file keeps its own maps (moved: test_data_nodes).
+    # 2026-10-21: a stamp naming a file that is gone read as this file's own only
+    # while nothing was there; a file back at the old name then owned the map. A
+    # save writes the ownership down.
+    _old_file, _new_file = (os.path.join(sup_dir, n) for n in ("renamed.blend", "outside.blend"))
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    os.rename(_old_file, _new_file)
+    bpy.ops.wm.open_mainfile(filepath=_new_file)
+    sup_cube, sup_other = (bpy.data.objects[n] for n in ("sup_cube", "sup_other"))
+    check(
+        "a file renamed outside Blender keeps its own maps",
+        LightmapRecords.wrote(_own) and LightmapRecords.foreign_writer(_own) is None,
+        f"{LightmapRecords._writers()}",
+    )
+    bpy.ops.wm.save_mainfile()
+    with open(_old_file, "wb") as _fh:
+        _fh.write(b"BLENDER")  # the old name is back
+    check(
+        "...and a save writes that down for good",
+        LightmapRecords._writers().get(_own.lower()) == "outside.blend"
+        and LightmapRecords.foreign_writer(_own) is None,
+        f"{LightmapRecords._writers()}",
+    )
+    os.remove(_old_file)
+    with LightmapRecords.superseding([sup_cube.name]):
+        LightmapRecords.commit(
+            {sup_cube.name: _exr(os.path.join(sup_dir, "Outside_Lightmap.exr"))}
+        )
+    _saved()
+    check(
+        "...so a re-bake sets its old map aside",
+        not os.path.isfile(os.path.join(sup_dir, _own)),
+    )
 
     kept = LightmapRecords._marker_info(sup_cube)["map"]
     LightmapRecords._save_writers({})
@@ -4070,7 +4156,7 @@ try:
     )
 
     linked = LightmapRecords._marker_info(sup_cube)["map"]
-    with mock.patch.object(LightmapRecords, "_referenced", return_value=True):
+    with mock.patch.object(LightmapRecords.HOST, "referenced", side_effect=set):
         with LightmapRecords.superseding([sup_cube.name]):
             LightmapRecords.commit(
                 {sup_cube.name: _exr(os.path.join(sup_dir, "Linked_Lightmap.exr"))}
@@ -4293,6 +4379,7 @@ try:
         obj = bpy.context.active_object
         obj.name = name
         obj.parent = parent
+        obj.data.uv_layers.new(name="Lightmap")  # baked with create_uvs=False
         return obj
 
     iso_cabinet = _iso_cube("iso_cabinet", (0, 0, 0))
@@ -4487,7 +4574,7 @@ try:
     check(
         "...and a bake's entry leaves them out: they move",
         LightmapBaker._targets([nest_body, nest_gate, nest_hatch, nest_other])
-        == (["nest_body"], [], ["nest_gate", "nest_hatch", "nest_other"]),
+        == (["nest_body"], [], [], ["nest_gate", "nest_hatch", "nest_other"]),
         LightmapBaker._targets([nest_body, nest_gate, nest_hatch, nest_other]),
     )
     nest_scene = LightmapRecords.scene_state()
@@ -5234,6 +5321,151 @@ try:
         and _real_img[1] > 0.01
         and (LightmapRecords.probe() or {}).get("map") == os.path.basename(real.probe),
         (real.probe, _real_img),
+    )
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+    # --- No lightmap UVs, no map (mirror of mayatk's TestNoLightmapUvsNoMap) ----
+    # A mesh left without lightmap UVs -- its unwrap refused, or none asked for --
+    # gets no map and is reported unbaked, and still lights the others' bake.
+    # Bug: it was baked through its texture UVs, a warning its only trace.
+    # Fixed: 2026-12-23. Real Cycles bakes, at 32 px.
+    from blendertk.core_utils._core_utils import CoreUtils as _NuCore
+    from blendertk.uv_utils._uv_utils import UvUtils as _NuUvs
+
+    nu_dir = os.path.join(tmp_dir, "no_uvs")
+    os.makedirs(nu_dir, exist_ok=True)
+    nu_bake_one, nu_unwrap = TextureBaker.bake, _NuUvs.create_lightmap_uvs
+    nu_reveal = _NuCore.visible_override
+
+    def nu_refusing(*names):
+        """The unwrap refused for *names* alone; a render still reveals them."""
+
+        def reveal(obj):
+            if getattr(obj, "name", None) in names:
+                raise RuntimeError("refused")
+            return nu_reveal(obj)
+
+        def unwrap(objects, **kw):
+            with _mock.patch.object(_NuCore, "visible_override", side_effect=reveal):
+                return nu_unwrap(objects, **kw)
+
+        return _mock.patch.object(_NuUvs, "create_lightmap_uvs", side_effect=unwrap)
+
+    def nu_pair():
+        """Two cubes with texture UVs on one material: ``(nuA, nuB)``."""
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        mat = btk.create_mat("standard", name="nuMat")
+        for i, name in enumerate(("nuA", "nuB")):
+            bpy.ops.mesh.primitive_cube_add(size=1.0, location=(i * 3.0, 0.0, 0.0))
+            bpy.context.active_object.name = name
+            btk.assign_mat(bpy.context.active_object, mat)
+        return bpy.data.objects["nuA"], bpy.data.objects["nuB"]
+
+    def nu_bake(objects, packing, **kwargs):
+        """``(result, renders, warnings)``: *renders* is ``({object: its UV layer},
+        [meshes hidden from it])`` for each call of the renderer."""
+        renders = []
+
+        def render(texture_baker, meshes, **kw):
+            hidden = [
+                o.name
+                for o in bpy.context.scene.objects
+                if o.type == "MESH" and o.hide_render
+            ]
+            renders.append(({m.name: kw["uv_set"](m) for m in meshes}, hidden))
+            return nu_bake_one(texture_baker, meshes, **kw)
+
+        nu_baker = LightmapBaker(
+            resolution=32,
+            samples=1,
+            denoise=False,
+            device="CPU",
+            reflection_probe=False,
+        )
+        with (
+            _mock.patch.object(TextureBaker, "bake", render),
+            _mock.patch.object(nu_baker.logger, "warning") as warned,
+        ):
+            result = nu_baker.bake(
+                objects, packing=packing, output_dir=nu_dir, **kwargs
+            )
+        said = [
+            (c.args[0] % c.args[1:]) if len(c.args) > 1 else str(c.args[0])
+            for c in warned.call_args_list
+        ]
+        return result, renders, said
+
+    def nu_reasoned(said, name):
+        return any("no lightmap UVs" in text and name in text for text in said)
+
+    for nu_packing in ("per_object", "atlas"):
+        nu_a, nu_b = nu_pair()
+        with nu_refusing("nuA"):
+            result, renders, said = nu_bake([nu_a, nu_b], nu_packing)
+        check(
+            f"{nu_packing}: a refused unwrap costs only its own map",
+            list(result.maps) == ["nuB"]
+            and result.unbaked == ["nuA"]
+            and result.refused is None
+            and LightmapRecords.baked_objects() == ["nuB"]
+            and nu_reasoned(said, "nuA"),
+            (list(result.maps), result.unbaked, result.refused, said),
+        )
+        check(
+            f"{nu_packing}: ...and it stays in the other's render",
+            renders == [({"nuB": "Lightmap"}, [])],
+            renders,
+        )
+
+        nu_a, nu_b = nu_pair()
+        nu_b.data.uv_layers.new(name="Lightmap")
+        result, renders, said = nu_bake([nu_a, nu_b], nu_packing, create_uvs=False)
+        check(
+            f"{nu_packing}: a bake told to make no UVs reports the mesh without",
+            list(result.maps) == ["nuB"]
+            and result.unbaked == ["nuA"]
+            and renders == [({"nuB": "Lightmap"}, [])]
+            and nu_reasoned(said, "nuA"),
+            (list(result.maps), result.unbaked, renders, said),
+        )
+
+        # An explicit uv_set needs no lightmap name, only to be there.
+        nu_a, nu_b = nu_pair()
+        nu_b.data.uv_layers.new(name="bakeUV")
+        result, renders, said = nu_bake(
+            [nu_a, nu_b], nu_packing, create_uvs=False, uv_set="bakeUV"
+        )
+        check(
+            f"{nu_packing}: a set the caller names is baked where the mesh has it",
+            list(result.maps) == ["nuB"]
+            and result.unbaked == ["nuA"]
+            and renders == [({"nuB": "bakeUV"}, [])],
+            (list(result.maps), result.unbaked, renders),
+        )
+
+        nu_a, nu_b = nu_pair()
+        with nu_refusing("nuA", "nuB"):
+            result, renders, said = nu_bake([nu_a, nu_b], nu_packing)
+        check(
+            f"{nu_packing}: a bake with no lightmap UVs at all renders nothing",
+            renders == []
+            and not result
+            and result.unbaked == ["nuA", "nuB"]
+            and nu_reasoned(said, "nuA")
+            and nu_reasoned(said, "nuB"),
+            (renders, result.unbaked, said),
+        )
+
+    # Asked for and static, it is the room the maps were lit in, never one of
+    # the movers a probe leaves out.
+    room, table, prop = rp_room()
+    with nu_refusing("pbTable"):
+        result = rp_bake([room, table])
+    check(
+        "the reflection probe still sees a mesh left without lightmap UVs",
+        result.unbaked == ["pbTable"]
+        and (rp_calls.get("pano") or {}).get("hidden") == ["pbProp"],
+        (result.unbaked, rp_calls.get("pano")),
     )
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
@@ -6075,7 +6307,7 @@ try:
         # objects with their rects, and the atlas rides the GLB ONCE, as the
         # bufferView named by its file (2026-11-07: no material is wired or
         # copied; the viewer binds each object's rect at load).
-        from blendertk.light_utils.lightmap_baker.web_export import LightmapWebExport
+        from blendertk.env_utils.web_export import LightmapWebExport
 
         def rc_glb_json(path):
             import struct

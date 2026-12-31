@@ -22,8 +22,7 @@ Mirror of mayatk's ``anim_utils.shots._shots`` at the class/behavior level
   point having run.
 
 Divergence from mayatk (by design):
-    * **Slotted-action fcurve access.** Blender 4.4+ removed the flat
-      ``Action.fcurves`` accessor (fully gone in 5.1); fcurves live under
+    * **Slotted-action fcurve access.** Fcurves live under
       ``action.layers[*].strips[*].channelbag(slot).fcurves`` where the slot is
       ``obj.animation_data.action_slot``.  :meth:`AnimUtils.get_fcurves` is the
       single walk that yields an object's fcurves across that structure.
@@ -89,8 +88,6 @@ from blendertk.mat_utils.render_opacity.render_effects import RenderEffects
 
 _log = logging.getLogger(__name__)
 
-_DEFAULT_FPS = 24.0
-
 #: Object-transform animation channels (top-level object *and* pose-bone forms).
 #: A pose-bone channel data_path is e.g. ``pose.bones["Arm"].location``, so the
 #: predicate below matches both the bare path and the ``.<channel>`` suffix.
@@ -118,14 +115,57 @@ __all__ = ["BlenderShotsHost", "BlenderScenePersistence", "Detection", "ShotStor
 # ---------------------------------------------------------------------------
 
 
+class _SceneState(object):
+    """What Blender keeps per store, a shot store or a key stash
+    (``store.host_state``).
+
+    ``scene_uid``: the scene it was read from, the one in the window as it was
+    made, by its ``session_uid``, which an undo keeps.  ``flush_pending``: a
+    deferred flush is queued on ``bpy.app.timers`` (the coalescing flag of
+    :meth:`BlenderShotsHost.schedule_flush`).  ``raw``: the record its scene
+    had as it left the window.
+    """
+
+    __slots__ = ("scene_uid", "flush_pending", "raw")
+
+    def __init__(self):
+        scene = self.scene(None)
+        self.scene_uid = None if scene is None else scene.session_uid
+        self.flush_pending = False
+        self.raw: Optional[str] = None
+
+    @staticmethod
+    def uid(store) -> Optional[int]:
+        """*store*'s ``scene_uid``; ``None`` of no store, or one of no scene."""
+        return getattr(getattr(store, "host_state", None), "scene_uid", None)
+
+    @classmethod
+    def scene(cls, store) -> Any:
+        """The scene *store* is of, ``None`` once that is deleted; of no store,
+        the one in the window (``None`` outside Blender)."""
+        try:
+            import bpy
+        except ImportError:
+            return None
+        uid = cls.uid(store)
+        if uid is None:
+            return bpy.context.scene
+        return next((s for s in bpy.data.scenes if s.session_uid == uid), None)
+
+
 class BlenderScenePersistence:
     """Persist the store as a JSON string in a private scene record.
 
     Implements the :class:`pythontk.ScenePersistence` protocol
     (``save(data)`` / ``load() -> dict | None``).  The record lives in the
-    active scene's ``data_internal`` property group (``DataNodes``, private
+    store's own scene's ``data_internal`` property group (``DataNodes``, private
     scope), so it survives save/reopen with the ``.blend`` and -- being scene
     ID data, not an object -- never leaks into an FBX/glTF export.
+
+    A file holds several scenes, each with its own record, and a store belongs
+    to the one it was read from (:class:`_SceneState`): it is written there and
+    nowhere else, whatever the window shows by then, and another scene in the
+    window is what another file is (:meth:`follow_scene`).
 
     Mirror of mayatk's ``MayaScenePersistence`` scene jobs, registered via
     :class:`ScriptJobManager`:
@@ -137,6 +177,8 @@ class BlenderScenePersistence:
     * ``SceneBeforeSave`` → :meth:`_on_before_save` flushes a dirty store
       before the ``.blend`` is written (the deferred-flush timer may not have
       fired yet).
+    * ``Window.scene`` (``bpy.msgbus``) → :meth:`follow_scene`, so an open
+      panel shows the new scene's without being asked for anything.
     * ``RenderSettings.fps`` / ``fps_base`` (``bpy.msgbus``) →
       :meth:`_on_time_unit_changed` hands the new framerate to the store's
       ``rescale_to_fps`` (which, for the shot store, records it and moves
@@ -168,6 +210,8 @@ class BlenderScenePersistence:
         """
         self._attr_name = attr_name or self.ATTR_NAME
         self._store_cls = store_cls
+        #: The store of each scene out of the window, by its ``scene_uid``.
+        self._left: Dict[int, Any] = {}
         self._scene_subs_installed = False
         self._fps_sub_installed = False
         self._install_scene_jobs()
@@ -202,7 +246,8 @@ class BlenderScenePersistence:
         self._install_fps_watch()
 
     def _install_fps_watch(self) -> None:
-        """Subscribe the framerate watch (``bpy.msgbus``; no app handler exists).
+        """Subscribe the framerate watch, and the one on the window's scene
+        (``bpy.msgbus``; no app handler exists).
 
         Idempotent per file session: msgbus drops every subscription on file
         load, so :meth:`_on_scene_changed` resets the flag and calls this again.
@@ -214,19 +259,15 @@ class BlenderScenePersistence:
         except ImportError:
             return
 
-        def _notify(*_args):
-            # msgbus accepts plain functions only (a bound method raises
-            # TypeError), so the hook is reached through this closure.
-            self._on_time_unit_changed()
-
+        # msgbus accepts plain functions only (a bound method raises
+        # TypeError), so each hook is reached through a closure.
         try:
-            for prop in ("fps", "fps_base"):
-                bpy.msgbus.subscribe_rna(
-                    key=(bpy.types.RenderSettings, prop),
-                    owner=self,
-                    args=(),
-                    notify=_notify,
-                )
+            for owner, prop, notify in (
+                (bpy.types.RenderSettings, "fps", lambda *_: self._on_time_unit_changed()),
+                (bpy.types.RenderSettings, "fps_base", lambda *_: self._on_time_unit_changed()),
+                (bpy.types.Window, "scene", lambda *_: self.follow_scene()),
+            ):
+                bpy.msgbus.subscribe_rna(key=(owner, prop), owner=self, args=(), notify=notify)
         except Exception:
             _log.debug("shot_store: msgbus fps watch unavailable", exc_info=True)
             return
@@ -262,10 +303,40 @@ class BlenderScenePersistence:
         backend) and fire the class-level invalidation listeners so open
         panels rebind + re-register their non-persistent ``bpy.app`` handlers.
         The msgbus framerate watch is renewed here (file load clears it).
+        What no record in the file states is let go of here too, and not as
+        the names are written: no undo goes back past the opening of a file.
         """
+        from blendertk.node_utils.held_blocks import HeldBlocks
+
+        self._left.clear()
         self.store_cls.invalidate()
         self._fps_sub_installed = False
         self._install_fps_watch()
+        HeldBlocks.prune()
+
+    def follow_scene(self) -> None:
+        """Where the window shows another scene than the active store's, make
+        that scene's store the active one, and have open panels rebind.  The one
+        that leaves is written to its own scene, as a save would write it, and
+        kept: back in the window it is the same store, with its restore points
+        and what no undo step holds, unless its record was changed meanwhile."""
+        store = self.store_cls._active
+        if self._is_left(store):
+            self._write_pending()
+            store.host_state.raw = self._read()
+            self._left[store.host_state.scene_uid] = store
+            back = self._left.pop(_SceneState.scene(None).session_uid, None)
+            if back is not None:  # the store it had, unless an undo moved its record since
+                self._last_raw = self._read(back)
+                back = back if self._last_raw == back.host_state.raw else None
+            self.store_cls.invalidate(back)
+            self._on_time_unit_changed()  # the rate may be another by now
+
+    @staticmethod
+    def _is_left(store) -> bool:
+        """Whether the window shows another scene than *store*'s."""
+        scene = _SceneState.scene(None)
+        return scene is not None and _SceneState.uid(store) not in (None, scene.session_uid)
 
     def _on_time_unit_changed(self, *args) -> None:
         """Hand a scene framerate change to the store's ``rescale_to_fps``
@@ -278,7 +349,8 @@ class BlenderScenePersistence:
         scene's rate.
         """
         # An empty store takes the new rate too, without a write
-        # (``ShotStore.rescale_to_fps``).
+        # (``ShotStore.rescale_to_fps``).  The rate read is the window's scene's.
+        self.follow_scene()
         store = self.store_cls._active
         if store is None:
             return
@@ -287,16 +359,10 @@ class BlenderScenePersistence:
         if old_fps and abs(new_fps - old_fps) > 0.01:
             store.rescale_to_fps(new_fps)
 
-    def _on_before_save(self, *args) -> None:
-        """Flush dirty store data to the scene property before the file is written.
-
-        The session's renames are followed first (a store that follows them:
-        :meth:`BlenderShotsHost.follow_renames`): what a follow reads a rename
-        off -- ``session_uid`` -- lasts one session, and a never-keyed object
-        has no action slot to remember its first name by, so a rename saved
-        unfollowed left its hold shot stale in every later session, its take
-        dropped from the export (BACKLOG 2026-10-11).
-        """
+    def _write_pending(self) -> None:
+        """Flush dirty data of the active store to its scene, the session's
+        renames followed first (a store that follows them:
+        :meth:`BlenderShotsHost.follow_renames`)."""
         store = self.store_cls._active
         if store is None:
             return
@@ -309,12 +375,30 @@ class BlenderScenePersistence:
         if store._dirty:
             store.save()
 
+    def _on_before_save(self, *args) -> None:
+        """Before the file is written, write what waits, and hold what the
+        shots name for the next session, which knows no ``session_uid`` of
+        this one (:meth:`BlenderShotsHost._hold`): those of the scenes out of
+        the window too, where no undo moved the record since.
+
+        Not as the names are written: an undo takes back a hold made outside a
+        step, and with it lost a member renamed since (measured 2026-12-29).
+        """
+        self._write_pending()
+        kept = [store for store in self._left.values() if self._read(store) == store.host_state.raw]
+        for store in (self.store_cls._active, *kept):
+            if not hasattr(store, "follow_renames"):
+                continue
+            try:
+                if store in kept:
+                    store.follow_renames()
+                BlenderShotsHost._hold(store, self)
+            except Exception:
+                _log.debug("shot_store: names not held before save", exc_info=True)
+
     def _scene(self):
-        try:
-            import bpy
-        except ImportError:
-            return None
-        return bpy.context.scene
+        """The active store's scene; with no store yet, the window's."""
+        return _SceneState.scene(self.store_cls._active)
 
     @property
     def _spec(self) -> ptk.RecordSpec:
@@ -327,14 +411,33 @@ class BlenderScenePersistence:
             )
         )
 
-    def save(self, data: Dict[str, Any]) -> None:
-        if self._scene() is None:
+    def save(self, data: Dict[str, Any], store=None) -> None:
+        """Write *data* to the scene of *store* (default: the active one);
+        nothing, once that scene is deleted."""
+        scene = _SceneState.scene(store or self.store_cls._active)
+        if scene is None:
             return
+        import bpy
         from blendertk.node_utils.data_nodes import DataNodes
 
         raw = self._spec.encode(data)
-        DataNodes.write(ptk.Scope.PRIVATE, self._attr_name, raw)
-        self._last_raw = raw
+        with bpy.context.temp_override(scene=scene):
+            DataNodes.write(ptk.Scope.PRIVATE, self._attr_name, raw)
+        if store is None:
+            self._last_raw = raw
+        else:
+            store.host_state.raw = raw
+
+    def _read(self, store=None) -> Optional[str]:
+        """The record as the scene of *store* (default: :meth:`_scene`) has it."""
+        scene = self._scene() if store is None else _SceneState.scene(store)
+        if scene is None:
+            return None
+        import bpy
+        from blendertk.node_utils.data_nodes import DataNodes
+
+        with bpy.context.temp_override(scene=scene):
+            return DataNodes.read(ptk.Scope.PRIVATE, self._attr_name)
 
     def load(self) -> Optional[Dict[str, Any]]:
         """The stored document, or ``None`` when the scene holds none.
@@ -345,12 +448,7 @@ class BlenderScenePersistence:
                 next save overwrites a record that may still be recoverable
                 (mirror of mayatk's contract).
         """
-        if self._scene() is None:
-            return None
-        from blendertk.node_utils.data_nodes import DataNodes
-
-        raw = DataNodes.read(ptk.Scope.PRIVATE, self._attr_name)
-        self._last_raw = raw
+        raw = self._last_raw = self._read()
         if not raw:
             return None
         data = self._spec.decode(raw, self._UNREADABLE)
@@ -369,11 +467,7 @@ class BlenderScenePersistence:
         store that is already loaded; ``KeyStash.active`` asks this to re-read
         it (mirror of mayatk's ``MayaScenePersistence.record_changed``).
         """
-        if self._scene() is None:
-            return False
-        from blendertk.node_utils.data_nodes import DataNodes
-
-        return DataNodes.read(ptk.Scope.PRIVATE, self._attr_name) != self._last_raw
+        return self._scene() is not None and self._read() != self._last_raw
 
 
 # ---------------------------------------------------------------------------
@@ -399,16 +493,10 @@ class _BlenderShotsHostInternal(object):
 
     @staticmethod
     def _get_scene_fps() -> float:
-        """Effective scene framerate ``render.fps / render.fps_base``, or 24.0 outside Blender."""
-        try:
-            import bpy
-        except ImportError:
-            return _DEFAULT_FPS
-        scene = bpy.context.scene
-        if scene is None:
-            return _DEFAULT_FPS
-        base = scene.render.fps_base or 1.0
-        return float(scene.render.fps) / float(base)
+        """The scene's frame rate (``CoreUtils.frame_rate``)."""
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        return CoreUtils.frame_rate()
 
     @staticmethod
     def _is_ignored_path(data_path: str, ignore) -> bool:
@@ -499,18 +587,18 @@ class _BlenderShotsHostInternal(object):
         return names, bones
 
     @staticmethod
-    def _remember_names(seen_names: dict, seen_bones: dict, names, bones) -> None:
-        """Fold the file's current *names* / *bones* (:meth:`_scene_names`)
-        into the history maps, in place: *seen_names* ``{name: session_uid}``
-        -- each name's latest bearer -- and *seen_bones* ``{(armature uid,
-        bone name): list index}``.  A history, not the last look: a restore
+    def _remember_names(state, names, bones, actions) -> None:
+        """Fold the file's current names (:meth:`_scene_names`,
+        :meth:`_scene_actions`) into the history maps of *state*
+        (:class:`_BlenderStoreState`).  A history, not the last look: a restore
         point an undo puts back can name an object as it was called several
-        renames ago."""
-        for uid, name in names.items():
-            seen_names[name] = uid
+        renames ago.  A name stays its first bearer's for as long as that one
+        has it: one of the file's own may have the name of a linked one."""
+        for seen, now in ((state.seen_names, names), (state.seen_actions, actions)):
+            seen.update({name: uid for uid, name in now.items() if now.get(seen.get(name)) != name})
         for uid, bone_names in bones.items():
             for i, bone in enumerate(bone_names):
-                seen_bones[(uid, bone)] = i
+                state.seen_bones[(uid, bone)] = i
 
     @staticmethod
     def _scene_actions() -> Dict[int, str]:
@@ -525,69 +613,117 @@ class _BlenderShotsHostInternal(object):
             return {}
 
     @staticmethod
-    def _uid_renames(stale, seen_names: dict, names: Dict[int, str]) -> dict:
-        """``{old: new}`` for each *stale* name whose latest bearer this
-        session (*seen_names*) is still in the file, under another name."""
+    def _uid_renames(held, seen_names: dict, names: Dict[int, str]) -> dict:
+        """``{old: new}`` for each *held* name whose latest bearer
+        (*seen_names*) is still in the file, under another name -- also where
+        another bears the old one by now."""
         out = {}
-        for old in stale:
+        for old in held:
             new = names.get(seen_names.get(old))
             if new is not None and new != old:
                 out[old] = new
         return out
+
+    #: What ``member_ids`` has for a name that no object had when the file was
+    #: saved.  Saved in scenes.
+    _GONE = "gone"
+
+    @classmethod
+    def _recall(cls, store, names: Dict[int, str]) -> None:
+        """Seed *store*'s history, once, with what the last save of its file
+        held (:meth:`_hold`): which object and action each name meant then.
+        Of a name it held none for, that an object's action slot remembers says
+        it (:meth:`_slot_renames`): in a file of an older version or an
+        autosave, or a scene appended from another file.  A name whose key this
+        file does hold is told by that alone: with no object, it was deleted;
+        so was a :attr:`_GONE` one, before anything held it.  A record that
+        does not find its own scene has no key here (:meth:`HeldBlocks.by_key`)."""
+        state = store.host_state
+        if state.recalled:
+            return
+        state.recalled = True
+        blocks = cls._own_blocks(store)
+        for name, key in store.member_ids.items():
+            block = blocks.get(key)
+            if block is not None and block.id_type == "ACTION":
+                state.seen_actions[name[:-1]] = block.session_uid
+            elif block is not None and block.id_type == "OBJECT":
+                state.seen_names[name] = block.session_uid
+        told = {name for name, key in store.member_ids.items() if key == cls._GONE or key in blocks}
+        unknown = store.held_names() - state.seen_names.keys() - told
+        if unknown:
+            uids = {name: uid for uid, name in names.items()}
+            for old, new in cls._slot_renames(unknown).items():
+                state.seen_names[old] = uids[new]
+
+    @staticmethod
+    def _own_blocks(store) -> dict:
+        """What the keys of *store*'s record hold, its scene's own among them
+        (:meth:`HeldBlocks.by_key`)."""
+        from blendertk.node_utils.held_blocks import HeldBlocks
+
+        ids = store.member_ids
+        return HeldBlocks.by_key(_SceneState.scene(store), ids.get("\0")) if ids else {}
+
+    @classmethod
+    def _hold(cls, store, backend) -> None:
+        """Hold each object *store* names, and each action its claims do, for
+        the next session (:meth:`_recall`), and have *backend* write the keys as
+        the record's ``member_ids``: an object's under its name, an action's
+        under ``<action>\\0``, which no object can be called, and under
+        ``\\0`` that of the scene, which says whose the keys are.  Held is the
+        one the session knows by the name, not another that took it unseen.  A
+        deleted one's key stays, and says that it was; one that nothing held
+        till then is :attr:`_GONE`.  A linked one goes by its name: a hold on it
+        would keep its library in the file."""
+        import bpy
+        from blendertk.node_utils.held_blocks import HeldBlocks
+
+        scene, state = _SceneState.scene(store), store.host_state
+        if scene is None or scene.library:  # its record is gone with it, or a library's
+            return
+        blocks = cls._own_blocks(store)
+        keys = {block: key for key, block in HeldBlocks.by_key().items()}
+        claimed = {p[0] for p in map(cls._key_parts, store.edit_ledger.curves) if p}
+        named = store.held_names() | {f"{action}\0" for action in claimed}
+        held = {name: key for name, key in store.member_ids.items() if name in named and key in blocks}
+        objects, actions = (bpy.data.objects, state.seen_names, ""), (bpy.data.actions, state.seen_actions, "\0")
+        for every, seen, end in (objects, actions):
+            for block in every:
+                name = block.name + end
+                if name in named and block.library is None and seen.get(block.name) == block.session_uid:
+                    held[name] = keys.get(block) or HeldBlocks.hold(block)
+        if held:
+            held["\0"] = keys.get(scene) or HeldBlocks.hold(scene)
+        there = held.keys() | set(bpy.data.objects.keys())
+        held.update(dict.fromkeys(store.held_names() - there, cls._GONE))
+        if held != store.member_ids:
+            backend.save({**store.to_dict(), "member_ids": held}, store if store._replaced else None)
+            store.member_ids = held
 
     @staticmethod
     def _slot_renames(stale) -> dict:
         """``{old name: new name}`` for the *stale* names an action slot answers for.
 
         Blender names an object's action slot after the object when it is
-        first keyed (``OB<name>``; legacy actions: ``<name>Action``) and a
-        rename leaves both as they were -- the twin of the anim curves Maya
-        named after the old node, and the evidence for a rename this session
-        never saw.  Exactly one object must answer: a slot two objects share
-        (a linked duplicate, or a Shift+D copy of the action) cannot say which
-        one was renamed.  One scan of the objects for every stale name.
+        first keyed (``OB<name>``) and a rename leaves it as it was -- the twin
+        of the anim curves Maya named after the old node, and the one evidence
+        of a name nothing is held for (:meth:`_recall`).  Exactly one object
+        must answer: a slot two objects share (a linked duplicate, or a Shift+D
+        copy of the action) cannot say which one was renamed.  One scan of the
+        objects for every stale name.
         """
         import bpy
 
         claims: dict = {}
         for obj in bpy.data.objects:
             ad = obj.animation_data
-            if ad is None or ad.action is None:
+            if ad is None or ad.action is None or ad.action_slot is None:
                 continue
-            slot = getattr(ad, "action_slot", None)
-            if slot is not None:
-                old = slot.name_display
-            elif ad.action.name.endswith("Action"):
-                old = ad.action.name[: -len("Action")]
-            else:
-                continue
+            old = ad.action_slot.name_display
             if old in stale and obj.name != old:
                 claims.setdefault(old, []).append(obj.name)
         return {old: hits[0] for old, hits in claims.items() if len(hits) == 1}
-
-    @staticmethod
-    def _action_slot_renames(stale) -> dict:
-        """``{old name: new name}`` for the *stale* ACTION names Blender's
-        default spelling answers for -- :meth:`_slot_renames`' twin.
-
-        A first keying names an object's action ``<object>Action`` and its
-        slot after the object, and renaming the action leaves the slot as it
-        was: the evidence for an action rename the store never saw (made
-        before it saw the action, or in an earlier session).  Exactly one
-        action must answer.
-        """
-        import bpy
-
-        claims: dict = {}
-        for obj in bpy.data.objects:
-            action, slot = AnimUtils._animating(obj.animation_data)
-            if action is None:
-                continue
-            first = slot.name_display if slot is not None else obj.name
-            old = f"{first}Action"
-            if old in stale and action.name != old:
-                claims.setdefault(old, set()).add(action.name)
-        return {old: next(iter(new)) for old, new in claims.items() if len(new) == 1}
 
     @staticmethod
     def _bone_rename(seen_bones: dict, bones: dict, uid, old: str) -> Optional[str]:
@@ -665,7 +801,8 @@ class _BlenderShotsHostInternal(object):
 
         A name may hold ``|``, so every slot-field position is a candidate
         (:data:`_SLOT_FIELD`); the first whose action is in the file wins, the
-        first at all when none is.
+        first at all when none is.  The file is asked only where there are
+        several: Blender searches its actions one by one.
         """
         try:
             head, index = str(key).rsplit("|", 1)
@@ -678,8 +815,8 @@ class _BlenderShotsHostInternal(object):
             path = head[m.start() + len(handle) + 2 :]
             if m.start() and path:
                 cands.append((head[: m.start()], handle, path, index))
-        if not cands:
-            return None
+        if len(cands) < 2:
+            return cands[0] if cands else None
         try:
             import bpy
 
@@ -702,7 +839,7 @@ class _BlenderShotsHostInternal(object):
         slot = None
         if handle:
             slot = next(
-                (s for s in getattr(action, "slots", ()) if str(s.handle) == handle),
+                (s for s in action.slots if str(s.handle) == handle),
                 None,
             )
             if slot is None:
@@ -744,12 +881,7 @@ class _BlenderShotsHostInternal(object):
         keyed by its identity: slot by slot -- a curve knows its action
         (``id_data``), not the slot it belongs to."""
         key = _BlenderShotsHostInternal._identity_key
-        layers = getattr(action, "layers", None)
-        if not layers:
-            for fc in getattr(action, "fcurves", None) or ():
-                yield key(action.name, None, fc.data_path, fc.array_index), fc
-            return
-        for layer in layers:
+        for layer in action.layers:
             for strip in layer.strips:
                 for cb in strip.channelbags:
                     for fc in cb.fcurves:
@@ -860,24 +992,24 @@ class _BlenderShotsHostInternal(object):
         return moved
 
 
-class _BlenderStoreState(object):
-    """What :class:`BlenderShotsHost` keeps per store (``store.host_state``).
+class _BlenderStoreState(_SceneState):
+    """What :class:`BlenderShotsHost` keeps per shot store besides.
 
-    ``seen_names`` / ``seen_bones``: every name an object (and an armature's
-    bone) has borne while the store held the file -- what
-    :meth:`BlenderShotsHost.follow_renames` reads a rename off, seeded with the
-    names as they are when the store is made; ``seen_actions``: the same
-    history for the actions a claim names its curve by.  ``flush_pending``: a
-    deferred flush is queued on ``bpy.app.timers`` (the coalescing flag).
+    ``seen_names`` / ``seen_bones`` / ``seen_actions``: every name an object,
+    an armature's bone and an action has borne while the store held the file --
+    what :meth:`BlenderShotsHost.follow_renames` reads a rename off, seeded with
+    the names as they are when the store is made and with what the file's last
+    save held (``recalled``: it was read).
     """
 
-    __slots__ = ("seen_names", "seen_bones", "seen_actions", "flush_pending")
+    __slots__ = ("seen_names", "seen_bones", "seen_actions", "recalled")
 
     def __init__(self):
+        super().__init__()
         self.seen_names: Dict[str, int] = {}
         self.seen_bones: Dict[Tuple[int, str], int] = {}
         self.seen_actions: Dict[str, int] = {}
-        self.flush_pending = False
+        self.recalled = False
 
 
 class BlenderShotsHost(_BlenderShotsHostInternal):
@@ -962,6 +1094,19 @@ class BlenderShotsHost(_BlenderShotsHostInternal):
             return None
 
     @staticmethod
+    def keyed_curves(obj) -> List[Tuple[str, Any]]:
+        """``(ledger key, fcurve)`` of each fcurve animating the Object *obj*
+        (:meth:`curve_key`), its action and slot read once for all."""
+        action, slot = AnimUtils._animating(obj.animation_data)
+        if action is None:
+            return []
+        key, name = _BlenderShotsHostInternal._identity_key, action.name
+        return [
+            (key(name, slot, fc.data_path, fc.array_index), fc)
+            for fc in AnimUtils._slot_fcurves(action, slot)
+        ]
+
+    @staticmethod
     def curve_key(obj_name: str, data_path: str, index: int = 0) -> str:
         """Ledger key of the fcurve driving *obj_name*'s ``data_path[index]``.
 
@@ -1019,13 +1164,12 @@ class BlenderShotsHost(_BlenderShotsHostInternal):
         """A new store's rename history, seeded with the file's names as they
         are now (:class:`_BlenderStoreState`)."""
         state = _BlenderStoreState()
-        cls._remember_names(state.seen_names, state.seen_bones, *cls._scene_names())
-        cls._remember_names(state.seen_actions, {}, cls._scene_actions(), {})
+        cls._remember_names(state, *cls._scene_names(), cls._scene_actions())
         return state
 
     @staticmethod
     def scene_fps() -> float:
-        """Effective scene framerate: ``render.fps / render.fps_base``."""
+        """The scene's frame rate (``CoreUtils.frame_rate``)."""
         return _BlenderShotsHostInternal._get_scene_fps()
 
     @staticmethod
@@ -1091,12 +1235,12 @@ class BlenderShotsHost(_BlenderShotsHostInternal):
 
         A rename is read off ``ID.session_uid``, which a rename keeps (through
         undo too), against every name the store has seen an object bear --
-        when it was made and at every pass since -- so any rename is followed
-        under any name, a Shift+D copy beside it included, and so is a name a
-        restore point brings back from several renames ago.  A name the store
-        held before it saw the object falls back to the action slot
-        (:meth:`_slot_renames`), which still knows the object's first name in
-        a later session.  A renamed BONE re-keys the claims on its channels:
+        when it was made, at every pass and as each edit closed -- so any
+        rename is followed under any name, one that another object bears by
+        now included, and so is a name a restore point brings back from several
+        renames ago.  What a name meant in an earlier session is what that
+        one's save held (:meth:`_recall`).  A renamed BONE re-keys the claims
+        on its channels:
         Blender rewrites the fcurve's path (``pose.bones["Arm"]`` to
         ``pose.bones["Arm_L"]``), and the ledger key follows it.
 
@@ -1125,17 +1269,8 @@ class BlenderShotsHost(_BlenderShotsHostInternal):
         legacy = [k for k in ledger.curves if cls._is_legacy_key(k)]
         referenced = store.held_names()
         referenced |= {k.rsplit("|", 2)[0] for k in legacy}
-        stale = referenced - set(names.values())
-        renames = cls._uid_renames(stale, state.seen_names, names)
-        rest = stale - set(renames)
-        if rest:
-            # Never an object the session already followed under another name.
-            taken = set(renames.values())
-            renames.update(
-                (old, new)
-                for old, new in cls._slot_renames(rest).items()
-                if new not in taken
-            )
+        cls._recall(store, names)
+        renames = cls._uid_renames(referenced, state.seen_names, names)
         uids = {name: uid for uid, name in names.items()}
         live_bones = {uid: set(bone_names) for uid, bone_names in bones.items()}
 
@@ -1158,16 +1293,9 @@ class BlenderShotsHost(_BlenderShotsHostInternal):
             for key in set(ledger.curves) - set(legacy)
             if (parts := cls._key_parts(key)) is not None
         }
-        stale_actions = {p[0] for p in parsed.values()} - live_actions
-        action_renames = cls._uid_renames(stale_actions, state.seen_actions, actions)
-        rest = stale_actions - set(action_renames)
-        if rest:
-            taken = set(action_renames.values())
-            action_renames.update(
-                (old, new)
-                for old, new in cls._action_slot_renames(rest).items()
-                if new not in taken
-            )
+        action_renames = cls._uid_renames(
+            {p[0] for p in parsed.values()}, state.seen_actions, actions
+        )
         owners = None
         for key, (action, handle, data_path, index) in parsed.items():
             action = action_renames.get(action, action)
@@ -1184,14 +1312,19 @@ class BlenderShotsHost(_BlenderShotsHostInternal):
             if new != key:
                 rekeyed[key] = new
         # The history takes the names as they are now only after it was read.
-        cls._remember_names(state.seen_names, state.seen_bones, names, bones)
-        cls._remember_names(state.seen_actions, {}, actions, {})
+        # What was followed to a name is its first bearer, a linked object beside it or not.
+        state.seen_names.update({new: state.seen_names[old] for old, new in renames.items()})
+        cls._remember_names(state, names, bones, actions)
         if not renames and not rekeyed:
             return False
         with store.batch_update():
             store.rename_members(renames)
-            for old in sorted(rekeyed):
-                ledger.rename_curve(old, rekeyed[old])
+            for old in sorted(rekeyed):  # aside first: two may exchange names
+                ledger.rename_curve(old, f"\0{rekeyed[old]}")
+            for new in rekeyed.values():
+                ledger.rename_curve(f"\0{new}", new)
+            moved = {**renames, **{f"{old}\0": f"{new}\0" for old, new in action_renames.items()}}
+            store.member_ids = {moved.get(n, n): key for n, key in store.member_ids.items()}
             store.mark_dirty()
         return True
 
@@ -1300,59 +1433,30 @@ class BlenderShotsHost(_BlenderShotsHostInternal):
         obj = bpy.data.objects.get(str(member))
         return BlenderShotsHost._lineage(obj) if obj is not None else str(member).split("|")
 
-    @staticmethod
-    def existing_objects(store, names) -> set:
+    @classmethod
+    def existing_objects(cls, store, names) -> set:
         """Which of *names* the file still holds (``ptk.ShotStore.stale_shots``).
 
         Blender object names are unique and stored verbatim, so a member is
-        present exactly when an object bears its name (mayatk also tries a
-        moved DAG path's leaf; a Blender name has no path to move).
+        present when an object bears its name (mayatk also tries a moved DAG
+        path's leaf; a Blender name has no path to move), or when
+        :meth:`follow_renames` would find it under another -- WITHOUT following
+        it: the export reads a renamed HOLD member without the store being
+        changed inside it.
         """
-        names = [str(n) for n in names]
-        try:
-            import bpy
-        except ImportError:
-            return set(names)
-        present = {n for n in names if n in bpy.data.objects}
-        present.update(
-            BlenderShotsHost._current_names(
-                store, (n for n in names if n not in present)
-            )
-        )
-        return present
+        names = {str(n) for n in names}
+        if not cls.available():
+            return names
+        live, _bones = cls._scene_names()
+        cls._recall(store, live)
+        renamed = cls._uid_renames(names, store.host_state.seen_names, live)
+        return (names & set(live.values())) | renamed.keys()
 
     @staticmethod
     def member_ids(names) -> Dict[str, str]:
-        """None: Blender has no persistent node id (renames are followed by
-        :meth:`follow_renames` instead)."""
+        """None as the store is written: a Blender object has no id that lasts,
+        and is held as the file is saved instead (:meth:`_hold`)."""
         return {}
-
-    @classmethod
-    def _current_names(cls, store, names) -> Dict[str, str]:
-        """``{name: name now}`` for each of *names* no object bears whose
-        object :meth:`follow_renames` would follow -- by ``session_uid``
-        against the names this session saw, else the action slot -- WITHOUT
-        following it: the export reads a renamed HOLD member without the
-        store being changed inside it (mirror of mayatk's, which reads a
-        saved node UUID; Blender has no persistent node id)."""
-        try:
-            import bpy
-        except ImportError:
-            return {}
-        stale = {str(n) for n in names if str(n) not in bpy.data.objects}
-        if not stale:
-            return {}
-        scene_names, _bones = cls._scene_names()
-        out = cls._uid_renames(stale, store.host_state.seen_names, scene_names)
-        rest = stale - set(out)
-        if rest:
-            taken = set(out.values())
-            out.update(
-                (old, new)
-                for old, new in cls._slot_renames(rest).items()
-                if new not in taken
-            )
-        return out
 
     @classmethod
     def keyed_windows(cls, store, windows) -> List[bool]:
@@ -1499,22 +1603,15 @@ class BlenderShotsHost(_BlenderShotsHostInternal):
 
     @classmethod
     def edit_serial(cls) -> int:
-        """The current scene's edit serial (0 before any shot edit, or no bpy)."""
-        try:
-            import bpy
-        except ImportError:
-            return 0
-        scene = bpy.context.scene
+        """The edit serial of the active store's scene (0 before any shot edit,
+        or no bpy)."""
+        scene = _SceneState.scene(ShotStore._active)
         return int(scene.get(cls.EDIT_SERIAL_PROP, 0)) if scene is not None else 0
 
     @classmethod
-    def _stamp_edit_serial(cls) -> int:
-        """Write a fresh serial into the current scene and return it."""
-        try:
-            import bpy
-        except ImportError:
-            return 0
-        scene = bpy.context.scene
+    def _stamp_edit_serial(cls, store) -> int:
+        """Write a fresh serial into *store*'s scene and return it."""
+        scene = _SceneState.scene(store)
         if scene is None:
             return 0
         n = max(cls._serial_floor, int(scene.get(cls.EDIT_SERIAL_PROP, 0))) + 1
@@ -1541,12 +1638,14 @@ class BlenderShotsHost(_BlenderShotsHostInternal):
         The store's record is written INSIDE the step (a GUI session defers
         that write to a timer that ran after the push, so the step held the
         record from before the edit and undoing whatever came next put it
-        back).
+        back).  It is written to the store's own scene, also where the body put
+        another in the window and asked for that one's store.
         """
         from blendertk.core_utils._core_utils import CoreUtils
 
         edit = store.EditHandle()
-        with CoreUtils.undo_chunk(label) as chunk:
+        with CoreUtils.undo_chunk(label, may_cancel=True) as chunk:
+            chunk.begin()  # what cancels is known only once the edit has run
             try:
                 yield edit
             finally:
@@ -1554,9 +1653,16 @@ class BlenderShotsHost(_BlenderShotsHostInternal):
                     chunk.cancel()
                 # Inside the step, and even when the body raised: a refused
                 # drag may already have rippled (mayatk tags in its finally).
-                store._flush_dirty()
+                if store._replaced and _SceneState.uid(ShotStore._active) not in (None, _SceneState.uid(store)):
+                    ShotStore._persistence.save(store.to_dict(), store)
+                else:
+                    store._flush_dirty()
+                # What the edit made may bear a name another object had.
+                cls._remember_names(
+                    store.host_state, *cls._scene_names(), cls._scene_actions()
+                )
                 if snapshot and not edit.cancelled:
-                    edit.tag = (True, cls._stamp_edit_serial())
+                    edit.tag = (True, cls._stamp_edit_serial(store))
 
     @classmethod
     def step_crossed(cls, marker, redo: bool = False) -> bool:
@@ -1640,8 +1746,21 @@ class BlenderShotsHost(_BlenderShotsHostInternal):
     @classmethod
     def _follow_native(cls, on_step, redo: bool) -> None:
         """A ``*_post`` handler's body: follow the step once, then forget the
-        serial it was measured from."""
+        serial it was measured from.  The names the store has are followed
+        before: a restore point's are those of the file as it is now, where
+        one may be another object's than it was a step ago.  A store the step
+        cannot be followed in is dropped, to be read again from the record,
+        which the step moved: one of a scene the step took out of the window,
+        or one read since the edit that was undone, which has no restore point
+        of it."""
+        store = ShotStore._active
         try:
+            if store is not None:
+                edited = cls._serial_before_native not in (None, cls.edit_serial())
+                if BlenderScenePersistence._is_left(store) or (edited and not store._native_step_crossed(redo)):
+                    ShotStore.invalidate()
+                else:
+                    store.follow_renames()
             on_step(redo=redo)
         finally:
             cls._serial_before_native = None
@@ -1889,8 +2008,20 @@ class _BlenderShotTransfer(object):
     @staticmethod
     def channels(names):
         """The render-effect channels *names* carry
-        (``RenderEffects.channel_records``)."""
-        return RenderEffects.channel_records(names)
+        (``RenderEffects.channel_records``), but the weights of their constraints, which the
+        rig states (``RigGraphExtractor.weighs``), and the switches that hide them, which
+        the node does (``NodeSwitches``)."""
+        import bpy
+        from blendertk.node_utils._node_utils import NodeUtils
+        from blendertk.rig_utils.rig_graph_extract import RigGraphExtractor
+
+        found = {}
+        for name, records in RenderEffects.channel_records(names).items():
+            told = {*RigGraphExtractor.weighs(bpy.data.objects[name]), ptk.MaNodes.SHOWN, NodeUtils.LOCATOR_SHOWN}
+            kept = {label: record for label, record in records.items() if label not in told}
+            if kept:
+                found[name] = kept
+        return found
 
     @staticmethod
     def write_channels(node: str, records: Dict[str, Any]) -> int:
@@ -1901,7 +2032,8 @@ class _BlenderShotTransfer(object):
     @staticmethod
     def audio() -> List[Dict[str, Any]]:
         """The scene's sound strips as the transfer's ``audio`` payload (mirror
-        of mayatk's; ``offset`` is the head trim only Blender can express)."""
+        of mayatk's; ``offset`` is the head trim only Blender can express). A
+        muted one is no sound."""
         from blendertk.audio_utils._audio_utils import AudioUtils
 
         return [
@@ -1913,6 +2045,7 @@ class _BlenderShotTransfer(object):
                 "offset": float(clip.get("trim_start") or 0),
             }
             for clip in AudioUtils.list_clips()
+            if not clip["mute"]
         ]
 
     @staticmethod
@@ -1931,11 +2064,12 @@ class _BlenderShotTransfer(object):
             if not path:
                 continue
             # A Maya track plays several events under ONE name; each is a strip
-            # here, so the repeats take a numbered name (stable, so a re-apply
-            # finds them again).
-            seen[name] = seen.get(name, 0) + 1
-            if seen[name] > 1:
-                name = f"{name}_{seen[name]}"
+            # here, so the repeats are numbered as Blender numbers a copy (stable,
+            # so a re-apply finds them again; ``_2`` is an older release's).
+            again = seen[name] = seen.get(name, 0) + 1
+            if again > 1 and f"{name}_{again}" in existing:
+                continue
+            name = f"{name}.{again - 1:03d}" if again > 1 else name
             if name in existing:
                 continue
             start = float(clip.get("start") or 0.0)

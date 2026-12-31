@@ -11,7 +11,6 @@ Blender image datablock directly (Blender's bundled Python ships no PIL).
 """
 
 import contextlib
-import hashlib
 import logging
 import os
 import random
@@ -64,14 +63,26 @@ class _MatUtilsInternal:
         root = os.path.dirname(bpy.app.binary_path or "")
         if not (root and path):
             return False
-        root = os.path.normcase(os.path.abspath(root))
-        try:
-            return (
-                os.path.commonpath([os.path.normcase(os.path.abspath(path)), root])
-                == root
+        return ptk.FileUtils.is_under(os.path.abspath(path), os.path.abspath(root))
+
+    @staticmethod
+    def _within_scope(objects, scope):
+        """Those of *objects* a material *scope* holds, in their order: the
+        ``"selected"``, the ``"visible"`` (what the 3D view shows, so in Local
+        View only what is in it) or, for ``"scene"``, all of them. Raises
+        ``ValueError`` on any other."""
+        name = (scope or "selected").strip().lower()
+        if name == "scene":
+            return list(objects)
+        if name == "selected":
+            within = set(CoreUtils.selected_objects())
+        elif name == "visible":
+            within = set(filter(CoreUtils.shown_in_view(), objects))
+        else:
+            raise ValueError(
+                f"Unknown scope {scope!r}: use 'selected', 'visible' or 'scene'."
             )
-        except ValueError:  # another drive
-            return False
+        return [o for o in objects if o in within]
 
     @staticmethod
     def _select_users(users, add, what):
@@ -117,21 +128,6 @@ class _MatUtilsInternal:
     def _is_gp_material(mat):
         """Grease-pencil materials (attribute renamed across Blender's GPv3 transition)."""
         return bool(getattr(mat, "is_grease_pencil", False))
-
-    @staticmethod
-    def _nodes_always_on(idblock) -> bool:
-        """Whether *idblock* renders through its node tree unconditionally.
-
-        True where ``use_nodes`` is deprecated (Blender 5.x: pinned True, and
-        every read or write warns) or gone (6.0: reading raises); False on 4.x,
-        where a tree with ``use_nodes`` off is ignored by the renderer and the
-        glTF exporter. Probed on the RNA definition, which never trips the
-        deprecation warning, so the answer follows the build, not a version
-        number.
-        """
-        rna = getattr(idblock, "bl_rna", None)
-        prop = rna.properties.get("use_nodes") if rna is not None else None
-        return prop is None or bool(getattr(prop, "is_deprecated", False))
 
     @staticmethod
     def _material_image_nodes(mat):
@@ -189,15 +185,18 @@ class _MatUtilsInternal:
     def _tree_surface_node(nt):
         """The node feeding *nt*'s material output ``Surface`` -- the ACTIVE output, else
         the first (a tree may hold several, and only the active one renders) -- or ``None``."""
-        if not nt:
-            return None
-        outs = [n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"]
-        out = next((n for n in outs if getattr(n, "is_active_output", False)), None)
-        out = out or (outs[0] if outs else None)
+        out = _MatUtilsInternal._tree_output_node(nt)
         surf = out.inputs.get("Surface") if out else None
         if surf is not None and surf.is_linked:
             return surf.links[0].from_node
         return None
+
+    @staticmethod
+    def _tree_output_node(nt):
+        """*nt*'s material output: the ACTIVE one, else the first (a tree may hold several,
+        and only the active one renders), or ``None``."""
+        outs = [n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"] if nt else []
+        return next((n for n in outs if getattr(n, "is_active_output", False)), outs[0] if outs else None)
 
     #: Nodes a surface routes through between its shaders and the output:
     #: the shader inputs of a mix / add, or a reroute.
@@ -342,27 +341,26 @@ class _MatUtilsInternal:
         if not probe:
             return None
         try:
-            size = os.path.getsize(probe)
-            h = hashlib.md5()
-            with open(probe, "rb") as f:
-                h.update(f.read(65536))
-                if size > 131072:
-                    f.seek(-65536, os.SEEK_END)
-                    h.update(f.read(65536))
-            return (size, h.hexdigest())
+            return (os.path.getsize(probe), ptk.FileUtils.file_digest(probe, "md5", ends=65536))
         except OSError:
             return None
 
     @classmethod
     def _textures_identical(cls, path_a, path_b):
         """True when two resolved texture paths denote the same image CONTENT: the same
-        normalized path, or two on-disk files whose ``(size, partial-hash)`` ids match —
-        the consolidation case (external copy vs project copy) the loose basename
-        fingerprint exists for, minus its false positives."""
+        normalized path, or two on-disk files that hold the same bytes — the
+        consolidation case (external copy vs project copy) the loose basename
+        fingerprint exists for, minus its false positives. The ``(size, partial-hash)``
+        id only spares reading files that differ: equal ids are settled on the whole
+        bytes, as two bakes of one map may differ only between the hashed ends (mirror
+        of mayatk's ``_textures_identical``)."""
         if cls._norm(path_a) == cls._norm(path_b):
             return True
         id_a = cls._texture_content_id(path_a)
-        return id_a is not None and id_a == cls._texture_content_id(path_b)
+        if id_a is None or id_a != cls._texture_content_id(path_b):
+            return False
+        a, b = (ptk.TiledPath.representative(p) for p in (path_a, path_b))
+        return ptk.FileUtils.is_same_file(a, b) or ptk.FileUtils.has_same_content(a, b)
 
     @staticmethod
     def _material_texture_slots(mat, strict=False):
@@ -780,6 +778,12 @@ class _MatUtilsInternal:
         return out
 
     @staticmethod
+    def _own_images(images):
+        """:meth:`_resolve_images` less a library's: its path is read from the library's
+        folder, and is the library's to change."""
+        return [img for img in _MatUtilsInternal._resolve_images(images) if img.library is None]
+
+    @staticmethod
     def _safe_copy(src, dst):
         """Copy ``src`` → ``dst`` with a same-name collision guard — mirror of the Maya Texture
         Path Editor's policy. Never moves: a move's take-away is ``ptk.FileCollect``'s (``apply``,
@@ -911,19 +915,6 @@ class _MatUtilsInternal:
         return html.escape(str(s))
 
     @staticmethod
-    def _enable_alpha_blend(mat, masked: bool = False) -> None:
-        """Let *mat* show the alpha wired into it: EEVEE before 4.2 draws a
-        material opaque until its blend mode says otherwise (*masked*: a
-        cutout at one half). Later versions dither by default and keep no
-        such mode."""
-        try:
-            mat.blend_method = "CLIP" if masked else "HASHED"
-            if masked:
-                mat.alpha_threshold = 0.5
-        except (AttributeError, TypeError):
-            pass
-
-    @staticmethod
     def _principled_node(mat):
         """The material's Principled BSDF, or None. The one its active output
         renders (``_rendered_shaders``) comes first; else one feeding another
@@ -1013,8 +1004,8 @@ class _MatUtilsInternal:
 
     @staticmethod
     def _set_principled_inputs(node, params):
-        """Set named Principled-BSDF inputs from a ``{label: value}`` dict (skipping inputs absent in
-        this Blender version). Returns the labels actually set. Shared by apply_shader_template +
+        """Set named Principled-BSDF inputs from a ``{label: value}`` dict (skipping a label the
+        shader has no input for). Returns the labels actually set. Shared by apply_shader_template +
         restore_material's parameter-preset path."""
         applied = []
         for label, value in (params or {}).items():
@@ -1167,7 +1158,10 @@ class _MatUtilsInternal:
             wanted = {img.as_pointer() for img in cls._resolve_images(images)}
             readers = [img for img in readers if img.as_pointer() in wanted]
         ptk.TiledPath.rename(old_abs, new_name)
-        _FileRenameUndo.record(pairs)
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        with CoreUtils.undo_chunk():  # the caller's step changes the scene from here
+            _FileRenameUndo.record(pairs)
         repointed = []
         for img in readers:
             try:
@@ -1357,7 +1351,7 @@ class _MatUtilsInternal:
         # onto a name another one planned to leave must not be found by it.
         held = {old: bpy.data.images.get(old) for old, _new in plan["images"]}
         bookmark = _FileRenameUndo.mark()
-        with CoreUtils.undo_chunk("Sync Material Names") as step:
+        with CoreUtils.undo_chunk("Sync Material Names", may_cancel=True) as step:
             done = []  # put back, newest first, should a later rename fail
             try:
                 for old_abs, new_name in plan["textures"]:
@@ -1383,6 +1377,7 @@ class _MatUtilsInternal:
                     + (f", except {', '.join(failed)}" if failed else "")
                     + "."
                 ) from error
+            step.begin()
             renamed = []
             for old, new in plan["images"]:
                 img = held.get(old)
@@ -1599,8 +1594,8 @@ _SRGB_COLOR_SPACE = "sRGB"
 
 # ---------------------------------------------------------------------------------------------
 # Shader templates (backs the Shader Templates panel) — the Blender analog of Maya's shader
-# templates: quick-create / apply a Principled-BSDF preset. Input labels are matched leniently
-# (Blender 4.x renamed several) and unknown inputs are skipped — version-tolerant.
+# templates: quick-create / apply a Principled-BSDF preset. A label the shader has no input for
+# is skipped.
 # ---------------------------------------------------------------------------------------------
 SHADER_TEMPLATES = {
     "Metal": {"Metallic": 1.0, "Roughness": 0.25},
@@ -2027,36 +2022,20 @@ class MatUtils(_MatUtilsInternal):
 
     @staticmethod
     def get_node_tree(idblock, create: bool = False):
-        """The node tree *idblock* renders through, or ``None``.
-
-        The one gate on ``use_nodes`` for a material, world or light: the flag
-        is deprecated on Blender 5.x (pinned True; reading or writing it warns)
-        and removed in 6.0 (reading raises), but on 4.x it decides whether the
-        tree is used at all. Call this instead of touching the flag -- a read
-        is ``get_node_tree(mat) is not None``, an enable is
-        ``get_node_tree(mat, create=True)``.
+        """The node tree *idblock* renders through, or ``None``
+        (``CoreUtils.node_tree_of``): never read or write ``use_nodes`` for it.
 
         Parameters:
             idblock: A material, world or light (any datablock with a
                 ``node_tree``); ``None`` gives ``None``.
-            create: Turn nodes on where they are off, which on 4.x also builds
-                the default tree. Where the flag is deprecated or gone, the
-                tree is returned as is: setting it there does nothing.
+            create: Says the caller writes to the tree. Every material, world
+                and light has one, so there is nothing left to make.
 
         Returns:
-            The node tree, or ``None`` when *idblock* renders through none.
+            The node tree, or ``None`` for a kind of datablock that has none and for
+            a light whose library file is missing.
         """
-        if idblock is None:
-            return None
-        tree = getattr(idblock, "node_tree", None)
-        if _MatUtilsInternal._nodes_always_on(idblock):
-            return tree
-        if tree is not None and idblock.use_nodes:
-            return tree
-        if not create:
-            return None
-        idblock.use_nodes = True
-        return idblock.node_tree
+        return CoreUtils.node_tree_of(idblock, create)
 
     @staticmethod
     def get_mats(objects):
@@ -2078,12 +2057,39 @@ class MatUtils(_MatUtilsInternal):
         return [m.name for m in MatUtils.get_mats(targets)]
 
     @staticmethod
-    def get_scene_mat_names(exclude_defaults=False, exc_renderer=None):
+    def get_scene_mat_names(exclude_defaults=False, exc_renderer=None, scope="scene"):
         """The names of the file's materials, sorted (grease-pencil ones left out)
         -- mirror of ``mtk.MatUtils.get_scene_mat_names``. ``exclude_defaults`` and
         ``exc_renderer`` are accepted for that signature: Blender has no built-in
-        default materials, and one material serves every render engine."""
-        return [m.name for m in MatUtils.get_scene_mats(sort=True)]
+        default materials, and one material serves every render engine. *scope*
+        keeps only the materials in it (:meth:`get_mats_by_scope`): ``"scene"``
+        (all), ``"visible"`` or ``"selected"``."""
+        names = [m.name for m in MatUtils.get_scene_mats(sort=True)]
+        if scope == "scene":
+            return names
+        within = set(MatUtils.get_mats_by_scope(scope))
+        return [n for n in names if n in within]
+
+    @staticmethod
+    def get_mats_by_scope(scope="selected"):
+        """The names of the materials in *scope* (grease-pencil ones left out) --
+        mirror of ``mtk.MatUtils.get_mats_by_scope``: on the selection
+        (``"selected"``), on what the 3D view shows (``"visible"``: in Local View
+        only what is in it), or every one, assigned or not (``"scene"``).
+
+        Raises:
+            ValueError: An unknown *scope*.
+        """
+        import bpy
+
+        if (scope or "").strip().lower() == "scene":
+            return [m.name for m in MatUtils.get_scene_mats()]
+        objects = _MatUtilsInternal._within_scope(bpy.data.objects, scope)
+        return [
+            m.name
+            for m in MatUtils.get_mats(objects)
+            if not _MatUtilsInternal._is_gp_material(m)
+        ]
 
     @staticmethod
     def get_mat_facts(materials):
@@ -2132,7 +2138,9 @@ class MatUtils(_MatUtilsInternal):
     def create_mat(mat_type="standard", name=""):
         """Create a new material (mirror of ``mtk.MatUtils.create_mat``).
 
-        ``mat_type='random'`` seeds a random base/viewport color (name defaults to the hex value).
+        ``mat_type='random'`` seeds a random base/viewport color (name defaults to the hex value);
+        ``'unlit'`` is Blender's unlit model, an Emission (Maya's ``surfaceShader``); the type of
+        a shader node (``'ShaderNodeBsdfGlass'``), a material of that shader.
         """
         import bpy
 
@@ -2147,7 +2155,12 @@ class MatUtils(_MatUtilsInternal):
                 bsdf.inputs["Base Color"].default_value = (*rgb, 1.0)
             return mat
         mat = bpy.data.materials.new(name or "material")
-        MatUtils.get_node_tree(mat, create=True)
+        tree = MatUtils.get_node_tree(mat, create=True)
+        node_type = "ShaderNodeEmission" if mat_type == "unlit" else mat_type
+        if node_type.startswith("ShaderNode") and node_type != "ShaderNodeBsdfPrincipled":
+            tree.nodes.remove(_MatUtilsInternal._principled_node(mat))
+            shader = tree.nodes.new(node_type)
+            tree.links.new(shader.outputs[0], _MatUtilsInternal._tree_output_node(tree).inputs["Surface"])
         return mat
 
     @staticmethod
@@ -2189,22 +2202,25 @@ class MatUtils(_MatUtilsInternal):
             data.materials.append(material)
 
     @staticmethod
-    def find_by_mat_id(material, objects=None):
+    def find_by_mat_id(material, objects=None, scope="scene"):
         """Objects using ``material`` (mirror of ``mtk.find_by_mat_id`` at the object level).
 
         ``objects=None`` scans the whole scene; otherwise restricts to the given objects.
+        *scope* keeps only what is ``"visible"`` (what the 3D view shows) or
+        ``"selected"``; an unknown one raises ``ValueError``.
         """
         import bpy
 
         pool = ptk.make_iterable(objects) if objects is not None else bpy.data.objects
-        return [
+        users = [
             o
             for o in pool
             if any(s.material is material for s in getattr(o, "material_slots", []))
         ]
+        return _MatUtilsInternal._within_scope(users, scope)
 
     @staticmethod
-    def find_unassigned(objects: Optional[List[str]] = None):
+    def find_unassigned(objects: Optional[List[str]] = None, scope="scene"):
         """Objects carrying no material — the complement of :meth:`find_by_mat_id`.
 
         Mirror of ``mtk.find_unassigned``. Blender has a real "no material" state
@@ -2218,20 +2234,22 @@ class MatUtils(_MatUtilsInternal):
 
         Parameters:
             objects: Objects (or their names) to test; ``None`` scans the whole file.
+            scope: Keep only what is in this scope, as :meth:`find_by_mat_id`.
         """
         import bpy
 
         pool = CoreUtils.get_objects(objects) if objects is not None else bpy.data.objects
-        return [
+        bare = [
             o
             for o in pool
             if hasattr(getattr(o, "data", None), "materials")
             and not any(s.material for s in getattr(o, "material_slots", []))
         ]
+        return _MatUtilsInternal._within_scope(bare, scope)
 
     @staticmethod
     @CoreUtils.undoable
-    def select_by_mat(material, objects=None, shell=False, add=False):
+    def select_by_mat(material, objects=None, shell=False, add=False, scope="scene"):
         """Select what uses *material* (:meth:`find_by_mat_id`), one undo step --
         mirror of ``mtk.MatUtils.select_by_mat``. Whole objects with ``shell``;
         otherwise the objects enter Edit Mode with the material's faces selected.
@@ -2241,20 +2259,24 @@ class MatUtils(_MatUtilsInternal):
             objects: Search only these; None or empty: the whole file.
             shell (bool): Whole objects instead of the material's faces.
             add (bool): Add to the selection instead of replacing it.
+            scope (str): Select only what is ``"visible"`` or ``"selected"``;
+                ``"scene"``: wherever the material is used.
 
         Returns:
             list: The objects selected; ``[]`` when nothing uses it. Users outside
             the active view layer are left unselected.
 
         Raises:
-            ValueError: No material of that name.
+            ValueError: No material of that name, or an unknown *scope*.
             RuntimeError: Every user is outside the active view layer, or the face
                 selection failed.
         """
         mat = _MatUtilsInternal._material_named(material)
         pool = [o for o in ptk.make_iterable(objects) if o] if objects else None
         selected = _MatUtilsInternal._select_users(
-            MatUtils.find_by_mat_id(mat, objects=pool or None), add, f"using {mat.name}"
+            MatUtils.find_by_mat_id(mat, objects=pool or None, scope=scope),
+            add,
+            f"using {mat.name}",
         )
         if selected and not shell:
             _MatUtilsInternal._select_material_faces(selected, mat)
@@ -2262,9 +2284,10 @@ class MatUtils(_MatUtilsInternal):
 
     @staticmethod
     @CoreUtils.undoable
-    def select_unassigned(objects=None, add=False):
+    def select_unassigned(objects=None, add=False, scope="scene"):
         """Select the objects carrying no material (:meth:`find_unassigned`), one
-        undo step -- mirror of ``mtk.MatUtils.select_unassigned``.
+        undo step -- mirror of ``mtk.MatUtils.select_unassigned``. *scope* as
+        :meth:`select_by_mat`.
 
         Returns:
             list: The objects selected; ``[]`` when every object has one.
@@ -2274,7 +2297,9 @@ class MatUtils(_MatUtilsInternal):
         """
         pool = [o for o in ptk.make_iterable(objects) if o] if objects else None
         return _MatUtilsInternal._select_users(
-            MatUtils.find_unassigned(objects=pool or None), add, "with no material"
+            MatUtils.find_unassigned(objects=pool or None, scope=scope),
+            add,
+            "with no material",
         )
 
     @staticmethod
@@ -3147,7 +3172,8 @@ class MatUtils(_MatUtilsInternal):
         ``images=None`` scans every FILE image in the .blend (the default); pass an explicit list to
         restrict the scan (the Texture Path Editor's selection-aware scope — mirrors mayatk's
         ``file_nodes`` parameter on its Resolve Missing Textures command). A TILED set (or any
-        token path) is never rebound: this binds ONE file, which would flatten the set.
+        token path) is never rebound: this binds ONE file, which would flatten the set. Nor is
+        a linked image: its path is its library's.
 
         Returns the count resolved.
         """
@@ -3195,7 +3221,7 @@ class MatUtils(_MatUtilsInternal):
                 mt, base = _MatUtilsInternal._map_type_and_base(orig)
                 cand_meta.append((key, base, mt))
         resolved = 0
-        for img in _MatUtilsInternal._resolve_images(images):
+        for img in _MatUtilsInternal._own_images(images):
             ap = _MatUtilsInternal._abspath(img)
             # A tile set is never rebound here, present or not: this binds ONE file,
             # which would flatten the set to whichever lone tile matched its stem
@@ -3243,14 +3269,15 @@ class MatUtils(_MatUtilsInternal):
 
         ``images=None`` targets every FILE image and TILED set in the .blend (the default); pass an
         explicit list to restrict the scope (the Texture Path Editor's selection-aware scope —
-        mirrors mayatk's ``file_nodes`` parameter on its Normalize Paths command).
+        mirrors mayatk's ``file_nodes`` parameter on its Normalize Paths command). A linked
+        image is left as it is, its file too: both are its library's.
 
         Returns the number of images changed.
         """
         import bpy
 
         blenddir = os.path.dirname(bpy.data.filepath) if bpy.data.filepath else ""
-        images = _MatUtilsInternal._resolve_images(images)
+        images = _MatUtilsInternal._own_images(images)
         changed = 0
 
         if mode in ("copy", "move"):
@@ -3485,7 +3512,7 @@ class MatUtils(_MatUtilsInternal):
         """
         from blendertk.core_utils._core_utils import CoreUtils
 
-        with CoreUtils.undo_chunk("Rename Texture File") as step:
+        with CoreUtils.undo_chunk("Rename Texture File", may_cancel=True) as step:
             try:
                 result = cls._rename_texture_file(path, new_name, images)
             except Exception:
@@ -3598,8 +3625,8 @@ class MatUtils(_MatUtilsInternal):
 
     @staticmethod
     def apply_shader_template(material, template):
-        """Apply a Principled-BSDF template preset to ``material``'s shader. Unknown inputs (across
-        Blender versions) are skipped. Returns the list of inputs actually set."""
+        """Apply a Principled-BSDF template preset to ``material``'s shader. Returns the list of
+        inputs actually set."""
         params = SHADER_TEMPLATES.get(template)
         node = _MatUtilsInternal._principled_node(material)
         if params is None or node is None:
@@ -3908,7 +3935,6 @@ class MatUtils(_MatUtilsInternal):
             pass
         elif base_key == "Albedo_Transparency":
             _set_input("Alpha", _alpha_socket(base_node.outputs["Alpha"]))
-            _MatUtilsInternal._enable_alpha_blend(mat, masked)
         elif "Opacity" in by_type:
             _set_input(
                 "Alpha",
@@ -3916,7 +3942,6 @@ class MatUtils(_MatUtilsInternal):
                     _img(by_type["Opacity"], non_color=True).outputs["Color"]
                 ),
             )
-            _MatUtilsInternal._enable_alpha_blend(mat, masked)
 
         # --- Direct single-channel maps ------------------------------------------
         # An input an OpenPBR lobe map claims (Specular_Level's Specular IOR Level) is the
@@ -4087,26 +4112,12 @@ class MatUtils(_MatUtilsInternal):
             if "Ambient_Occlusion" not in by_type:
                 _multiply_into_base(mrao.outputs["Blue"])
 
-        def _lobe_input(input_name, *map_types):
-            """The Principled input, or None when this Blender lacks it (Thin Film
-            before 4.2, Diffuse Roughness before 4.3) -- checked before any image
-            loads, and *map_types* then report as having no input: read as merely
-            unwired, the report blamed another map for an input that does not exist."""
-            sock = bsdf.inputs.get(input_name)
-            if sock is None:
-                for map_type in map_types:
-                    if map_type in by_type:
-                        plan.setdefault("unhandled", {})[map_type] = by_type[map_type]
-            return sock
-
         # --- OpenPBR lobes: coat, sheen, transmission, subsurface, specular, ... ---
         # Table-driven from the shared vocabulary (see _PRINCIPLED_LOBES).
         lobes_wired = set()
         for map_type, channel in ptk.MapRegistry.LOBE_TYPE_CHANNELS.items():
             input_name = _PRINCIPLED_LOBES.get(channel)
             if map_type not in by_type or not input_name:
-                continue
-            if _lobe_input(input_name, map_type) is None:
                 continue
             if channel == "coatNormal":
                 # No convention tag on a coat normal: the panel's setting decides, as it
@@ -4130,9 +4141,7 @@ class MatUtils(_MatUtilsInternal):
                 gate.default_value = 1.0
 
         # --- Anisotropy angle (turns; OpenPBR orients by tangent, Principled by angle) --
-        if "Anisotropy_Angle" in by_type and _lobe_input(
-            "Anisotropic Rotation", "Anisotropy_Angle"
-        ):
+        if "Anisotropy_Angle" in by_type:
             _set_input(
                 "Anisotropic Rotation",
                 _img(by_type["Anisotropy_Angle"], non_color=True).outputs["Color"],
@@ -4142,7 +4151,7 @@ class MatUtils(_MatUtilsInternal):
         # Principled has no thin-film weight (thickness 0 is off), so the weight scales the
         # thickness; a weight map alone films at OpenPBR's default 0.5 um.
         film = {"Thin_Film", "Thin_Film_Thickness"} & by_type.keys()
-        if film and _lobe_input("Thin Film Thickness", *film) is not None:
+        if film:
             to_nm = nt.nodes.new("ShaderNodeMath")
             to_nm.operation = "MULTIPLY"
             to_nm.label = "Thin Film um -> nm"

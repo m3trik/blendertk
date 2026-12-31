@@ -103,12 +103,14 @@ try:
             btk.mirror(objects, axis="x", pivot="world", mergeMode=0)
 
     class DeleterOp:
-        """Deletes the source (the radial keep_original=False shape)."""
+        """Makes a copy and deletes the source (an operation that consumes its input)."""
 
         def perform_operation(self, objects):
-            btk.DuplicateRadial.duplicate_radial(
-                objects[0], 2, end_angle=90, rotate_axis="z", pivot="world"
-            )
+            source = objects[0]
+            made = source.copy()
+            made.data = source.data.copy()
+            bpy.context.collection.objects.link(made)
+            bpy.data.objects.remove(source, do_unlink=True)
 
     class FailerOp:
         def perform_operation(self, objects):
@@ -494,11 +496,14 @@ try:
     # ---- one undo step per commit (Maya's one chunk): a commit -- previewed or straight
     #      from the selection -- pushes ONE step named for the panel, its finalize step
     #      inside it; a preview pass, a refresh and a discard push none.
-    from blendertk.core_utils._core_utils import CoreUtils as _CoreUtils
+    from blendertk.core_utils._core_utils import CoreUtils as _CoreUtils, _CoreUtilsInternal
 
     events = []
     _real_push = _CoreUtils.__dict__["undo_push"]
-    _CoreUtils.undo_push = staticmethod(lambda message="": events.append(("push", message)))
+    # What is pushed inside an open chunk is no step: the real one's rule.
+    _CoreUtils.undo_push = staticmethod(
+        lambda message="": _CoreUtilsInternal._undo_chunks or events.append(("push", message))
+    )
     try:
         reset()
         o = cube("Src")
@@ -525,6 +530,22 @@ try:
         check("a commit with no preview is one undo step named for the operation",
               events == ["finalize", ("push", "CreatorOp")], f"{events}")
 
+        # A tool that takes a step of its own takes none in a pass, and joins the commit's.
+        class MirrorsOp:
+            def perform_operation(self, objects):
+                btk.mirror(objects, axis="x", mergeMode=0)
+
+        events.clear()
+        reset()
+        o = cube("Src")
+        chk, btn = FakeCheck(), FakeButton()
+        pv = btk.Preview(MirrorsOp(), chk, btn, message_func=msgs.append)
+        chk.setChecked(True)
+        pv.refresh()
+        check("a pass of a tool with a step of its own pushes none", not events, f"{events}")
+        btn.click()
+        check("and its commit is one step", events == [("push", "MirrorsOp")], f"{events}")
+
         # A refused commit (its precondition raised) changed nothing: no empty step.
         events.clear()
         reset()
@@ -537,6 +558,26 @@ try:
               f"ran={boom.ran} {events}")
     finally:
         _CoreUtils.undo_push = _real_push
+
+    # ---- a preview leaves Sculpt Mode, where a step of Blender's holds the sculpted mesh
+    #      alone, before the commit's chunk opens: the undo goes back to before that.
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from scene_states import undone_in_sculpt_mode
+
+    for how in ("previewed", "straight"):
+        reset()
+        o = cube("Src")
+        chk, btn = FakeCheck(), FakeButton()
+        pv = btk.Preview(CreatorOp(), chk, btn, message_func=msgs.append)
+
+        def create():
+            if how == "previewed":
+                chk.setChecked(True)
+            btn.click()
+
+        fault = undone_in_sculpt_mode(create, select=["Src"])
+        check(f"a commit from Sculpt Mode, {how}, is taken back by one undo", not fault, fault)
 
     # ---- the panel window's show / hide hooks (mayatk's enable_on_show / disable_on_hide,
     #      one controller now): a show previews when asked, a hide discards by default.
@@ -619,6 +660,199 @@ try:
         selected = sorted(ob.name for ob in bpy.context.view_layer.objects if ob.select_get())
         check(f"reselect_on_disable={reselect}: the discard's selection",
               selected == (["Src"] if reselect else []), f"{selected}")
+
+    # ---- the panels' own tools on a scene in motion: a preview that is canceled leaves it as it
+    #      was, and one whose options changed on the way commits what the tool alone gives.
+    def moving_scene():
+        """Src: keyed, off its origin, its keys played by Fellow too; Twin, a linked duplicate of it; a child of each."""
+        reset()
+        bpy.data.batch_remove(list(bpy.data.actions))
+        src = cube("Src")
+        for vert in src.data.vertices:
+            vert.co.x += 3.0
+        for edge in src.data.edges:
+            edge.select = True
+        src["user_note"] = 1.0
+        src[btk.XformUtils._bake_keys()[0]] = [1.0, 2.0, 3.0]
+        for frame, x in ((10, 5.0), (1, 2.0)):
+            src.location.x = x
+            src.keyframe_insert("location", frame=frame)
+        made = {"Src": src, "Twin": src.copy(), "Fellow": bpy.data.objects.new("Fellow", None)}
+        made["Twin"].animation_data_clear()
+        made["Twin"].location = (0, 9, 0)
+        fellow = made["Fellow"].animation_data_create()
+        fellow.action = src.animation_data.action
+        fellow.action_slot = src.animation_data.action_slot
+        for name, parent in (("Kid", src), ("TwinKid", made["Twin"])):
+            made[name] = bpy.data.objects.new(name, None)
+            made[name].parent = parent
+            made[name].location = (0, 0, 4)
+            made[name].keyframe_insert("location", frame=1)
+        for name, obj in made.items():
+            obj.name = name
+            if obj.name not in bpy.context.scene.collection.objects and not obj.users_collection:
+                bpy.context.scene.collection.objects.link(obj)
+        bpy.context.scene.frame_set(1)
+        bpy.context.view_layer.update()
+        btk.CoreUtils.select([src])
+
+    def flat(values):
+        return tuple(round(value, 4) + 0.0 for row in values for value in row)
+
+    def picture():
+        """What the scene holds: each object with its data, its place at two frames and its keys."""
+        held = {"meshes": sorted(m.name for m in bpy.data.meshes), "actions": sorted(a.name for a in bpy.data.actions)}
+        for frame in (10, 1):
+            bpy.context.scene.frame_set(frame)
+            for obj in bpy.data.objects:
+                held[f"{obj.name} at {frame}"] = flat(obj.matrix_world)
+        for obj in bpy.data.objects:
+            motion = obj.animation_data
+            held[obj.name] = {
+                "data": obj.data and obj.data.name,
+                "points": obj.data and flat(v.co for v in obj.data.vertices),
+                "parent": obj.parent and obj.parent.name,
+                "inverse": flat(obj.matrix_parent_inverse),
+                "own": flat((obj.location, obj.rotation_euler, obj.scale)),
+                "notes": sorted((key, str(obj[key])) for key in obj.keys()),
+                "action": motion and motion.action and (motion.action.name, motion.action_slot.identifier),
+                "keys": [(fc.data_path, fc.array_index, flat(
+                    side for k in fc.keyframe_points for side in (k.co, k.handle_left, k.handle_right)))
+                    for fc in btk.AnimUtils.get_fcurves(obj)],
+            }
+        return held
+
+    def unlike(was, now):
+        """What differs between two pictures, in a line."""
+        out = []
+        for name in sorted({*was, *now}):
+            a, b = was.get(name), now.get(name)
+            if a != b and isinstance(a, dict) and isinstance(b, dict):
+                out += [f"{name}.{part} {str(a[part])[:60]} -> {str(b[part])[:60]}" for part in a if a[part] != b[part]]
+            elif a != b:
+                out.append(f"{name} {str(a)[:60]} -> {str(b)[:60]}")
+        return "; ".join(out)[:900]
+
+    class Runs:
+        """An operation that runs *tool* with the options it holds."""
+
+        def __init__(self, tool, options):
+            self.tool, self.options = tool, options
+
+        def perform_operation(self, objects):
+            self.tool(objects, **self.options)
+
+    previewed = {  # name: the tool, two settings of its options
+        "Mirror, joined": (btk.mirror, dict(axis="x", pivot="world", mergeMode=1), dict(axis="y", pivot="world", mergeMode=0)),
+        "Mirror, apart": (btk.mirror, dict(axis="x", pivot="world", mergeMode=-1), dict(axis="y", pivot="world", mergeMode=-1)),
+        "Symmetrize": (
+            btk.cut_along_axis,
+            dict(axis="x", pivot="world", offset=3.2, amount=1, delete=True, mirror=True),
+            dict(axis="-y", pivot="world", offset=0.2, amount=1, delete=True, mirror=True),
+        ),
+        "Cut On Axis": (btk.CutOnAxis.perform_cut_on_axis, dict(axis="x", cuts=1, pivot="center"), dict(axis="y", cuts=3, pivot="object")),
+        "Bevel": (btk.Bevel.bevel, dict(width=0.1), dict(width=0.2, segments=2)),
+        "Duplicate Linear": (
+            lambda objects, x: btk.DuplicateLinear.duplicate_linear(objects, 2, translate=(x, 0, 0)), dict(x=4), dict(x=6)),
+        "Duplicate Grid": (
+            btk.DuplicateGrid.duplicate_grid, dict(dimensions=(2, 1, 1), spacing=1), dict(dimensions=(1, 2, 2), spacing=2)),
+        "Duplicate Radial": (
+            btk.DuplicateRadial.duplicate_radial, dict(num_copies=3, start_angle=30), dict(num_copies=4, start_angle=45, pivot="world")),
+    }
+    for tool_name, (tool, first, second) in previewed.items():
+        def preview_of():
+            chk, btn = FakeCheck(), FakeButton()
+            operation = Runs(tool, first)
+            pv = btk.Preview(operation, chk, btn, message_func=msgs.append)
+            chk.setChecked(True)
+            for options in (second, first, second):
+                operation.options = options
+                pv.refresh()
+            return pv, chk, btn
+
+        n_msgs = len(msgs)
+        moving_scene()
+        was = picture()
+        btk.CoreUtils.select([bpy.data.objects["Src"]])
+        pv, chk, btn = preview_of()
+        during = pv.is_enabled
+        chk.setChecked(False)
+        now = picture()
+        check(f"{tool_name}: a canceled preview leaves the scene as it was", during and now == was,
+              f"{msgs[n_msgs:]} {unlike(was, now)}")
+
+        moving_scene()
+        pv, chk, btn = preview_of()
+        btn.click()
+        committed = picture()
+        moving_scene()
+        tool([bpy.data.objects["Src"]], **second)
+        alone = picture()
+        check(f"{tool_name}: options changed on the way, the commit is what the tool alone gives", committed == alone,
+              f"{msgs[n_msgs:]} {unlike(alone, committed)}")
+
+    # ---- a source the operation deletes comes back whole: its keys, its notes, its children and the vertex it hangs from
+    moving_scene()
+    src = bpy.data.objects["Src"]
+    src.parent, src.parent_type, src.parent_vertices = bpy.data.objects["Twin"], "VERTEX", (5, 0, 0)
+    was = picture()
+    btk.CoreUtils.select([bpy.data.objects["Src"]])
+    chk, btn = FakeCheck(), FakeButton()
+    pv = btk.Preview(DeleterOp(), chk, btn, message_func=msgs.append)
+    chk.setChecked(True)
+    pv.refresh()
+    chk.setChecked(False)
+    now = picture()
+    check("a deleted source comes back with its keys and its children", now == was, unlike(was, now))
+
+    # ---- a file saved while a preview is on (an autosave) holds what is shown and nothing beside it. The
+    # originals were kept in it for good, and one with shape keys made the save report an error.
+    import tempfile
+
+    moving_scene()
+    src = bpy.data.objects["Src"]
+    src.shape_key_add(name="Basis")
+    src.shape_key_add(name="Tall").data[0].co.z += 1
+    was = picture()
+    btk.CoreUtils.select([src])
+    chk, btn = FakeCheck(), FakeButton()
+    pv = btk.Preview(Runs(btk.CutOnAxis.perform_cut_on_axis, dict(axis="x", cuts=1, pivot="center")), chk, btn, message_func=msgs.append)
+    chk.setChecked(True)
+    shown = sorted(d.name for kind in ("meshes", "actions") for d in getattr(bpy.data, kind) if d.users)
+    with tempfile.TemporaryDirectory() as folder:
+        path, said = os.path.join(folder, "mid.blend"), ""
+        try:
+            bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
+        except RuntimeError as error:
+            said = str(error)
+        with bpy.data.libraries.load(path) as (held, _):
+            kept = sorted([*held.meshes, *held.actions])
+    chk.setChecked(False)
+    now = picture()
+    check("a file saved during a preview holds what is shown alone", not said and kept == shown, f"{said} {kept} {shown}")
+    check("and its cancel leaves the shape keys", now == was and len(bpy.data.objects["Src"].data.shape_keys.key_blocks) == 2, unlike(was, now))
+
+    # ---- the playhead moved while the preview is on: the next pass runs on the frame shown
+    tool, _, second = previewed["Mirror, joined"]
+    moving_scene()
+    btk.CoreUtils.select([bpy.data.objects["Src"]])
+    chk, btn = FakeCheck(), FakeButton()
+    pv = btk.Preview(Runs(tool, second), chk, btn, message_func=msgs.append)
+    chk.setChecked(True)
+    bpy.context.scene.frame_set(10)
+    pv.refresh()
+    pv.refresh()
+    shown = round(bpy.data.objects["Src"].matrix_world.translation.x, 4)
+    btn.click()
+    committed = picture()
+    moving_scene()
+    bpy.context.scene.frame_set(10)
+    tool([bpy.data.objects["Src"]], **second)
+    alone_shown = round(bpy.data.objects["Src"].matrix_world.translation.x, 4)
+    alone = picture()
+    check("a preview follows the playhead", (shown, committed) == (alone_shown, alone),
+          f"{shown} {alone_shown} {unlike(alone, committed)}")
+
 
 except Exception:
     traceback.print_exc()

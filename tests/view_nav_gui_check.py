@@ -63,15 +63,12 @@ def _phase2():
         from blendertk.cam_utils._cam_utils import CamUtils
 
         win = bpy.context.window_manager.windows[0]
-        modal = getattr(win, "modal_operators", None)
-        if modal is None:  # pre-4.2 API — invoke not raising is the best signal we have
-            check("modal running (modal_operators API unavailable)", True)
-        else:
-            check(
-                "btk.view_nav modal is live on the window after navigate_view",
-                any(op.bl_idname == "BTK_OT_view_nav" for op in modal),
-                f"modal={[op.bl_idname for op in modal]}",
-            )
+        modal = [op.bl_idname for op in win.modal_operators]
+        check(
+            "btk.view_nav modal is live on the window after navigate_view",
+            "BTK_OT_view_nav" in modal,
+            f"modal={modal}",
+        )
 
         rv = _rv3d()
         check("VIEW_3D region_data present", rv is not None)

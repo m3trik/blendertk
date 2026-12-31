@@ -77,10 +77,6 @@ class _TransformDiagnosticsInternal(object):
                 if drv.data_path in paths:
                     found[f"driver:{drv.data_path}"] = None
             if anim.action:
-                # Slot-aware: Blender 5.x DROPPED the flat ``action.fcurves``
-                # (slotted actions), so reaching for it raised AttributeError on
-                # every animated object -- this helper decides whether a freeze
-                # would be overwritten, so it crashed exactly where it mattered.
                 from blendertk.anim_utils._anim_utils import AnimUtils
 
                 for fcurve in AnimUtils.get_fcurves(obj):
@@ -107,11 +103,10 @@ class _TransformDiagnosticsInternal(object):
                 )
 
                 anim = obj.animation_data
-                slot = getattr(anim, "action_slot", None)
                 for fcurve in [
                     f for f in AnimUtils.get_fcurves(obj) if f.data_path == name
                 ]:
-                    _AnimUtilsInternal._remove_fcurve(anim.action, slot, fcurve)
+                    _AnimUtilsInternal._remove_fcurve(anim.action, anim.action_slot, fcurve)
             elif kind == "constraint":
                 constraint = obj.constraints.get(name)
                 if constraint is not None:
@@ -239,39 +234,25 @@ class TransformDiagnostics(_TransformDiagnosticsInternal):
         if not flagged:
             return []
 
-        prior = list(CoreUtils.selected_objects())
-        prior_active = bpy.context.view_layer.objects.active
         fixed = []
-        try:
+        with CoreUtils.preserved_selection():
             for obj in flagged:
                 if break_connections:
                     _TransformDiagnosticsInternal._break_driving_connections(obj)
-                bpy.ops.object.select_all(action="DESELECT")
-                obj.select_set(True)
-                bpy.context.view_layer.objects.active = obj
-                # Both ops below rewrite the local transform without going
-                # through freeze_transforms, so they carry no store step of
-                # their own — stamp the bake history here to keep the
-                # freeze/unfreeze contract intact, exactly as the mayatk twin
-                # does. Unlike Maya's rotate/scale-only freeze these write the
-                # WHOLE local transform, so all three channels are recorded.
-                XformUtils.store_transforms(obj)
-                if obj.parent is not None:
-                    # decompose world -> Loc·Rot·Scale (drops shear), keep visual transform
-                    bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
-                else:  # unparented objects can't carry shear; defensive re-bake of the visual xform
-                    bpy.ops.object.visual_transform_apply()
-                fixed.append(obj)
-        finally:
-            bpy.ops.object.select_all(action="DESELECT")
-            for o in prior:
-                try:
-                    o.select_set(True)
-                except ReferenceError:
-                    pass
-            if prior_active is not None:
-                try:
-                    bpy.context.view_layer.objects.active = prior_active
-                except ReferenceError:
-                    pass
+                with CoreUtils._operating_on([obj], "fix_non_orthogonal_axes", data=False) as taken:
+                    if not taken:
+                        continue
+                    # Both ops below rewrite the local transform without going
+                    # through freeze_transforms, so they carry no store step of
+                    # their own — stamp the bake history here to keep the
+                    # freeze/unfreeze contract intact, exactly as the mayatk twin
+                    # does. Unlike Maya's rotate/scale-only freeze these write the
+                    # WHOLE local transform, so all three channels are recorded.
+                    XformUtils.store_transforms(obj)
+                    if obj.parent is not None:
+                        # decompose world -> Loc·Rot·Scale (drops shear), keep visual transform
+                        bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
+                    else:  # unparented objects can't carry shear; defensive re-bake of the visual xform
+                        bpy.ops.object.visual_transform_apply()
+                    fixed.append(obj)
         return fixed

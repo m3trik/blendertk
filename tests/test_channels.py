@@ -242,6 +242,15 @@ try:
         list(A["vecAttr"]) == [1.0, 0.0, -1.0],
         f"{list(A['vecAttr'])}",
     )
+    # A property that links another object (a tween's base) reads as its name, and typing
+    # over it leaves the link.
+    A["objAttr"] = B
+    row = next(r for r in ch.build_table_data([A], "custom")[0] if r[0] == "objAttr")
+    check("an object-valued prop reads as the object's name", row[3] == B.name, f"{row}")
+    odesc = next(d for d in ch.collect_channels([A], "custom") if d["name"] == "objAttr")
+    ch.set_channel_value([A], odesc, "Nobody")
+    check("typing over an object-valued prop leaves its link", A["objAttr"] == B, f"{A['objAttr']}")
+    del A["objAttr"]
     ch.delete_attributes(
         [A], [vdesc]
     )  # clean up so downstream table-count checks are unaffected
@@ -431,37 +440,33 @@ try:
     res = ch.set_key_at_current_time([A], lx, keyed=False)
     check("remove where no key sits -> harmless", res == "removed", str(res))
 
-    # --- break_connections on a SLOTTED action (Blender 4.4+/5.x) ----------
-    # Regression: ``_remove_fcurve`` reached for the flat ``action.fcurves`` first
-    # and caught (RuntimeError, TypeError, ReferenceError).  5.x REMOVED that
-    # attribute, so the access raises AttributeError -- not in that tuple -- and the
-    # slotted branch beneath it was unreachable: the call propagated and removed
-    # nothing.  Measured on 5.1.2 before the fix: raised, 3 curves before and after.
+    # --- break_connections on a keyed channel --------------------------------
+    # Regression: the curve was looked for in ``Action.fcurves``, which an action has
+    # not: the call raised and removed nothing.
     reset()
     K = cube("K")
     K.keyframe_insert("location", frame=1)
     K.location.x = 5.0
     K.keyframe_insert("location", frame=10)
-    slotted = not hasattr(K.animation_data.action, "fcurves")
-    before = len(list(Channels._iter_fcurves(K)))
+    before = len(CoreUtils.animating_fcurves(K))
     try:
         broke = Channels.break_connections([K], {"data_path": "location", "index": 0})
         raised = ""
     except Exception as e:
         broke, raised = False, f"{type(e).__name__}: {e}"
-    after = len(list(Channels._iter_fcurves(K)))
-    check("break_connections does not raise on a slotted action", not raised, raised)
+    after = len(CoreUtils.animating_fcurves(K))
+    check("break_connections does not raise on a keyed channel", not raised, raised)
     check("break_connections reports the removal", broke is True)
     check(
         "break_connections removed exactly one curve",
         after == before - 1,
-        f"before={before} after={after} slotted={slotted}",
+        f"before={before} after={after}",
     )
     check(
         "break_connections removed the RIGHT curve",
         not any(
             f.data_path == "location" and f.array_index == 0
-            for f in Channels._iter_fcurves(K)
+            for f in CoreUtils.animating_fcurves(K)
         ),
     )
 

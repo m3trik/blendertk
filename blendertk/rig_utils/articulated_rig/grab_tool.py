@@ -246,6 +246,7 @@ class ArticulatedRigGrab(ptk.LoggingMixin, _ArticulatedRigGrabInternal):
         if found is None:
             return False
         rig, part, point = found
+        CoreUtils._undo_ahead("Articulated Rig: Grab")  # it lasts until release()
         self.rig = rig
         self.hold = rig.grab_begin(part, point)
         self.plane = (Vector(point), Vector(direction).normalized())

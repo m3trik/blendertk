@@ -708,32 +708,28 @@ try:
         f"{txt['summary']} | {txt['fix_first']}",
     )
 
-    # ---- transparency: the 4.2+ render method is the truth ----------------------
+    # ---- transparency: the surface render method says it ------------------------
     reset()
     bpy.ops.mesh.primitive_cube_add()
     obj = bpy.context.active_object
     mat = new_material("GlassMat")
     obj.data.materials.append(mat)
     principled(mat).inputs["Alpha"].default_value = 0.5
-    if hasattr(mat, "surface_render_method"):
-        # A pre-4.2 Blend material: the legacy setter syncs the render method...
-        mat.blend_method = "BLEND"
-        # ...but switching the render method never writes back: blend_method is stale.
-        mat.surface_render_method = "DITHERED"
-        txt = SceneAnalyzer.format_audit_text(objects=[obj], sections=["materials"])
-        check(
-            "surface_render_method decides, not a stale blend_method",
-            "Alpha-tested" in txt["materials"]
-            and "Alpha-blended" not in txt["materials"],
-            txt["materials"],
-        )
-        mat.surface_render_method = "BLENDED"
-        txt = SceneAnalyzer.format_audit_text(objects=[obj], sections=["summary"])
-        check(
-            "one blended mesh reads as English",
-            "1 mesh alpha-blended" in txt["summary"],
-            txt["summary"],
-        )
+    mat.surface_render_method = "DITHERED"
+    txt = SceneAnalyzer.format_audit_text(objects=[obj], sections=["materials"])
+    check(
+        "a dithered material reads as alpha-tested",
+        "Alpha-tested" in txt["materials"]
+        and "Alpha-blended" not in txt["materials"],
+        txt["materials"],
+    )
+    mat.surface_render_method = "BLENDED"
+    txt = SceneAnalyzer.format_audit_text(objects=[obj], sections=["summary"])
+    check(
+        "one blended mesh reads as English",
+        "1 mesh alpha-blended" in txt["summary"],
+        txt["summary"],
+    )
 
     # ---- oversized unique texture set: unique across the SCENE ------------------
     reset()
@@ -795,9 +791,9 @@ try:
         == ["pipeline", "summary"]
         and SceneInfoSection.normalize(None) == list(SceneInfoSection.ALL),
     )
-    rep = btk.analyze_scene()
+    rep = SceneAnalyzer.format_audit_html(scope="all")
     check(
-        "analyze_scene renders every section, header first",
+        "the audit renders every section, header first",
         list(rep) == ["_header"] + list(SceneInfoSection.ALL),
         f"{list(rep)}",
     )

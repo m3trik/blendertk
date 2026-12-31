@@ -351,18 +351,13 @@ class SubstanceBridge(SubstanceEngine):
         options["embed_textures"] = False
 
         high_path = self.source_model_path_for(fbx_path)
-        self.logger.info(f"Exporting bake source ({len(members)} mesh(es)) ...")
-        try:
+
+        def export() -> None:
             with CoreUtils.visible_override(members):
                 self._export_model(high_path, members, request, options)
-        except Exception as e:  # noqa: BLE001 -- optional leg, never fatal
-            self.logger.error(f"Bake-source export failed: {e}")
-            return None
-        self.logger.info(
-            f"Bake source written: "
-            f'<a href="action://open?path={high_path}">{high_path}</a>'
-        )
-        return high_path
+
+        written = self._write_model("bake source", high_path, export, f"{len(members)} mesh(es)")
+        return high_path if written else None
 
     @staticmethod
     def _scene_base_name() -> str:

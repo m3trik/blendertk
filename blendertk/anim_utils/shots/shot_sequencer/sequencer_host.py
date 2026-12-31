@@ -14,8 +14,7 @@ module without it, and every call degrades there: ``None``, an empty result
 or a no-op.
 
 The engine is :class:`~blendertk.anim_utils.shots.shot_sequencer._shot_sequencer.ShotSequencer`;
-the graph view's half is :class:`~blendertk.anim_utils.shots.shot_sequencer.graph_sync.GraphSync`
-(:meth:`SequencerHost.graph_sync_cls`) and the segment reader
+the segment reader is
 :class:`~blendertk.anim_utils.shots.shot_sequencer.segment_collector.SegmentCollector`
 (:meth:`SequencerHost.segment_collector`).
 """
@@ -297,6 +296,117 @@ class _SceneWatch:
         return not first  # the baseline, not an edit
 
 
+class _CurveWatch:
+    """What the graph view hears from Blender (:meth:`SequencerHost.watch_curves`).
+
+    Blender reports no edit of a curve, so each one read leaves a fingerprint
+    (:meth:`note`), and :meth:`edited` answers those that no longer match.  The
+    selection is the active object's, through ``bpy.msgbus``, which a file load
+    clears: :meth:`refresh` subscribes again.
+    """
+
+    def __init__(self, on_selection: Callable[[], None]):
+        self._on_selection = on_selection
+        #: curve id -> fingerprint of the curve as last read; ``None``: the
+        #: scene changed since.
+        self._prints: Optional[Dict[str, Optional[tuple]]] = {}
+        self._subscribe()
+
+    def _subscribe(self) -> None:
+        """Hear the active object change.  msgbus takes plain functions only, so
+        the hook is a closure."""
+        self.remove()
+
+        def _on_active(*_args):
+            self._on_selection()
+
+        try:
+            import bpy
+
+            bpy.msgbus.subscribe_rna(
+                key=(bpy.types.LayerObjects, "active"),
+                owner=self,
+                args=(),
+                notify=_on_active,
+            )
+        except Exception:
+            _LOG.debug("selection watch unavailable", exc_info=True)
+
+    @staticmethod
+    def _fingerprint(fc) -> Optional[tuple]:
+        """What a re-read would change on: the points, handles, their types
+        and interpolations, and the infinity the curve draws."""
+        try:
+            kps = fc.keyframe_points
+            n = len(kps)
+            parts = []
+            # All bulk reads (enums read as ints): a production bake is ~130k
+            # keys, and a per-key attribute walk would cost every rebuild.
+            for prop, width, zero in (
+                ("co", 2, 0.0),
+                ("handle_left", 2, 0.0),
+                ("handle_right", 2, 0.0),
+                ("interpolation", 1, 0),
+                ("handle_left_type", 1, 0),
+                ("handle_right_type", 1, 0),
+                ("type", 1, 0),
+            ):
+                buf = [zero] * (width * n)
+                kps.foreach_get(prop, buf)
+                parts.append(tuple(buf))
+        except (AttributeError, ReferenceError):  # none, or it died with an undo
+            return None
+        return (
+            *parts,
+            fc.extrapolation,
+            tuple(
+                (
+                    m.type,
+                    getattr(m, "mode_before", ""),
+                    getattr(m, "mode_after", ""),
+                    m.mute,
+                )
+                for m in fc.modifiers
+            ),
+        )
+
+    def note(self, curve_id: str, curve) -> None:
+        """*curve*, known by *curve_id*, was read."""
+        if self._prints is not None:
+            self._prints[curve_id] = self._fingerprint(curve)
+
+    def edited(self) -> Optional[set]:
+        """The ids of the curves changed since they were read, another action's
+        in their place included; ``None``: any may have.  Each is answered
+        once, until it is read again."""
+        if self._prints is None:
+            self._prints = {}
+            return None
+        live = SequencerHost.curves_by_id(self._prints)
+        changed = {
+            cid
+            for cid, was in self._prints.items()
+            if self._fingerprint(live.get(cid, (None,))[0]) != was
+        }
+        for cid in changed:
+            del self._prints[cid]
+        return changed
+
+    def refresh(self) -> None:
+        """Another scene: its curves reuse the last one's names."""
+        self._prints = None
+        self._subscribe()
+
+    def remove(self) -> None:
+        """Detach the selection hook (idempotent)."""
+        try:
+            import bpy
+
+            bpy.msgbus.clear_by_owner(self)
+        except Exception:
+            pass
+
+
 class _BlenderPlayController:
     """``PlayController`` adapter driving Blender's timeline via ``screen.animation_play``.
 
@@ -368,6 +478,12 @@ def _object(obj_name: str):
     return bpy.data.objects.get(obj_name)
 
 
+def _curve_id(obj, fc) -> str:
+    """What the graph view knows *obj*'s fcurve *fc* by: the object, by what a
+    rename and an undo keep of it, and the channel."""
+    return f"{obj.session_uid}|{fc.data_path}|{fc.array_index}"
+
+
 def _place_dragged_handle(kp, side: str, dt: float, dv: float, broken: bool = False):
     """Put one handle of keyframe point *kp* at ``co + (dt, dv)``.
 
@@ -384,7 +500,7 @@ def _place_dragged_handle(kp, side: str, dt: float, dv: float, broken: bool = Fa
     KEY that breaks, not one side of it, so BOTH handles go FREE and the
     partner is left exactly where it sits.  An aligned partner would otherwise
     swing itself back in line with the handle being dragged -- the very thing
-    the gesture is asking not to happen.  (``GraphSync`` places its dragged
+    the gesture is asking not to happen.  (The graph view places its dragged
     handles through this too.)
     """
     co_t, co_v = float(kp.co[0]), float(kp.co[1])
@@ -517,6 +633,21 @@ class SequencerHost:
             it is attached.
         """
         return _SceneWatch(busy, on_keys_edited, on_time_changed, on_scene_changed, cap)
+
+    @staticmethod
+    def watch_curves(on_selection: Callable[[], None]) -> _CurveWatch:
+        """What the graph view follows the scene by; returns the watcher.
+
+        Parameters:
+            on_selection: Called when the active object changed.
+
+        Returns:
+            The watcher: ``note(key, curve)`` says a curve was read,
+            ``edited()`` answers the ledger keys of those changed since
+            (``None``: read them all again), ``refresh()`` follows a scene
+            change and ``remove()`` detaches.
+        """
+        return _CurveWatch(on_selection)
 
     @staticmethod
     @contextlib.contextmanager
@@ -677,9 +808,6 @@ class SequencerHost:
 
     # ---- objects, names, icons, segments and audio rows (the widget's rebuild) ----
 
-    #: ``NodeIcons`` once resolved (``None`` when it cannot load); ``...`` until then.
-    _node_icons_cls = ...
-
     @staticmethod
     def segment_collector() -> type:
         """The library's ``SegmentCollector``: the shots' motion segments, a
@@ -718,18 +846,15 @@ class SequencerHost:
         Maya scene named by DAG path keeps its path in the store."""
         return name.split("|")[-1]
 
-    @classmethod
-    def node_icon(cls, name: str):
-        """The object's type icon (a ``QIcon``), or ``None``.  ``NodeIcons``
-        (``Object.type`` -> uitk icon) is resolved once per process."""
-        if cls._node_icons_cls is ...:
-            try:
-                from blendertk.ui_utils.node_icons import NodeIcons
-            except ImportError:
-                NodeIcons = None
-            cls._node_icons_cls = NodeIcons
-        node_icons = cls._node_icons_cls
-        return node_icons.get_icon(name) if node_icons else None
+    @staticmethod
+    def node_icon(name: str):
+        """The object's type icon (a ``QIcon``: ``NodeIcons``, ``Object.type``
+        -> uitk icon), or ``None``."""
+        try:
+            from blendertk.ui_utils.node_icons import NodeIcons
+        except ImportError:
+            return None
+        return NodeIcons.get_icon(name)
 
     @staticmethod
     def select_objects(names: Iterable[str], add: bool = False) -> List[str]:
@@ -814,37 +939,59 @@ class SequencerHost:
         )
 
     @staticmethod
-    def attribute_curves(name: str) -> Tuple[Optional[str], Dict[str, Any]]:
-        """The object *name* and its animated channels.
+    def attribute_curves(name: str) -> Tuple[Optional[str], List[tuple]]:
+        """The object *name* and the fcurves that key its channels.
 
         Every keyed channel on the object, as Maya lists every animCurve on
-        the node -- custom properties and visibility get rows too -- mapped
-        by its Maya-style label (``SegmentCollector.attr_label``); the first
-        fcurve wins.
+        the node -- custom properties and visibility get rows too -- each by
+        its Maya-style label (``SegmentCollector.attr_label``), which the
+        parts of an array property share.
 
         Parameters:
             name: The object's name.
 
         Returns:
-            ``(name, {label: fcurve})``; ``(None, {})`` when the object (or
-            ``bpy``) is missing.
+            ``(name, [(label, fcurve, id), ...])``: the id names the object
+            and the channel, never the action, which another may replace and a
+            linked one share its name with (:meth:`curves_by_id`); ``(None,
+            [])`` when the object (or ``bpy``) is missing.
         """
-        try:
-            import bpy
-        except ImportError:
-            return None, {}
-        obj = bpy.data.objects.get(name)
+        obj = _object(name)
         if obj is None:
-            return None, {}
-        from blendertk.anim_utils._anim_utils import AnimUtils
+            return None, []
         from blendertk.anim_utils.shots.shot_sequencer.segment_collector import (
             SegmentCollector,
         )
 
-        attr_to_curve: Dict[str, Any] = {}
-        for fc in AnimUtils.get_fcurves(obj):
-            attr_to_curve.setdefault(SegmentCollector.attr_label(fc), fc)
-        return name, attr_to_curve
+        return name, [
+            (SegmentCollector.attr_label(fc), fc, _curve_id(obj, fc))
+            for fc in AnimUtils.get_fcurves(obj)
+        ]
+
+    @staticmethod
+    def curves_by_id(ids: Iterable[str]) -> Dict[str, tuple]:
+        """The curves :meth:`attribute_curves` gave *ids* to, as they are now.
+
+        Returns:
+            ``{id: (fcurve, ledger key)}``, in the order of *ids*, of those
+            whose object still plays one there: what it plays NOW, whichever
+            action that is.
+        """
+        wanted: Dict[str, set] = {}
+        for cid in (ids := list(ids)):
+            wanted.setdefault(cid.split("|", 1)[0], set()).add(cid)
+        if not wanted:
+            return {}
+        import bpy
+        from blendertk.anim_utils.shots._shots import BlenderShotsHost
+
+        found = {}
+        for obj in bpy.data.objects:
+            mine = wanted.get(str(obj.session_uid))
+            for key, fc in BlenderShotsHost.keyed_curves(obj) if mine else ():
+                if (cid := _curve_id(obj, fc)) in mine:
+                    found[cid] = (fc, key)
+        return {cid: found[cid] for cid in ids if cid in found}
 
     @staticmethod
     def audio_segments(start: float, end: float) -> list:
@@ -920,8 +1067,12 @@ class SequencerHost:
         ob = bpy.data.objects.get(obj or "")
         if ob is None:
             return 0
+        from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            ShotSequencer,
+        )
+
         deleted = 0
-        for fc in cls._content_curves(ob, attrs):
+        for fc in ShotSequencer._open_curves(cls._content_curves(ob, attrs)):
             kt = AnimUtils.key_times(fc)
             i0, i1 = AnimUtils.window_indices(kt, start - 1e-3, end + 1e-3)
             for i in reversed(range(i0, i1)):
@@ -1049,10 +1200,10 @@ class SequencerHost:
         ``seam_keyed`` question ``ShotStore.enclosing_bounds`` asks of the
         curves a landing rides on."""
         from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import (
-            _ShotSequencerInternal,
+            ShotSequencer,
         )
 
-        return _ShotSequencerInternal._any_key_at(list(curves), frame)
+        return ShotSequencer._any_key_at(list(curves), frame)
 
     @classmethod
     def scale_attribute_keys(
@@ -1088,10 +1239,11 @@ class SequencerHost:
             cancel the snapshot instead of leaving a dead restore point.
         """
         from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            ShotSequencer,
             _ShotSequencerInternal,
         )
 
-        curves = cls.curves_for_attr(obj_name, attr_name)
+        curves = ShotSequencer._open_curves(cls.curves_for_attr(obj_name, attr_name))
         if not curves or abs(old_end - old_start) < 1e-6:
             return False
         lo, hi = old_start - 1e-3, old_end + 1e-3
@@ -1116,41 +1268,33 @@ class SequencerHost:
         return still < len(curves)
 
     @staticmethod
-    def commit_curve_moves(curve_moves: Dict, ledger=None, eps: float = 1e-3) -> None:
+    def commit_curve_moves(
+        curve_moves: Dict, ledger=None, eps: float = 1e-3, sequencer=None
+    ) -> None:
         """Land merged key moves, one primitive call per fcurve.
 
         *curve_moves* is ``{curve_id: {"curve": fc, "obj": obj, "pairs": [(old,
-        new, shot_id), ...]}}`` (the panel's gesture plan and ``GraphSync``
-        build it).  Routed through the engine's ``move_curve_keys`` /
-        ``recreate_curve_keys``: each point moves in place (``co[0] = new_t``)
-        -- no tangent capture / replay -- and the two-pass recreate guarantees
-        a later ``(old_t, new_t)`` pair can never grab a key an earlier pair
-        just moved.  *ledger* rides along so a gap hold or boundary sample the
-        drag picks up moves with its key.
+        new, shot_id), ...]}}`` (the panel's gesture plan and its graph view
+        build it), merged per curve because one call lands keys that cross
+        (``ShotSequencer._commit_key_pairs``).  *ledger* rides along so a gap
+        hold or boundary sample the drag picks up moves with its key.  With
+        *sequencer*, a key in the way is pushed no further than the shot's
+        bound.
         """
         from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import (
             ShotSequencer,
-            _ShotSequencerInternal,
         )
 
         for entry in curve_moves.values():
             fc = entry["curve"]
-            key = _ShotSequencerInternal._fc_key(entry.get("obj", ""), fc)
-            pairs = [(old, new) for old, new, _sid in entry["pairs"]]
-            deltas = {round(new - old, 6) for old, new in pairs}
-            if len(deltas) == 1:
-                ShotSequencer.move_curve_keys(
-                    fc,
-                    [old for old, _ in pairs],
-                    deltas.pop(),
-                    eps=eps,
-                    ledger=ledger,
-                    ledger_key=key,
-                )
-            else:
-                ShotSequencer.recreate_curve_keys(
-                    fc, pairs, eps=eps, ledger=ledger, ledger_key=key
-                )
+            ShotSequencer._commit_key_pairs(
+                fc,
+                entry["pairs"],
+                sequencer,
+                eps=eps,
+                ledger=ledger,
+                ledger_key=ShotSequencer._fc_key(entry.get("obj", ""), fc),
+            )
 
     @staticmethod
     def delete_keys_at(
@@ -1168,7 +1312,12 @@ class SequencerHost:
         Returns:
             How many of *times* had at least one point removed.
         """
+        from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            ShotSequencer,
+        )
+
         cut = 0
+        curves = ShotSequencer._open_curves(curves)
         for t in times:
             cut_any = False
             for fc in curves:
@@ -1184,6 +1333,76 @@ class SequencerHost:
             if cut_any:
                 cut += 1
         return cut
+
+    @staticmethod
+    def insert_key(curve, time: float) -> None:
+        """Key *curve* at *time* without changing its shape (Blender
+        subdivides the span's handles)."""
+        curve.keyframe_points.insert(time, curve.evaluate(time))
+        curve.update()
+
+    @staticmethod
+    def set_curve_settings(
+        curve,
+        pre: Optional[str] = None,
+        post: Optional[str] = None,
+        weighted: Optional[bool] = None,
+    ) -> str:
+        """Set what *curve* does as a whole; what is ``None`` stays as it is.
+
+        ``constant`` / ``linear`` are the fcurve's extrapolation -- both ends':
+        Blender keeps one -- and stop that side cycling; a cycling mode is a
+        Cycles modifier's side (``Fcurves.cycles_of``: what else shapes the
+        curve plays after it).
+
+        Parameters:
+            curve: The FCurve.
+            pre: Its infinity before the first key, a ``ptk.KeyCurve`` mode.
+            post: The one after the last.
+            weighted: Nothing here: a Blender handle always carries its length.
+
+        Returns:
+            ``""``: a curve here takes each (as mayatk's, which may say why not).
+        """
+        cycles = next((m for m in curve.modifiers if m.type == "CYCLES"), None)
+        for side, mode in (("mode_before", pre), ("mode_after", post)):
+            if mode is None:
+                continue
+            repeat = AnimUtils._CYCLES_OF_INFINITY.get(mode, "NONE")
+            if repeat == "NONE":
+                curve.extrapolation = mode.upper()
+            elif cycles is None:
+                cycles = AnimUtils.cycles_of(curve)
+            if cycles is not None:
+                setattr(cycles, side, repeat)
+                if cycles.mode_before == cycles.mode_after == "NONE":
+                    curve.modifiers.remove(cycles)
+                    cycles = None
+        curve.update()
+        return ""
+
+    @staticmethod
+    def preview_values(rows) -> None:
+        """Show each ``(obj, fcurve, value)`` of *rows* as if the curve played
+        *value* now: no key changes, and :meth:`end_preview` has the curves
+        play again."""
+        for name, fc, value in rows:
+            obj = _object(name)
+            if obj is not None:
+                AnimUtils._set_path_value(obj, fc.data_path, fc.array_index, value)
+
+    @staticmethod
+    def end_preview(rows) -> None:
+        """The ``(obj, fcurve)`` *rows* :meth:`preview_values` showed other
+        values of play their curves again.  No other object is read again: a
+        pose set by hand and not keyed yet stays."""
+        import bpy
+
+        for name in dict.fromkeys(name for name, _fc in rows):
+            obj = _object(name)
+            if obj is not None:
+                obj.update_tag(refresh={"TIME"})
+        bpy.context.view_layer.update()
 
     @staticmethod
     @contextlib.contextmanager
@@ -1231,6 +1450,9 @@ class SequencerHost:
         ("Linear", "LINEAR"),
         ("Bezier", "BEZIER"),
     )
+
+    #: A Blender handle always carries its length: nothing to switch.
+    WEIGHTED_TANGENTS = False
 
     @staticmethod
     def tangent_from_handle(side: str, dt: float, dv: float) -> Tuple[float, float]:
@@ -1350,10 +1572,14 @@ class SequencerHost:
         Returns:
             How many keyframe points were edited.
         """
+        from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            ShotSequencer,
+        )
+
         n = 0
         with CoreUtils.undo_chunk("Key Tangents"):
             for obj, attr, times, _sid in targets:
-                for fc in cls.curves_for_attr(obj, attr):
+                for fc in ShotSequencer._open_curves(cls.curves_for_attr(obj, attr)):
                     kt = AnimUtils.key_times(fc)
                     touched = False
                     for t in times:
@@ -1368,7 +1594,8 @@ class SequencerHost:
 
     @classmethod
     def target_curves(cls, targets: list) -> list:
-        """The fcurves behind *targets*' (object, attribute) pairs.
+        """The fcurves behind *targets*' (object, attribute) pairs that take an
+        edit (``ShotSequencer._open_curves``).
 
         The attribute-level scope: an edit handed these reaches only the
         channels the user selected.  Each curve once: two segments of one
@@ -1376,6 +1603,10 @@ class SequencerHost:
         pass -- as are linked duplicates' rows, which share one action slot
         (an Invert over both ran twice, mirroring the keys back).
         """
+        from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import (
+            ShotSequencer,
+        )
+
         by_obj: dict = {}
         for obj, attr, _times, _sid in targets:
             by_obj.setdefault(obj, []).append(attr)
@@ -1383,7 +1614,7 @@ class SequencerHost:
         for obj, attrs in by_obj.items():
             for fc in cls.curves_for_attrs(obj, attrs):
                 curves.setdefault(fc.as_pointer(), fc)
-        return list(curves.values())
+        return ShotSequencer._open_curves(curves.values())
 
     @classmethod
     def simplify_keys(
@@ -1401,15 +1632,9 @@ class SequencerHost:
             ``(flat keys removed, curves reduced)``.
         """
         curves = cls.target_curves(targets)
-        flat = AnimUtils.get_redundant_flat_keys(
-            curves, remove=True, selected_only=True, time_range=span
-        )
-        if on_delete is not None:
-            for fc, times in flat:
-                on_delete(fc, times)
-        shaped = AnimUtils.simplify_curve(
-            curves, selected_only=True, time_range=span, on_delete=on_delete
-        )
+        scope = {"selected_only": True, "time_range": span, "on_delete": on_delete}
+        flat = AnimUtils.get_redundant_flat_keys(curves, remove=True, **scope)
+        shaped = AnimUtils.simplify_curve(curves, **scope)
         return sum(len(times) for _c, times in flat), len(shaped)
 
     @classmethod
@@ -1632,19 +1857,12 @@ class SequencerHost:
                 )
         return landed
 
-    # ---- selection mirrors, names and the graph view's handle writer -------------
+    # ---- selection mirrors, names and the handle writer --------------------------
 
     #: Blender has no counterpart of Maya's Attribute Spread Sheet (its
     #: Spreadsheet editor shows geometry, not object attributes): the track
     #: menu leaves the row out.
     ATTRIBUTE_SPREADSHEET = False
-
-    @staticmethod
-    def graph_sync_cls() -> type:
-        """The library's ``GraphSync`` (the graph view's host half)."""
-        from blendertk.anim_utils.shots.shot_sequencer.graph_sync import GraphSync
-
-        return GraphSync
 
     @staticmethod
     def object_exists(name: str) -> bool:
@@ -1808,10 +2026,10 @@ class SequencerHost:
     def set_dragged_handles(cls, curve, items) -> int:
         """Write dragged tangent handles on *curve*; return how many.
 
-        The graph view's handle writer (``GraphSync.on_tangents_edited``),
-        one curve at a time; the track view's handle drag batches through
-        :meth:`handle_drag_edit` and places each handle by the same rule.  Each handle is a VECTOR
-        from its key in curve units (frames along, value up); a Blender
+        The graph view's handle writer, one curve at a time; the track view's
+        handle drag batches through :meth:`handle_drag_edit` and places each
+        handle by the same rule.  Each handle is a VECTOR from its key in curve
+        units (frames along, value up); a Blender
         handle always carries its length.
 
         Parameters:

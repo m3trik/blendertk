@@ -156,9 +156,7 @@ class _BlenderLightRigHostInternal(object):
             return None
         if any(d.data_path == path for d in anim.drivers):
             return "driven"
-        action = anim.action
-        curves = getattr(action, "fcurves", None) or []
-        if any(c.data_path == path for c in curves):
+        if any(c.data_path == path for c in CoreUtils.animating_fcurves(container.id_data)):
             return "animated"
         return None
 

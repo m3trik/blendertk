@@ -19,7 +19,8 @@ imports Qt-free.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional
+from contextlib import nullcontext
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import blendertk as btk
 import pythontk as ptk
@@ -71,25 +72,18 @@ class BlenderExportMixin:
     def _handoff_context(
         self, objects=None, writer: Optional[str] = "fbx", writer_options=None
     ) -> "ptk.ExportContext":
-        """The export context of a send of *objects*: a HANDOFF context (only
-        the DERIVED records refresh) scoped to what it ships, as the Scene
-        Exporter's is -- so its export-scoped records state what it ships, not
+        """The export context of a send of *objects*, scoped to what it ships as
+        the Scene Exporter's is -- so its export-scoped records state what it ships, not
         the whole scene. ``None`` scopes nothing out. *writer* is the carrier
         the send writes, which states the records' unit. A still send of a
         bridge that plays one take (:attr:`plays_still_take`) states it, the
         scene range. Mirror of mayatk's."""
         from blendertk.env_utils.fbx_utils import FbxUtils
 
-        scope = (
-            None
-            if objects is None
-            else tuple(o if isinstance(o, str) else o.name for o in objects)
-        )
         ctx = FbxUtils.export_context(
-            mode=ptk.ExportContext.HANDOFF,
             writer=writer,
             writer_options=writer_options,
-            scope=scope,
+            scope=objects,
         )
         if ctx.animated is False and self.plays_still_take:
             ctx.take_window = FbxUtils._take_window(ptk.ExportContext())  # the scene range
@@ -108,16 +102,14 @@ class BlenderExportMixin:
         opened on another machine) leaves every EXR lookup missing -- which
         previews as an unlit push and reads as a broken bake. Mirror of
         mayatk's method of the same name: the workspace's texture folders plus
-        wherever the markers' maps were actually found
-        (:meth:`LightmapRecords.search_dirs`), so a map the walk had to go
-        looking for still reaches a consumer that can only join a basename
+        wherever the markers' maps were actually found and the shadow planes'
+        images are (:meth:`FbxUtils.dependency_dirs`), so a map the walk had to
+        go looking for still reaches a consumer that can only join a basename
         against a list.
         """
-        from blendertk.light_utils.lightmap_baker.lightmap_records import (
-            LightmapRecords,
-        )
+        from blendertk.env_utils.fbx_utils import FbxUtils
 
-        return LightmapRecords.search_dirs()
+        return FbxUtils.dependency_dirs()
 
     def hdr_codec(self) -> Any:
         """What a GLB built here encodes its float images with (:class:`pythontk.PreviewBridge` hook).
@@ -128,9 +120,7 @@ class BlenderExportMixin:
         only float-image codec -- so without it every push of a baked scene
         previewed unlit, each map warned "not encoded" (measured 2026-10-17).
         """
-        from blendertk.light_utils.lightmap_baker.web_export import (
-            LightmapWebExport,
-        )
+        from blendertk.env_utils.web_export import LightmapWebExport
 
         return LightmapWebExport
 
@@ -144,38 +134,6 @@ class BlenderExportMixin:
     #: it through flat with a warning: right for a texturing / baking target that
     #: never hands geometry back. Mirror of mayatk's flag of the same name.
     usd_flattens_instances: bool = False
-
-    def _data_export_carrier(
-        self, objects=None, writer: Optional[str] = "fbx", writer_options=None
-    ) -> List[Any]:
-        """``[data_export]`` when this bridge ships it and the scene has one, else ``[]``.
-
-        Never *creates* the carrier: absent means the scene has no in-band metadata to
-        ship, and manufacturing an empty one would only put a stray Empty in the
-        deliverable. Returned as a list so callers concatenate rather than branch.
-        """
-        if not self.include_data_export:
-            return []
-        try:
-            from blendertk.node_utils.data_nodes import DataNodes
-            from blendertk.env_utils.fbx_utils import FbxUtils
-        except ImportError:  # engine-surface tests outside Blender
-            return []
-
-        # Make the DERIVED records current first -- and only those: a HANDOFF
-        # context refreshes by kind, so a bridge
-        # never clears a record it is not the authority on. Scoped to
-        # *objects*, what this send ships, as the Scene Exporter's context
-        # is (mirror of mayatk's ``_handoff_context``): its export-scoped
-        # records state what it ships, and the bracket around the write puts
-        # the scene's own copy back after it.
-        try:
-            FbxUtils.publish(self._handoff_context(objects, writer, writer_options))
-        except Exception:  # noqa: BLE001
-            self.logger.debug("data_export refresh skipped.", exc_info=True)
-
-        node = DataNodes.get_export_node(create=False)
-        return [node] if node is not None else []
 
     def _resolve_objects(self, objects):
         """Return the objects to export; ``None`` -> current selection."""
@@ -216,6 +174,15 @@ class BlenderExportMixin:
 
         closure = list(resolved)
         seen = set(closure)
+        kids: Dict[Any, List[Any]] = {}  # asked once: Object.children_recursive goes over the whole file
+        for child in bpy.data.objects if descend else ():
+            kids.setdefault(child.parent, []).append(child)
+
+        def under(obj: Any) -> Iterator[Any]:
+            for child in kids.get(obj, ()):
+                yield child
+                yield from under(child)
+
         for obj in resolved:
             parent = obj.parent
             while parent is not None and parent not in seen:
@@ -224,7 +191,7 @@ class BlenderExportMixin:
                 parent = parent.parent
             if not descend:
                 continue
-            for child in obj.children_recursive:
+            for child in under(obj):
                 if child not in seen:
                     seen.add(child)
                     closure.append(child)
@@ -243,20 +210,23 @@ class BlenderExportMixin:
     def _without_helpers(objects) -> List[Any]:
         """*objects* less what a rig build made for itself (``RigGraphBuilder.is_helper``):
         the motion it makes is written on the nodes it moves. One that something else
-        hangs under stays, or that would lose its place."""
+        hangs under stays, or that would lose its place; but a rig's root at rest goes too
+        (``RigRoot``), for its place is the world's."""
         try:
             import bpy  # noqa: F401
         except ImportError:
             return list(objects)
+        from blendertk.rig_utils._rig_root import RigRoot
         from blendertk.rig_utils.rig_graph_build import RigGraphBuilder
 
+        still = {obj for obj in objects if RigRoot.at_rest(obj)}
         holding: set = set()
         for obj in objects:
             parent = None if RigGraphBuilder.is_helper(obj) else obj.parent
             while parent is not None and parent not in holding:
                 holding.add(parent)
                 parent = parent.parent
-        return [o for o in objects if o in holding or not RigGraphBuilder.is_helper(o)]
+        return [o for o in objects if o not in still and (o in holding or not RigGraphBuilder.is_helper(o))]
 
     @classmethod
     def scope_closure(
@@ -297,11 +267,13 @@ class BlenderExportMixin:
         latter also sweeps in unlinked/orphaned objects and objects belonging to other
         scenes (same rule as the panel's "Entire Scene" scope). Unfiltered by type: the
         export's ``object_types`` already decides what travels, and empties/armatures
-        must travel.
+        must travel. What a held reference brought is none of them.
         """
         import bpy
 
-        return list(bpy.context.scene.objects)
+        from blendertk.env_utils._env_utils import EnvUtils
+
+        return EnvUtils.without_held_references(bpy.context.scene.objects)
 
     @staticmethod
     def _visible_objects() -> List[Any]:
@@ -318,7 +290,9 @@ class BlenderExportMixin:
         Empty is part of what the user sees, and the export's ``object_types``
         already decides what travels. ``visible_get()`` rather than
         ``hide_viewport``: it answers for the evaluated view layer, which is
-        what "visible" means to the person looking at the screen.
+        what "visible" means to the person looking at the screen. Read with the
+        session stagers prepared, as the Scene Exporter reads its scope: a shadow
+        preview hides the plane it draws.
         """
         import bpy
 
@@ -327,7 +301,8 @@ class BlenderExportMixin:
         # the layer on screen: the window's (windowless, a bare visible_get reads
         # the scene's default layer)
         vl = CoreUtils._active_view_layer()
-        return [o for o in bpy.context.scene.objects if o.visible_get(view_layer=vl)]
+        with btk.FbxUtils._session_staged():
+            return [o for o in bpy.context.scene.objects if o.visible_get(view_layer=vl)]
 
     def _produce(self, objects, request) -> Payload:
         """Export the hierarchy closure of *objects* to a temp FBX :class:`pythontk.Payload`.
@@ -340,30 +315,10 @@ class BlenderExportMixin:
         was exported -- a group-Empty send must manifest the DESCENDANT
         meshes' materials, not just the selected Empty.
         """
-        objects = self.scope_closure(self._settled(objects), request.params)
+        objects = self.scope_closure(objects, request.params)
         path = request.get("payload_path") or self._make_payload_path(self.payload_extension(request))
         self._export_payload(objects, path, request.params)
         return Payload(primary=path, extras={"export_set": objects})
-
-    @staticmethod
-    def _settled(objects) -> List[Any]:
-        """*objects* once the scene's records are settled
-        (``DataNodes.migrate``), without the ones that removed: a carrier an
-        append left beside the scene's own. Mirror of mayatk's.
-
-        A write that ships the records settles them too, but with its list
-        already made, and an export fails on an object that is gone.
-        """
-        try:
-            import bpy
-
-            from blendertk.node_utils.data_nodes import DataNodes
-        except ImportError:  # engine-surface tests outside Blender
-            return list(objects or [])
-        named = [(o if isinstance(o, str) else o.name, o) for o in objects or []]
-        held = {name for name, _ in named if name in bpy.data.objects}
-        DataNodes.migrate()
-        return [o for name, o in named if name not in held or name in bpy.data.objects]
 
     def _payload_writers(
         self,
@@ -388,10 +343,15 @@ class BlenderExportMixin:
         its key edits to a shot -- a Unity send added a non-member keyed in
         the active shot's frames to its members (2026-10-05). Blender's bracket
         (``SequencerHost.transient_edit``) evaluates the scene before it closes:
-        Blender reports an edit at the next evaluation, after the bracket."""
+        Blender reports an edit at the next evaluation, after the bracket.
+
+        A send that ships animation is written at rest (``XformUtils.at_rest``),
+        as the Scene Exporter's file is, so the two state one shadow map and one
+        rest pose; one that ships none is the pose on screen. Mirror of mayatk's."""
         from blendertk.anim_utils.shots.shot_sequencer.sequencer_host import SequencerHost
 
-        with SequencerHost.transient_edit():
+        posed = btk.XformUtils.at_rest() if self._includes_animation(params) else nullcontext()
+        with SequencerHost.transient_edit(), posed:
             self._payload_writers()[self.carrier_of(path)](objects, path, params)
 
     def _fbx_options(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -444,27 +404,27 @@ class BlenderExportMixin:
         With ``INCLUDE_MATERIALS`` off the shading is taken out of the written file
         (``ptk.FbxMedia.drop_materials``; Blender's FBX exporter has no flag for it),
         so the objects ship as themselves, under the names the scene's records join
-        them by. The ``data_export`` carrier (when :attr:`include_data_export`) joins
-        the export set. Each light the set sends is then its statement in the file
+        them by. The scene's records are stated in the file when
+        :attr:`include_data_export`, or when what is sent holds the data node; a send
+        whose records cannot be published stops there, as mayatk's does. Each light the
+        set sends is then its statement in the file
         (``FbxUtils.state_lights``), as in the Scene Exporter's FBX.
         """
         # Inside the export bracket, like the Scene Exporter: the stagers run
         # on entry, and their finish on exit AFTER the file exists (mirror of
         # mayatk: a session stager such as the shadow preview must detach
         # before the write and re-attach after it).
-        btk.FbxUtils.begin_export()
-        try:
-            fbx_opts = self._fbx_options(params)
-            # The records' lengths turned into meters at the unit this write
-            # gives the file (``apply_unit_scale`` off ships one BU as one meter).
-            carrier = self._data_export_carrier(objects, "fbx", fbx_opts)
-            # Forced HERE rather than declared in _fbx_options, which subclasses
-            # override wholesale: the exporter drops custom properties by default and
-            # excluded object types outright, so either omission ships an Empty named
-            # `data_export` carrying nothing -- the failure that looks most like
-            # success. The shared step the write itself takes too (it coerces a
-            # list- or string-shaped `object_types`, which set("MESH") would explode).
-            btk.FbxUtils._force_carrier_readability(carrier, fbx_opts)
+        #
+        # A send that states the scene's records opens with its context, scoped
+        # to *objects*, as the Scene Exporter's is, and stating the unit THIS write
+        # gives the file (``apply_unit_scale`` off ships one BU as one meter).
+        fbx_opts = self._fbx_options(params)
+        ctx = self._handoff_context(objects, "fbx", fbx_opts)
+        states = self.include_data_export or ctx.ships_carrier
+        if not states and self._includes_animation(params):
+            self._tell_left_out_effects(objects, fbx_opts)
+        # One that states none has no context: nothing is published for the write.
+        with self._published(btk.FbxUtils.export_prepared(ctx if states else None)):
             if self.drop_rig_apparatus:
                 # Forced here for the carrier's reason: _fbx_options is
                 # overridden wholesale, and the flag must survive that.
@@ -495,7 +455,9 @@ class BlenderExportMixin:
                     # None to embed, and none to copy: the exporter's COPY copies
                     # each texture beside the file, which downloads a cloud-only one.
                     fbx_opts.update(embed_textures=False, path_mode="STRIP")
-                btk.FbxUtils.export_selection_fbx(filepath=fbx_path, objects=list(objects) + carrier, **fbx_opts)
+                btk.FbxUtils.export_selection_fbx(
+                    filepath=fbx_path, objects=list(objects), records=None if states else {}, **fbx_opts
+                )
                 if not shaded:
                     ptk.FbxMedia.drop_materials(fbx_path)
                 # Each light it writes as its statement, as the Scene Exporter's
@@ -510,8 +472,20 @@ class BlenderExportMixin:
                     # contract): left armed, the next export would split a file the
                     # caller never asked to split.
                     btk.FbxUtils.reset_takes()
-        finally:
-            btk.FbxUtils.end_export()
+
+    def _tell_left_out_effects(self, objects: List[Any], fbx_opts: Dict[str, Any]) -> None:
+        """Name in the log whose keyed effects (a fade, a pulse, a visibility) an
+        animated send of *objects* without the carrier leaves out: Blender's FBX
+        writes no such curve, so only the carrier's records state them."""
+        ctx = self._handoff_context(objects, "fbx", fbx_opts)
+        curves = btk.RenderEffects.effect_curves(ctx).get("curves", ())
+        names = sorted({curve["target"] for curve in curves})
+        if names:
+            self.logger.warning(
+                f"{', '.join(names)}: the keyed fades, pulses and visibility are not in "
+                "this file. Blender's FBX holds none, and this send leaves out the "
+                "scene's data node, which states them."
+            )
 
     def _usd_options(
         self, params: Dict[str, Any], objects: Optional[List[Any]] = None
@@ -590,7 +564,8 @@ class BlenderExportMixin:
 
         # Inside the export bracket, like the FBX send (mirror of mayatk's): a
         # session stager such as the shadow preview stands down for the write
-        # and comes back once the file exists.
+        # and comes back once the file exists. No context, as for an FBX send
+        # without the carrier: a USD hand-off ships no record.
         with btk.FbxUtils.export_prepared():
             usd_opts = self._usd_options(params, objects)
             frame_range = usd_opts.pop("frame_range", None)
@@ -656,8 +631,10 @@ class BridgeHost:
                 (an RPC baker's), Entire Scene is the scene's meshes.
 
         Returns:
-            The objects in scope.
+            The objects in scope, none of them a held reference's
+            (``EnvUtils.without_held_references``).
         """
+        from blendertk.env_utils._env_utils import EnvUtils
 
         def scene_hook():
             hook = getattr(bridge, "_scene_objects", None)
@@ -668,7 +645,7 @@ class BridgeHost:
 
             return [o for o in bpy.context.scene.objects if o.type == "MESH"]
 
-        return ptk.HandoffScope.resolve(
+        objects = ptk.HandoffScope.resolve(
             scope,
             selected=lambda: btk.selected_objects(),
             all=(scene_hook, scene_meshes),
@@ -676,6 +653,7 @@ class BridgeHost:
             # implementation of "visible".
             visible=lambda: BlenderExportMixin._visible_objects(),
         )
+        return EnvUtils.without_held_references(objects)
 
     @staticmethod
     def scope_closure(objects, params: Optional[Dict[str, Any]] = None) -> List[Any]:

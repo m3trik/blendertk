@@ -131,8 +131,11 @@ class BlenderNativeMenus(ptk.LoggingMixin):
         if adaptive:
             import bpy
 
+            from blendertk.core_utils._core_utils import CoreUtils
+
             by_mode, fallback = adaptive
-            return by_mode.get(bpy.context.mode, fallback)
+            with CoreUtils.window_context_override():  # with no window it is OBJECT, always
+                return by_mode.get(bpy.context.mode, fallback)
         return cls.MENU_MAPPING.get(name)
 
     def get_menu(self, name):

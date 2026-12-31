@@ -34,8 +34,10 @@ Prints the ``===RESULT: PASS/FAIL===`` sentinel ``Run-Tests.ps1`` greps for.
 """
 
 import os
+import shutil
 import sys
 import tempfile
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -128,26 +130,6 @@ def _run_shots_adapter_checks():
     fcs_a = list(AnimUtils.get_fcurves(cube_a))
     check(
         "get_fcurves yields CubeA fcurves", len(fcs_a) >= 1, f"n={len(fcs_a)}"
-    )
-
-    # ---- fcurve walk (legacy pre-4.4 action: no ``layers``, flat fcurves) ----
-    # Blender 5.1 can't create a legacy action, so the fallback is proven against a
-    # minimal stand-in — the function's contract is iteration, not the bpy types.
-    class _LegacyAction:
-        fcurves = ["fc_x", "fc_y"]
-
-    class _LegacyAnimData:
-        action = _LegacyAction()
-        action_slot = None
-
-    class _LegacyObj:
-        animation_data = _LegacyAnimData()
-
-    legacy_fcs = list(AnimUtils.get_fcurves(_LegacyObj()))
-    check(
-        "get_fcurves falls back to flat fcurves on a layer-less action",
-        legacy_fcs == ["fc_x", "fc_y"],
-        f"got {legacy_fcs}",
     )
 
     # ---- collect_transform_segments (flat cube excluded) -----------------
@@ -713,6 +695,21 @@ def _run_shots_adapter_checks():
         and in_store["Deferred"] == (20.0, 40.0),
         f"record={on_record} store={in_store}",
     )
+
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from scene_states import undone_in_sculpt_mode
+
+    moved = bpy.data.objects.new("ShotMoved", None)
+    scene.collection.objects.link(moved)
+
+    def move_in_a_shot_edit():
+        with ShotStore.active().scene_edit("Move"):
+            bpy.data.objects["ShotMoved"].location.x = 5.0
+
+    fault = undone_in_sculpt_mode(move_in_a_shot_edit)
+    check("scene_edit: in Sculpt Mode, one undo takes the edit back", not fault, fault)
+    scene, flush_store = bpy.context.scene, ShotStore.active()
 
     # (f) discard_carrier: another scene's dropped shot record reloads the active
     #     store (it may hold them); a drop that carried none leaves it alone.
@@ -1302,9 +1299,224 @@ def _run_shots_adapter_checks():
     return lines
 
 
+def scene_checks(check):
+    """Each scene of a file has its own shots and stash: what one's store holds is written to no other.
+
+    Bug (2026-12-29): with another scene in the window the store of the one before stayed active, and
+    its next write (an edit, a rename noticed as the file was saved) put its shots over the other's."""
+    import json
+    import bpy
+    from blendertk import BlenderShotsHost, KeyStash, ShotStore
+
+    folder = tempfile.mkdtemp(prefix="btk_scenes_")
+    both = {"SA": {"SHOT_A": ["A"]}, "SB": {"SHOT_B": ["B"]}}
+
+    def record(scene, key="shot_store"):
+        group = scene.get("data_internal")
+        return json.loads(group.get(key) or "{}") if group else {}
+
+    def held():
+        """``{scene: {shot: members}}``, as the file says it."""
+        return {s.name: {one["name"]: one["objects"] for one in record(s).get("shots", ())} for s in bpy.data.scenes}
+
+    def names():
+        return [shot.name for shot in ShotStore.active().sorted_shots()]
+
+    def go(name):
+        bpy.context.window.scene = bpy.data.scenes[name]
+
+    def step(name):
+        bpy.ops.ed.undo_push(message=name)
+
+    def add(name, members=(), start=100, store=None):
+        store = store or ShotStore.active()
+        with store.scene_edit(name):
+            store.define_shot(name, start, start + 20, objects=list(members))
+        return store
+
+    def two(at="SA"):
+        """A file of two scenes, a shot in each, the one called *at* in the window and its store active."""
+        ShotStore.clear_active(), KeyStash.set_persistence(None), KeyStash.invalidate()
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.context.scene.name = "SA"
+        bpy.data.scenes.new("SB")
+        step("scenes")
+        for scene, member in ("SA", "A"), ("SB", "B"):
+            go(scene), step("switched")
+            obj = bpy.data.objects.new(member, bpy.data.meshes.new(member))
+            bpy.context.scene.collection.objects.link(obj)
+            ShotStore.clear_active()
+            add(f"SHOT_{member}", [member], 0)
+        go(at), step("switched")
+        ShotStore.clear_active()
+        return ShotStore.active()
+
+    def saved():
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "two.blend"))
+
+    # ---- the scene in the window
+    two(), go("SB")
+    got = names()
+    check("another scene in the window: active() has that one's shots", got == ["SHOT_B"], got)
+    two(), go("SB"), add("NEW")
+    check("a shot made there is that scene's, and the other keeps its own", held() == {**both, "SB": {"SHOT_B": ["B"], "NEW": []}}, held())
+    two()
+    bpy.data.objects["A"].name = "A2"
+    go("SB"), saved()
+    check("a member renamed, another scene, a save: each scene keeps its own", held() == {"SA": {"SHOT_A": ["A2"]}, "SB": both["SB"]}, held())
+    two(), go("SB"), names()
+    obj = bpy.data.objects["A"]
+    copy = obj.copy()
+    copy.animation_data_create()
+    bpy.data.scenes["SA"].collection.objects.link(copy)
+    obj.name = "A2"
+    go("SA"), ShotStore.active().follow_renames()
+    got = ShotStore.active().shots[0].objects
+    check("a member renamed while another scene is in the window is followed once it is back", got == ["A2"], got)
+    two(), go("SB"), saved()
+    check("another scene and a save change nothing", held() == both, held())
+    two()
+    got = []
+    for name in ("SB", "SA", "SB"):
+        with bpy.context.temp_override(scene=bpy.data.scenes[name]):  # as from a window that shows it
+            got.append(names())
+            add(f"IN_{name}_{len(got)}")
+    want = {"SA": {**both["SA"], "IN_SA_2": []}, "SB": {**both["SB"], "IN_SB_1": [], "IN_SB_3": []}}
+    check("two windows on two scenes: each is read and written as the one that asks", got == [["SHOT_B"], ["SHOT_A"], ["SHOT_B", "IN_SB_1"]] and held() == want, (got, held()))
+
+    # ---- a write that waits, as in a windowed session
+    with mock.patch.object(BlenderShotsHost, "schedule_flush", staticmethod(lambda _store: None)):
+        for said, asked in ("before anything asks", False), ("once the other's store is active", True):
+            store = two()
+            store.define_shot("LATE", 100, 120, objects=[])
+            go("SB")
+            if asked:
+                names()
+            store._flush_dirty()
+            check(f"a write that waited, made {said}, lands in its own scene", held() == {**both, "SA": {"SHOT_A": ["A"], "LATE": []}}, held())
+
+    # ---- an edit that runs
+    for said, asked in ("", False), (", and asks for that one's store", True):
+        store = two()
+        with store.scene_edit("moves on"):
+            store.define_shot("FIRST", 100, 120, objects=[])
+            go("SB")
+            other = names() if asked else ["SHOT_B"]
+            store.define_shot("THEN", 200, 220, objects=[])
+        check(f"an edit whose script changes the scene{said} is its own scene's, whole", held() == {**both, "SA": {"SHOT_A": ["A"], "FIRST": [], "THEN": []}} and other == names() == ["SHOT_B"], (held(), other))
+
+    # ---- deleted, copied
+    store = two()
+    store.shots[0].name = "PENDING"
+    store._dirty = True
+    bpy.data.scenes.remove(bpy.data.scenes["SA"])
+    saved()
+    check("a scene deleted with its store active: nothing is written elsewhere", held() == {"SB": both["SB"]} and names() == ["SHOT_B"], (held(), names()))
+    two()
+    bpy.ops.scene.new(type="FULL_COPY")
+    copy = bpy.context.scene.name
+    got = names()
+    add("IN_COPY")
+    check("a scene copied has the shots of its source, and its own from then on", got == ["SHOT_A"] and held()["SA"] == both["SA"] and list(held()[copy]) == ["SHOT_A", "IN_COPY"], (got, held()))
+
+    # ---- undo
+    two(), add("E1"), go("SB"), step("switched")
+    got = [names()]
+    for direction in ("undo", "undo", "redo", "redo"):
+        getattr(bpy.ops.ed, direction)()
+        got.append(names())
+        saved()  # writes what the store holds
+        got[-1] = got[-1], list(held()["SA"]), list(held()["SB"])
+    ea, e1 = ["SHOT_A"], ["SHOT_A", "E1"]
+    want = [["SHOT_B"], (e1, e1, ["SHOT_B"]), (ea, ea, ["SHOT_B"]), (e1, e1, ["SHOT_B"]), (["SHOT_B"], e1, ["SHOT_B"])]
+    check("undo a change of scene and the edit before it, and redo both", got == want, got)
+    two(), add("E1"), go("SB"), step("switched"), names(), go("SA"), step("switched"), names()
+    got = []
+    for direction in ("undo", "undo", "undo", "redo"):
+        getattr(bpy.ops.ed, direction)()
+        got.append((bpy.context.scene.name, names()))
+    ShotStore.active().mark_dirty()
+    check("...with the scene left and come back to", got == [("SB", ["SHOT_B"]), ("SA", e1), ("SA", ea), ("SA", e1)] and list(held()["SA"]) == e1, (got, held()))
+
+    # ---- the scene left and come back to: the same store
+    store = add("E1") if two() else None
+    store.gap, store.source_csv = 7, "sheet.csv"
+    store.set_object_hidden("A")
+    go("SB"), names(), go("SA")
+    check("a scene back in the window has the store it had", ShotStore.active() is store, ShotStore.active())
+    store.shots[0].name = "MOVED"
+    store.mark_dirty(), store._flush_dirty()
+    check("...and what is done through one kept meanwhile is saved", list(held()["SA"]) == ["MOVED", "E1"], held())
+    store.shots[0].name = "SHOT_A"
+    store.mark_dirty(), store._flush_dirty()
+    bpy.ops.ed.undo()
+    now = ShotStore.active()
+    got = names(), now.gap, now.source_csv, sorted(now.hidden_objects)
+    check("...and an undo winds back the edit alone, as with no look at another", got == (["SHOT_A"], 7, "sheet.csv", ["A"]), got)
+    two(), go("SB"), names()
+    group = bpy.data.scenes["SA"]["data_internal"]
+    group["shot_store"] = group["shot_store"].replace("SHOT_A", "CHANGED")
+    bpy.data.scenes["SA"].render.fps = 60
+    go("SA")
+    got = names(), ShotStore.active().scene_fps
+    check("...but is read again where its record was changed meanwhile", got == (["CHANGED"], 60.0), got)
+    two(), go("SB"), names()
+    bpy.data.scenes["SA"].render.fps = 60
+    go("SA")
+    got = names(), ShotStore.active().scene_fps
+    check("...and takes the rate its scene has by now", got == (["SHOT_A"], 60.0), got)
+
+    # ---- its rate, its listeners
+    store = two()
+    store.mark_dirty()
+    go("SB")
+    bpy.context.scene.render.fps = 60
+    ShotStore._persistence._on_time_unit_changed()
+    got = record(bpy.data.scenes["SA"])["scene_fps"], ShotStore.active().scene_fps
+    check("another scene's frame rate is not taken for this one's", got == (24.0, 60.0) and held() == both, (got, held()))
+    two()
+    heard = []
+    listener = lambda _event: heard.append(names())
+    ShotStore.add_invalidation_listener(listener)
+    go("SB"), names(), names()
+    check("an open panel is told once, and reads the new scene's", heard == [["SHOT_B"]], heard)
+    go("SA")
+    getattr(ShotStore._persistence, "follow_scene", names)()  # as the window tells it, which no headless one does
+    check("...once the window changes it, asked or not", heard == [["SHOT_B"], ["SHOT_A"]], heard)
+    ShotStore.remove_invalidation_listener(listener)
+
+    # ---- the key stash is a scene's too
+    two()
+    for name in ("SA", "SB"):
+        go(name)
+        obj = bpy.context.scene.objects[name[-1]]
+        for frame in (1, 10):
+            obj.location.x = frame
+            obj.keyframe_insert("location", index=0, frame=frame)
+        KeyStash.active().stash([obj], (1, 10), label=f"CLIP_{name}")
+    clips = lambda: {s.name: [clip["label"] for clip in record(s, "key_stash").get("clips", ())] for s in bpy.data.scenes}
+    got = clips()
+    go("SA")
+    KeyStash.active().clips[0].label = "RENAMED"
+    KeyStash.active()._dirty = True
+    go("SB")
+    now = [clip.label for clip in KeyStash.active().clips]
+    check("each scene has its own stash", got == {"SA": ["CLIP_SA"], "SB": ["CLIP_SB"]} and now == ["CLIP_SB"] and clips() == {"SA": ["RENAMED"], "SB": ["CLIP_SB"]}, (got, now, clips()))
+
+    ShotStore.clear_active(), KeyStash.set_persistence(None), KeyStash.invalidate()
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 if __name__ == "__main__":
     try:
         result_lines = _run_shots_adapter_checks()
+
+        def checked(label, cond, detail=""):
+            tail = f" - {detail}" if detail and not cond else ""
+            result_lines.append(f"{'OK' if cond else 'FAIL'}: {label}{tail}")
+
+        scene_checks(checked)
     except Exception as e:  # pragma: no cover - harness failure prints its own trace
         import traceback
 

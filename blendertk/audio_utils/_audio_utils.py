@@ -65,8 +65,6 @@ MAX_CHANNEL_SEARCH = 64
 """Upper bound on the free-channel search in :func:`add_clip` (a generous ceiling, not a hard limit
 Blender enforces — it happily takes any positive channel number)."""
 
-_DEFAULT_FPS = 24.0
-
 #: ``{source_path: [(min, max), ...]}`` — waveform envelopes computed once per path
 #: (mirror of mayatk's module cache; see :meth:`AudioUtils.cached_waveform`).
 _WAVEFORM_CACHE: Dict[str, List[Tuple[float, float]]] = {}
@@ -342,16 +340,10 @@ class AudioUtils(ptk.LoggingMixin):
 
     @staticmethod
     def get_fps(scene=None) -> float:
-        """Effective scene framerate (``render.fps / fps_base``), ``24.0`` outside Blender."""
-        try:
-            import bpy
-        except ImportError:
-            return _DEFAULT_FPS
-        scene = scene or bpy.context.scene
-        if scene is None:
-            return _DEFAULT_FPS
-        base = scene.render.fps_base or 1.0
-        return float(scene.render.fps) / float(base)
+        """The frame rate of *scene*, by default the context's (``CoreUtils.frame_rate``)."""
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        return CoreUtils.frame_rate(scene)
 
     @classmethod
     def clips_in_range(cls, start: float, end: float, scene=None) -> List[Dict]:
@@ -510,7 +502,7 @@ class AudioUtils(ptk.LoggingMixin):
         name -- with the file's extension. An ``audio`` event names
         its track and a consumer matches the clip by that name (a Unity
         importer, by stem), so an FBX deliverable embeds each strip's audio
-        under it (``FbxUtils.embed_dependencies``). A strip whose sound has no
+        under it (``FbxUtils.finish_deliverable``). A strip whose sound has no
         file on disk -- a moved file, or a sound packed into the .blend with
         none -- is left out.
 

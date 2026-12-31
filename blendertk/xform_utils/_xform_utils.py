@@ -53,33 +53,263 @@ class _XformUtilsInternal(object):
     """Internal helpers for XformUtils."""
 
     @staticmethod
-    def _snap_elements():
-        """The live snap-element set (the combined ``snap_elements`` where Blender
-        has it, else the base set): what the Edge / Surface constraints read."""
-        import bpy
-
-        ts = bpy.context.scene.tool_settings
-        try:
-            return set(ts.snap_elements)
-        except AttributeError:  # 4.x split: snap_elements_base/_individual
-            return set(ts.snap_elements_base)
-
-    @staticmethod
-    def _snap_individual():
-        """The live per-element projection modes (FACE_PROJECT / FACE_NEAREST)."""
-        import bpy
-
-        ts = bpy.context.scene.tool_settings
-        try:
-            return set(ts.snap_elements_individual)
-        except AttributeError:  # pre-4.0 combined property
-            return {e for e in ts.snap_elements if e in ("FACE_NEAREST", "FACE_PROJECT")}
-
-    @staticmethod
     def _bake_keys(prefix=_DEFAULT_BAKE_PREFIX):
         """``(T, R, S)`` custom-prop key triple for *prefix* (mirror of
         mayatk's ``_XformUtilsInternal._bake_attr_names``)."""
         return f"{prefix}_T_bake", f"{prefix}_R_bake", f"{prefix}_S_bake"
+
+    @staticmethod
+    def _movable(objects, tool) -> list:
+        """Those of *objects* that may move. One whose location is locked, on any axis, or that
+        something but its own keys places (a constraint, a driver) and would put back, is left
+        out, and *tool* says so (mirror of mayatk's ``_movable``); so is one a library holds."""
+
+        def is_placed(obj) -> bool:
+            drivers = obj.animation_data.drivers if obj.animation_data else ()
+            return "location" in _XformUtilsInternal._constrained(obj) or any(
+                driver.data_path == "location" for driver in drivers
+            )
+
+        objects = CoreUtils._editable([o for o in ptk.make_iterable(objects) if o], tool)
+        for is_held, why in (
+            (lambda obj: any(obj.lock_location), "is locked"),
+            (is_placed, "is played by a constraint or a driver"),
+        ):
+            held = [o for o in objects if is_held(o)]
+            if held:
+                print(f"[{tool}] Skipped {', '.join(o.name for o in held)}: the location {why}.")
+            objects = [o for o in objects if o not in held]
+        return objects
+
+    @staticmethod
+    def _nla_fcurves(owner) -> list:
+        """The curves of the strips *owner*'s NLA plays."""
+        return [fc for _strip, fc in CoreUtils._nla_fcurves(owner)]
+
+    @classmethod
+    def _playing(cls, obj) -> list:
+        """The drivers and the curves that play on *obj*, its NLA's too."""
+        drivers = list(obj.animation_data.drivers) if obj.animation_data else []
+        return [*drivers, *CoreUtils.animating_fcurves(obj), *cls._nla_fcurves(obj)]
+
+    @staticmethod
+    def _varies(fc) -> bool:
+        """Whether *fc* is a driver, or a curve whose value changes."""
+        values = [k.co[1] for k in fc.keyframe_points]
+        return bool(fc.driver or not values or max(values) - min(values) > 1e-6)
+
+    @classmethod
+    def _freezable(cls, objects, frozen, tool="freeze_transforms", shifts=False) -> list:
+        """Those of *objects* whose *frozen* channels (a flag each for location, rotation, scale) hold still.
+
+        A freeze writes them into the mesh once, for every frame: keys, a driver, the NLA or a live
+        constraint would play them over it again. So would a turn or a size that changes inside a frozen
+        channel: about the world's center, or along other axes. Such an object is left out, and *tool*
+        says so, as mayatk's ``preserve`` does. With *shifts* the tool moves the keys of a location along, so
+        those hold nothing.
+        """
+        first = frozen.index(True)
+        kept = []
+        for obj in objects:
+            follows = [fc for fc in CoreUtils.animating_fcurves(obj) if fc.data_path == "location"] if shifts else []
+            for fc in cls._playing(obj):
+                name = fc.data_path.partition("_")[0]
+                channel = cls._CHANNELS.index(name) if name in cls._CHANNELS else -1
+                if channel >= first and (frozen[channel] or cls._varies(fc)) and fc not in follows:
+                    print(f"XformUtils.{tool}: skipping {obj.name}: its {name} is keyed or driven.")
+                    break
+            else:
+                held = [n for n in cls._constrained(obj) if cls._CHANNELS.index(n) >= first]
+                if held:
+                    print(f"XformUtils.{tool}: skipping {obj.name}: a constraint holds its {held[0]}.")
+                else:
+                    kept.append(obj)
+        return kept
+
+    #: The channels of a transform, from the outermost in, as the paths of their curves begin.
+    _CHANNELS = ("location", "rotation", "scale")
+
+    #: What a constraint places, by its type; any other than these places all of them. *Child Of* is a
+    #: parent: what it adds stands outside the object's own channels.
+    _PLACES = {
+        "CHILD_OF": (),
+        **dict.fromkeys(("COPY_LOCATION", "LIMIT_LOCATION", "LIMIT_DISTANCE"), ("location",)),
+        **dict.fromkeys(("COPY_ROTATION", "LIMIT_ROTATION", "TRACK_TO", "DAMPED_TRACK", "LOCKED_TRACK"), ("rotation",)),
+        **dict.fromkeys(("COPY_SCALE", "LIMIT_SCALE", "MAINTAIN_VOLUME"), ("scale",)),
+    }
+
+    @classmethod
+    def placed_by(cls, con) -> tuple:
+        """The channels (``location``, ``rotation``, ``scale``) the constraint *con* places what it holds by."""
+        return cls._PLACES.get(con.type, cls._CHANNELS)
+
+    @classmethod
+    def _constrained(cls, obj) -> list:
+        """The channels of *obj* that its live constraints place, from the outermost in."""
+        placed = {name for con in obj.constraints if con.enabled and con.is_valid for name in cls.placed_by(con)}
+        return [name for name in cls._CHANNELS if name in placed]
+
+    @classmethod
+    def _plays_about(cls, obj) -> bool:
+        """Whether something acts on *obj* about its origin: a live constraint, a turn or a size that changes.
+        Its points move as the origin does."""
+        names = {fc.data_path.partition("_")[0] for fc in cls._playing(obj) if cls._varies(fc)}
+        return bool(cls._constrained(obj) or names.intersection(cls._CHANNELS[1:]))
+
+    @classmethod
+    def _stays_put(cls, obj) -> bool:
+        """Whether *obj* stays where a tool puts it: it is this file's own, and nothing locks, places or plays
+        its transform."""
+        locked = (*obj.lock_location, *obj.lock_rotation, *obj.lock_scale)
+        held = any(con.enabled and con.is_valid for con in obj.constraints)
+        played = {fc.data_path.partition("_")[0] for fc in cls._playing(obj)}
+        return obj.is_editable and not (any(locked) or held or played.intersection(cls._CHANNELS))
+
+    @staticmethod
+    def _of_one_mesh():
+        """What answers the objects that draw the data of one given: itself and its linked duplicates."""
+        import bpy
+
+        sharing = {}
+        for other in bpy.data.objects:
+            sharing.setdefault(other.data, []).append(other)
+        return lambda obj: sharing[obj.data] if obj.data else [obj]
+
+    @staticmethod
+    @contextmanager
+    def _children_staying(parents, moved):
+        """What hangs under *parents* stands where it stood once the body changed the transforms of those.
+
+        An operator that does writes the place of a child into its own channels: a shear is lost, and its keys
+        play from elsewhere. They are as they were, and what stands between it and its parent takes the matrix
+        *moved* answers for that parent. A bone, a vertex or a curve gives a child a place of its own: an empty
+        hung the same way tells it, before and after.
+        """
+        import bpy
+        from mathutils import Matrix
+
+        hung = {
+            child: (child.matrix_parent_inverse.copy(), {name: tuple(getattr(child, name)) for name in CoreUtils._TRANSFORM})
+            for child in bpy.data.objects
+            if child.parent in parents
+        }
+        tells = {}
+        try:
+            for child in hung:
+                if child.parent_type in ("OBJECT", "ARMATURE", "LATTICE") and child.parent.type != "CURVE":
+                    continue
+                tells[child] = empty = bpy.data.objects.new("hung", None)
+                bpy.context.scene.collection.objects.link(empty)
+                empty.parent, empty.parent_type = child.parent, child.parent_type
+                empty.parent_bone, empty.parent_vertices = child.parent_bone, child.parent_vertices
+            layer = CoreUtils._active_view_layer()
+            if tells:
+                layer.update()
+            stood = {child: empty.matrix_world.copy() for child, empty in tells.items()}
+            yield
+            for child, (inverse, channels) in hung.items():
+                if child not in tells:
+                    child.matrix_parent_inverse = moved(child.parent) @ inverse
+                for name, value in channels.items():
+                    setattr(child, name, value)
+            for empty in tells.values():  # a child too: the operator wrote it
+                empty.matrix_parent_inverse = empty.matrix_basis = Matrix()
+            if tells:
+                layer.update()
+            for child, empty in tells.items():
+                child.matrix_parent_inverse = empty.matrix_world.inverted_safe() @ stood[child] @ hung[child][0]
+        finally:
+            bpy.data.batch_remove(list(tells.values()))
+
+    @classmethod
+    def _shift_keyed_location(cls, obj, moved):
+        """Moves the keys of *obj*'s location by *moved*, or they would put it back at the next frame. An action
+        others play is copied first."""
+        import blendertk as btk
+
+        def keyed() -> list:
+            return [fc for fc in CoreUtils.animating_fcurves(obj) if fc.data_path == "location"]
+
+        if moved.length and keyed():
+            CoreUtils._own_action(obj)
+            btk.AnimUtils.shift_key_values(
+                {fc: [(key.co[0], moved[fc.array_index]) for key in fc.keyframe_points] for fc in keyed()}
+            )
+
+    @staticmethod
+    def _by_depth(objects) -> list:
+        """*objects* in lists, each parent in an earlier one than what is under it."""
+        rows = {}
+        for obj in objects:
+            depth, over = 0, obj.parent
+            while over:
+                depth, over = depth + 1, over.parent
+            rows.setdefault(depth, []).append(obj)
+        return [rows[depth] for depth in sorted(rows)]
+
+    @classmethod
+    def _move_origins(cls, objects, tool, move) -> list:
+        """Runs *move*, an ``origin_set`` of what is selected, on those of *objects* whose origin can move, and
+        answers them, selected.
+
+        Their linked duplicates have the new origin too, since the mesh is theirs: each is moved so that its
+        points stay, as does what is under any of them, and *tool* names one not given whose points move even
+        so, since something acts about its origin. The keys of a location take what is written over them. One
+        whose location, or a duplicate's, a driver or the NLA plays is left out, and *tool* says so; so is one
+        too flat to tell where its duplicates go. A stored location goes: it was of the old origin.
+        """
+        from mathutils import Matrix
+
+        of_one_mesh = cls._of_one_mesh()
+
+        def names(those) -> str:
+            return ", ".join(obj.name for obj in those)
+
+        def is_held(obj) -> bool:
+            drivers = obj.animation_data.drivers if obj.animation_data else ()
+            return any(fc.data_path == "location" for fc in (*drivers, *cls._nla_fcurves(obj)))
+
+        held = [obj for obj in objects if any(map(is_held, of_one_mesh(obj)))]
+        if held:
+            print(f"[{tool}] Skipped {names(held)}: a driver or the NLA plays the location, or a linked duplicate's.")
+        with CoreUtils._operating_on([o for o in objects if o not in held], tool) as taken:
+            # The operator moves one object of each mesh; the others follow from what it did there.
+            leads = {obj.data or obj: obj for obj in sorted(reversed(taken), key=CoreUtils._is_flat, reverse=True)}
+            flat = [o for o in taken if CoreUtils._is_flat(leads[o.data or o]) and len(of_one_mesh(o)) > 1]
+            if flat:
+                print(f"[{tool}] Skipped {names(flat)}: a scale is zero, so where a linked duplicate goes is unknown.")
+            taken = [obj for obj in taken if obj not in flat]
+            along = {other for obj in taken for other in of_one_mesh(obj) if other not in taken and cls._plays_about(other)}
+            if along:
+                print(f"[{tool}] Moves {names(along)} too: a linked duplicate, played about the origin it shares.")
+            # What is under another goes first, measured from a parent that stands.
+            for row in reversed(cls._by_depth([obj for obj in leads.values() if obj not in flat])):
+                was = {other: other.location.copy() for obj in row for other in of_one_mesh(obj)}
+                steps = {}  # how far each origin went, in the space of its own points
+                CoreUtils.select(row)
+                with cls._children_staying(was, lambda over: Matrix.Translation(-steps[over.data or over])):
+                    move()
+                    for obj in row:
+                        steps[obj.data or obj] = obj.matrix_basis.to_3x3().inverted_safe() @ (obj.location - was[obj])
+                for obj, before in was.items():
+                    if obj not in row or obj.parent in was:
+                        obj.location = before + obj.matrix_basis.to_3x3() @ steps[obj.data or obj]
+                    cls._shift_keyed_location(obj, obj.location - before)
+                cls._invalidate_location_bake(list(was))
+                CoreUtils._active_view_layer().update()
+            if taken:
+                CoreUtils.select(taken)
+        return taken
+
+    @classmethod
+    def _center_if_still(cls, objects, mode="object"):
+        """:meth:`XformUtils.center_pivot` of what a tool made, as a step beside its work -- mirror of mayatk's.
+
+        Not of one whose points would move, or a linked duplicate's (:meth:`_plays_about`).
+        """
+        of_one_mesh = cls._of_one_mesh()
+        still = [obj for obj in objects if not any(map(cls._plays_about, of_one_mesh(obj)))]
+        XformUtils.center_pivot(still, mode=mode)
 
     @staticmethod
     def _is_multi_user(obj):
@@ -165,26 +395,8 @@ class _XformUtilsInternal(object):
 
     @staticmethod
     def _connected_edge_sets(edges):
-        """Group ``edges`` into connected sets (union-find over shared verts)."""
-        parent = {e: e for e in edges}
-
-        def find(x):
-            while parent[x] is not x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        vert_owner = {}
-        for e in edges:
-            for v in e.verts:
-                if v in vert_owner:
-                    parent[find(e)] = find(vert_owner[v])
-                else:
-                    vert_owner[v] = e
-        groups = {}
-        for e in edges:
-            groups.setdefault(find(e), []).append(e)
-        return list(groups.values())
+        """Group ``edges`` into connected sets (those that share a vert)."""
+        return ptk.IterUtils.group_by_shared(edges, lambda e: e.verts)
 
     @staticmethod
     def _as_point(value):
@@ -273,7 +485,9 @@ class XformUtils(_XformUtilsInternal):
         The scene's first frame (``frame_start``, the range an export reads),
         whatever frame the file was saved on: a lightmap bake renders there and
         its record is read there, and an export writes its rest transforms
-        there. Nested, it stays put. As a decorator it brackets each call.
+        there. Nested, it stays put. As a decorator it brackets each call. What a
+        person set and did not key is as they left it after, whatever the block
+        plays (:meth:`CoreUtils.preserved_unkeyed`).
 
         A playing timeline is left playing, unlike mayatk's, which stops it:
         Blender steps playback only on its window manager's timer events, which
@@ -288,14 +502,15 @@ class XformUtils(_XformUtilsInternal):
             return
         now, sub = scene.frame_current, scene.frame_subframe
         rest = scene.frame_start
-        if now == rest and not sub:
-            yield
-            return
-        scene.frame_set(rest)
-        try:
-            yield
-        finally:
-            scene.frame_set(now, subframe=sub)
+        with CoreUtils.preserved_unkeyed():
+            if now == rest and not sub:
+                yield
+                return
+            CoreUtils.frame_player(scene)(rest)
+            try:
+                yield
+            finally:
+                CoreUtils.frame_player(scene)(now, sub)
 
     #: The channels whose animation moves an object, and everything parented to it.
     MOVING_CHANNELS = frozenset(
@@ -337,12 +552,7 @@ class XformUtils(_XformUtilsInternal):
             if key not in read:
                 ad = getattr(owner, "animation_data", None)
                 found = [] if ad is None else list(ad.drivers) + CoreUtils.animating_fcurves(owner)
-                for track in ad.nla_tracks if ad is not None else ():
-                    for strip in track.strips if not track.mute else ():
-                        action, slot = CoreUtils._animating(strip)
-                        if action is not None and not strip.mute:
-                            found += CoreUtils._slot_fcurves(action, slot)
-                read[key] = found
+                read[key] = found + _XformUtilsInternal._nla_fcurves(owner)
             return read[key]
 
         def animated(owner, prefix="", channels=XformUtils.MOVING_CHANNELS) -> bool:
@@ -353,10 +563,8 @@ class XformUtils(_XformUtilsInternal):
                     continue
                 if channels is not None and path.rpartition(".")[2] not in channels:
                     continue
-                values = [k.co[1] for k in fc.keyframe_points]
-                if values and max(values) - min(values) <= 1e-6 and not fc.driver:
-                    continue  # holds one value: moves nothing
-                return True
+                if _XformUtilsInternal._varies(fc):
+                    return True
             return False
 
         def drives(obj) -> bool:
@@ -451,9 +659,9 @@ class XformUtils(_XformUtilsInternal):
         :func:`restore_transforms`; ``instance_strategy`` is the linked-data policy
         (``skip`` / ``preserve`` / ``uninstance``). ``force``, ``delete_history``,
         ``connection_strategy`` and ``from_channel_box`` are Maya's (locked
-        channels, construction history, driven channels, the channel box), with
-        nothing to act on here: accepted for the shared call and ignored. One undo
-        step.
+        channels, construction history, driven channels, the channel box): accepted
+        for the shared call and ignored. An object whose channels are keyed or driven
+        is left out and named, whatever the strategy: Maya's default. One undo step.
 
         Returns the objects actually baked -- empty when everything was skipped.
         """
@@ -569,10 +777,12 @@ class XformUtils(_XformUtilsInternal):
             if not objects:
                 return []
 
-        bpy.ops.object.select_all(action="DESELECT")
-        snapshots = []  # prior bake values (read pre-store) so a failed apply leaves no orphaned bakes
-        for o in objects:
-            if store:
+        objects = _XformUtilsInternal._freezable(objects, (location, rotation, scale))
+        with CoreUtils._operating_on(objects, "freeze_transforms") as objects:
+            if not objects:
+                return []
+            snapshots = []  # prior bake values (read pre-store) so a failed apply leaves no orphaned bakes
+            for o in objects if store else ():
                 snapshots.append(
                     (
                         o,
@@ -583,29 +793,32 @@ class XformUtils(_XformUtilsInternal):
                     )
                 )
                 _XformUtilsInternal._store_bakes(o, location, rotation, scale)
-            o.select_set(True)
-        bpy.context.view_layer.objects.active = objects[0]
-        # A location-only apply leaves every normal alone.
-        held = (
-            _XformUtilsInternal._hold_custom_normals(objects)
-            if (rotation or scale)
-            else {}
-        )
-        try:
-            bpy.ops.object.transform_apply(
-                location=location, rotation=rotation, scale=scale
+            # A location-only apply leaves every normal alone.
+            held = (
+                _XformUtilsInternal._hold_custom_normals(objects)
+                if (rotation or scale)
+                else {}
             )
-        except Exception:  # e.g. "Cannot apply to a multi user" — undo the just-stamped bakes and re-raise
-            for o, snap in snapshots:
-                for k, prev in snap.items():
-                    if prev is None:
-                        if k in o:
-                            del o[k]
-                    else:
-                        o[k] = prev
-            raise
-        _XformUtilsInternal._put_custom_normals(held)
-        return objects
+            baked = set()
+            try:
+                for row in _XformUtilsInternal._by_depth(objects):
+                    was = {o: o.matrix_basis.copy() for o in row}
+                    CoreUtils.select(row)
+                    with _XformUtilsInternal._children_staying(was, lambda o: o.matrix_basis.inverted_safe() @ was[o]):
+                        bpy.ops.object.transform_apply(location=location, rotation=rotation, scale=scale)
+                    baked.update(row)
+                CoreUtils.select(objects)
+            except Exception:  # e.g. "Cannot apply to a multi user" — undo the just-stamped bakes and re-raise
+                for o, snap in snapshots:
+                    for k, prev in snap.items() if o not in baked else ():
+                        if prev is None:
+                            if k in o:
+                                del o[k]
+                        else:
+                            o[k] = prev
+                raise
+            _XformUtilsInternal._put_custom_normals(held)
+            return objects
 
     @staticmethod
     @CoreUtils.undoable
@@ -630,7 +843,9 @@ class XformUtils(_XformUtilsInternal):
         SKIPPED (named on stdout) and keeps its bake history, because the restore
         writes the datablock and every linked duplicate would move with it —
         ``freeze_transforms`` refuses the same state. Break the link first
-        (``NodeUtils.uninstance``) to restore in place. A bake whose delta is the
+        (``NodeUtils.uninstance``) to restore in place. So is one a library holds, or
+        that a turn, a size or a constraint plays, and it is named; the keys of a
+        location move with it. A bake whose delta is the
         identity writes nothing and is still consumed, so it cannot strand."""
         import bpy
         from mathutils import Matrix, Quaternion, Vector
@@ -668,13 +883,17 @@ class XformUtils(_XformUtilsInternal):
 
         targets.sort(key=_depth)
 
+        def stored(obj) -> tuple:
+            return (
+                bake_t in obj and "translate" in target_channels,
+                bake_r in obj and "rotate" in target_channels,
+                bake_s in obj and "scale" in target_channels,
+            )
+
+        targets = [obj for obj in targets if any(stored(obj))]
         restored = []
-        for obj in targets:
-            has_t = bake_t in obj and "translate" in target_channels
-            has_r = bake_r in obj and "rotate" in target_channels
-            has_s = bake_s in obj and "scale" in target_channels
-            if not (has_t or has_r or has_s):
-                continue
+        for obj in CoreUtils._editable(targets, "restore_transforms", data=True):
+            has_t, has_r, has_s = stored(obj)
             old_basis = obj.matrix_basis.copy()
             loc, rot, scl = old_basis.decompose()
             if has_t:
@@ -684,6 +903,9 @@ class XformUtils(_XformUtilsInternal):
             if has_s:
                 scl = Vector([obj[bake_s][i] * scl[i] for i in range(3)])
             new_basis = Matrix.LocRotScale(loc, rot, scl)
+            if min(map(abs, scl)) < 1e-9:
+                print(f"[restore_transforms] Skipped {obj.name}: a scale is zero.")
+                continue
             # One delta undoes both halves of the freeze: the geometry bake, and
             # the compensation freeze (transform_apply) folded into each child's
             # matrix_parent_inverse to keep children in place. Invert that or
@@ -708,12 +930,19 @@ class XformUtils(_XformUtilsInternal):
                     f"NodeUtils.uninstance([{obj.name!r}]) first to restore in place."
                 )
                 continue
-            if obj.data is not None and hasattr(obj.data, "transform"):
-                obj.data.transform(delta)
-                obj.data.update()
-            obj.matrix_basis = new_basis
-            for child in obj.children:
-                child.matrix_parent_inverse = delta @ child.matrix_parent_inverse
+            if not Matrices.is_identity(delta) and not _XformUtilsInternal._freezable(
+                [obj], (has_t, has_r, has_s), "restore_transforms", shifts=True
+            ):
+                continue
+            with _XformUtilsInternal._children_staying([obj], lambda _parent: delta):
+                if obj.data is not None and hasattr(obj.data, "transform"):
+                    if hasattr(obj.data, "shape_keys"):
+                        obj.data.transform(delta, shape_keys=True)
+                    else:
+                        obj.data.transform(delta)
+                    getattr(obj.data, "update", obj.data.update_tag)()
+                obj.matrix_basis = new_basis
+            _XformUtilsInternal._shift_keyed_location(obj, loc - old_basis.translation)
             if delete_attrs:
                 # Only the consumed channels — unrestored bake history stays
                 # available for future restore calls (the mayatk contract).
@@ -862,12 +1091,15 @@ class XformUtils(_XformUtilsInternal):
         ``origin``: first move the object to the world origin. ``center_pivot``: re-center the
         object origin on its geometry bbox afterwards. ``freeze_transforms``: then bake the
         location (mayatk's freezes every channel). ``objects`` None takes the selection; the
-        objects end selected. One undo step. Returns the objects dropped, ``[]`` (nothing
-        runs) with nothing selected.
+        objects end selected. An object whose location is locked, or played by a constraint or a
+        driver, is left out, and said. No key is
+        written: where the location is keyed, its keys move the object back as time goes on. One
+        undo step. Returns the objects dropped, ``[]`` (nothing runs) with nothing selected.
         """
         import bpy
 
-        for obj in (o for o in ptk.make_iterable(objects) if o):
+        dropped = _XformUtilsInternal._movable(objects, "drop_to_grid")
+        for obj in dropped:
             if origin:  # move to the world origin (round-trip matrix_world so parented objects reach it)
                 m = obj.matrix_world.copy()
                 m.translation = (0.0, 0.0, 0.0)
@@ -881,14 +1113,13 @@ class XformUtils(_XformUtilsInternal):
             m.translation.z -= z
             obj.matrix_world = m
             bpy.context.view_layer.update()  # refresh matrix_world for downstream reads
-            if (
-                center_pivot
-            ):  # bool param; reach the helper via the class (name is shadowed here)
-                XformUtils.center_pivot(obj, mode="object")
-        dropped = [o for o in ptk.make_iterable(objects) if o]
-        if freeze_transforms and dropped:  # the param shadows the method: via the class
+        # Both params shadow a method, which is reached through the class.
+        if center_pivot and dropped:
+            XformUtils.center_pivot(dropped, mode="object")
+        if freeze_transforms and dropped:
             XformUtils.freeze_transforms(dropped, location=True, rotation=False, scale=False)
-        CoreUtils.select(dropped)
+        if dropped:
+            CoreUtils.select(dropped)
         return dropped
 
     @staticmethod
@@ -904,8 +1135,10 @@ class XformUtils(_XformUtilsInternal):
         context — its sibling ``transfer_pivot`` was guarded; this one wasn't.
 
         This is the ONLY sanctioned origin-move entry point: it drops the stored
-        location bake afterwards (see ``_invalidate_location_bake``), which a
-        direct ``bpy.ops.object.origin_set`` call does not.
+        location bake afterwards (see ``_invalidate_location_bake``) and moves the
+        location's keys with the origin (``_move_origins``), which a direct
+        ``bpy.ops.object.origin_set`` call does not. As with Maya's pivot, a keyed turn or
+        size, a constraint and what follows the object act about the new origin from then on.
 
         ``objects`` None takes the selection, mayatk's ``center_pivot`` contract:
         returns the objects whose origins moved, ``[]`` (nothing runs) when there
@@ -918,23 +1151,22 @@ class XformUtils(_XformUtilsInternal):
         objects = [o for o in ptk.make_iterable(objects) if o]
         if not objects:
             return []
-        bpy.ops.object.select_all(action="DESELECT")
-        for o in objects:
-            o.select_set(True)
-        bpy.context.view_layer.objects.active = objects[0]
-        if mode == "cursor":
-            bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
-        elif mode == "world":
-            cursor = bpy.context.scene.cursor.location.copy()
-            bpy.context.scene.cursor.location = (0.0, 0.0, 0.0)
-            try:
+
+        def move():
+            if mode == "cursor":
                 bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
-            finally:
-                bpy.context.scene.cursor.location = cursor
-        else:
-            otype, center = _ORIGIN_MODES.get(mode, _ORIGIN_MODES["object"])
-            bpy.ops.object.origin_set(type=otype, center=center)
-        _XformUtilsInternal._invalidate_location_bake(objects)
+            elif mode == "world":
+                cursor = bpy.context.scene.cursor.location.copy()
+                bpy.context.scene.cursor.location = (0.0, 0.0, 0.0)
+                try:
+                    bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
+                finally:
+                    bpy.context.scene.cursor.location = cursor
+            else:
+                otype, center = _ORIGIN_MODES.get(mode, _ORIGIN_MODES["object"])
+                bpy.ops.object.origin_set(type=otype, center=center)
+
+        objects = _XformUtilsInternal._move_origins(objects, "center_pivot", move)
         bpy.context.view_layer.update()  # refresh matrix_world for downstream reads
         return objects
 
@@ -963,7 +1195,8 @@ class XformUtils(_XformUtilsInternal):
         mtk's mirror= (orientation-conjugation stays N/A: a point origin has no orientation).
         Returns the target objects (selected afterward when requested); ``[]``
         when fewer than two objects are given. ``bake`` is taken for mtk's
-        signature: a Blender origin is always baked.
+        signature: a Blender origin is always baked. As with Maya's pivot, a keyed turn or size,
+        a constraint and what follows a target act about the new origin from then on.
 
         ``objects`` None takes the selection with the ACTIVE object as the source
         (Blender's convention for a source and its targets; mayatk's is the first
@@ -998,21 +1231,13 @@ class XformUtils(_XformUtilsInternal):
                         idx = "xyz".index(axis)
                         pos[idx] = -pos[idx]
                     scene.cursor.location = pos
-                    for t in targets:
-                        bpy.ops.object.select_all(action="DESELECT")
-                        t.select_set(True)
-                        bpy.context.view_layer.objects.active = t
-                        bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
+                    targets = _XformUtilsInternal._move_origins(
+                        targets, "transfer_pivot", lambda: bpy.ops.object.origin_set(type="ORIGIN_CURSOR")
+                    )
         finally:
             scene.cursor.location = saved_cursor
         if select_targets_after_transfer:
-            bpy.ops.object.select_all(action="DESELECT")
-            for o in targets:
-                try:
-                    o.select_set(True)
-                except (RuntimeError, ReferenceError):
-                    pass
-            bpy.context.view_layer.objects.active = targets[0]
+            CoreUtils.select(targets)
         bpy.context.view_layer.update()
         return targets
 
@@ -1063,7 +1288,8 @@ class XformUtils(_XformUtilsInternal):
 
         Raises:
             ValueError: An unknown *pivot_type* or *mode*; or every object's data
-                is linked (multi-user) and cannot be baked.
+                is linked (multi-user, or a library's) or its rotation animated
+                or constrained, and cannot be baked.
             RuntimeError: Blender refused to leave an object's mode.
         """
         import bpy
@@ -1093,17 +1319,15 @@ class XformUtils(_XformUtilsInternal):
         targets = [o for o in objects if o.type in XformUtils._ROTATION_BAKEABLE]
         if not targets:
             return False
-        CoreUtils.ensure_object_mode()
-        # The selection is read and restored through the window's view layer
-        # (windowless, ``context.view_layer`` is the scene's default layer).
-        with CoreUtils.window_context_override(), CoreUtils.preserved_selection():
+        with CoreUtils.preserved_selection():
             baked = XformUtils.freeze_transforms(
                 targets, location=False, rotation=True, scale=False, store=True
             )
         if not baked:
             raise ValueError(
-                "World-Aligned Pivot skipped every object: linked (multi-user) data "
-                "cannot be baked. Make the objects single-user first."
+                "World-Aligned Pivot skipped every object: linked data (multi-user, or a "
+                "library's) and a keyed, driven or constrained rotation cannot be baked. Make the "
+                "objects single-user or local first, or clear what turns them."
             )
         return True
 
@@ -1117,14 +1341,13 @@ class XformUtils(_XformUtilsInternal):
         ``orientation`` is taken for its signature: an origin has no orientation of
         its own (:func:`world_align_pivot` world-aligns the axes).
 
-        Returns the objects (``None``: the selection); ``[]`` with none. One undo step.
+        Returns the objects baked (``None``: the selection); ``[]`` with none. One whose location
+        a driver or the NLA plays is left as it is, and said. One undo step.
         """
         if objects is None:
             objects = CoreUtils.selected_objects()
         objects = [o for o in ptk.make_iterable(objects) if o]
-        if objects and position:
-            XformUtils.center_pivot(objects, mode="cursor")
-        return objects
+        return XformUtils.center_pivot(objects, mode="cursor") if objects and position else objects
 
     @staticmethod
     def get_pivot_modes():
@@ -1566,14 +1789,8 @@ class XformUtils(_XformUtilsInternal):
             for k, flag in XformUtils._SNAP_FLAGS.items():
                 setattr(ts, flag, effective[k])
             ts.use_snap = any(effective.values())
-            if ts.use_snap and not (
-                _XformUtilsInternal._snap_elements()
-                or _XformUtilsInternal._snap_individual()
-            ):
-                try:
-                    ts.snap_elements = {"INCREMENT"}
-                except AttributeError:  # 4.x split: snap_elements_base/_individual
-                    ts.snap_elements_base = {"INCREMENT"}
+            if ts.use_snap and not ts.snap_elements:
+                ts.snap_elements = {"INCREMENT"}
         if increment is not None and kind == "rotate":
             ts.snap_angle_increment_3d = math.radians(increment)
         return XformUtils.get_transform_snap()[kind]
@@ -1586,13 +1803,12 @@ class XformUtils(_XformUtilsInternal):
         FACE_NEAREST projection for Make Live)."""
         import bpy
 
-        use_snap = bpy.context.scene.tool_settings.use_snap
-        elements = _XformUtilsInternal._snap_elements() if use_snap else set()
-        individual = _XformUtilsInternal._snap_individual() if use_snap else set()
+        ts = bpy.context.scene.tool_settings
+        elements = ts.snap_elements if ts.use_snap else ()  # the individual ones too
         return {
             "edge": "EDGE" in elements,
             "surface": "FACE" in elements,
-            "live": "FACE_NEAREST" in individual,
+            "live": "FACE_NEAREST" in elements,
         }
 
     @staticmethod
@@ -1621,16 +1837,9 @@ class XformUtils(_XformUtilsInternal):
             ts.use_snap = False
             return XformUtils.get_transform_constraint()
         if kind == "live":
-            try:  # 4.0+: FACE_NEAREST / FACE_PROJECT live in the individual set
-                ts.snap_elements_individual = {"FACE_NEAREST"}
-            except AttributeError:  # pre-split combined property
-                ts.snap_elements = {"FACE_NEAREST"}
+            ts.snap_elements_individual = {"FACE_NEAREST"}
         else:
-            element = "EDGE" if kind == "edge" else "FACE"
-            try:
-                ts.snap_elements = {element}
-            except AttributeError:
-                ts.snap_elements_base = {element}
+            ts.snap_elements = {"EDGE" if kind == "edge" else "FACE"}
         ts.use_snap = True
         ts.use_snap_translate = True
         return XformUtils.get_transform_constraint()
@@ -1675,8 +1884,9 @@ class XformUtils(_XformUtilsInternal):
 
         With *preserve*, every ``rotation_euler`` key is re-solved in the new
         order (the pose AT each key is unchanged; each solution chained to the
-        previous one, so the curves do not flip) -- an unkeyed object re-solves
-        in place. Between keys the interpolation runs in the new order.
+        previous one, so the curves do not flip; another object that plays the
+        same keys keeps them) -- an unkeyed object re-solves in place, and so does one whose
+        curves are muted, its keys beside it. Between keys the interpolation runs in the new order.
 
         Parameters:
             objects (obj/str/list): The objects (or names) to change.
@@ -1687,8 +1897,8 @@ class XformUtils(_XformUtilsInternal):
 
         Returns:
             (list): The objects that changed. A quaternion / axis-angle object,
-            one whose rotation a driver owns, and one with a locked rotation
-            channel are skipped with a warning.
+            one whose rotation a driver owns, one with a locked rotation channel
+            and one with some of its rotation curves muted are skipped with a warning.
 
         Raises:
             ValueError: *order* is neither a rotate order nor "auto".
@@ -1706,6 +1916,9 @@ class XformUtils(_XformUtilsInternal):
                 f"Invalid rotate order {order!r}; expected one of {orders}."
             )
 
+        def rotation_curves(obj):
+            return {fc.array_index: fc for fc in btk.AnimUtils.get_fcurves(obj) if fc.data_path == "rotation_euler"}
+
         def resolved(poses, mode):
             out, prev = [], None
             for e in poses:
@@ -1715,10 +1928,7 @@ class XformUtils(_XformUtilsInternal):
             return out
 
         changed = []
-        for obj in ptk.make_iterable(objects):
-            obj = bpy.data.objects.get(obj) if isinstance(obj, str) else obj
-            if obj is None:
-                continue
+        for obj in CoreUtils._editable(CoreUtils.get_objects(objects), "set_rotate_order"):
             old = obj.rotation_mode.lower()
             if old not in orders:
                 print(
@@ -1734,11 +1944,15 @@ class XformUtils(_XformUtilsInternal):
                 changed.append(obj)
                 continue
             drivers = obj.animation_data.drivers if obj.animation_data else []
+            curves = rotation_curves(obj)
+            muted = {fc.mute or bool(fc.group and fc.group.mute) for fc in curves.values()}
             reason = (
                 "driven"
                 if any(d.data_path == "rotation_euler" for d in drivers)
                 else "locked"
                 if any(obj.lock_rotation)
+                else "muted in part"
+                if len(muted) > 1
                 else None
             )
             if reason:
@@ -1746,12 +1960,7 @@ class XformUtils(_XformUtilsInternal):
                     f"[set_rotate_order] Skipped '{obj.name}': its rotation is {reason}."
                 )
                 continue
-            curves = {
-                fc.array_index: fc
-                for fc in btk.AnimUtils.get_fcurves(obj)
-                if fc.data_path == "rotation_euler"
-            }
-            if not curves:
+            if not curves or auto and True in muted:
                 if not auto:
                     # The setter keeps the channels, not the pose (measured, 5.1:
                     # (0.3, 0.6, 0.9) XYZ -> ZYX turned the object up to 0.48), so
@@ -1792,6 +2001,9 @@ class XformUtils(_XformUtilsInternal):
                 target = name
             mode = target.upper()
             solved = resolved(poses, mode)
+            shown = resolved([obj.rotation_euler.copy()], mode)[0]
+            CoreUtils._own_action(obj)
+            curves = rotation_curves(obj)
             obj.rotation_mode = mode
             for i in range(3):
                 fc = curves.get(i)
@@ -1812,5 +2024,9 @@ class XformUtils(_XformUtilsInternal):
                     kp.handle_right.y += delta
                 if fc is not None:
                     fc.update()
+            now = bpy.context.scene.frame_current_final
+            for i, fc in rotation_curves(obj).items():  # Blender plays no keys on what it does not show
+                fc.mute = fc.mute or True in muted
+                obj.rotation_euler[i] = shown[i] if fc.mute else fc.evaluate(now)
             changed.append(obj)
         return changed

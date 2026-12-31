@@ -1,503 +1,217 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Geometry analysis and matching logic for AutoInstancer (bpy adapter).
+"""The auto-instancer's geometry matching over Blender meshes.
 
-The verification pipeline itself (3-stage compare, PCA basis stabilization,
-eigenvalue signatures) is the shared DCC-neutral implementation in
-``pythontk.PointCloud`` — this module only extracts mesh data from bpy and
-converts matrices. scipy is an optional accelerator: without it pythontk
-falls back to a brute-force scorer (slower; off-grid spins around a
-symmetric axis may fail at tight tolerance — install scipy into Blender's
-Python via the blenderpy package manager for full fidelity).
+What makes two meshes, or two hierarchies of them, one is pythontk's
+``GeometryMatcherBase``; :class:`BlenderGeometryMatcherHost` is what it reads of the
+scene. A node is an object, a mesh its datablock.
 
-Matrix conventions: pythontk returns flat 16-element ROW-MAJOR matrices
-(row-vector, translation in row 3); Blender's ``mathutils.Matrix`` is
-column-vector. The relative transform is stored as a ``mathutils.Matrix``
-``rel`` such that placing an instance is ``matrix_world @ rel`` (the
-column-convention equivalent of Maya's ``rel * target_matrix``).
+A matrix is a ``mathutils.Matrix``, for column vectors, where the model's rows are for
+row vectors: the transform that lays one mesh on another places an instance as
+``matrix_world @ transform``.
 """
 
 from __future__ import annotations
 
-import logging
-from typing import Optional, Tuple, Union
+from typing import Any, Dict, Hashable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
-import pythontk as ptk
+from pythontk.core_utils.engines.instancing.geometry_matcher import (
+    GeometryMatcherBase,
+)
 
-logger = logging.getLogger(__name__)
 
 
-class _GeometryMatcherInternal(object):
-    """Internal helpers for GeometryMatcher."""
+class BlenderGeometryMatcherHost:
+    """pythontk's ``GeometryMatcherHost`` over Blender's objects and mesh datablocks."""
+
+    KEPT_APART = ("attribute", "edges", "loose", "vertex")
 
     @staticmethod
-    def _flat_rm_to_matrix(flat):
-        """Row-major 16-float list -> column-convention ``mathutils.Matrix``."""
+    def _read(items: Any, attribute: str, width: int) -> np.ndarray:
+        """*attribute* of every one of *items*, ``(n, width)``, in one call."""
+        values = np.empty(len(items) * width, dtype=np.float32)
+        items.foreach_get(attribute, values)
+        return values.astype(np.float64).reshape(-1, width)
+
+    def kind(self, node: Any) -> Optional[Hashable]:
+        """*node*'s type; an empty is a group, whatever it shows."""
+        return None if node.type == "EMPTY" else node.type
+
+    def mesh(self, node: Any) -> Any:
+        mesh = node.data if getattr(node, "type", None) == "MESH" else None
+        return mesh if mesh and len(mesh.vertices) else None
+
+    def counts(self, mesh: Any) -> Tuple[int, int, int]:
+        return len(mesh.vertices), len(mesh.edges), len(mesh.polygons)
+
+    def points(self, mesh: Any) -> np.ndarray:
+        return self._read(mesh.vertices, "co", 3)
+
+    def world_points(self, node: Any, mesh: Any) -> np.ndarray:
+        rows = self.rows(node.matrix_world)
+        return self.points(mesh) @ rows[:3, :3] + rows[3, :3]
+
+    def corner_normals(self, mesh: Any) -> Optional[np.ndarray]:
+        """``corner_normals`` has the normals drawn: custom ones and sharp edges."""
+        if not len(mesh.loops):
+            return None
+        return self._read(mesh.corner_normals, "vector", 3)
+
+    def uv_sets(self, mesh: Any) -> List[str]:
+        """The one that is rendered first, wherever it stands."""
+        layers = sorted(mesh.uv_layers, key=lambda layer: not layer.active_render)
+        return [layer.name for layer in layers]
+
+    def uvs(self, mesh: Any, name: str) -> np.ndarray:
+        return self._read(mesh.uv_layers[name].uv, "vector", 2)
+
+    def materials(self, node: Any, mesh: Any) -> Set[str]:
+        """The materials of *node*'s slots, which an object may hold over its mesh's."""
+        return {slot.material.name for slot in node.material_slots if slot.material}
+
+    def faces(self, mesh: Any) -> Tuple[np.ndarray, np.ndarray]:
+        corners = np.empty(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("loop_total", corners)
+        vertices = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("vertex_index", vertices)
+        return corners, vertices
+
+    def face_materials(self, node: Any, mesh: Any) -> np.ndarray:
+        """A face whose slot is past the last wears the last one's, as Blender draws it."""
+        names = [s.material.name if s.material else "" for s in node.material_slots]
+        slots = np.empty(len(mesh.polygons), dtype=np.int32)
+        mesh.polygons.foreach_get("material_index", slots)
+        return np.array(names or [""])[slots.clip(0, max(len(names) - 1, 0))]
+
+    #: The attributes the points, faces, normals and materials are read from.
+    _READ = frozenset(
+        ("position", "material_index", "custom_normal", "sharp_edge", "sharp_face")
+    )
+    #: The modifiers that go by the numbers of the mesh they were bound or set up on.
+    _BOUND = frozenset(
+        ("CLOTH", "CORRECTIVE_SMOOTH", "HOOK", "LAPLACIANDEFORM", "MESH_DEFORM")
+        + ("MULTIRES", "PARTICLE_SYSTEM", "SOFT_BODY", "SURFACE_DEFORM")
+    )
+
+    def carried(self, node: Any, mesh: Any) -> Dict[str, Any]:
+        """A keyed mesh is no other's twin, nor is one its object's modifiers or children
+        go by the numbers of."""
+        held: Dict[str, Any] = {}
+        shapes = mesh.shape_keys
+        if mesh.animation_data or (shapes and shapes.animation_data):
+            held["keys or drivers"] = mesh
+        if any(modifier.type in self._BOUND for modifier in node.modifiers):
+            held["bound modifiers"] = mesh
+        if node in self.vertex_parents():
+            held["followers"] = mesh
+
+        if shapes:
+            held["shape keys"] = (shapes.use_relative,) + tuple(
+                (k.name, k.relative_key.name, k.value, k.mute, k.vertex_group)
+                for k in shapes.key_blocks
+            )
+            for key in shapes.key_blocks:
+                held[f"shape keys {key.name}"] = self._read(key.points, "co", 3)
+        held.update(self._weights(node, mesh))
+
+        used = np.empty(len(mesh.loops), dtype=np.int32)
+        mesh.loops.foreach_get("edge_index", used)
+        loose = np.bincount(used, minlength=len(mesh.edges)) == 0
+        if loose.any():
+            held["loose edges"] = self._read(mesh.edges, "vertices", 2)[loose]
+        layers = set(mesh.uv_layers.keys())
+        for attribute in mesh.attributes:
+            name = attribute.name
+            if name in self._READ or name in layers or name.startswith("."):
+                continue
+            values = self._values(attribute)
+            if isinstance(values, tuple) or values.any():
+                held[f"attribute {name}"] = values
+                if attribute.domain == "EDGE":
+                    held["edges"] = self._read(mesh.edges, "vertices", 2)
+        if mesh.keys():
+            held["custom properties"] = {
+                name: getattr(value, "to_dict", getattr(value, "to_list", lambda: value))()
+                for name, value in mesh.items()
+            }
+        return held
+
+    @staticmethod
+    def vertex_parents() -> Set[Any]:
+        """The objects a child is parented to a vertex of. ``Object.children`` walks the
+        whole file a call; this reads it in one, and most files have none."""
+        import bpy
+
+        types = np.empty(len(bpy.data.objects), dtype=np.int32)
+        bpy.data.objects.foreach_get("parent_type", types)
+        kinds = bpy.types.Object.bl_rna.properties["parent_type"].enum_items
+        if not any((types == kinds[name].value).any() for name in ("VERTEX", "VERTEX_3")):
+            return set()
+        return {o.parent for o in bpy.data.objects if "VERTEX" in o.parent_type}
+
+    @staticmethod
+    def _weights(node: Any, mesh: Any) -> Dict[str, Any]:
+        """What each vertex weighs in each of *node*'s groups that has any, and which
+        those are: the mesh holds a group's number, the object its name."""
+        found: Dict[int, np.ndarray] = {}
+        for vertex in mesh.vertices if node.vertex_groups else ():
+            for entry in vertex.groups:
+                if entry.group not in found:
+                    found[entry.group] = np.zeros(len(mesh.vertices))
+                found[entry.group][vertex.index] = entry.weight
+        if not found:
+            return {}
+        names = [group.name for group in node.vertex_groups]
+        used = sorted(at for at in found if at < len(names))
+        return {
+            "vertex groups": tuple((at, names[at]) for at in used),
+            "vertex weights": np.array([found[at] for at in used]),
+        }
+
+    @classmethod
+    def _values(cls, attribute: Any) -> Any:
+        """All that *attribute* holds: an array, or a tuple of text."""
+        if not len(attribute.data):
+            return ()
+        rules = attribute.data[0].bl_rna.properties
+        field = next(name for name in ("vector", "color", "value") if name in rules)
+        if rules[field].type == "STRING":
+            return tuple(item.value for item in attribute.data)
+        return cls._read(attribute.data, field, max(rules[field].array_length, 1))
+
+    def signature_points(
+        self, node: Any, points: np.ndarray, any_size: bool
+    ) -> Optional[np.ndarray]:
+        """*points*, or none where any size may match: at a step of the signature's
+        rounding a resized copy can sign apart from its twin, so there the counts alone
+        sign and more pairs are compared."""
+        return None if any_size else points
+
+    def children(self, node: Any) -> Sequence[Any]:
+        return node.children
+
+    def offset(self, node: Any) -> Tuple[float, float, float]:
+        return tuple(node.matrix_local.translation)
+
+    def local_rows(self, node: Any) -> np.ndarray:
+        return self.rows(node.matrix_local)
+
+    def matrix(self, rows: Sequence[float]) -> Any:
         from mathutils import Matrix
 
-        return Matrix(np.array(flat, dtype=float).reshape(4, 4).T.tolist())
+        return Matrix(np.asarray(rows, dtype=float).reshape(4, 4).T.tolist())
 
-    @staticmethod
-    def _matrix_to_np_rm(matrix) -> np.ndarray:
-        """``mathutils.Matrix`` -> row-major numpy 4x4 (row-vector convention)."""
+    def rows(self, matrix: Any) -> np.ndarray:
         return np.array(matrix, dtype=float).T
 
-    @staticmethod
-    def _mesh(obj):
-        """The object's mesh datablock, or ``None`` for non-mesh objects."""
-        if obj is None or getattr(obj, "type", None) != "MESH":
-            return None
-        return obj.data
 
+class GeometryMatcher(GeometryMatcherBase):
+    """pythontk's ``GeometryMatcherBase`` bound to :class:`BlenderGeometryMatcherHost`.
 
-class GeometryMatcher(_GeometryMatcherInternal):
-    """Handles geometric analysis and comparison."""
+    An edit in place keeps a mesh's datablock, so what was read of it is stale: whoever
+    joins, separates or transforms one calls :meth:`invalidate`.
+    """
 
-    # Minimum mean normal dot product for a match to count as shading-
-    # compatible. Identical copies score ~1.0; a flipped symmetric twin
-    # scores ~-1.0.
-    NORMAL_AGREEMENT_THRESHOLD = 0.8
-
-    def __init__(
-        self,
-        tolerance: float = 0.001,
-        scale_tolerance: float = 0.0,
-        uv_tolerance: float = 0.001,
-        require_same_material: Union[bool, int] = True,
-        check_uvs: bool = False,
-        verbose: bool = False,
-    ):
-        self.tolerance = tolerance
-        self.scale_tolerance = scale_tolerance
-        self.uv_tolerance = uv_tolerance
-        self.require_same_material = require_same_material
-        self.check_uvs = check_uvs
-        self.verbose = verbose
-        # Discovery-phase caches — valid while the scene is static. Callers
-        # that mutate geometry between comparison batches must clear_cache().
-        # Keyed by mesh datablock name (unique within bpy.data.meshes; bpy
-        # recreates RNA wrappers per access, so wrappers can't key a dict).
-        self._points_cache: dict = {}
-        self._normals_cache: dict = {}
-        self._pair_cache: dict = {}
-
-    def clear_cache(self) -> None:
-        """Drop cached point arrays and pair results (call after scene edits)."""
-        self._points_cache.clear()
-        self._normals_cache.clear()
-        self._pair_cache.clear()
-
-    def invalidate(self, me) -> None:
-        """Drop cached data for ONE mesh datablock (call after mutating it).
-
-        Unlike Maya — where polyUnite/polySeparate create NEW shape nodes,
-        so a stale cache entry can never be re-hit — Blender's join/separate/
-        ``mesh.transform`` mutate a datablock in place under its same name.
-        Every reconstructor stage that edits a mesh must invalidate it.
-        """
-        key = me.name_full
-        self._points_cache.pop(key, None)
-        self._normals_cache.pop(key, None)
-        for pair in [k for k in self._pair_cache if key in k]:
-            del self._pair_cache[pair]
-
-    # ------------------------------------------------------------------
-    # Data extraction
-    # ------------------------------------------------------------------
-    def _object_points(self, me) -> np.ndarray:
-        """Cached object-space points for mesh datablock *me* as (N, 3)."""
-        key = me.name_full
-        pts = self._points_cache.get(key)
-        if pts is None:
-            n = len(me.vertices)
-            buf = np.empty(n * 3, dtype=np.float32)
-            me.vertices.foreach_get("co", buf)
-            pts = buf.astype(np.float64).reshape(-1, 3)
-            self._points_cache[key] = pts
-        return pts
-
-    def _object_normals(self, me) -> Optional[np.ndarray]:
-        """Cached object-space per-vertex averaged shading normals (N, 3).
-
-        ``corner_normals`` is the SHADING truth (honors custom split
-        normals and sharp edges — the analog of Maya's ``getNormals``);
-        the per-corner normals are scatter-accumulated per vertex and unit-
-        normalized. Fully-canceling vertices stay zero — their dot
-        contributes rejection, which is correct (contradictory shading).
-        """
-        key = me.name_full
-        if key in self._normals_cache:
-            return self._normals_cache[key]
-        normals = None
-        try:
-            n_loops = len(me.loops)
-            if n_loops:
-                corner = np.empty(n_loops * 3, dtype=np.float32)
-                me.corner_normals.foreach_get("vector", corner)
-                corner = corner.reshape(-1, 3).astype(np.float64)
-                loop_verts = np.empty(n_loops, dtype=np.int64)
-                me.loops.foreach_get("vertex_index", loop_verts)
-                acc = np.zeros((len(me.vertices), 3))
-                np.add.at(acc, loop_verts, corner)
-                lengths = np.linalg.norm(acc, axis=1)
-                nz = lengths > 1e-9
-                acc[nz] /= lengths[nz, None]
-                normals = acc
-        except Exception:
-            pass
-        self._normals_cache[key] = normals
-        return normals
-
-    def quantize(self, value: float, precision: int = 4) -> float:
-        """Round a value to a specific precision to ignore float noise."""
-        if value == 0.0:
-            return 0.0
-        return round(value, precision)
-
-    def get_pca_basis(self, obj):
-        """Stabilized PCA rotation basis for the object's mesh.
-
-        Returns a column-convention ``mathutils.Matrix`` (rotation only)
-        whose local axes align with the geometry's principal axes, or
-        ``None``. The frame is stabilized so identical geometry always
-        yields the same basis (see ``PointCloud.pca_basis``).
-        """
-        me = _GeometryMatcherInternal._mesh(obj)
-        if me is None:
-            return None
-        try:
-            pts = self._object_points(me)
-            w = np.array(obj.matrix_world, dtype=float)
-            world_pts = pts @ w[:3, :3].T + w[:3, 3]
-            flat = ptk.PointCloud.pca_basis(world_pts)
-            if flat is None:
-                return None
-            return _GeometryMatcherInternal._flat_rm_to_matrix(flat)
-        except Exception:
-            return None
-
-    # ------------------------------------------------------------------
-    # Signatures
-    # ------------------------------------------------------------------
-    def get_mesh_signature(self, obj) -> Optional[Tuple]:
-        """Lightweight signature for quick rejection.
-
-        Returns ``(verts, edges, faces, pca_sig, materials, uv_signature)``,
-        or ``None`` when *obj* has no mesh. Surface area is deliberately
-        absent — it is not scale invariant.
-        """
-        me = _GeometryMatcherInternal._mesh(obj)
-        if me is None:
-            return None
-
-        num_verts = len(me.vertices)
-        num_edges = len(me.edges)
-        num_faces = len(me.polygons)
-
-        # PCA Signature (Eigenvalues). With scale tolerance enabled the
-        # eigenvalue descriptors are unreliable without full alignment —
-        # rely on topological counts and the detailed check instead.
-        pca_sig = ()
-        if self.scale_tolerance <= 0:
-            try:
-                pca_sig = ptk.PointCloud.pca_eigenvalue_signature(
-                    self._object_points(me), 3
-                )
-            except Exception as e:
-                if self.verbose:
-                    logger.debug(f"PCA failed for {obj.name}: {e}")
-
-        materials = ()
-        if self.require_same_material:
-            materials = tuple(
-                sorted({s.material.name for s in obj.material_slots if s.material})
-            )
-
-        uv_signature = ()
-        if self.check_uvs:
-            names = tuple(layer.name for layer in me.uv_layers)
-            # Blender UVs are per-loop, so every layer holds len(loops)
-            # coordinates; the count still catches layer-count mismatches
-            # and the detailed compare does the real work.
-            uv_signature = (names, tuple(len(me.loops) for _ in names))
-
-        return (num_verts, num_edges, num_faces, pca_sig, materials, uv_signature)
-
-    def get_hierarchy_signature(self, obj) -> Tuple:
-        """Recursive signature generation for hierarchy comparison."""
-        geo_sig = self.get_mesh_signature(obj)
-
-        child_sigs = []
-        for child in obj.children:
-            c_sig = self.get_hierarchy_signature(child)
-            # Use distance for rotation invariance
-            dist = child.matrix_local.to_translation().length
-            dist_sig = self.quantize(dist, 2)
-            if self.scale_tolerance > 0:
-                dist_sig = 0.0
-            child_sigs.append((c_sig, dist_sig))
-
-        child_sigs.sort(key=lambda x: str(x))
-        return (geo_sig, tuple(child_sigs))
-
-    # ------------------------------------------------------------------
-    # Detailed comparison
-    # ------------------------------------------------------------------
-    def are_meshes_identical(self, o1, o2) -> Tuple[bool, Optional[object]]:
-        """Detailed geometric comparison via ``PointCloud.match_clouds``.
-
-        Results are memoized per mesh-datablock pair (see ``clear_cache``).
-
-        Returns:
-            (is_identical, relative_transform) — the relative transform is a
-            column-convention ``mathutils.Matrix`` (place an instance via
-            ``matrix_world @ rel``), or ``None`` for an identity match.
-        """
-        m1 = _GeometryMatcherInternal._mesh(o1)
-        m2 = _GeometryMatcherInternal._mesh(o2)
-        if m1 is None or m2 is None:
-            return False, None
-
-        key = (m1.name_full, m2.name_full)
-        cached = self._pair_cache.get(key)
-        if cached is not None:
-            return cached
-
-        result = self._are_meshes_identical_uncached(m1, m2, o1.name, o2.name)
-        self._pair_cache[key] = result
-        return result
-
-    def _are_meshes_identical_uncached(
-        self, m1, m2, n1: str, n2: str
-    ) -> Tuple[bool, Optional[object]]:
-        uvs_identical = None
-        if self.check_uvs:
-            uvs_identical = lambda: self._are_uvs_identical(m1, m2)  # noqa: E731
-
-        matched, matrix_list = ptk.PointCloud.match_clouds(
-            self._object_points(m1),
-            self._object_points(m2),
-            tolerance=self.tolerance,
-            scale_tolerance=self.scale_tolerance,
-            normals_a=self._object_normals(m1),
-            normals_b=self._object_normals(m2),
-            normal_threshold=self.NORMAL_AGREEMENT_THRESHOLD,
-            uvs_identical=uvs_identical,
-        )
-        if not matched:
-            if self.verbose:
-                logger.debug(f"No geometric match for {n1} vs {n2}")
-            return False, None
-        if matrix_list is None:
-            return True, None
-        return True, _GeometryMatcherInternal._flat_rm_to_matrix(matrix_list)
-
-    def _uv_coords(self, me, layer) -> np.ndarray:
-        arr = np.empty(len(me.loops) * 2, dtype=np.float32)
-        try:
-            layer.uv.foreach_get("vector", arr)
-        except (AttributeError, TypeError):
-            layer.data.foreach_get("uv", arr)  # legacy accessor
-        return arr.reshape(-1, 2)
-
-    def _are_uvs_identical(self, m1, m2) -> bool:
-        """Compare UVs of two meshes (assumes identical loop order)."""
-        names1 = {layer.name for layer in m1.uv_layers}
-        names2 = {layer.name for layer in m2.uv_layers}
-        if names1 != names2:
-            return False
-
-        for layer1 in m1.uv_layers:
-            layer2 = m2.uv_layers[layer1.name]
-            uv1 = self._uv_coords(m1, layer1)
-            uv2 = self._uv_coords(m2, layer2)
-            if len(uv1) != len(uv2):
-                return False
-            if not np.allclose(uv1, uv2, atol=self.uv_tolerance):
-                return False
-        return True
-
-    # ------------------------------------------------------------------
-    # Hierarchy comparison
-    # ------------------------------------------------------------------
-    def are_meshes_identical_with_transform(self, o1, o2, matrix) -> bool:
-        """True when *o1* transformed by *matrix* matches *o2* in parent space."""
-        m1 = _GeometryMatcherInternal._mesh(o1)
-        m2 = _GeometryMatcherInternal._mesh(o2)
-        if m1 is None or m2 is None:
-            return False
-
-        pts1 = self._object_points(m1)
-        pts2 = self._object_points(m2)
-        if len(pts1) != len(pts2):
-            return False
-        if len(pts1) == 0:
-            # match_clouds declares two empty clouds identical (stage-1
-            # short-circuit) — honor the same convention instead of crashing
-            # the NN query on a zero-size array.
-            return True
-
-        rel_rm = (
-            np.eye(4)
-            if matrix is None
-            else _GeometryMatcherInternal._matrix_to_np_rm(matrix)
-        )
-        mat1 = _GeometryMatcherInternal._matrix_to_np_rm(o1.matrix_local)
-        mat2 = _GeometryMatcherInternal._matrix_to_np_rm(o2.matrix_local)
-
-        ones = np.ones((len(pts1), 1))
-        pts1_parent = np.hstack([pts1, ones]) @ mat1  # (N, 4)
-        pts1_target = (pts1_parent @ rel_rm)[:, :3]
-        pts2_parent = (np.hstack([pts2, ones]) @ mat2)[:, :3]
-
-        dists, _ = ptk.PointCloud.nn_query(pts2_parent, pts1_target, k=1)
-        return bool(float(dists.max()) <= self.tolerance)
-
-    def are_hierarchies_identical(
-        self,
-        o1,
-        o2,
-        expected_transform=None,
-        is_root: bool = False,
-    ) -> Tuple[bool, Optional[object]]:
-        """Detailed hierarchy comparison. Returns (is_identical, relative_transform)."""
-        has_mesh1 = _GeometryMatcherInternal._mesh(o1) is not None
-        has_mesh2 = _GeometryMatcherInternal._mesh(o2) is not None
-        if has_mesh1 != has_mesh2:
-            return False, None
-
-        relative_transform = expected_transform
-        transform_determined = expected_transform is not None
-
-        if has_mesh1:
-            if transform_determined:
-                if not self.are_meshes_identical_with_transform(
-                    o1, o2, relative_transform
-                ):
-                    if self.verbose:
-                        logger.debug(
-                            f"Mesh mismatch with expected transform for "
-                            f"{o1.name} vs {o2.name}"
-                        )
-                    return False, None
-            else:
-                is_identical, rel_mtx = self.are_meshes_identical(o1, o2)
-                if not is_identical:
-                    return False, None
-
-                # Verify the found transform actually aligns geometry in
-                # parent space. Catches cases where shapes match but local
-                # transforms differ (scale/rotation). For roots we expect
-                # different locations, so skip — trust the shape-level check.
-                if not is_root and not self.are_meshes_identical_with_transform(
-                    o1, o2, rel_mtx
-                ):
-                    if self.verbose:
-                        logger.debug(
-                            f"Transform found by shape match does not align "
-                            f"parent-space geometry for {o1.name} vs {o2.name}"
-                        )
-                    return False, None
-
-                relative_transform = rel_mtx
-                transform_determined = True
-
-        # 2. Children
-        children1 = list(o1.children)
-        children2 = list(o2.children)
-        if len(children1) != len(children2):
-            return False, None
-
-        # Sort children by distance from parent and mesh complexity.
-        def get_sort_key(obj):
-            dist = obj.matrix_local.to_translation().length
-            me = _GeometryMatcherInternal._mesh(obj)
-            mesh_sig = (
-                (len(me.vertices), len(me.edges), len(me.polygons))
-                if me is not None
-                else (0, 0, 0)
-            )
-            if self.scale_tolerance > 0:
-                return (0.0, mesh_sig)
-            return (round(dist, 3), mesh_sig)
-
-        children1.sort(key=get_sort_key)
-        children2.sort(key=get_sort_key)
-
-        processed_pairs = []
-
-        for c1, c2 in zip(children1, children2):
-            # Distance to parent
-            if self.scale_tolerance <= 0:
-                d1 = c1.matrix_local.to_translation().length
-                d2 = c2.matrix_local.to_translation().length
-                if abs(d1 - d2) > self.tolerance:
-                    return False, None
-
-            is_child_identical, child_rel_mtx = self.are_hierarchies_identical(
-                c1, c2, relative_transform
-            )
-
-            if is_child_identical:
-                if transform_determined:
-                    # Thought it was identity (None), but child says otherwise
-                    if relative_transform is None and child_rel_mtx is not None:
-                        all_compatible = True
-                        for p1, p2 in processed_pairs:
-                            ok, _ = self.are_hierarchies_identical(
-                                p1, p2, child_rel_mtx
-                            )
-                            if not ok:
-                                all_compatible = False
-                                break
-                        if not all_compatible:
-                            return False, None
-                        relative_transform = child_rel_mtx
-
-                if not transform_determined:
-                    relative_transform = child_rel_mtx
-                    transform_determined = True
-
-                processed_pairs.append((c1, c2))
-                continue
-
-            # If failed and we have a transform, maybe it was the wrong one
-            if transform_determined:
-                if self.verbose:
-                    logger.debug(
-                        f"Transform mismatch. Retrying {c1.name} vs {c2.name} "
-                        f"independently..."
-                    )
-                is_indep_match, indep_mtx = self.are_hierarchies_identical(c1, c2, None)
-                if is_indep_match and indep_mtx is not None:
-                    all_compatible = True
-                    for p1, p2 in processed_pairs:
-                        ok, _ = self.are_hierarchies_identical(p1, p2, indep_mtx)
-                        if not ok:
-                            all_compatible = False
-                            break
-                    if all_compatible:
-                        relative_transform = indep_mtx
-                        processed_pairs.append((c1, c2))
-                        continue
-
-            return False, None
-
-        # 3. Internal structure (pairwise distances)
-        if self.scale_tolerance <= 0 and len(children1) > 1:
-            for i in range(len(children1)):
-                for j in range(i + 1, len(children1)):
-                    p1_i = children1[i].matrix_local.to_translation()
-                    p1_j = children1[j].matrix_local.to_translation()
-                    dist1 = (p1_i - p1_j).length
-
-                    p2_i = children2[i].matrix_local.to_translation()
-                    p2_j = children2[j].matrix_local.to_translation()
-                    dist2 = (p2_i - p2_j).length
-
-                    if abs(dist1 - dist2) > self.tolerance:
-                        return False, None
-
-        return True, relative_transform
+    HOST = BlenderGeometryMatcherHost()

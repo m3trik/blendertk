@@ -20,7 +20,7 @@ when its tool ran, and a deliverable record's lengths follow the geometry
 (``ptk.SceneRecords``).
 """
 import contextlib
-from typing import Any, Optional, Tuple
+from typing import Any, Iterator, Optional, Tuple
 
 import pythontk as ptk
 
@@ -55,6 +55,17 @@ class Units(ptk.HelpMixin):
     }
     #: A display angle unit's short name -> ``system_rotation``.
     ANGLE_UNITS: dict = {"deg": "DEGREES", "rad": "RADIANS"}
+    #: Every pair a scene can hold, by name: :attr:`LENGTH_UNITS`, and adaptive in each
+    #: system (a system of None has no other).
+    SCENE_UNITS: dict = {
+        **{name: pair for name, pair in LENGTH_UNITS.items() if pair[0]},
+        "metric": ("METRIC", "ADAPTIVE"),
+        "imperial": ("IMPERIAL", "ADAPTIVE"),
+        "none": ("NONE", "ADAPTIVE"),
+    }
+    #: The units a scene of Blender's is worked in, as another app's takes them.
+    LINEAR = ptk.SceneUnit("m", frozenset(SCENE_UNITS))
+    ANGULAR = ptk.SceneUnit("deg", frozenset(ANGLE_UNITS))
     #: The meters one Blender unit is in the file each of Blender's writers
     #: writes, by writer (``ptk.ExportContext.register_writer_units``,
     #: registered as this module is imported; ``FbxUtils._writer_unit`` and
@@ -78,6 +89,23 @@ class Units(ptk.HelpMixin):
             scene if options.get("apply_unit_scale", True) else 1.0
         ),
     }
+
+    #: How many times smaller than the scene says a Blender unit counts now (:meth:`at_scale`).
+    _smaller: float = 1.0
+
+    @classmethod
+    @contextlib.contextmanager
+    def at_scale(cls, scale: float) -> Iterator[None]:
+        """Count a Blender unit as *scale* times smaller than the scene says it is, for a block:
+        what a file lands by at a scale of its own. Every length that is made of the file, its
+        geometry's, its lights' and its rig's, then comes *scale* times as large, as it does in
+        a scene whose unit is that small. The scene's settings are not touched."""
+        was = Units._smaller
+        Units._smaller = was * float(scale)
+        try:
+            yield
+        finally:
+            Units._smaller = was
 
     @staticmethod
     def working_as(
@@ -113,22 +141,54 @@ class Units(ptk.HelpMixin):
         return names.get(settings.length_unit, str(settings.length_unit).lower())
 
     @classmethod
+    def said(cls, scene: Any) -> dict:
+        """The display units of *scene* as its record says them (``ptk.SceneUnit``)."""
+        settings = scene.unit_settings
+        held = settings.system, settings.length_unit
+        length = next(name for name, pair in cls.SCENE_UNITS.items() if pair == held)
+        angle = next(name for name, unit in cls.ANGLE_UNITS.items() if unit == settings.system_rotation)
+        return {
+            "linear_unit": cls.LINEAR.says(length, scene.get(ptk.SceneUnit.KEPT)),
+            "angular_unit": cls.ANGULAR.says(angle),
+        }
+
+    @classmethod
+    def give(cls, scene: Any, said: Any) -> list:
+        """Show *scene* in the units a record *said*, each only where it says of it at all;
+        the ones it named. What one Blender unit is, and every number, stay as they are."""
+        settings = scene.unit_settings
+        if "linear_unit" in said:
+            unit, meters = said["linear_unit"], cls._meters(settings)
+            name = cls.LINEAR.given(unit)
+            if name == "none" and meters != 1.0:  # under no system one is a meter
+                name = cls.LINEAR.default
+            # The system first: switching it resets the length unit to its own.
+            settings.system, settings.length_unit = cls.SCENE_UNITS[name]
+            if cls._meters(settings) != meters:  # it had no system, and a scale that counted for nothing
+                settings.scale_length = meters
+            scene.pop(ptk.SceneUnit.KEPT, None)
+            if cls.LINEAR.rides(unit):
+                scene[ptk.SceneUnit.KEPT] = unit
+        if "angular_unit" in said:
+            settings.system_rotation = cls.ANGLE_UNITS[cls.ANGULAR.given(said["angular_unit"])]
+        return [key for key in ("linear_unit", "angular_unit") if said.get(key)]
+
+    @classmethod
     def metres_per(cls, unit: str = "internal") -> float:
         """Meters in one *unit* (``"internal"``, ``"working"`` or a unit name).
 
         ``"internal"`` and ``"working"`` are the Blender unit: the scene's
         ``scale_length`` meters, read now, or 1 under a unit system of None --
         the factor the FBX writer scales the geometry by
-        (io_scene_fbx ``units_blender_to_fbx_factor``).
+        (io_scene_fbx ``units_blender_to_fbx_factor``). Told to the 7 digits a
+        single-precision number holds: a scene's 0.01 reads 0.0099999998. Smaller while a
+        file lands at a scale of its own (:meth:`at_scale`).
 
         Raises:
             ValueError: An unknown unit name.
         """
         if unit in ("internal", "working"):
-            settings = cls._settings()
-            if settings.system == "NONE":
-                return 1.0
-            return float(settings.scale_length or 1.0)
+            return cls._meters(cls._settings()) / Units._smaller
         factor = ptk.MathUtils.metres_per_unit(unit)
         if factor is None:
             raise ValueError(f"Unknown length unit {unit!r}.")
@@ -152,6 +212,11 @@ class Units(ptk.HelpMixin):
             Units.angle(light.data.spot_size)  # degrees: bpy answers radians
         """
         return cls._scaled(value, cls._radians_per(source) / cls._radians_per(target))
+
+    @staticmethod
+    def _meters(settings: Any) -> float:
+        """The meters in one Blender unit of a scene of these ``unit_settings``."""
+        return 1.0 if settings.system == "NONE" else float(f"{settings.scale_length or 1.0:.7g}")
 
     @staticmethod
     def _settings():

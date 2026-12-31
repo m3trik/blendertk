@@ -14,7 +14,7 @@ the primitive that makes its guarantee structural:
   (``scene["shot_store"]``).  A file saved before the group is folded into it
   on the first private write: the pre-2026-09-18 ``data_internal`` Empty's
   custom properties and the two top-level scene properties move over, then
-  the Empty is removed.  Until then the export sets still drop that Empty by
+  the Empty is removed (it stays, bare, where objects hang under it).  Until then the export sets still drop that Empty by
   name, and reads find its records without migrating anything.  Only this
   file's OWN objects are carriers: a library-linked ``data_internal`` holds
   the library's records, and a linked ``data_export`` is listed
@@ -27,16 +27,18 @@ the primitive that makes its guarantee structural:
   can select.  Only a ROOT-level ``data_export`` is the scene's
   (``ptk.SceneStoreBase.is_scene_carrier``, mayatk's ``DataNodes._resolve``):
   one parented under a group is a module's own and is never adopted, written
-  over or deleted.  Blender's names are unique, so while a module's holds the
-  name the scene's cannot be made: a write is refused, saying the fix
-  (``ptk.SceneStoreBase.WriteRefused``).
+  over or deleted.  Blender's names are unique, so where a module's holds the
+  name the scene's is made beside it and the module's takes the number Blender
+  gives a copy (:meth:`DataNodes._make_room`), which every reader knows a
+  module's by.
 
 ``import bpy`` is deferred into the call bodies (no import side effects).
 """
 
 import logging
 import os
-from typing import Any, ClassVar, Dict, List, Mapping, Optional, Tuple
+from functools import partial
+from typing import Any, ClassVar, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import pythontk as ptk
 
@@ -54,22 +56,22 @@ class DataNodes(ptk.SceneStoreBase):
     #: ``{(library path, mtime): its private records}`` -- one linked read per
     #: file (:meth:`_library_scene_values`).
     _LIBRARY_SCENE_VALUES: Dict[tuple, Dict[str, Any]] = {}
-    #: The path records as ``save_pre`` found them, until ``save_post`` /
-    #: ``save_post_fail`` says whether the open file moved
-    #: (:meth:`_rebase_before_save`).
-    _PENDING: Optional[Dict[tuple, Optional[str]]] = None
-    #: The files a fork's commit took from the session's retiring list
-    #: (``ptk.PendingFiles.take_retiring``), until ``save_post`` says whether
-    #: it was a Save Copy -- the open file's, back for its next save -- or a
-    #: Save As (:meth:`_restore_after_copy`).
-    _HELD_RETIRING: List[str] = []
-    #: ``{normcased file: the scene it stands in for}`` (:meth:`set_scene_source`).
-    _scene_sources: ClassVar[Dict[str, str]] = {}
+    #: Each save under way, until ``save_post`` / ``save_post_fail``, one of which
+    #: ends every one (measured 5.1, 5.2), says whether the open file moved
+    #: (:meth:`_rebase_before_save`): the file it writes (``target``) and the ``open``
+    #: one; its ``records``, the path records as ``save_pre`` found them, spelled from
+    #: ``home``; its ``retiring``, the files it took from the session's list
+    #: (:meth:`hold_retiring`); its ``base``, the project the records are spelled from
+    #: meanwhile (:meth:`project_root`). A stack: another tool's handler may save a file
+    #: within one. One Blender never told us the end of stays, until a file is loaded.
+    _SAVES: ClassVar[List[Dict[str, Any]]] = []
+    #: How many objects the file held when it was last looked at (:meth:`_after_update`).
+    _OBJECTS = 0
     #: The session's workspace pin -- Blender's analog of Maya's
     #: ``workspace -o``, set through ``EnvUtils.set_current_workspace``; held
     #: here so the project rule (:meth:`scene_project_root`) resolves at the
     #: lowest part that owns the scene path.
-    _session_root: ClassVar[Optional[str]] = None
+    _workspace_pin: ClassVar[Optional[str]] = None
 
     #: Top-level scene properties the shots and key-stash records lived under
     #: before the group; folded into it on the first write.
@@ -165,7 +167,8 @@ class DataNodes(ptk.SceneStoreBase):
         """One-time fold of a file saved before the group: each local scene's
         top-level ``shot_store`` / ``key_stash`` properties move into that
         scene's group, the ``data_internal`` Empty's custom properties are
-        copied into EVERY local scene's group, and the Empty is removed.
+        copied into EVERY local scene's group, and the Empty is removed
+        (:meth:`_retire`).
 
         Every scene, not the current one alone: the Empty was file-global, so
         each scene read its records (:meth:`read`), and folding them into one
@@ -195,7 +198,20 @@ class DataNodes(ptk.SceneStoreBase):
             for key, value in values.items():
                 group[key] = value
         if legacy is not None:
-            bpy.data.objects.remove(legacy, do_unlink=True)
+            cls._retire(legacy)
+
+    @staticmethod
+    def _retire(carrier) -> None:
+        """Remove *carrier*, its records read or moved. With objects under it
+        only its records go: they stay where they are, their keys too, as
+        ``ptk.FbxMedia.drop_private`` leaves a file's."""
+        import bpy
+
+        if not carrier.children:
+            bpy.data.objects.remove(carrier, do_unlink=True)
+            return
+        for key in [k for k in carrier.keys() if not k.startswith("_")]:
+            del carrier[key]
 
     # ------------------------------------------------------------------
     # The deliverable carrier: the ``data_export`` Empty
@@ -208,19 +224,13 @@ class DataNodes(ptk.SceneStoreBase):
 
         The scene's is the ROOT-level one (``ptk.SceneStoreBase.is_scene_carrier``,
         mirror of mayatk's ``_resolve``): a ``data_export`` parented under a
-        group is a module's own, and is never returned. Its name is taken,
-        and Blender's names are unique, so with *create* the scene's cannot be
-        made beside it: the write is refused (:attr:`WriteRefused`), saying
-        the fix, and the module's node is left as it is.
+        group is a module's own, and is never returned. With *create* the
+        scene's is made beside it (:meth:`_make_room`).
 
         Heals an *unlinked* carrier on the create path: ``bpy.data.objects``
         can hold an Empty no collection references (its collection was
         deleted) -- writes to it would succeed while the exporter never ships
         it, so a carrier about to be written is relinked into the scene.
-
-        Raises:
-            WriteRefused: With *create*, when a module's parented carrier
-                holds the name.
         """
         import bpy
 
@@ -229,8 +239,8 @@ class DataNodes(ptk.SceneStoreBase):
             obj.name, root_level=obj.parent is None
         ):
             if create:
-                raise cls.WriteRefused(cls._taken_message(obj))
-            return None
+                cls._make_room(obj)
+            obj = None
         if obj is None:
             if create:
                 obj = bpy.data.objects.new(cls.EXPORT, None)  # None data -> Empty
@@ -249,24 +259,26 @@ class DataNodes(ptk.SceneStoreBase):
         of it. A linked one is its library's, and stays as it is.
 
         ``hide_viewport``, not the view layer's eye, which Show Hidden Objects
-        clears. Called where one is made or imported, and after a write, which
-        shows it for itself (``FbxUtils._carriers_shippable``): a record
-        written during one must not hide it."""
+        clears. Called where one is made or imported."""
         for obj in objects:
             if obj.library is None and cls.is_carrier(obj.name):
                 obj.hide_viewport = True
 
     @classmethod
-    def _taken_message(cls, obj) -> str:
-        """Why a deliverable write is refused while *obj* -- a module's own
-        ``data_export``, parented -- holds the name, and what fixes it."""
-        return (
-            f"The scene's records were not written: this file has no root-level "
-            f"'{cls.EXPORT}', and the name is taken by the one parented under "
-            f"'{obj.parent.name}', a module's own carrier, which is never "
-            f"written over. Rename or unparent that module's '{cls.EXPORT}', or "
-            f"bring the module in through an import that renames its carrier, "
-            f"then publish again."
+    def _make_room(cls, carrier) -> None:
+        """Number *carrier*, a module's own of this file that holds the name,
+        as Blender numbers a copy, so the scene's can be made: Blender's names
+        are unique. A reader knows a module's by its number as by its parent
+        (``ptk.SceneStoreBase.is_carrier``), and nothing else of it changes.
+        Never a linked module's: a library's names are its own, so no
+        room is needed for it. In the undo step of the tool whose record makes the
+        scene's; a write makes none."""
+        carrier.name = f"{cls.EXPORT}.001"
+        logger.debug(
+            "The %s under %r, a module's own, is %s now: the scene has one.",
+            cls.EXPORT,
+            carrier.parent.name if carrier.parent else None,
+            carrier.name,
         )
 
     @classmethod
@@ -290,8 +302,7 @@ class DataNodes(ptk.SceneStoreBase):
     def get_export_node(cls, create: bool = True):
         """The scene's ``data_export`` Empty, the root-level one (created +
         linked to the scene when *create*); ``None`` when the scene has none.
-        A module's parented ``data_export`` is never it: with *create*, while
-        one holds the name, :attr:`WriteRefused` is raised (:meth:`_export_object`)."""
+        A module's parented ``data_export`` is never it (:meth:`_export_object`)."""
         return cls._export_object(create=create)
 
     @classmethod
@@ -303,17 +314,26 @@ class DataNodes(ptk.SceneStoreBase):
         carrier to WRITE to collapses to this file's own, but what the file
         CARRIES does not -- a library-linked module keeps its records on its
         own ``data_export`` (Blender's analog of Maya's referenced
-        ``NS:data_export``).  Linked carriers follow the file's own, ordered
-        by library path.  Creates nothing.
+        ``NS:data_export``), and one brought into the file is parented under
+        its group or numbered (``data_export.001``). The scene's own, then the
+        file's others by name, then the linked ones by library path.  A mesh
+        named like one is no carrier.  Creates nothing.
         """
         try:
             import bpy
         except ImportError:
             return []
-        found = [o for o in bpy.data.objects if o.name == cls.EXPORT]
+        found = [
+            o for o in bpy.data.objects if o.type == "EMPTY" and cls.is_carrier(o.name)
+        ]
         return sorted(
             found,
-            key=lambda o: (o.library is not None, getattr(o.library, "filepath", "")),
+            key=lambda o: (
+                o.library is not None,
+                getattr(o.library, "filepath", ""),
+                not cls.is_scene_carrier(o.name, root_level=o.parent is None),
+                o.name,
+            ),
         )
 
     @classmethod
@@ -322,16 +342,204 @@ class DataNodes(ptk.SceneStoreBase):
 
         Mirror of ``mtk.DataNodes.ensure_export`` (there a locked, hidden
         transform; here an Empty kept out of the viewport, :meth:`conceal`).
-
-        Raises:
-            WriteRefused: A module's parented ``data_export`` holds the name
-                (:meth:`_export_object`).
         """
         return cls._export_object(create=True)
 
     # ------------------------------------------------------------------
     # The store contract (ptk.SceneStoreBase)
     # ------------------------------------------------------------------
+
+    @classmethod
+    def nodes_named(cls, names, carrier=None) -> Optional[Dict[str, Dict[str, str]]]:
+        """The objects in a scene *carrier* means by each of *names*, and an armature's
+        bones (``ptk.SceneStoreBase.nodes_named``): a linked module's are its library's,
+        this file's own are its own before a library's of the name. Each by
+        :meth:`_node_id`, which it keeps through a rename and an undo, until the file is
+        loaded again. Installs the file hooks (:meth:`ensure_path_rebase`), whose load
+        learns the next file's nodes and whose save settles this one's."""
+        try:
+            import bpy
+        except ImportError:
+            return None
+        cls.ensure_path_rebase()
+        found: Dict[str, Dict[str, str]] = {}
+        wanted = list(dict.fromkeys(names))
+        if not wanted:
+            return found
+        library = getattr(carrier, "library", None)
+        linked = [library] if library else bpy.data.libraries
+        rigs = [o for o in bpy.data.objects if o.type == "ARMATURE" and o.data and (not library or o.library == library)]
+        for name in wanted:
+            own = None if library else bpy.data.objects.get((name, None))
+            nodes = [(own, None)] if own else []
+            nodes += [(rig, rig.data.bones[name]) for rig in rigs if name in rig.data.bones]
+            if not nodes:
+                own_name = ((name.removesuffix(f"_L_{lib.name}"), lib.filepath) for lib in linked)  # see written_name
+                nodes = [(o, None) for key in own_name if (o := bpy.data.objects.get(key))]
+            at = {cls.node_path(*node): cls._node_id(*node) for node in nodes if cls._in_scene(node[0])}
+            if at:
+                found[name] = at
+        return found
+
+    @classmethod
+    def nodes_carrying(cls, carrier=None) -> Dict[str, Dict[str, str]]:
+        """The objects in a scene that carry an id of a delivery, and an armature's bones,
+        but those of another library (``ptk.SceneStoreBase.nodes_carrying``): on the pose
+        bone, or in the armature's table; what Blender merged of a USD's prim and its data
+        holds it on the data."""
+        try:
+            import bpy
+        except ImportError:
+            return {}
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        key, library = ptk.SceneRecords.OBJECT_ID, getattr(carrier, "library", None)
+        found: Dict[str, Dict[str, str]] = {}
+        for obj in bpy.data.objects:
+            if obj.library not in (None, library):
+                continue
+            held = [(obj.get(key) or (obj.data.get(key) if obj.data else None), None)]
+            if obj.type == "ARMATURE" and obj.data:
+                joints = cls.joint_ids(obj.data)
+                for bone in obj.data.bones:
+                    chain = [CoreUtils.strip_dup_suffix(b.name) for b in (bone, *bone.parent_recursive)]
+                    held.append((obj.pose.bones[bone.name].get(key) or joints.get("/".join(reversed(chain))), bone))
+            for id, bone in held:
+                if id and isinstance(id, str) and cls._in_scene(obj):
+                    found.setdefault(id, {})[cls.node_path(obj, bone)] = cls._node_id(obj, bone)
+        return found
+
+    @classmethod
+    def id_texts(cls, nodes, keys) -> list:
+        """Each text of the objects *nodes*, their data and their bones under *keys*, and
+        what writes another in its place; none of a library's
+        (``ptk.SceneStoreBase.id_texts``)."""
+        held = {block for obj in nodes for block in (obj, obj.data, *(obj.pose.bones if obj.pose else ())) if block}
+        texts = [(b.get(key), partial(b.__setitem__, key)) for b in held if cls._own(b.id_data) for key in keys]
+        return [(text, write) for text, write in texts if text and isinstance(text, str)]
+
+    @classmethod
+    def nodes_with(cls, ids) -> Dict[str, List[str]]:
+        """Where the objects and bones of *ids* are now (``ptk.SceneStoreBase.nodes_with``)."""
+        return {uid: [cls.node_path(*node)] for uid, node in cls._nodes_of(ids).items()}
+
+    @classmethod
+    def places_with(cls, ids) -> Dict[str, List[str]]:
+        """:meth:`places` of the objects and bones of *ids* (``ptk.SceneStoreBase.places_with``)."""
+        return {uid: cls.places(*node) for uid, node in cls._nodes_of(ids).items()}
+
+    @classmethod
+    def _nodes_of(cls, ids) -> Dict[str, tuple]:
+        """``{id: (its object, its bone or None)}`` of those of *ids* (:meth:`_node_id`)
+        the scene has."""
+        import bpy
+
+        asked = {uid.partition(" ")[::2]: uid for uid in ids}
+        objects = {str(o.session_uid): o for o in bpy.data.objects} if asked else {}
+        found: Dict[str, tuple] = {}
+        for (uid, name), whole in asked.items():
+            obj = objects.get(uid)
+            bone = obj.data.bones.get(name) if obj and name and obj.type == "ARMATURE" else None
+            if obj and cls._in_scene(obj) and (bone or not name):
+                found[whole] = (obj, bone)
+        return found
+
+    @staticmethod
+    def _node_id(obj, bone=None) -> str:
+        return f"{obj.session_uid} {bone.name}" if bone else str(obj.session_uid)
+
+    @staticmethod
+    def node_path(obj, bone=None) -> str:
+        """*obj*'s names from the scene root, ``|`` joined, and *bone*'s after them, as
+        a file has them (:meth:`written_name`)."""
+        chain: List[str] = []
+        for node in (bone, obj):
+            while node is not None:
+                chain.append(DataNodes.written_name(node))
+                node = node.parent
+        return "|".join(reversed(chain))
+
+    @classmethod
+    def places(cls, node, bone=None) -> List[str]:
+        """Where *node* stands: an object, a pose bone, or a *bone* of the armature *node*
+        (``ptk.SceneStoreBase.places``). Alone, a bone under its armature: no two objects
+        share a name, a write leaves out a parent that is not in it, and an instanced
+        collection's hang under each Empty that shows it."""
+        if node is None:
+            return []
+        if node.id_data != node:  # a pose bone
+            node, bone = node.id_data, node
+        chain: List[str] = []
+        while bone is not None:
+            chain.append(bone.name)
+            bone = bone.parent
+        return [ptk.RecordSpec.place([cls.written_name(node), *reversed(chain)], alone=True)]
+
+    @staticmethod
+    def written_name(block) -> str:
+        """The name a file gives *block*: its own, and for a linked one that shares it
+        with another of its kind its library's beside it, as Blender's FBX writer names
+        every linked one (``upstream_patches.LINKED_NAMES``)."""
+        import bpy
+
+        library = getattr(block, "library", None)
+        if library is None:
+            return block.name
+        held = getattr(bpy.data, f"{block.id_type.lower()}s", None)
+        alone = held is not None and held.get(block.name) == block
+        return block.name if alone else f"{block.name}_L_{library.name}"
+
+    @classmethod
+    def _in_scene(cls, obj) -> bool:
+        """Whether a scene of the file shows *obj*, by an instance of its collection too."""
+        import bpy
+
+        return bool(obj.users_scene) or any(
+            e.instance_type == "COLLECTION" and e.instance_collection and obj in e.instance_collection.all_objects[:]
+            for e in bpy.data.objects
+            if e.type == "EMPTY" and e.users_scene
+        )
+
+    @classmethod
+    def all_loaded(cls) -> bool:
+        """Whether every library's file is there (``ptk.SceneStoreBase.all_loaded``)."""
+        import bpy
+
+        return all(
+            # From the open file's folder, whichever library links it.
+            os.path.isfile(bpy.path.abspath(lib.filepath)) for lib in bpy.data.libraries
+        )
+
+    @classmethod
+    def _carrier_id(cls) -> Optional[str]:
+        """The id of the file's own carrier (:meth:`_export_object`), never a
+        library's of the name (``ptk.SceneStoreBase._carrier_id``)."""
+        own = cls._export_object()
+        return cls._node_id(own) if own else None
+
+    @staticmethod
+    def _own(block) -> bool:
+        """Whether *block* is this file's to edit: not a library's, nor one's override."""
+        return not (block.library or block.override_library)
+
+    @classmethod
+    def _module_carriers(cls) -> List[ptk.SceneStoreBase.Carrier]:
+        """Every carrier but the file's own (:meth:`get_export_nodes`)."""
+        own = cls._export_object()
+        return [
+            cls.Carrier(obj, cls._node_id(obj), cls._object_values(obj), cls._own(obj))
+            for obj in cls.get_export_nodes()
+            if obj != own
+        ]
+
+    @classmethod
+    def write_module(cls, node, key: str, text: Optional[str]) -> None:
+        """Store *text* on *key* of a module's carrier; a linked one's is its library's
+        to change, which the log says (``ptk.SceneStoreBase.write_module``)."""
+        if node.library:
+            logger.warning("%s: a linked file's record is not changed from here.", node.name_full)
+        else:
+            node[key] = text or ""
 
     @classmethod
     def _carrier(cls, scope: ptk.Scope, create: bool = False):
@@ -346,35 +554,6 @@ class DataNodes(ptk.SceneStoreBase):
         except ImportError:
             return None
         return cls._export_object(create=create)
-
-    @classmethod
-    def discard_if_empty(cls, scope: ptk.Scope) -> bool:
-        """Remove the ``data_export`` Empty when every property it holds is
-        an empty string, nothing keys one, and nothing hangs under it (a
-        staged proxy) -- what an export leaves that made it only for a record
-        it then cleared (the transient materials) -- so the file is left as
-        the export found it. A linked carrier is its library's, and stays.
-        Mirror of mayatk's."""
-        if _Scope(scope) is not _Scope.DELIVERABLE:
-            return False
-        carrier = cls._carrier(scope)
-        if carrier is None or getattr(carrier, "library", None) is not None:
-            return False
-        if carrier.children:
-            return False
-        anim = getattr(carrier, "animation_data", None)
-        if anim is not None and anim.action is not None:
-            return False
-        for key in carrier.keys():
-            if key.startswith("_"):
-                continue
-            value = carrier.get(key)
-            if not (isinstance(value, str) and not value):
-                return False
-        import bpy
-
-        bpy.data.objects.remove(carrier, do_unlink=True)
-        return True
 
     @classmethod
     def read(cls, scope: ptk.Scope, key: str) -> Optional[str]:
@@ -404,11 +583,6 @@ class DataNodes(ptk.SceneStoreBase):
         Returns:
             str | None: The carrier's name, or ``None`` when a clear had
             nothing to clear.
-
-        Raises:
-            WriteRefused: A deliverable write while a module's parented
-                ``data_export`` holds the name (:meth:`_export_object`);
-                nothing is written.
         """
         if not text and _Scope(scope) is _Scope.PRIVATE and cls._scene() is not None:
             # A private clear migrates an unfolded file first, as a write does
@@ -516,10 +690,30 @@ class DataNodes(ptk.SceneStoreBase):
             "blendertk.mat_utils.emissive_groups",
             "EmissiveGroups",
         ),
-        # Its own record, declared there (``RECORDS``).
+        # Their own records, declared there (``RECORDS``).
         "substance_sent_mesh": (
             "blendertk.mat_utils.substance_bridge._substance_engine",
             "SubstanceEngine",
+        ),
+        "texture_combine_sets": (
+            "blendertk.uv_utils.texture_combine.texture_combine",
+            "TextureCombine",
+        ),
+        "texture_combine_writers": (
+            "blendertk.uv_utils.texture_combine.texture_combine",
+            "TextureCombine",
+        ),
+        "texture_combine_hashes": (
+            "blendertk.uv_utils.texture_combine.texture_combine",
+            "TextureCombine",
+        ),
+        "shadow_hashes": (
+            "blendertk.rig_utils.shadow_rig._shadow_rig",
+            "ShadowRig",
+        ),
+        "shadow_writers": (
+            "blendertk.rig_utils.shadow_rig._shadow_rig",
+            "ShadowRig",
         ),
     }
 
@@ -596,19 +790,13 @@ class DataNodes(ptk.SceneStoreBase):
     @classmethod
     def _drop_legacy_carrier(cls, carriers: Mapping[Any, "_Carrier"]) -> None:
         """Remove the pre-group ``data_internal`` Empty *carriers* hold, once
-        its library is local -- its values were read while linked.  Left
-        under its canonical name, the next private write would fold it into
-        this file's records (:meth:`_fold_legacy`), silently REPLACING this
-        file's values with the library's."""
-        import bpy
-
+        its library is local (:meth:`_retire`) -- its values were read while
+        linked.  Left with its records under its canonical name, the next
+        private write would fold them into this file's (:meth:`_fold_legacy`),
+        silently REPLACING this file's values with the library's."""
         carrier = (carriers or {}).get(_Scope.PRIVATE)
-        for obj in list(getattr(carrier, "objects", ())):
-            try:
-                bpy.data.objects.remove(obj, do_unlink=True)
-            except ReferenceError:
-                pass
         if carrier is not None:
+            cls._delete_carrier(carrier)
             carrier.objects = []
 
     @staticmethod
@@ -668,9 +856,7 @@ class DataNodes(ptk.SceneStoreBase):
         this file's (``ptk.SceneStoreBase.is_scene_carrier``, as
         :meth:`_export_object` takes it): it is merged like any other, so it
         gives up the name the scene's root-level carrier is written under
-        (Blender's names are unique) and is removed after, said in the log --
-        the import that renames a module's carrier which a refused write
-        names as the fix."""
+        (:meth:`_make_room`) and is removed after, said in the log."""
         live = cls._live_carriers(carriers)
         own = cls._local_object(cls.EXPORT)
         if own is not None and not cls.is_scene_carrier(
@@ -678,7 +864,7 @@ class DataNodes(ptk.SceneStoreBase):
         ):
             if any(o == own for carrier in live.values() for o in carrier.objects):
                 parent = own.parent.name
-                own.name = f"{cls.EXPORT}_merging"
+                cls._make_room(own)
                 logger.warning(
                     "The %s under %r is a module's own carrier: its records merge "
                     "into this file's root-level %s, and it is removed.",
@@ -692,43 +878,6 @@ class DataNodes(ptk.SceneStoreBase):
             for scope, carrier in live.items()
             if not (own is not None and any(o == own for o in carrier.objects))
         }
-
-    @classmethod
-    def _leftover_carriers(cls) -> Dict[str, Tuple[ptk.Scope, "_Carrier"]]:
-        """Every local Empty named as a copy of the ``data_export`` carrier
-        beside this file's own -- what a plain append numbered
-        (``data_export.001``) -- by name (mirror of mayatk's). A copy is told
-        by its name AND its shape, an Empty (no object data), as
-        :meth:`_export_object` makes the carrier: a user's mesh named like one
-        is never offered. A linked or library-overridden one is its
-        library's, and stays; so does one parenting other objects, which are
-        not a migration's to delete. The private carrier is the scene's
-        group, which no append brings."""
-        import bpy
-
-        found: Dict[str, Tuple[ptk.Scope, _Carrier]] = {}
-        for obj in bpy.data.objects:
-            if (
-                obj.name == cls.EXPORT
-                or obj.type != "EMPTY"
-                or obj.data is not None
-                or obj.library is not None
-                or obj.override_library is not None
-                or not cls.is_carrier(obj.name)
-            ):
-                continue
-            if obj.children:
-                logger.warning(
-                    "%s: a carrier an import left parents other objects; "
-                    "left as it is.",
-                    obj.name,
-                )
-                continue
-            found[obj.name] = (
-                _Scope.DELIVERABLE,
-                _Carrier(cls._object_values(obj), [obj]),
-            )
-        return found
 
     @classmethod
     def _carrier_values(cls, carrier: "_Carrier") -> Dict[str, Any]:
@@ -773,27 +922,12 @@ class DataNodes(ptk.SceneStoreBase):
             return False
 
     @classmethod
-    def _rederive(cls, specs, ctx) -> None:
-        """Produce *specs* again from the merged file (authoring context,
-        ``FbxUtils.publish``); mirror of mayatk's."""
-        from blendertk.env_utils.fbx_utils import FbxUtils
-
-        try:
-            FbxUtils.publish(
-                FbxUtils.export_context(mode=ptk.ExportContext.AUTHORING), only=specs
-            )
-        except Exception as error:  # noqa: BLE001 - the merge stands without them
-            logger.warning("Deliverable records not re-derived.", exc_info=True)
-            ctx.note(f"Deliverable records were not produced again ({error}).")
-
-    @classmethod
     def _delete_carrier(cls, carrier: "_Carrier") -> None:
-        """Remove the objects that held another file's records."""
-        import bpy
-
+        """Remove the objects that held another file's records
+        (:meth:`_retire`)."""
         for obj in carrier.objects:
             try:
-                bpy.data.objects.remove(obj, do_unlink=True)
+                cls._retire(obj)
             except ReferenceError:
                 continue
 
@@ -818,114 +952,28 @@ class DataNodes(ptk.SceneStoreBase):
 
     @classmethod
     def scene_path(cls) -> str:
-        """The open .blend, ``""`` while unsaved -- what the store's project
-        root and writer stamp (``ptk.SceneStoreBase.project_root`` /
-        ``writer_stamp`` / ``written_here``) derive from: the project the
-        .blend lives in, never a session pin, which any other file may have
+        """The open .blend, ``""`` while unsaved or without bpy (the headless
+        .venv has no open file) -- what the store's project root and writer
+        stamp (``ptk.SceneStoreBase.project_root`` / ``writer_stamp`` /
+        ``written_here``) derive from: the project the .blend lives in, never a session pin, which any other file may have
         set (mirror of mayatk's)."""
-        import bpy
-
+        try:
+            import bpy
+        except ImportError:
+            return ""
         return bpy.data.filepath
 
     # ------------------------------------------------------------------
-    # The open file's project (mirror of mayatk's)
+    # The open file's project
     # ------------------------------------------------------------------
+    # ``ptk.SceneStoreBase``'s (``scene_workspace``, ``set_scene_source``): here
+    # are what it asks of Blender, and how a stand-in's save leaves temp.
 
     @classmethod
-    def _session_pin(cls) -> Optional[str]:
+    def _session_root(cls) -> Optional[str]:
         """The session's workspace pin when it is a folder, else ``None``."""
-        pin = cls._session_root
+        pin = cls._workspace_pin
         return pin if pin and os.path.isdir(pin) else None
-
-    @classmethod
-    def set_scene_source(
-        cls, scene: str, source: Optional[str] = None
-    ) -> Optional[str]:
-        """Record that the file *scene* stands in for the scene *source*; ``None``
-        forgets it.
-
-        A foreign scene the Reference Manager opens as new is a scratch copy in
-        temp (``ptk.ScratchTwins``), but the work in it belongs to its source's
-        project: :meth:`scene_project_root` resolves such a file as its source.
-        Held for the session, like the workspace pin. A recorded stand-in also
-        gets its save redirected out of temp (:meth:`twin_save_target`).
-        Mirror of mayatk's.
-
-        Parameters:
-            scene: The file opened in place of *source*.
-            source: The scene it stands in for; ``None`` forgets *scene*.
-
-        Returns:
-            The recorded source (absolute), or ``None``.
-        """
-        recorded = cls._record_scene_source(scene, source)
-        if recorded:
-            cls._arm_twin_save()
-        return recorded
-
-    @classmethod
-    def _record_scene_source(
-        cls, scene: str, source: Optional[str] = None
-    ) -> Optional[str]:
-        """The record alone (:meth:`set_scene_source` arms the save as well)."""
-        if not scene:
-            return None
-        key = os.path.normcase(os.path.abspath(scene))
-        if not source:
-            cls._scene_sources.pop(key, None)
-            return None
-        cls._scene_sources[key] = os.path.abspath(source)
-        return cls._scene_sources[key]
-
-    @classmethod
-    def scene_source(cls, scene: Optional[str] = None) -> Optional[str]:
-        """The scene the file *scene* (default: the open .blend) stands in for
-        (:meth:`set_scene_source`), or ``None``. Mirror of mayatk's."""
-        if scene is None:
-            try:
-                scene = cls.scene_path()
-            except ImportError:  # headless .venv -- no bpy, no open file
-                scene = ""
-        if not scene:
-            return None
-        return cls._scene_sources.get(os.path.normcase(os.path.abspath(scene)))
-
-    @classmethod
-    def twin_save_target(cls, scene: Optional[str] = None) -> Optional[str]:
-        """Where a save of the stand-in *scene* (default: the open .blend) lands
-        instead of temp, or ``None`` when it saves where it is.
-
-        A file opened in place of a source (:meth:`set_scene_source`) that lives
-        in the temp root is a scratch twin: saved as it is, real work would sit
-        in a folder the age sweep reclaims. Its first save is re-saved into the
-        source's project scenes folder under the twin's own name
-        (``<stem>_<ext>.blend``: what it was converted from), never over a file
-        already there. Mirror of mayatk's.
-
-        Parameters:
-            scene: The stand-in file.
-
-        Returns:
-            The path to save to, or ``None``.
-        """
-        if scene is None:
-            try:
-                scene = cls.scene_path()
-            except ImportError:  # headless .venv -- no bpy, no open file
-                scene = ""
-        source = cls.scene_source(scene) if scene else None
-        if not source or not ptk.TempArtifacts.contains(scene):
-            return None
-        ws = ptk.Workspace.for_scene(source, session_root=cls._session_pin())
-        if ws is None:
-            return None
-        folder = ws.scene_dir
-        stem, ext = os.path.splitext(os.path.basename(scene))
-        try:
-            taken = os.listdir(folder)
-        except OSError:
-            taken = []
-        return ptk.FileUtils.unique_path(folder, stem, ext, claims=taken)
 
     @classmethod
     def _redirect_twin_save(cls, filepath=None, *_args) -> Optional[str]:
@@ -937,11 +985,7 @@ class DataNodes(ptk.SceneStoreBase):
         import bpy
 
         twin = bpy.data.filepath
-        if filepath and (
-            not twin
-            or os.path.normcase(os.path.abspath(filepath))
-            != os.path.normcase(os.path.abspath(twin))
-        ):
+        if filepath and not (twin and ptk.FileUtils.is_same_file(filepath, twin)):
             return None  # a copy: the open file is still the twin
         target = cls.twin_save_target(twin)
         if not target:
@@ -1034,67 +1078,6 @@ class DataNodes(ptk.SceneStoreBase):
         handlers.append(_btk_twin_save_post)
 
     @classmethod
-    def scene_project_root(cls) -> Optional[str]:
-        """The project the open file's files belong to; ``None`` without one.
-
-        ``ptk.Workspace.for_scene`` -- the one rule both DCCs share: the file's
-        nearest ``workspace.mel`` (even under a broader or narrower pin: a pin
-        on a folder of several projects must not open the others' folders, and
-        a project's own marker names it more exactly than a pin), else the
-        session pin (``EnvUtils.set_current_workspace``) when it holds the
-        file, else the .blend's own folder; while the file is unsaved, the pin.
-        A file opened in place of a source scene (:meth:`scene_source`, the
-        Reference Manager's open-as-new scratch in temp) is resolved as its
-        source. The boundary a tool keeps when it writes, renames or retires
-        files (a lightmap bake, a scene bake). Unlike :meth:`project_root`
-        (the saved file's own project, which its path records are spelled
-        from), the session pin counts. Mirror of mayatk's.
-        """
-        scene = cls.scene_path()
-        ws = ptk.Workspace.for_scene(
-            cls.scene_source(scene) or scene, session_root=cls._session_pin()
-        )
-        return ws.root if ws is not None else None
-
-    @classmethod
-    def scene_workspace(cls) -> Optional["ptk.Workspace"]:
-        """The open file's project (:meth:`scene_project_root`) as a
-        ``ptk.Workspace``, or ``None`` without one.
-
-        Where every permanent file a tool writes for this file resolves its
-        folder (``.cache_dir(kind)``, ``.source_images_dir``, ``.images_dir()``):
-        the file's project, never a temp folder. Mirror of mayatk's.
-        """
-        root = cls.scene_project_root()
-        return ptk.Workspace.load(root) if root else None
-
-    @classmethod
-    def scene_source_images_dir(cls, subfolder: str = "", create: bool = False) -> str:
-        """Where a tool's generated maps for the open file go by default.
-
-        The file project's texture folder (its ``sourceImages`` rule,
-        ``ptk.Workspace.source_images_dir``) plus *subfolder* -- one per output
-        kind (``"baked"``, ``"uv_transfer"``) -- the same folder in both DCCs.
-        Mirror of mayatk's.
-
-        Parameters:
-            subfolder: A folder under the texture folder; ``""`` for the
-                folder itself.
-            create: Create the folder.
-
-        Returns:
-            The folder (absolute), or ``""`` when the file has no project (an
-            unsaved file with no workspace set).
-        """
-        ws = cls.scene_workspace()
-        if ws is None:
-            return ""
-        folder = os.path.normpath(os.path.join(ws.source_images_dir, subfolder))
-        if create:
-            os.makedirs(folder, exist_ok=True)
-        return folder
-
-    @classmethod
     def writer_stamp_of(cls, scene_path: Optional[str]) -> str:
         """The base's stamp (``ptk.SceneStoreBase.writer_stamp_of``), except a
         UNC share keeps its leading backslashes: a forward-slash ``//`` reads
@@ -1126,7 +1109,8 @@ class DataNodes(ptk.SceneStoreBase):
         through the tools' hooks (``ptk.PendingFiles.saving``); a
         loaded file -- opened, reverted, File > New -- drops them, and its
         records move to their current keys (``load_post``,
-        :meth:`_after_load`).
+        :meth:`_after_load`). What an import brings is known by its objects from
+        then on, renamed or not (:meth:`_after_update`).
 
         Persistent handlers (they survive a file load), idempotent and
         reload-proof: a reinstall first removes any copy of them by name.
@@ -1140,14 +1124,27 @@ class DataNodes(ptk.SceneStoreBase):
         cls.remove_path_rebase()
         handlers = bpy.app.handlers
         handlers.save_pre.append(handlers.persistent(cls._rebase_before_save))
-        for handler_list in cls._restore_handler_lists():
-            handler_list.append(handlers.persistent(cls._restore_after_copy))
+        for handler_list in (handlers.save_post, handlers.save_post_fail):
+            # First, as the hook before a save is last: what another tool does after a
+            # save finds the open file's records its own.
+            handler_list.insert(0, handlers.persistent(cls._restore_after_copy))
         handlers.load_post.append(handlers.persistent(cls._after_load))
+        handlers.depsgraph_update_post.append(handlers.persistent(cls._after_update))
         return True
 
     @classmethod
+    def project_root(cls) -> Optional[str]:
+        """While a save is under way, the project its records are spelled from: the one
+        of the file written, once they are ready for it. So what a tool reads or stores
+        meanwhile, the save's own commit included, is right, as in Maya, whose scene
+        bears its new name by then."""
+        here = cls.scene_path()
+        save = next((s for s in reversed(cls._SAVES) if s["open"] == here), None)
+        return save["base"] if save else super().project_root()
+
+    @classmethod
     def ensure_path_rebase(cls) -> bool:
-        """:meth:`install_path_rebase` unless a copy of it already is: what
+        """:meth:`install_path_rebase` unless this copy of it already is: what
         the private carrier's first touch calls (:meth:`_carrier`), so a
         ``blender --background`` session that reads or writes a record keeps
         the path records spelled for where its saves go (mirror of mayatk's).
@@ -1156,25 +1153,9 @@ class DataNodes(ptk.SceneStoreBase):
             import bpy
         except ImportError:
             return False
-        if any(cls._is_rebase_handler(fn) for fn in bpy.app.handlers.save_pre):
+        if any(fn is cls._rebase_before_save for fn in bpy.app.handlers.save_pre):
             return True
         return cls.install_path_rebase()
-
-    @staticmethod
-    def _is_rebase_handler(fn) -> bool:
-        """Whether *fn* is a copy of the re-base hook's ``save_pre`` handler."""
-        return getattr(fn, "__name__", "") == "_rebase_before_save" and (
-            "DataNodes" in getattr(fn, "__qualname__", "")
-        )
-
-    @staticmethod
-    def _restore_handler_lists() -> list:
-        """``save_post``, and ``save_post_fail`` where this Blender has it."""
-        import bpy
-
-        handlers = bpy.app.handlers
-        failed = getattr(handlers, "save_post_fail", None)
-        return [handlers.save_post] + ([failed] if failed is not None else [])
 
     @classmethod
     def remove_path_rebase(cls) -> None:
@@ -1187,12 +1168,15 @@ class DataNodes(ptk.SceneStoreBase):
             "_rebase_before_save",
             "_restore_after_copy",
             "_after_load",
+            "_after_update",
             "_discard_pending",
         }
         for handler_list in [
             bpy.app.handlers.save_pre,
             bpy.app.handlers.load_post,
-            *cls._restore_handler_lists(),
+            bpy.app.handlers.save_post,
+            bpy.app.handlers.save_post_fail,
+            bpy.app.handlers.depsgraph_update_post,
         ]:
             for fn in list(handler_list):
                 if getattr(fn, "__name__", "") in names and "DataNodes" in getattr(
@@ -1210,19 +1194,26 @@ class DataNodes(ptk.SceneStoreBase):
         record left spelled from the old project must not cost the save."""
         import bpy
 
-        DataNodes._PENDING = None
-        DataNodes._HELD_RETIRING = []
+        here = bpy.data.filepath
+        DataNodes._SAVES[:] = [s for s in DataNodes._SAVES if s["open"] == here]
+        old_base = DataNodes.project_root()
+        save = {"target": filepath, "open": here, "home": old_base, "base": old_base, "records": None, "retiring": []}
+        DataNodes._SAVES.append(save)
         try:
-            target = filepath or bpy.data.filepath
+            DataNodes.settle_nodes()
+        except Exception:  # noqa: BLE001 - a save never fails on this
+            logger.warning("The stored records were not settled for the save.", exc_info=True)
+        try:
+            target = filepath or here
             if not target:
                 return  # the startup file
-            old_base = DataNodes.project_root()
-            snapshot = DataNodes.respell_for_write(
+            save["records"] = DataNodes.respell_for_write(
                 target,
                 old_base,
-                first_save=not bpy.data.filepath,
-                saved_from=bpy.data.filepath,
+                first_save=not here,
+                saved_from=here,
             )
+            save["base"] = new_base = DataNodes.project_root_of(target) or old_base
             # Then the files written for the file since its last save go home
             # (ptk.PendingFiles), their records spelled for the target's
             # project. After the re-spelling, not before: a Save As stamps
@@ -1233,28 +1224,32 @@ class DataNodes(ptk.SceneStoreBase):
             # which save_pre cannot tell apart (measured 5.1): both commit as a
             # fork, which writes over no file the open one reads.
             before = DataNodes.path_records()
-            ptk.PendingFiles.session().saving(target, saved_from=bpy.data.filepath)
+            ptk.PendingFiles.session().saving(target, saved_from=here)
             after = DataNodes.path_records()
             if after != before:
                 # A Save Copy hands the open file back its records as they were
                 # (save_post) -- but its maps are home now and their session
                 # copies gone: the records the commit changed go back as it
                 # left them, spelled from the open file's project.
-                new_base = DataNodes.project_root_of(target)
                 spelled = after
                 if new_base and old_base and new_base != old_base:
                     DataNodes.rebase_paths(new_base, old_base)
                     spelled = DataNodes.path_records()
                     DataNodes.rebase_paths(old_base, new_base)
-                snapshot = dict(snapshot)
-                snapshot.update(
-                    {k: spelled[k] for k in after if after.get(k) != before.get(k)}
-                )
-            DataNodes._PENDING = snapshot
+                changed = {k: spelled[k] for k in after if after.get(k) != before.get(k)}
+                save["records"] = {**save["records"], **changed}
         except Exception:  # noqa: BLE001 - a save never fails on this
             logger.warning(
                 "Scene-record paths were not re-spelled for the save.", exc_info=True
             )
+
+    @classmethod
+    def hold_retiring(cls, paths: Iterable[str]) -> None:
+        """The save under way took *paths* from the files that the session sets aside at the
+        open file's next save (``ptk.PendingFiles.take_retiring``): given back if it leaves
+        the open file where it is, a Save Copy."""
+        for save in cls._SAVES[-1:]:
+            save["retiring"] = list(paths)
 
     @staticmethod
     def _after_load(*_args) -> None:
@@ -1268,11 +1263,27 @@ class DataNodes(ptk.SceneStoreBase):
         background).
         Never raises: a record left under an old key is moved by the next
         export's commit, and must not cost the load."""
+        DataNodes._SAVES.clear()
         DataNodes._discard_pending()
         try:
             DataNodes.migrate()
         except Exception:  # noqa: BLE001 -- see above
             logger.debug("Scene records not migrated on load.", exc_info=True)
+        DataNodes.note_nodes(opened=True)
+        DataNodes._after_update()
+
+    @staticmethod
+    def _after_update(*_args) -> None:
+        """The scene was updated, as every operator ends, an importer among them: where
+        the file holds more objects than before, a data node may have come with them,
+        whose records mean the objects they name now (``ptk.SceneStoreBase.note_nodes``).
+        Blender has no handler for an import (``blend_import_post`` is an append's, run
+        before its objects are in a scene). Counting the objects is all it costs."""
+        import bpy
+
+        before, DataNodes._OBJECTS = DataNodes._OBJECTS, len(bpy.data.objects)
+        if DataNodes._OBJECTS > before:
+            DataNodes.note_nodes()
 
     @staticmethod
     def _discard_pending() -> None:
@@ -1290,23 +1301,30 @@ class DataNodes(ptk.SceneStoreBase):
         one it was -- unsaved, perhaps: its path records back exactly as
         ``save_pre`` found them (:meth:`restore_path_records`) -- and the
         files it had waiting to be set aside at its next save, which the
-        fork's commit held (:attr:`_HELD_RETIRING`), back in the session."""
+        fork's commit held (:meth:`hold_retiring`), back in the session. Either way
+        the records are then spelled from where they belong now: the open file's
+        project, or the one of the save this one was made in (:meth:`project_root`)."""
         import bpy
 
-        pending, DataNodes._PENDING = DataNodes._PENDING, None
-        held, DataNodes._HELD_RETIRING = DataNodes._HELD_RETIRING, []
+        saves = DataNodes._SAVES
+        at = next((i for i in reversed(range(len(saves))) if saves[i]["target"] == filepath), None)
+        if at is None:
+            return  # it began before this hook was there
+        save, current = saves[at], bpy.data.filepath
+        del saves[at:]
+        for around in saves:
+            around["open"] = current  # this save may have moved the open file
         try:
-            current = bpy.data.filepath
-            if not filepath or (
-                current
-                and os.path.normcase(os.path.abspath(filepath))
-                == os.path.normcase(os.path.abspath(current))
-            ):
-                return  # the open file is the one written
-            if pending is not None:
-                DataNodes.restore_path_records(pending)
-            if held:
-                ptk.PendingFiles.session().retire(held)
+            spelled_from = save["base"]
+            if filepath and not (current and ptk.FileUtils.is_same_file(filepath, current)):
+                if save["records"] is not None:
+                    DataNodes.restore_path_records(save["records"])
+                    spelled_from = save["home"]
+                if save["retiring"]:
+                    ptk.PendingFiles.session().retire(save["retiring"])
+            root = DataNodes.project_root()
+            if root and spelled_from and root != spelled_from:
+                DataNodes.rebase_paths(spelled_from, root)
         except Exception:  # noqa: BLE001 - a save never fails on this
             logger.warning(
                 "Scene-record paths were not restored after a copy.", exc_info=True

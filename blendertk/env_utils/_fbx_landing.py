@@ -60,15 +60,9 @@ class _FbxLanding(_NodeLanding):
     # ---------------------------------------------------------------- making
     @staticmethod
     def read(path: str, **options: Any) -> List[Any]:
-        """Run Blender's own importer on the FBX at *path*; return the objects it made.
-
-        Raises:
-            RuntimeError: This Blender is older than that importer (4.5).
-        """
+        """Run Blender's own importer on the FBX at *path*; return the objects it made."""
         import bpy
 
-        if "fbx_import" not in dir(bpy.ops.wm):
-            raise RuntimeError(f"Importing an FBX needs Blender 4.5 or later; this is {bpy.app.version_string}.")
         before = set(bpy.data.objects)
         # The operator needs a window: driven from a Qt timer, there is none in context.
         with CoreUtils.window_context_override():
@@ -153,8 +147,8 @@ class _FbxLanding(_NodeLanding):
         return int(uid)
 
     # -------------------------------------------------------------- at rest
-    def stand(self, takes: Iterable[str] = ()) -> None:
-        super().stand(takes)
+    def stand(self, takes: Iterable[str] = (), switched: Iterable[int] = ()) -> None:
+        super().stand(takes, switched)
         self._stand_opacity()
 
     def _stand_data(self, uid: int, obj: Any) -> None:

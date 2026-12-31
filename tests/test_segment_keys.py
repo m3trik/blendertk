@@ -219,6 +219,13 @@ def _run_checks():
         t == [10.0, 20.0, 30.0],
         f"{t}",
     )
+    # A locked curve keeps its flat keys, as in every pass that thins one.
+    held = AnimUtils.get_fcurves(keyed("ShiftHeld", [(0, 0.0), (10, 1.0), (13, 1.0), (20, 1.0)]))
+    held = next(fc for fc in held if fc.array_index == 0)
+    held.lock = True
+    SegmentKeys.shift_curves([held], 12, time_range=(-3, 2), remove_flat_at_dest=True)
+    t = AnimUtils.key_times(held)
+    check("shift_curves: a locked curve keeps its flat destination keys", 13.0 in t, f"{t}")
 
     # A shifted key landing on a key the shift does not move REPLACES it (two
     # points never share a frame), and on_replace / on_move hear both -- mirror

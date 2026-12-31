@@ -9,21 +9,20 @@ live once, pure, in ``pythontk.core_utils.engines.shots.manifest``; this class
 subclasses that engine's :class:`~pythontk.ShotManifest` and overrides only its
 scene hooks:
 
-- ``_resolve_fps`` → ``scene.render.fps / fps_base`` (cached per cycle);
+- ``_scene_fps`` → ``CoreUtils.frame_rate``;
 - ``_measure_audio`` → the source file probed headlessly (``aud``), falling
   back to an already-placed VSE strip's path;
-- ``_audio_grow_duration`` → the Blender-bound ``Behaviors.compute_duration``;
 - name resolution → the store's ``resolve_member``, which the engine's
   ``_resolve_object`` asks (no override here);
 - ``_discover_scene_objects`` / ``_filter_to_animated`` → objects whose
   transform channels actually *vary* in a shot's range (fcurve walk, cached
   per cycle — flat keys are boundary markers, same rule as Maya);
-- assess seams (``_object_exists`` / ``_keyframe_range`` / ``_audio_exists`` /
-  ``_verify_behavior``) → ``bpy.data`` / fcurve / VSE queries;
-- ``apply_behaviors`` / ``_apply_one`` → :meth:`Behaviors.apply_to_shots` /
-  :meth:`Behaviors.apply_behavior` with the Blender appliers (:mod:`.behaviors`):
-  fades dual-keyed on :class:`RenderOpacity`'s ``opacity`` + stepped
-  ``hide_render``, audio placed as VSE sound strips;
+- assess seams (``_object_exists`` / ``_keyframe_range`` / ``_audio_exists``) →
+  ``bpy.data`` / fcurve / VSE queries;
+- ``_behaviors`` → the Blender-bound ``Behaviors`` (:mod:`.behaviors`), through
+  which the engine keys, verifies and sizes each shot's behaviors: fades
+  dual-keyed on :class:`RenderOpacity`'s ``opacity`` + stepped ``hide_render``,
+  audio placed as VSE sound strips;
 - ``_key_samples`` / ``_delete_keys`` → a behavior's fcurve keys, named by
   :meth:`BlenderShotsHost.curve_key` -- what a build claims as its own and
   releases;
@@ -49,7 +48,6 @@ path lives, which a re-apply that cannot re-create it would lose.
 """
 
 import contextlib
-import functools
 import logging
 from typing import Dict, List, Optional, Tuple
 
@@ -85,18 +83,6 @@ class _ShotManifestInternal(object):
         return float(frames) if frames > 0 else None
 
     @staticmethod
-    def _scene_fps() -> float:
-        """Scene FPS (``fps / fps_base``), or 24 when Blender is unavailable."""
-        try:
-            import bpy
-
-            scene = bpy.context.scene
-            base = scene.render.fps_base or 1.0
-            return float(scene.render.fps) / float(base)
-        except Exception:
-            return 24.0
-
-    @staticmethod
     def _transform_fcurves(obj) -> list:
         """*obj*'s fcurves on standard transform channels."""
         return [
@@ -116,16 +102,12 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
 
     # ---- fps / audio measurement ----------------------------------------
 
-    def _resolve_fps(self) -> float:
-        """Return scene FPS, or 24 when Blender is unavailable.
+    @staticmethod
+    def _scene_fps() -> float:
+        """The scene's frame rate (``CoreUtils.frame_rate``)."""
+        from blendertk.core_utils._core_utils import CoreUtils
 
-        Cached per instance; cleared at the top of ``update`` so a single
-        build queries the scene once instead of twice per shot.
-        """
-        if self._fps_cache is not None:
-            return self._fps_cache
-        self._fps_cache = _ShotManifestInternal._scene_fps()
-        return self._fps_cache
+        return CoreUtils.frame_rate()
 
     def _measure_audio(self, obj: BuilderObject) -> Optional[float]:
         """Audio-clip length in frames via source path or placed strip."""
@@ -141,46 +123,18 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
 
         return ShotSequencer(store=self.store)
 
-    def _audio_grow_duration(self, audio_objs: List[BuilderObject]) -> float:
-        """Content-driven duration for an existing audio step.
+    def _behaviors(self):
+        """Blender's ``Behaviors``: they key, verify and size what the engine asks
+        for (sizing a clip resolves its placed strip and probes the file).
 
-        Routes through the Blender-bound ``behaviors.compute_duration`` (which
-        resolves placed-strip paths and probes files itself) — imported lazily
-        from the package, the established mock seam.
+        Imported on use from the package, the seam tests patch
+        (``...behaviors.Behaviors``).
         """
         from blendertk.anim_utils.shots.shot_manifest.behaviors import Behaviors
 
-        return Behaviors.compute_duration(audio_objs, fallback=0.0)
+        return Behaviors
 
-    # ---- behavior application / audio rewire ------------------------------
-
-    def apply_behaviors(self) -> Dict[str, list]:
-        """Apply detected behaviors to Blender objects (fades, highlights,
-        audio strips), each keyed from the scene's effect recipe.
-
-        Lazy package import preserves the ``...behaviors.Behaviors`` mock seam.
-        Guards (locked / zero-duration shots, existing keys, already-placed
-        strips) live in the engine's build loop (``Behaviors.apply_to_shots``),
-        shared with mayatk.
-        """
-        from blendertk.anim_utils.shots.shot_manifest.behaviors import Behaviors
-
-        # Shots a build keeps (locked, or edited by hand) get no behavior
-        # pass, and behavior types turned off or marked are neither keyed nor
-        # released (``sync`` marks the marked ones).
-        return Behaviors.apply_to_shots(
-            self._behavior_shots(),
-            apply_fn=functools.partial(
-                Behaviors.apply_behavior, recipe=self.recipe, fps=self._resolve_fps()
-            ),
-            store=self.store,
-            resolve_fn=lambda name: self._resolve_object(name)[0],
-            conflict_fn=lambda node, b, s, e: bool(self.unowned_keys(node, b, s, e)),
-            release_fn=lambda shot, name, b: self.release_authored(
-                shot.shot_id, name, b
-            ),
-            skip_behaviors=self.unkeyed_behaviors,
-        )
+    # ---- audio rewire ------------------------------------------------------
 
     @staticmethod
     def rewire_audio(tracks: Optional[List[str]] = None) -> Dict[str, List[str]]:
@@ -208,29 +162,6 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
             return True
         return name in bpy.data.objects
 
-    def _verify_behavior(
-        self,
-        obj: str,
-        behavior: str,
-        start: float,
-        end: float,
-        anchor_override: Optional[float] = None,
-    ) -> bool:
-        # Lazy package import — the established ``...behaviors.Behaviors``
-        # mock seam.  Routes on the template's ``verify.mode`` (exact /
-        # values_in_range / audio_clip) exactly like mayatk.
-        from blendertk.anim_utils.shots.shot_manifest.behaviors import Behaviors
-
-        return Behaviors.verify_behavior(
-            obj,
-            behavior,
-            start,
-            end,
-            anchor_override=anchor_override,
-            recipe=self.recipe,
-            fps=self._resolve_fps(),
-        )
-
     def _keyframe_range(self, obj_name: str) -> Optional[Tuple[float, float]]:
         return self._default_keyframe_range(obj_name)
 
@@ -248,12 +179,10 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
             import bpy
         except ImportError:
             return []
-        from blendertk.anim_utils.shots.shot_manifest.behaviors import Behaviors
-
         node = bpy.data.objects.get(obj)
         if node is None:
             return []
-        paths = set(Behaviors._behavior_paths(node, behavior))
+        paths = set(self._behaviors()._behavior_paths(node, behavior))
         out: List[Tuple[str, float]] = []
         for fc in AnimUtils.get_fcurves(node):
             if fc.data_path not in paths:
@@ -295,11 +224,6 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
             "ARMATURE",
             "SPEAKER",
         )
-
-    def _apply_one(self, node: str, behavior: str, start: float, end: float, **kwargs):
-        from blendertk.anim_utils.shots.shot_manifest.behaviors import Behaviors
-
-        return Behaviors.apply_behavior(node, behavior, start, end, **kwargs)
 
     def _ensure_state(self, target: str, state: str) -> Tuple[str, str]:
         """Make sure the emissive groups *target* wears have the state *state*:
@@ -365,7 +289,7 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
 
         scene = bpy.context.scene
         if frame is not None:
-            scene.frame_set(int(round(frame)))
+            CoreUtils.frame_player(scene)(int(round(frame)))
         shown = [o for o in scene.objects if o.type in ("MESH", "CURVE", "SURFACE", "FONT", "META")]
         # The layer on screen: the window's (windowless, a bare visible_get reads the scene's default layer).
         layer = CoreUtils._active_view_layer()

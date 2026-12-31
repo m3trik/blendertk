@@ -126,16 +126,17 @@ class _TaskDataMixin:
 
         Skips — each logged so the skip is auditable — packed images (they
         ship embedded from memory; there is no on-disk file to optimize),
-        library-linked images (their datablocks are read-only, so a repath
-        cannot be applied), and paths that do not resolve to a file (missing
+        library-linked images (their files are another file's to optimize), and
+        paths that do not resolve to a file (missing
         files are :meth:`check_valid_paths`' domain). Tiled/UDIM images are
         skipped by default (the optimizer is single-file); with
         ``include_tiled=True`` they are included, resolved to a single
         representative tile/frame (see :meth:`_tiled_representative`) — the
         budget check wants to MEASURE a tiled set it cannot fix, so an
         oversized one fails aloud instead of slipping past the gate. *say* off
-        leaves the notes out: they are the optimizer's, and a pass that only
-        reads the names has none.
+        is for a pass that only reads the names (``name_textures_apart``): it
+        leaves the notes out, which are the optimizer's, and a library's images
+        in, which ship in the one file as any other.
         """
         from blendertk.mat_utils._mat_utils import _MatUtilsInternal
 
@@ -145,7 +146,7 @@ class _TaskDataMixin:
             if getattr(img, "packed_file", None):
                 skipped.setdefault("packed", []).append(img.name)
                 continue
-            if getattr(img, "library", None):
+            if say and getattr(img, "library", None):
                 skipped.setdefault("library-linked", []).append(img.name)
                 continue
             tiled = getattr(img, "source", "") == "TILED" or self._is_tiled_path(
@@ -272,7 +273,7 @@ class _TaskDataMixin:
         ad.action = action
         if identifier is None:
             return
-        for slot in getattr(action, "slots", None) or ():
+        for slot in action.slots:
             if slot.identifier == identifier:
                 ad.action_slot = slot
                 return
@@ -322,11 +323,15 @@ class _TaskDataMixin:
             )
 
     def _get_all_materials(self) -> List:
-        """Materials assigned to ``self.objects`` (cached; invalidated on ``objects`` reassign)."""
+        """Materials of ``self.objects`` and of what they show
+        (``MaterialRecords.shown_with``); cached, invalidated on ``objects`` reassign."""
+        from blendertk.env_utils.material_records import MaterialRecords
         from blendertk.mat_utils._mat_utils import MatUtils
 
         if self._cached_materials is None:
-            self._cached_materials = MatUtils.get_mats(self._live_objects())
+            self._cached_materials = MatUtils.get_mats(
+                MaterialRecords.shown_with(self._live_objects())
+            )
         return self._cached_materials
 
     def _get_export_images(self, materials=None) -> List:

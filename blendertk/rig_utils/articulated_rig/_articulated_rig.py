@@ -72,6 +72,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import pythontk as ptk
 
 from blendertk.core_utils._core_utils import CoreUtils
+from blendertk.node_utils._node_utils import NodeUtils
+from blendertk.node_utils.data_nodes import DataNodes
 from blendertk.rig_utils._rig_utils import RigUtils
 from blendertk.rig_utils.articulated_rig._solver_handler import SolverHandler
 from blendertk.rig_utils.controls import Controls
@@ -446,14 +448,16 @@ class _ArticulatedRigInternal:
     @staticmethod
     @contextlib.contextmanager
     def _step(name: str):
-        """One undo step named *name* -- none when the body refuses with a
-        ValueError, which every operation raises from its checks, before anything
-        changed (the twin of Maya discarding an empty chunk)."""
-        with CoreUtils.undo_chunk(name) as step:
+        """One undo step named *name* -- none when the body refuses, before anything
+        changed or with what it did put back, which a ValueError says (the twin of Maya
+        discarding an empty chunk). The body is given the chunk's handle, to ``begin()``
+        past its checks (:meth:`_replace` does so itself)."""
+        with CoreUtils.undo_chunk(name, may_cancel=True) as step:
             try:
-                yield
-            except ValueError:
-                step.cancel()
+                yield step
+            except Exception as error:
+                if isinstance(error, ValueError) or not step.begun:
+                    step.cancel()
                 raise
 
     @staticmethod
@@ -467,13 +471,6 @@ class _ArticulatedRigInternal:
         bpy.data.objects.remove(obj, do_unlink=True)
         if isinstance(data, bpy.types.Curve) and not data.users:
             bpy.data.curves.remove(data)
-
-    @staticmethod
-    def _set_bone_selected(bone, selected: bool) -> None:
-        """Select or clear a pose bone: Blender 5 keeps the flag on the pose bone,
-        4.x on its ``Bone``."""
-        holder = bone if "select" in bone.bl_rna.properties else bone.bone
-        holder.select = selected
 
 
 class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
@@ -802,9 +799,9 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             if armature.mode != "POSE":
                 bpy.ops.object.mode_set(mode="POSE")
             for bone in armature.pose.bones:
-                cls._set_bone_selected(bone, False)
+                bone.select = False
             for bone in bones:
-                cls._set_bone_selected(bone, True)
+                bone.select = True
             armature.data.bones.active = bones[0].bone
 
     def parts_of(self, nodes: Sequence[Any]) -> List[Any]:
@@ -979,7 +976,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             end = cls._default_end(spec, resolved, inverse)
             if end is not None:
                 spec["end"] = end
-        return cls._build(spec, home, nodes)
+        with CoreUtils.undo_chunk():  # past the checks: the step begins
+            return cls._build(spec, home, nodes)
 
     @classmethod
     def _default_end(
@@ -1282,8 +1280,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         )
         end.custom_shape = widget
         end.use_custom_shape_bone_size = False
-        if hasattr(end, "custom_shape_wire_width"):  # Blender 4.2+
-            end.custom_shape_wire_width = cls.END_LINE_WIDTH
+        end.custom_shape_wire_width = cls.END_LINE_WIDTH
         cls._paint(end, cls.END_COLOR)
         end[cls.BLEND_ATTR] = 1.0
         end.id_properties_ui(cls.BLEND_ATTR).update(
@@ -1517,7 +1514,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         was: its original parent, parent type and bone, parent inverse and its own
         channels and locks (captured at the build). The animation on the controls goes
         with them."""
-        with self._step("Articulated Rig: Remove"):
+        with self._step("Articulated Rig: Remove") as step:
+            step.begin()
             self._teardown_scene()
             self.refresh_export_metadata()
 
@@ -1616,7 +1614,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         except ValueError:
             self._unpark(parked)
             raise
-        with SolverHandler.suspended():  # the bones are half-built in between
+        # the step begins past the check; the bones are half-built in between
+        with CoreUtils.undo_chunk(), SolverHandler.suspended():
             self._release(old, nodes)
             self._unbuild(arm)
             self._update()
@@ -1749,10 +1748,10 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         Raises:
             ValueError: *members* are not all in one link, or are the whole of it.
         """
-        with self._step("Articulated Rig: Insert Joint"):
-            return self._insert_joint(members, joint_type, **fields)
+        with self._step("Articulated Rig: Insert Joint") as step:
+            return self._insert_joint(step, members, joint_type, **fields)
 
-    def _insert_joint(self, members, joint_type, **fields) -> "ArticulatedRig":
+    def _insert_joint(self, step, members, joint_type, **fields) -> "ArticulatedRig":
         spec = self.spec
         objs, missing = [], []
         for node in self._items(members):
@@ -1767,6 +1766,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         host, keep, split = ptk.ArticulationPlan.split_link(spec, moved)
 
         parked = self._park()
+        step.begin()
         try:
             self._to_rest()  # planned at rest
             keep_nodes = [nodes[m["uuid"]] for m in keep]
@@ -1848,7 +1848,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         Raises:
             ValueError: *part* is not a part of this rig, or rides the fixed root link.
         """
-        with self._step("Articulated Rig: End Control"):
+        with self._step("Articulated Rig: End Control") as step:
             spec = self.spec
             if not enabled:
                 spec.pop("end", None)
@@ -1864,6 +1864,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
                     )
             parked = self._park()
             nodes = self._nodes()
+            step.begin()
             try:
                 self._to_rest()
                 links = [[nodes[m["uuid"]] for m in row] for row in spec["links"]]
@@ -1891,11 +1892,12 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         """Bound one channel (degrees, or a slide's units in the rig's space); None
         frees that side -- one undo step. No rebuild: the control, the solve and the
         record change in place."""
-        with self._step("Articulated Rig: Set Limits"):
+        with self._step("Articulated Rig: Set Limits") as step:
             spec = self.spec
             joint = ptk.ArticulationPlan.set_limits(
                 spec, joint_id, channel, minimum, maximum
             )
+            step.begin()
             self._stamp(spec)
             self._apply_limits(self.control(joint_id), joint["limits"], [channel])
             path, index = self._channel_path(self.joint(joint_id).name, channel)
@@ -1925,9 +1927,10 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         channel of the joint, or just *channel*. The runtimes' hand grab reads the same
         weights, and the end control's solve takes them at once. No rebuild; one undo
         step."""
-        with self._step("Articulated Rig: Set Weight"):
+        with self._step("Articulated Rig: Set Weight") as step:
             spec = self.spec
             ptk.ArticulationPlan.set_weight(spec, joint_id, weight, channel)
+            step.begin()
             self._stamp(spec)
             self._solve_now()
             self.refresh_export_metadata()
@@ -1965,7 +1968,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         """
         if self.adjusting:
             return self.adjust_handles()
-        with self._step("Articulated Rig: Adjust Pivots"):
+        with self._step("Articulated Rig: Adjust Pivots") as step:
+            step.begin()
             arm = self.group
             spec = self.spec
             pivots = ptk.ArticulationPlan.pivots(spec)
@@ -2037,10 +2041,11 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         arm = self.group
         if self.ADJUST_ATTR not in arm.keys():
             return False
-        with self._step("Articulated Rig: Apply Pivots"):
+        with self._step("Articulated Rig: Apply Pivots") as step:
             spec = self.spec
             handles = self.adjust_handles()
             adjusted = self._adjusted(spec, handles) if apply else None
+            step.begin()
             self._drop_handles(arm)
             if adjusted is None:
                 self._update()
@@ -2757,10 +2762,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     @staticmethod
     def _rotation_path(bone) -> str:
         """The rotation property *bone*'s rotation mode reads."""
-        return {
-            "QUATERNION": "rotation_quaternion",
-            "AXIS_ANGLE": "rotation_axis_angle",
-        }.get(bone.rotation_mode, "rotation_euler")
+        return NodeUtils.TURNED_BY.get(bone.rotation_mode, "rotation_euler")
 
     def _place_end(self, matrix) -> None:
         """Put the end control at *matrix* (the rig's space) through its location and
@@ -2793,7 +2795,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         """
         if self.end_control is None:
             raise RuntimeError(f"Rig {self.name!r} has no end control.")
-        with self._step("Articulated Rig: Match End Control"):
+        with self._step("Articulated Rig: Match End Control") as step:
+            step.begin()
             self._match_end(key)
             self._solve_now()
 
@@ -2834,7 +2837,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             # solve is not live reads 0 there, and would never flip off.
             on = float(end.get(self.BLEND_ATTR, 1.0)) < 0.5
         on = bool(on)
-        with self._step("Articulated Rig: Switch IK/FK"):
+        with self._step("Articulated Rig: Switch IK/FK") as step:
+            step.begin()
             if on:
                 self._match_end(key)
             else:
@@ -2852,7 +2856,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     def reset_pose(self, key: Optional[bool] = None) -> None:
         """Every control back to rest -- FK at 0, the end control on its rest frame --
         one undo step, keyed when *key* (default: Blender's auto keying)."""
-        with self._step("Articulated Rig: Rest Pose"):
+        with self._step("Articulated Rig: Rest Pose") as step:
+            step.begin()
             self._to_rest()
             if key is None:
                 key = bool(self._scene().tool_settings.use_keyframe_insert_auto)
@@ -2862,7 +2867,16 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             self._solve_now()
 
     # ================================================================ record
-    def record(self, unit_scale: float = 1.0) -> Dict[str, Any]:
+    def _paths(self, field: str, item: Dict[str, Any]) -> Dict[str, List[str]]:
+        """What :meth:`record` states beside the name in *field*, a joint's or a part's:
+        where it stands (``DataNodes.record_paths``); nothing of one gone from the scene."""
+        try:
+            node = self._nodes().get(item["uuid"]) if field == "node" else self.joint(item["id"])
+        except KeyError:
+            node = None
+        return DataNodes.record_paths(**{field: node})
+
+    def record(self, unit_scale: float = 1.0, placed: bool = False) -> Dict[str, Any]:
         """This rig's entry in the ``articulation`` record: its joints
         (``ptk.ArticulationPlan.joint_records``, each on the identity anchor) and the
         parts a hand grabs.
@@ -2870,6 +2884,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
         Parameters:
             unit_scale: Meters per plan unit (the plan is in Blender units); 1 keeps
                 the plan's own, the units this rig's solver poses in.
+            placed: Say where each node stands too, for a file (:meth:`_paths`).
         """
         nodes = self._nodes()
         # The part's name NOW (a runtime binds by it): a rename after the build must
@@ -2878,6 +2893,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             self.spec,
             lambda m: nodes[m["uuid"]].name if m["uuid"] in nodes else m["name"],
             unit_scale,
+            self._paths if placed else None,
         )
 
     def model(self) -> "ptk.ArticulationModel":
@@ -2902,7 +2918,7 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
                 is the same whatever the write's unit, :meth:`unit_scale`).
         """
         unit = cls.unit_scale(ctx)
-        rigs = [rig.record(unit) for rig in cls.scene_rigs()]
+        rigs = [rig.record(unit, placed=True) for rig in cls.scene_rigs()]
         if not rigs:
             return None
         return ptk.SceneRecords.ARTICULATION.make({"rigs": rigs})
@@ -2933,8 +2949,8 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
     def refresh_export_metadata(cls) -> Optional[str]:
         """Publish the ``articulation`` record now -- the authoring-time half of
         :meth:`export_record` (an export pipeline runs the producer itself) -- and opt
-        it into every FBX export this session. Clears the channel when the scene has no
-        rig."""
+        it into every FBX export this session. With no rig it states none; what the
+        scene holds of a rig delivered into it stays, while that rig's nodes do."""
         import blendertk as btk  # the root: env_utils ranks above rig_utils
 
         record = cls.export_record(ptk.ExportContext(mode=ptk.ExportContext.AUTHORING))
@@ -3038,13 +3054,14 @@ class ArticulatedRig(ptk.LoggingMixin, _ArticulatedRigInternal):
             The distance left (0 within the solver's tolerance; more when the target
             is out of reach or behind a limit).
         """
-        with self._step("Articulated Rig: Pose To"):
+        with self._step("Articulated Rig: Pose To") as step:
             obj = self._object(node)
             if obj is None:
                 raise ValueError(f"{self._label(node)} is not in the scene.")
             if point is None:
                 point = tuple(obj.matrix_world.translation)
             hold = self.grab_begin(obj, point)
+            step.begin()
             left = float("inf")
             for _ in range(max(1, attempts)):
                 self.grab_to(hold, target, key=False)

@@ -30,7 +30,7 @@ from blendertk.core_utils.units import Units
 # except open/save and the current-file lookup → testable on disk).
 
 # The session pin (Blender has no native ``workspace -o``) is held by
-# ``DataNodes._session_root``: the project rule resolves there, below every tool.
+# ``DataNodes._workspace_pin``: the project rule resolves there, below every tool.
 
 
 # --- workspace templates (named file-rule sets for building NEW workspaces) -----------------
@@ -233,31 +233,29 @@ class _EnvUtilsInternal(object):
         """Export Scene's GLB: Blender's own glTF exporter, no FBX hop.
 
         The scene's COMMITTED lightmaps ride the GLB (``LightmapWebExport.
-        wired_for_export``: the record stamped for the export's lifetime and its
-        files carried into the written file, a no-op on an unbaked scene), and the
+        wired_for_export``: the scene's records stated in the written file and the files
+        they name carried into it), and the
         written file is finished as mayatk's FBX2glTF route's is, each light it
         holds (``include_lights``) its statement, as the FBX route's GLB states it.
-        Under ``window_context_override``: the bundled exporter calls
-        ``context.window.cursor_set``, an AttributeError windowless.
+        What animation layers play is written as they play together, one clip an object,
+        as the FBX route writes it (``LightmapWebExport._write_native``).
         """
-        import bpy
-
         from blendertk.core_utils._core_utils import CoreUtils
-        from blendertk.light_utils.lightmap_baker.web_export import LightmapWebExport
+        from blendertk.env_utils.web_export import LightmapWebExport
 
-        with LightmapWebExport().wired_for_export(glb_path=file_path):
-            with CoreUtils.window_context_override():
-                bpy.ops.export_scene.gltf(
-                    filepath=file_path,
-                    export_format="GLB",
-                    use_selection=options["selection_only"],
-                    export_cameras=options["include_cameras"],
-                    export_lights=options["include_lights"],
-                    export_skins=options["include_skins"],
-                    export_animations=options["include_animation"],
-                    export_tangents=options["include_tangents"],
-                    export_extras=True,  # carries the lightmaps record
-                )
+        ships = list(CoreUtils.selected_objects()) if options["selection_only"] else None
+        animated = options["include_animation"]
+        with LightmapWebExport().wired_for_export(ships, glb_path=file_path, animated=animated):
+            LightmapWebExport._write_native(
+                file_path,
+                use_selection=options["selection_only"],
+                export_cameras=options["include_cameras"],
+                export_lights=options["include_lights"],
+                export_skins=options["include_skins"],
+                export_animations=animated,
+                export_tangents=options["include_tangents"],
+                export_extras=True,
+            )
 
     #: What a selection's .blend takes from the scene it leaves: the clock, the units
     #: and the color management its objects are read with, as ``(struct, properties)``.
@@ -459,6 +457,90 @@ class EnvUtils(_EnvUtilsInternal):
         return records
 
     @staticmethod
+    def named_files():
+        """``(what names a file, its property)`` for each file the open scene's data names in a property
+        that can be set, on what a library holds too: images, sounds, libraries, caches, a modifier's cache, a node's
+        lamp profile or script. Blender's own font names none."""
+        import bpy
+
+        for kind in bpy.data.bl_rna.properties:
+            for block in getattr(bpy.data, kind.identifier) if kind.type == "COLLECTION" else ():
+                name = "filepath_raw" if hasattr(block, "filepath_raw") else "filepath"  # raw: nothing is loaded from it
+                if getattr(block, name, "") not in ("", "<builtin>") and not block.bl_rna.properties[name].is_readonly:
+                    yield block, name
+                tree = block if isinstance(block, bpy.types.NodeTree) else getattr(block, "node_tree", None)
+                for node in tree.nodes if tree else ():
+                    if getattr(node, "filepath", ""):
+                        yield node, "filepath"
+        for modifier in (modifier for obj in bpy.data.objects for modifier in obj.modifiers):
+            if getattr(modifier, "filepath", ""):
+                yield modifier, "filepath"
+
+    @staticmethod
+    def open_sent_files(paths):
+        """Have the open scene, sent to this machine by another, name each of its files at its place here; one that
+        was not sent is named where it is there. A library is read again from its place, and what it links with it.
+
+        Parameters:
+            paths: The run's (``ptk.RemotePaths.of_run()``): its *here* is the machine that sent the scene.
+        """
+        import bpy
+
+        abspath = _EnvUtilsInternal._abspath
+
+        def placed(said, holder):
+            """The file *said* in the file *holder*: one named from its scene's folder is where *holder* has it on the
+            machine both came from. Resolved there: a name may go up more folders than there are above *holder* here."""
+            beside = os.path.split(paths.here(holder))[0]
+            return paths.there(os.path.normpath(os.path.join(beside, said[2:])) if said.startswith("//") else abspath(said))
+
+        def linked(library, holder):
+            """What the library *holder* calls *library*, which it links: Blender tells its path from the open file's."""
+            at = os.path.normcase(abspath(library.filepath))
+            named = ptk.BlendFile.files(holder) or {}
+            return next((said for said, meant in named.items() if os.path.normcase(meant) == at), at)
+
+        done = set()  # the places here: one library may bring another by its old path again
+        while True:
+            left = [lib for lib in bpy.data.libraries if os.path.normcase(abspath(lib.filepath)) not in done]
+            if not left:
+                break
+            library, at = left[0], abspath(left[0].filepath)
+            holder = abspath(library.parent.filepath) if library.parent else bpy.data.filepath
+            there = placed(linked(library, holder) if library.parent else library.filepath, holder)
+            done.add(os.path.normcase(os.path.normpath(there)))
+            if not ptk.FileUtils.is_same_file(there, at):
+                library.filepath = there
+                if os.path.isfile(there):
+                    library.reload()  # every other library may be another object after it
+        for owner, name in EnvUtils.named_files():
+            if not isinstance(owner, bpy.types.Library):
+                library = owner.id_data.library
+                setattr(owner, name, placed(getattr(owner, name), abspath(library.filepath) if library else bpy.data.filepath))
+        bpy.context.view_layer.update()
+
+    @staticmethod
+    def name_files_home(paths):
+        """Have the open scene, made on this machine for another, name each of its files where that one has it, in its
+        records too: :meth:`open_sent_files`, the other way.
+
+        Parameters:
+            paths: The run's (``ptk.RemotePaths.of_run()``): its *here* is the machine that asked for the scene.
+        """
+        import bpy
+
+        def told(said):
+            home = paths.here(said)  # one on a share by its backslashes: Blender reads "//" as "beside the scene"
+            return os.path.normpath(home) if home != said and home.startswith("//") else home
+
+        for owner, name in EnvUtils.named_files():
+            setattr(owner, name, told(getattr(owner, name)))
+        for kind in bpy.data.bl_rna.properties:
+            for block in getattr(bpy.data, kind.identifier) if kind.type == "COLLECTION" else ():
+                for key, said in [(key, said) for key, said in block.items() if isinstance(said, str)]:
+                    block[key] = told(said)
+
+    @staticmethod
     def linked_blend_paths():
         """Set of normalized absolute paths of the ``.blend`` files currently linked as
         libraries, case-folded only where the filesystem folds case (``normcase``)."""
@@ -495,6 +577,8 @@ class EnvUtils(_EnvUtilsInternal):
         """
         import bpy
 
+        from blendertk.node_utils.data_nodes import DataNodes
+
         if not (path and os.path.isfile(path)):
             return 0
         # An unsaved file has no folder to be relative to: absolute until saved.
@@ -525,6 +609,7 @@ class EnvUtils(_EnvUtilsInternal):
                 if obj is not None:
                     dest_coll.objects.link(obj)
                     count += 1
+        DataNodes.note_nodes()
         return count
 
     @staticmethod
@@ -716,8 +801,8 @@ class EnvUtils(_EnvUtilsInternal):
         Maya's ``workspace -o``. Returns the pinned root (or None when cleared)."""
         from blendertk.node_utils.data_nodes import DataNodes
 
-        DataNodes._session_root = os.path.normpath(root) if root else None
-        return DataNodes._session_root
+        DataNodes._workspace_pin = os.path.normpath(root) if root else None
+        return DataNodes._workspace_pin
 
     @staticmethod
     def current_workspace(path=None):
@@ -733,7 +818,7 @@ class EnvUtils(_EnvUtilsInternal):
         if path is None:
             from blendertk.node_utils.data_nodes import DataNodes
 
-            pin = DataNodes._session_pin()
+            pin = DataNodes._session_root()
             if pin:
                 return ptk.Workspace.load(pin)
             try:
@@ -802,17 +887,11 @@ class EnvUtils(_EnvUtilsInternal):
         # candidate) takes *path* as either a file or a folder, and a blind
         # dirname on a folder yields its PARENT.
         scene = path or bpy.data.filepath or ""
-        candidates = [
+        folders = (
             EnvUtils.source_images_dir(path),
             scene if os.path.isdir(scene) else os.path.dirname(scene),
-        ]
-        seen, dirs = set(), []
-        for candidate in candidates:
-            resolved = os.path.abspath(candidate) if candidate else ""
-            if resolved and resolved not in seen and os.path.isdir(resolved):
-                seen.add(resolved)
-                dirs.append(resolved)
-        return dirs
+        )
+        return ptk.FileDependencies.search_dirs((), then=[os.path.abspath(f) for f in folders if f])
 
     @staticmethod
     def scenes_dir(path=None):
@@ -1178,6 +1257,27 @@ class EnvUtils(_EnvUtilsInternal):
             return False
 
     @staticmethod
+    def without_held_references(objects):
+        """*objects* but those of a reference a tool holds in the scene to compare
+        it with, in a runtime collection (``is_runtime_data``: Blender saves none):
+        not the scene's own, so nothing delivers or records them."""
+        import bpy
+
+        objects = list(objects or [])
+        runtime = [c for c in bpy.data.collections if c.is_runtime_data]
+        held = {obj for collection in runtime for obj in collection.all_objects}
+
+        def standing(collection):
+            if not collection.is_runtime_data:
+                yield from collection.objects
+                for child in collection.children:
+                    yield from standing(child)
+
+        if held:  # one the scene has linked for itself too is its own
+            held.difference_update(standing(bpy.context.scene.collection))
+        return [obj for obj in objects if obj not in held]
+
+    @staticmethod
     def scene_has_content():
         """True if the open file holds authored data — anything beyond Blender's *default
         document*: an empty scene, or the startup file's bare camera + light.
@@ -1249,6 +1349,12 @@ class EnvUtils(_EnvUtilsInternal):
     #   anim_start    full animation range ⊇ playback (Maya ast/aet; Blender's scene range)
     #   anim_end
     #   frame_current
+    #   linear_unit   the units the scene is worked in, None where nobody chose one
+    #   angular_unit  (``Units.said``, by ``ptk.SceneUnit``)
+    #   image_size    the image it is rendered at (``"1080x1920"``), None where nobody chose one
+    #                 (``ptk.SceneImage``)
+    #   color_management  how its colors are managed, by the names of the app that does, None
+    #                 where nobody chose (``ptk.SceneColors``)
     SCENE_SETTINGS_KEYS = (
         "fps",
         "frame_start",
@@ -1256,7 +1362,14 @@ class EnvUtils(_EnvUtilsInternal):
         "anim_start",
         "anim_end",
         "frame_current",
+        "linear_unit",
+        "angular_unit",
+        "image_size",
+        "color_management",
     )
+
+    #: The size of the image a new Blender scene is rendered at.
+    IMAGE = ptk.SceneImage("1920x1080")
 
     #: The frame rate a new Blender scene gets (factory startup).
     DEFAULT_FPS = 24
@@ -1322,16 +1435,18 @@ class EnvUtils(_EnvUtilsInternal):
 
     @staticmethod
     def scene_settings(scene: Optional[str] = None):
-        """The live scene's time setup as the bridges' ``scene`` record (see
-        :attr:`SCENE_SETTINGS_KEYS`). Blender's preview range is Maya's inner playback
+        """The live scene's time setup, units, image size and the color management it came with as
+        the bridges' ``scene`` record (see :attr:`SCENE_SETTINGS_KEYS`). Blender's preview range is Maya's inner playback
         range: when it is on, it is the ``frame_*`` pair and the scene range the ``anim_*``
         pair; off, both pairs are the scene range. Twin of ``mtk.scene_settings``.
 
         Parameters:
             scene: The scene, by name (or a Scene); ``None`` is the active one.
         """
+        from blendertk.core_utils._core_utils import CoreUtils
+
         scene = EnvUtils._scene(scene)
-        render = scene.render
+        render, managed = scene.render, scene.get(ptk.SceneColors.KEPT)
         anim = (scene.frame_start, scene.frame_end)
         playback = (
             (scene.frame_preview_start, scene.frame_preview_end)
@@ -1339,12 +1454,22 @@ class EnvUtils(_EnvUtilsInternal):
             else anim
         )
         return {
-            "fps": render.fps / (render.fps_base or 1.0),
+            "fps": CoreUtils.frame_rate(scene),
             "frame_start": playback[0],
             "frame_end": playback[1],
             "anim_start": anim[0],
             "anim_end": anim[1],
             "frame_current": scene.frame_current,
+            **Units.said(scene),
+            "image_size": EnvUtils.IMAGE.says(
+                ptk.SceneImage.word(
+                    render.resolution_x,
+                    render.resolution_y,
+                    render.pixel_aspect_x / render.pixel_aspect_y,
+                ),
+                scene.get(ptk.SceneImage.KEPT),
+            ),
+            "color_management": managed.to_dict() if managed else None,
         }
 
     @staticmethod
@@ -1352,22 +1477,23 @@ class EnvUtils(_EnvUtilsInternal):
         """Apply a ``scene`` record (any subset of :attr:`SCENE_SETTINGS_KEYS`) to the live
         scene; returns the keys applied. Twin of ``mtk.apply_scene_settings``.
 
-        ``fps`` lands as Blender's integer ``fps`` + fractional ``fps_base`` (29.97 →
-        30 / 1.001, the FBX importer's own formula). A playback range narrower than the
+        ``fps`` lands as ``CoreUtils.set_frame_rate`` has it. A playback range narrower than the
         animation range becomes an enabled preview range — Blender's one inner range, so
         a Maya scene with ast/aet ⊋ min/max shows the same two-range time slider here and
         round-trips back losslessly; identical ranges leave the preview range off. A record
         naming one range sets the other to it, so an animation range alone (a USD stage's)
-        turns a preview range left from before off.
+        turns a preview range left from before off. An image size nobody chose leaves the
+        scene its own. Blender manages colors its own way, so how another app did rides the
+        scene by name, for the way back.
         """
+        from blendertk.core_utils._core_utils import CoreUtils
+
         scene = EnvUtils._scene(scene)
         settings = settings or {}
         applied = []
-        fps = settings.get("fps")
-        if fps and float(fps) > 0:
-            fps = float(fps)
-            scene.render.fps = max(1, int(round(fps)))
-            scene.render.fps_base = scene.render.fps / fps
+        fps = float(settings.get("fps") or 0.0)
+        if fps > 0:
+            CoreUtils.set_frame_rate(fps, scene)
             applied.append("fps")
 
         def _frames(start_key, end_key):
@@ -1393,7 +1519,24 @@ class EnvUtils(_EnvUtilsInternal):
         if current is not None:
             scene.frame_current = int(round(float(current)))
             applied.append("frame_current")
-        return applied
+        size = settings.get("image_size")
+        if "image_size" in settings:
+            scene.pop(ptk.SceneImage.KEPT, None)
+        if size:
+            render = scene.render
+            wide, high, pixel = ptk.SceneImage.sizes(size)
+            render.resolution_x, render.resolution_y = wide, high
+            # Blender's pixel is one at least, on either side.
+            render.pixel_aspect_x, render.pixel_aspect_y = max(pixel, 1.0), max(1.0 / pixel, 1.0)
+            if EnvUtils.IMAGE.rides(size):
+                scene[ptk.SceneImage.KEPT] = size
+            applied.append("image_size")
+        if "color_management" in settings:
+            scene.pop(ptk.SceneColors.KEPT, None)
+            if settings["color_management"]:
+                scene[ptk.SceneColors.KEPT] = settings["color_management"]
+                applied.append("color_management")
+        return applied + Units.give(scene, settings)
 
     @staticmethod
     def get_linear_unit():
@@ -1626,36 +1769,10 @@ class EnvUtils(_EnvUtilsInternal):
         return file_path
 
     @staticmethod
-    def foreign_scene_bridge():
-        """The hand-off bridge CLASS that writes the other DCC's native scene:
-        ``MayaBridge`` here. Mirror of mayatk's (its ``BlenderBridge``).
-
-        A class, not an instance: its ``spec.app.name`` ("Maya") and
-        ``save_extensions`` name the target without resolving its executable;
-        build one to ``save_as``.
-        """
-        from blendertk.env_utils.maya_bridge._maya_bridge import MayaBridge
-
-        return MayaBridge
-
-    @staticmethod
-    def foreign_scene_import():
-        """The engine CLASS that pulls a file into this scene through the other DCC:
-        ``MayaSceneImport`` here. Mirror of mayatk's (its ``BlenderSceneImport``).
-
-        Its ``import_scene(src)`` reads a .ma, an .fbx, a USD and a glTF (KTX2 decoded
-        first) as they are, and has a headless mayapy write a .mb as a .ma first;
-        ``SCENE_EXTENSIONS`` are the scene files it converts.
-        """
-        from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
-
-        return MayaSceneImport
-
-    @staticmethod
     def scene_import():
         """The engine CLASS that reads a file Blender reads itself, an ``.fbx``, a USD or
         a glTF: ``SceneImport``. Mirror of mayatk's: its ``reads(path)`` says whether a
-        file is its own or :meth:`foreign_scene_import`'s."""
+        file is its own or ``ForeignSceneBridge.importer()``'s."""
         from blendertk.env_utils.scene_import import SceneImport
 
         return SceneImport
@@ -1677,6 +1794,7 @@ class EnvUtils(_EnvUtilsInternal):
         import bpy
 
         from blendertk.core_utils._core_utils import CoreUtils
+        from blendertk.node_utils.data_nodes import DataNodes
 
         if os.path.splitext(path)[1].lower() != ".blend":
             raise ValueError(f"{os.path.basename(path)} is not a Blender scene: expected .blend.")
@@ -1691,11 +1809,12 @@ class EnvUtils(_EnvUtilsInternal):
             home, layer = bpy.context.scene.collection, bpy.context.view_layer
             came = [scene for scene in wanted.scenes if scene is not None]
             for scene in came:
+                here = {*home.children, *home.objects}  # not by name: a library's may be one of this file's
                 for child in scene.collection.children:
-                    if child.name not in home.children:
+                    if child not in here:
                         home.children.link(child)
                 for obj in scene.collection.objects:
-                    if obj.name not in home.objects:
+                    if obj not in here:
                         home.objects.link(obj)
             for obj in wanted.objects:
                 if obj is not None:
@@ -1712,24 +1831,23 @@ class EnvUtils(_EnvUtilsInternal):
             shown = set(bpy.context.scene.objects)
             new = [obj for obj in bpy.data.objects if obj not in before and obj in shown]
             CoreUtils.select(new)
+        DataNodes.note_nodes(brought=new)
         return new
 
     #: Blender's own import / export commands by the name a panel lists them under:
     #: ``(operator id, the properties it is invoked with)``, each opening the
     #: operator's file browser. Mirror of mayatk's ``EnvUtils.FILE_COMMANDS`` (MEL
     #: there). A command whose operator this Blender does not register is not offered
-    #: (Collada left in 5.0).
+    #: (an add-on's that is off).
     FILE_COMMANDS = {
         "import": {
             "Import OBJ": ("wm.obj_import", {}),
-            "Import Collada": ("wm.collada_import", {}),
         },
         "export": {
             "Export Selection": ("export_scene.fbx", {"use_selection": True}),
             "Export FBX": ("export_scene.fbx", {}),
             "Export OBJ": ("wm.obj_export", {}),
             "Export glTF": ("export_scene.gltf", {}),
-            "Export Collada": ("wm.collada_export", {}),
         },
     }
 
@@ -1864,12 +1982,8 @@ class EnvUtils(_EnvUtilsInternal):
             ValueError: An unknown *file_format*, or a scene file written over the
                 open scene; the writer's own errors otherwise.
         """
-        writer = cls.SCENE_WRITERS.get(file_format)
-        if writer is None:
-            raise ValueError(
-                f"Unknown export format {file_format!r}: expected one of "
-                f"{sorted(cls.SCENE_WRITERS)}."
-            )
+        from blendertk.xform_utils._xform_utils import XformUtils
+
         options = {
             "selection_only": selection_only,
             "include_cameras": include_cameras,
@@ -1880,11 +1994,9 @@ class EnvUtils(_EnvUtilsInternal):
             "include_materials": include_materials,
             "embed_textures": embed_textures,
         }
-        os.makedirs(os.path.dirname(os.path.abspath(file_path)), exist_ok=True)
-        getattr(cls, writer)(
-            file_path, options, progress or (lambda *args, **kwargs: None)
+        return ptk.ExportProfile.write_scene(
+            cls, file_path, file_format, options, progress, at_rest=XformUtils.at_rest
         )
-        return file_path
 
     @staticmethod
     def rename_scene_file(path, new_base):

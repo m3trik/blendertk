@@ -84,9 +84,8 @@ class BlenderPlayblastHost(ptk.PureSequenceHost):
         return name or "playblast"
 
     def sequence_fps(self) -> float:
-        """The scene frame rate (``fps / fps_base``)."""
-        render = self._scene().render
-        return render.fps / (render.fps_base or 1.0)
+        """The scene's frame rate (``CoreUtils.frame_rate``)."""
+        return CoreUtils.frame_rate(self._scene())
 
     @staticmethod
     def sound_source() -> Optional[str]:
@@ -103,6 +102,8 @@ class BlenderPlayblastHost(ptk.PureSequenceHost):
     # ------------------------------------------------------------------
     # The capture
     # ------------------------------------------------------------------
+    @CoreUtils.preserved_unkeyed()
+    @CoreUtils.preserved_frame()
     def capture_frames(
         self,
         exporter: ptk.SequenceExporter,
@@ -123,6 +124,8 @@ class BlenderPlayblastHost(ptk.PureSequenceHost):
         with self._capture_scene(exporter, cam, path, start, end, file_format) as override:
             self._render(override, cam)
 
+    @CoreUtils.preserved_unkeyed()
+    @CoreUtils.preserved_frame()
     def capture_movie(
         self,
         exporter: ptk.SequenceExporter,
@@ -182,15 +185,14 @@ class BlenderPlayblastHost(ptk.PureSequenceHost):
     ):
         """Borrow what a capture needs from the scene and the 3D viewport, and
         restore every one of them; yields the context override the OpenGL
-        render runs under."""
+        render runs under. The render walks the timeline, so each capture
+        begins by keeping the frame, and what a person set and did not key."""
         scene = self._scene()
         render = scene.render
         imgs, ff = render.image_settings, render.ffmpeg
-        has_media_type = hasattr(imgs, "media_type")  # Blender 5.x movie/image gate
         view3d = CoreUtils.get_view3d_context()
         space = view3d["area"].spaces.active if view3d else None
         snap = {
-            "frame": scene.frame_current,
             "fs": scene.frame_start,
             "fe": scene.frame_end,
             "cam": scene.camera,
@@ -199,7 +201,7 @@ class BlenderPlayblastHost(ptk.PureSequenceHost):
             "pct": render.resolution_percentage,
             "path": render.filepath,
             "ext": render.use_file_extension,
-            "media": imgs.media_type if has_media_type else None,
+            "media": imgs.media_type,
             "fmt": imgs.file_format,
             "mode": imgs.color_mode,
             "depth": imgs.color_depth,
@@ -238,8 +240,7 @@ class BlenderPlayblastHost(ptk.PureSequenceHost):
             render.resolution_percentage = snap["pct"]
             render.filepath = snap["path"]
             render.use_file_extension = snap["ext"]
-            if has_media_type:  # before file_format: it gates the valid values
-                imgs.media_type = snap["media"]
+            imgs.media_type = snap["media"]  # before file_format: it gates the valid values
             imgs.file_format = snap["fmt"]
             for prop in ("color_mode", "color_depth"):
                 try:  # a format change may have narrowed them; put them back
@@ -251,7 +252,6 @@ class BlenderPlayblastHost(ptk.PureSequenceHost):
             ff.constant_rate_factor, ff.audio_codec = snap["fcrf"], snap["faudio"]
             if space is not None:
                 space.overlay.show_overlays = snap["overlays"]
-            scene.frame_set(snap["frame"])
 
     def _render(self, override, camera) -> None:
         """Run the OpenGL render over the scene's frame range. It reads the
@@ -259,7 +259,7 @@ class BlenderPlayblastHost(ptk.PureSequenceHost):
         under a live window (the Qt-pump state has neither)."""
         import bpy
 
-        with CoreUtils.window_context_override(), bpy.context.temp_override(**override):
+        with CoreUtils.window_context_override(), bpy.context.temp_override(**override), CoreUtils.frames_settled():
             self._opengl(animation=True, write_still=False, view_context=camera is None)
 
     def _image_format(self, image_format: str) -> str:
@@ -284,7 +284,7 @@ class BlenderPlayblastHost(ptk.PureSequenceHost):
         ]
         fresh = [c for c in candidates if os.path.getmtime(c) >= since - 1]
         if fresh:
-            os.replace(max(fresh, key=os.path.getmtime), filepath)
+            ptk.FileUtils.replace_file(max(fresh, key=os.path.getmtime), filepath)
 
 
 class PlayblastExporter(ptk.SequenceExporter):

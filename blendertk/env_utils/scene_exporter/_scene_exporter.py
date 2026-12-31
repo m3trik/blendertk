@@ -62,6 +62,7 @@ from blendertk.xform_utils._xform_utils import XformUtils
 from blendertk.env_utils.scene_exporter.task_manager import TaskManager
 from blendertk.node_utils.data_nodes import DataNodes
 from blendertk.env_utils.usd import UsdUtils
+from blendertk.rig_utils._node_switches import NodeSwitches
 
 # The game-asset baseline is the "game_asset" built-in preset (presets/game_asset.json), and
 # only that file: embedded textures so nothing ships missing; baked animation since there's
@@ -75,13 +76,11 @@ from blendertk.env_utils.usd import UsdUtils
 # test_scene_exporter.py) -- a preset named "default" has to mean what the user gets from
 # File > Export > FBX, not this tool's opinion. Select "game_asset" for these values.
 #
-# ``use_custom_props`` + ``object_types`` are what let the shared ``data_export`` Empty's
-# metadata channels (``lightmaps``, ...) ride into the FBX as user properties --
-# Blender defaults custom-property export OFF, so it must be overridden here or the
-# ``export_data_node`` task ships an FBX with no metadata. ``object_types`` is pinned
-# EXPLICITLY (not inherited from ``fbx_utils._EXPORT_DEFAULTS``, which also carries
-# ``EMPTY``): the carrier Empty is a hard requirement of this task, not a default worth
-# silently tracking. Stored as a list (JSON presets can't hold a set); ``FbxUtils.export``
+# ``use_custom_props`` + ``object_types`` are what the scene's records speak of: an
+# object's own properties, which Blender's exporter leaves out by default, and the
+# Empties. ``object_types`` is pinned EXPLICITLY (not inherited from
+# ``fbx_utils._EXPORT_DEFAULTS``, which also carries ``EMPTY``): a hard requirement of
+# the ``export_data_node`` task, not a default worth silently tracking. Stored as a list (JSON presets can't hold a set); ``FbxUtils.export``
 # coerces it.
 #
 # ``bake_anim_use_nla_strips`` / ``bake_anim_use_all_actions`` are pinned OFF here AND
@@ -373,6 +372,8 @@ class SceneExporter(ptk.SceneExporterBase):
         # snap and tie are put back, so the Shot Sequencer credits none of
         # their keys to the active shot. Blender's own bracket evaluates the
         # scene before it closes, so the restores' edits are heard inside it.
+        import bpy
+
         from blendertk.anim_utils.shots.shot_sequencer.sequencer_host import SequencerHost
 
         transient = contextlib.ExitStack()
@@ -405,7 +406,11 @@ class SceneExporter(ptk.SceneExporterBase):
                     "stand."
                 )
 
-            initialized_objs = self._initialize_objects(objects)
+            # Before anything reads the scene: the export set, the checks and
+            # the tasks see it as the write will.
+            self.task_manager._stage_session()
+            with NodeSwitches.showing(bpy.context.scene.objects):
+                initialized_objs = self._initialize_objects(objects)
             if not initialized_objs:
                 self.logger.error("Export aborted: No objects available for export.")
                 return False
@@ -485,16 +490,16 @@ class SceneExporter(ptk.SceneExporterBase):
         naming what was dropped) rather than silent. ``check_hidden_geometry`` is
         what *fails* an export over hidden meshes; this filter keeps the write
         honest when that check is off or the members aren't meshes. The
-        ``data_export`` carrier always stays: the write shows it for itself and
-        hides it again after (``FbxUtils._carriers_shippable``)."""
+        scene's data node always stays: it is hidden, and the file is given its own."""
         from blendertk.core_utils._core_utils import CoreUtils
 
         # the window's layer -- the one FbxUtils.export selects in (windowless, a
         # bare visible_get reads the scene's default layer)
         vl = CoreUtils.active_view_layer()
         exportable, dropped = [], []
-        for o in objects:
-            (exportable if self._shippable(o, vl) else dropped).append(o)
+        with NodeSwitches.showing(objects):
+            for o in objects:
+                (exportable if self._shippable(o, vl) else dropped).append(o)
         if dropped:
             shown = ", ".join(o.name for o in dropped[:10]) + (
                 " …" if len(dropped) > 10 else ""
@@ -508,8 +513,8 @@ class SceneExporter(ptk.SceneExporterBase):
     @staticmethod
     def _shippable(obj, view_layer) -> bool:
         """Whether the selection-based FBX funnel can ship *obj*: visible in
-        *view_layer* and selectable (``hide_select`` off), or the ``data_export``
-        carrier, which the write shows for itself. An object outside the layer
+        *view_layer* and selectable (``hide_select`` off), or the scene's data node,
+        which the file is given its own of. An object outside the layer
         (an excluded collection, no scene) is not: ``select_set`` raises there."""
         from blendertk.node_utils.data_nodes import DataNodes
 
@@ -572,9 +577,10 @@ class SceneExporter(ptk.SceneExporterBase):
             else:
                 # Resolve -> repair -> report -> write, in that order: the settings
                 # report must describe the kwargs actually handed to the exporter,
-                # so the carrier repair (which needs the export set) runs first.
+                # so the repair the records need runs first.
                 fbx_options = self._resolved_fbx_options()
-                self._force_carrier_readability(export_objects, fbx_options)
+                records = self.task_manager.shipped_records
+                self._force_carrier_readability(records, fbx_options)
                 self._force_glb_requirements(fbx_options, run)
                 if run.drop_rig_apparatus:
                     # Exclude Rig Helpers: a Blender rig's apparatus is its
@@ -587,6 +593,7 @@ class SceneExporter(ptk.SceneExporterBase):
                 FbxUtils.export_selection_fbx(
                     filepath=fbx_write_path,
                     objects=export_objects,
+                    records=records,
                     **fbx_options,
                 )
                 # The shots' takes only, held right after the write and BEFORE any
@@ -646,7 +653,7 @@ class SceneExporter(ptk.SceneExporterBase):
                             f"Checks Overridden: {', '.join(overridden)}"
                         )
 
-            self.logger.log_box("EXPORT SUCCESSFUL", export_info_lines, level="SUCCESS")
+            self._log_result_box(export_info_lines)
 
             glb_alongside = None
             if run.create_glb and not run.glb_only:
@@ -742,8 +749,7 @@ class SceneExporter(ptk.SceneExporterBase):
         cover the declared takes; it is set for the call and restored), the objects and their materials under one root
         prim named after the file, the stage stating the scene's unit as the
         FBX write does (``apply_unit_scale``). The package then states the
-        records of the ``data_export`` carriers the write ships on one prim of
-        that name over the layer (:meth:`_usd_records`;
+        run's records on one ``data_export`` prim over the layer (:meth:`_usd_records`;
         :meth:`UsdUtils.export` leaves the nodes themselves out of every
         layer), and carries each file the layer or a record names, the sounds
         the cues play included.
@@ -783,12 +789,14 @@ class SceneExporter(ptk.SceneExporterBase):
             )
         # One root prim, so a stage referencing the deliverable receives every
         # object and the materials scope beside them (UsdUtils.single_root).
+        places: Dict[str, str] = {}
         written = UsdUtils.export(
             filepath=os.path.splitext(usd_path)[0] + ".usdc",
             objects=export_objects,
             selection_only=True,
             frame_range=frame_range,
             single_root=True,
+            places=places,
             **options,
         )
         self.logger.info(f"USD layer written: {written}")
@@ -810,24 +818,19 @@ class SceneExporter(ptk.SceneExporterBase):
             return MaterialRecords.entries(export_objects), list(dirs) + EnvUtils.texture_search_dirs(), walk_root
 
         self._state_usd_materials(written, ("st",), read_inputs)
-        # Every carrier the write ships, as an FBX would (mirror of mayatk's).
-        channels = DataNodes.dump_export_nodes(decode=False)
-        carriers = [
-            (obj.name, obj.parent is None, channels.get(obj.name_full) or {})
-            for obj in DataNodes.get_export_nodes()
-            if obj in export_objects
-        ]
+        records = self.task_manager.shipped_records
         # A USD holds no takes: its shots' ranges are the takes an FBX
         # would split, stated in the record (OPENUSD_TAKES, a stand-in).
-        takes = declared if carriers else ()
+        takes = declared if records else ()
         return ptk.UsdDelivery.package(
             written,
             usd_path,
-            self._usd_records(carriers, takes),
+            self._usd_records(records, takes),
             search_dirs=dirs,
             walk_root=walk_root,
             track_files=AudioUtils.track_files,
             take_window=window,
+            places=places,
             plain=self.task_manager.run.plain,
             logger=self.logger,
         )["path"]
@@ -945,18 +948,11 @@ class SceneExporter(ptk.SceneExporterBase):
             builtin_payloads = []
             builtin_dir = Path(store.builtin_dir) if store.builtin_dir else None
             if builtin_dir is not None and builtin_dir.is_dir():
-                for bf in builtin_dir.glob(f"*{store.ext}"):
-                    try:
-                        builtin_payloads.append(
-                            json.loads(bf.read_text(encoding="utf-8"))
-                        )
-                    except (ValueError, OSError):
-                        continue
+                builtin_payloads = [
+                    ptk.FileUtils.read_json(bf) for bf in builtin_dir.glob(f"*{store.ext}")
+                ]
             for f in legacy.glob(f"*{store.ext}"):
-                try:
-                    data = json.loads(f.read_text(encoding="utf-8"))
-                except (ValueError, OSError):
-                    continue
+                data = ptk.FileUtils.read_json(f)
                 if not isinstance(data, dict) or "_meta" in data:
                     continue  # window template (or not ours) — leave in place
                 target = Path(store.user_dir) / f.name
@@ -970,10 +966,8 @@ class SceneExporter(ptk.SceneExporterBase):
                     log.info(f"Migrated legacy FBX preset: {f.name}")
             active = legacy / ".active"
             if active.is_file():
-                try:
-                    name = json.loads(active.read_text(encoding="utf-8")).get("name")
-                except (ValueError, OSError, AttributeError):
-                    name = None
+                pointer = ptk.FileUtils.read_json(active)
+                name = pointer.get("name") if isinstance(pointer, dict) else None
                 # The file is the sanitized stem of the name ("win (A)" is
                 # win _A_.json), never the name as typed.
                 stem = store.sanitize_preset_name(name) if name else ""
@@ -1177,21 +1171,27 @@ class SceneExporter(ptk.SceneExporterBase):
                 carrier a file saved before 2026-09-18 may still keep as an Empty
                 (a selection must not ship it); ``"all"`` every mesh in the scene;
                 ``"visible"`` (the default, and any unknown mode) the visible
-                geometry.
+                geometry, what its keys hide at this frame alone too.
+
+        No scope takes what a held reference brought (``EnvUtils.without_held_references``).
         """
         import bpy
 
         from blendertk.core_utils._core_utils import CoreUtils
         from blendertk.display_utils._display_utils import DisplayUtils
+        from blendertk.env_utils._env_utils import EnvUtils
         from blendertk.node_utils.data_nodes import DataNodes
 
         if export_mode == "selected":
-            return [
+            objects = [
                 o for o in CoreUtils.selected_objects() if o.name != DataNodes.INTERNAL
             ]
-        if export_mode == "all":
-            return [o for o in bpy.context.scene.objects if o.type == "MESH"]
-        return DisplayUtils.get_visible_geometry()
+        elif export_mode == "all":
+            objects = [o for o in bpy.context.scene.objects if o.type == "MESH"]
+        else:
+            with NodeSwitches.showing(bpy.context.scene.objects):
+                objects = DisplayUtils.get_visible_geometry()
+        return EnvUtils.without_held_references(objects)
 
     def load_fbx_export_preset(
         self, name: Optional[str] = None, verify: bool = False
@@ -1248,29 +1248,27 @@ class SceneExporter(ptk.SceneExporterBase):
     #: What every FBX deliverable needs, preset or not: its media inside it --
     #: nothing ships beside a deliverable (the user's rule, 2026-10-05). The
     #: exporter embeds only under ``COPY`` (Blender's own rule). The files the
-    #: scene records name follow after the write (``FbxUtils.embed_dependencies``).
+    #: scene records name follow after the write (``FbxUtils.finish_deliverable``).
     #: Mirror of mayatk's ``_SELF_CONTAINED_FBX_OPTIONS``.
     _SELF_CONTAINED_FBX_OPTIONS: Dict[str, Any] = {
         "embed_textures": True,
         "path_mode": "COPY",
     }
 
-    def _force_carrier_readability(self, export_objects, fbx_options: dict) -> None:
-        """When the ``data_export`` carrier is in the export set, force the two exporter options that make it readable — Blender's FBX
-        exporter drops custom properties by default and excluded object types outright,
-        so a user preset carrying ``use_custom_props: false`` or an ``object_types``
-        without ``EMPTY`` would ship a carrier holding nothing (or no carrier at all) with
-        no signal: the failure that looks most like success. The shared step
+    def _force_carrier_readability(self, records, fbx_options: dict) -> None:
+        """When the file states the scene's *records*, force the two exporter options what
+        they speak of needs: Blender's FBX exporter drops custom properties by default and
+        excluded object types outright, which a user preset may leave so. The shared step
         (``FbxUtils._force_carrier_readability``, which the write and the hand-off
         bridges take too), run here so the settings report describes it. Mutates
         *fbx_options* in place and logs any repair."""
         from blendertk.env_utils.fbx_utils import FbxUtils
 
-        repaired = FbxUtils._force_carrier_readability(export_objects, fbx_options)
+        repaired = FbxUtils._force_carrier_readability(records, fbx_options)
         if repaired:
             self.logger.warning(
-                "The active FBX preset would ship an unreadable data_export "
-                "carrier — forced " + ", ".join(repaired) + "."
+                "The active FBX preset would drop what the scene's records speak of "
+                "— forced " + ", ".join(repaired) + "."
             )
 
     #: What a GLB deliverable cannot ship without, whatever the preset says. Mirror of
@@ -1372,8 +1370,8 @@ class SceneExporter(ptk.SceneExporterBase):
         """Report the FBX export settings the write will use.
 
         Split from :meth:`verify_fbx_preset` so ``perform_export`` can report AFTER
-        :meth:`_force_carrier_readability` has run — that repair depends on the export
-        set, so it cannot live in the merge, and reporting before it would disclose
+        :meth:`_force_carrier_readability` has run — that repair depends on what the
+        file states, so it cannot live in the merge, and reporting before it would disclose
         values the write then contradicts.
         """
         # ONE grouped record, mirroring the Maya twin: every log record is its
@@ -1384,12 +1382,3 @@ class SceneExporter(ptk.SceneExporterBase):
                 "FBX Export Settings",
                 [f"{k:<34}: {v}" for k, v in sorted(options.items())],
             )
-
-
-# -----------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    from blendertk.ui_utils.blender_ui_handler import BlenderUiHandler
-
-    ui = BlenderUiHandler.instance().get("scene_exporter", reload=True)
-    ui.show(pos="screen", app_exec=True)

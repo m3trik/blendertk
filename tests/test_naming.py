@@ -327,6 +327,42 @@ try:
     )
 
     reset()
+    rig = empty("Rig")
+    arm = empty("Arm", parent=rig)
+    box = typed("Box", "MESH")
+    box.parent = arm
+    empty("Apart")
+    btk.CoreUtils.select([rig], mode="replace")
+    check(
+        "scope_objects children: the selection, then all under it, parents first",
+        Naming.scope_objects(children=True) == [rig, arm, box],
+    )
+    check("scope_objects: the children only when asked", Naming.scope_objects() == [rig])
+    btk.CoreUtils.select([rig, box], mode="replace")
+    got = Naming.scope_objects(children=True)
+    check(
+        "scope_objects children: one under another counts once",
+        len(got) == 3 and set(got) == {rig, arm, box},
+        [o.name for o in got],
+    )
+    # A deleted object that something still uses stays in the file, parent and all.
+    ghost = typed("Ghost", "MESH")
+    ghost.parent = rig
+    ghost.use_fake_user = True
+    bpy.context.collection.objects.unlink(ghost)
+    btk.CoreUtils.select([rig], mode="replace")
+    check(
+        "scope_objects children: never one that is in no scene",
+        ghost in rig.children_recursive
+        and Naming.scope_objects(children=True) == [rig, arm, box],
+    )
+    btk.CoreUtils.select([], mode="replace")
+    check(
+        "scope_objects children: nothing selected, nothing in scope",
+        Naming.scope_objects(children=True) == [],
+    )
+
+    reset()
     loc, mesh = empty("FindLoc"), typed("FindMe", "MESH")
     found, searched = Naming.select_by_name("Find*")
     check(

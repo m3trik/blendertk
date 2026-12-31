@@ -103,15 +103,21 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         return list(bpy.context.scene.objects)
 
     @classmethod
-    def scope_objects(cls, scene=False) -> List:
+    def scope_objects(cls, scene=False, children=False) -> List:
         """What a naming operation acts on in a scene scope: every object in the
-        scene (*scene*, :meth:`scene_objects`), else the selected objects --
-        mirror of mayatk's."""
+        scene (*scene*, :meth:`scene_objects`), else the selected objects, with
+        *children* each followed by all beneath it -- mirror of mayatk's."""
         if scene:
             return cls.scene_objects()
         from blendertk.core_utils._core_utils import CoreUtils
 
-        return CoreUtils.selected_objects()
+        selected = CoreUtils.selected_objects()
+        if not (children and selected):
+            return selected
+        # The file can hold a child that is in no scene: one deleted while
+        # something still uses it.
+        here = {*cls.scene_objects(), *selected}
+        return [o for o in CoreUtils._with_children(selected) if o in here]
 
     @classmethod
     def select_by_name(
@@ -477,7 +483,8 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         An object's location is its pivot (``matrix_world.translation``), as mayatk reads the
         world rotate pivot, and the order is :meth:`pythontk.PointCloud.order_points`'s, so both
         hosts number one layout the same way. ``order``: ``"distance"`` (default; from the world
-        origin, or the first object's pivot when ``first_obj_as_ref``), ``"x"`` / ``"y"`` /
+        origin, or the first object's pivot when ``first_obj_as_ref``, or that of the object given
+        there), ``"x"`` / ``"y"`` /
         ``"z"`` (signed position along that world axis; ties go to the other axes, then the
         name), or ``"auto"`` (the axis the objects are most spread along). ``reverse`` numbers
         from the far end. A letter this tool wrote (the batch's letters run ``A, B, C, ...``) is
@@ -501,7 +508,8 @@ class Naming(ptk.HelpMixin, ptk.LoggingMixin):
         order = (order or "distance").lower()
         if order == "auto":  # one axis for the whole batch, groups included
             order = ptk.PointCloud.spread_axis(list(positions.values()))
-        reference = positions[objects[0].name] if first_obj_as_ref else (0.0, 0.0, 0.0)
+        first = objects[0] if first_obj_as_ref is True else first_obj_as_ref
+        reference = tuple(first.matrix_world.translation) if first else (0.0, 0.0, 0.0)
 
         def ordered(names):
             return ptk.PointCloud.order_points(

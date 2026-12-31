@@ -10,8 +10,8 @@ links that. The mirror of mayatk's ``templates/_bake_scene.py`` (which bakes to 
 
 Everything between the empty scene and the save is ONE engine call,
 :meth:`MayaSceneImport.import_payload` -- the same consumer the in-process import and
-mayatk's receiving templates run -- so every manifest section (group/locator identity,
-textures, visibility, lights, the scene clock) and the key reduction replay the
+mayatk's receiving templates run -- so every part of the scene (groups and locators,
+textures, visibility, lights, the scene clock) and the key reduction land the
 same way whichever door the scene came through; only the importer's selection is cleared
 after it, so the document opens with nothing selected. ``EXTRA_SYS_PATH`` carries blendertk's
 and pythontk's roots, then the parent's importable set minus the parent's own interpreter
@@ -34,7 +34,6 @@ Underscore-prefixed: hidden from the bridge panel's template list (this is not a
 user-pickable send recipe; it belongs to the pull engine).
 """
 
-import os
 import sys
 
 SRC_FILE = r"__SRC_FILE__"
@@ -43,12 +42,9 @@ OUT_BLEND = r"__OUT_BLEND__"
 # Blender that dies part way through its save leaves no OUT_BLEND, so the run fails.
 OUT_PART = r"__OUT_PART__"
 EXTRA_SYS_PATH = __EXTRA_SYS_PATH__
-# How the dense per-frame keys a conversion carries are reduced before the save: an
-# ``AnimUtils.OPTIMIZE_LEVELS`` key, or None to keep every key.
-REDUCE_KEYS = __REDUCE_KEYS__
-# How a ``.ma``'s rigs travel, and whether its motion does.
-RIG_MODE = __RIG_MODE__
-INCLUDE_ANIMATION = __INCLUDE_ANIMATION__
+# What was chosen of the scene (``MayaSceneImport.OPTIONS``): how its rigs travel, whether its
+# motion does, how its keys are thinned (an ``AnimUtils.OPTIMIZE_LEVELS`` key, None keeps all) ...
+OPTIONS = __OPTIONS__
 # The bake's record (the source it holds and that source version's content key),
 # written into it as one small Text: the parent reads it back without opening the
 # file -- MayaSceneImport.bake_info.
@@ -73,10 +69,8 @@ def main():
     imported = MayaSceneImport(log_level="INFO").import_payload(
         SRC_FILE,
         scene_settings=True,
-        reduce_keys=REDUCE_KEYS,
         progress=progress,
-        rig_mode=RIG_MODE,
-        include_animation=INCLUDE_ANIMATION,
+        **OPTIONS,
     )
     # The importer selects all it imports; a document opens with nothing selected (Maya's
     # file -open). Saved selected, a large scene opens as a field of origin dots. A walk
@@ -91,7 +85,8 @@ def main():
             for obj in list(view_layer.objects):
                 obj.select_set(False, view_layer=view_layer)
             view_layer.objects.active = None
-    MayaSceneImport._write_bake_record(BAKE_INFO or {})
+    if BAKE_INFO:  # a file converted for a person is no bake, and says nothing of ours
+        MayaSceneImport._write_bake_record(BAKE_INFO)
     print(ptk.ProgressRelay.line(1, 1, "Saving the .blend"), flush=True)
     # relative_remap off: the .blend lives in the cache dir, so relative texture paths
     # would be unresolvable for whoever links it (the absolute-path rule the FBX export
@@ -99,7 +94,7 @@ def main():
     bpy.ops.wm.save_as_mainfile(
         filepath=OUT_PART, check_existing=False, relative_remap=False, compress=True
     )
-    os.replace(OUT_PART, OUT_BLEND)  # last: OUT_BLEND exists once the save finished
+    ptk.FileUtils.replace_file(OUT_PART, OUT_BLEND)  # last: OUT_BLEND exists once the save finished
     print("Baked {} object(s) into {}".format(len(imported), OUT_BLEND), flush=True)
 
 

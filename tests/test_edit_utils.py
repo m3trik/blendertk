@@ -2,6 +2,8 @@
 (bmesh) + subsurf levels. Run: blender --background --factory-startup --python blendertk/tests/test_edit_utils.py
 """
 
+import contextlib
+import math
 import sys
 import os
 import traceback
@@ -9,7 +11,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MONO = os.path.dirname(REPO)
-for p in (REPO, os.path.join(MONO, "pythontk")):
+for p in (HERE, REPO, os.path.join(MONO, "pythontk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -24,6 +26,8 @@ def check(name, cond, detail=""):
 
 try:
     import bpy
+    from scene_states import PLAYS_ABOUT_ITS_ORIGIN, gridded_drum, held_hidden, linked, out_of_reach, put_away, tried
+    from scene_states import look_off as part_off
     import bmesh
     import blendertk as btk
 
@@ -158,6 +162,82 @@ try:
             f"{share:.3f} mirrored, {without:.3f} without",
         )
 
+    # decimate leaves each corner the colors and the custom normals of its place: Blender's own blends
+    # the colors on either side of a border and carries a custom normal over as numbers that mean
+    # nothing on the faces left
+    def painted_sheet():
+        """A wavy sheet whose custom normals all look straight up, red on one side of y 0 and blue on
+        the other."""
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=40, y_subdivisions=40, size=10)
+        o = bpy.context.active_object
+        for v in o.data.vertices:
+            v.co.z = 0.4 * math.sin(v.co.x * 1.3) * math.cos(v.co.y)
+        o.data.shade_smooth()
+        o.data.normals_split_custom_set([(0, 0, 1)] * len(o.data.loops))
+        zone = o.data.color_attributes.new("zone", "FLOAT_COLOR", "CORNER")
+        for face in o.data.polygons:
+            for corner in face.loop_indices:
+                zone.data[corner].color = (1, 0, 0, 0.25) if face.center.y > 0 else (0, 0, 1, 0.75)
+        return o
+
+    def look_off(o):
+        """The worst normal, in degrees, and the worst color of a painted sheet's corners."""
+        me, shade = o.data, 0.0
+        turned = max(normal.vector.angle((0, 0, 1), 0.0) for normal in me.corner_normals)
+        for loop, painted in zip(me.loops, me.color_attributes["zone"].data):
+            y = me.vertices[loop.vertex_index].co.y  # at the border, less than half a face from it, either is right
+            sides = [side for side, on in (((1, 0, 0, 0.25), y > -0.1), ((0, 0, 1, 0.75), y < 0.1)) if on]
+            shade = max(shade, min(max(abs(a - b) for a, b in zip(painted.color, side)) for side in sides))
+        return math.degrees(turned), shade
+
+    for quads in (True, False):
+        reset()
+        o = painted_sheet()
+        start = look_off(o)
+        btk.decimate(o, target=25.0, preserve_quads=quads)
+        turned, shade = look_off(o)
+        check(
+            f"decimate (preserve_quads={quads}) keeps the custom normals of each place",
+            o.data.has_custom_normals and turned < 0.5,  # as closely as Blender stores one
+            f"{start[0]:.2f} -> {turned:.2f} degrees off",
+        )
+        check(
+            f"decimate (preserve_quads={quads}) keeps the vertex colors of each place",
+            shade < 0.01,
+            f"{start[1]:.3f} -> {shade:.3f} off",
+        )
+
+    # decimate gives an edge that runs along a hard one its mark back, which Blender's drops with the
+    # edges it collapses, and hardens no other
+    for quads in (True, False):
+        for keep in (20.0, 6.0):
+            reset()
+            o = gridded_drum()
+            was = btk.Components.get_surface_check([o])
+            btk.decimate(o, target=keep, preserve_quads=quads)
+            off = part_off(o, was)
+            judged = off if keep > 10 else off[2:]  # the few chords left of a rim lie too far off it to be told
+            check(f"decimate to {keep}% (preserve_quads={quads}) keeps hard edges hard, and soft ones soft",
+                  max(judged) < 0.5, [round(each, 1) for each in off])
+    reset()
+    o = gridded_drum()
+    was = btk.Components.get_surface_check([o])
+    btk.decimate(o, target=20.0, preserve_hard_edges=False)
+    check("decimate leaves the hard edges to the reducer where not asked", part_off(o, was)[0] > 50, part_off(o, was))
+
+    # a mark that shows nothing, as between two custom normals that are the same, is one all the same
+    reset()
+    o = painted_sheet()
+    for edge in o.data.edges:
+        edge.use_edge_sharp = all(abs(o.data.vertices[v].co.y) < 1e-4 for v in edge.vertices)
+    o.data.normals_split_custom_set([(0, 0, 1)] * len(o.data.loops))
+    was = btk.Components.get_surface_check([o])
+    btk.decimate(o, target=80.0)
+    off = part_off(o, was)
+    turned = look_off(o)[0]
+    check("decimate keeps custom normals, and what is left of a hard line they do not show",
+          0 < off[0] < 70 and off[1] == 0 and turned < 0.5, [round(each, 1) for each in (*off, turned)])
+
     # dissolve_coplanar: a flat subdivided grid collapses coplanar faces -> fewer faces
     reset()
     bpy.ops.mesh.primitive_plane_add()
@@ -218,6 +298,9 @@ try:
     o = bpy.context.active_object
     btk.set_subdivision(o, viewport_levels=2, ensure=False)
     check("set_subdivision ensure=False -> no modifier added", len(o.modifiers) == 0)
+    o = linked(o)
+    said = tried(btk.set_subdivision, [o])
+    check("set_subdivision leaves out what a library holds, and says so", not o.modifiers and o.name in said, said)
 
     # set_shading: flat -> all faces use_smooth False; smooth -> True
     reset()
@@ -401,6 +484,26 @@ try:
         f"outward={_outward(o)}/6",
     )
 
+    # Two shells in one mesh, a face of the second selected: the first is left as it is.
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    o = bpy.context.active_object
+    bm = bmesh.new()
+    bm.from_mesh(o.data)
+    bmesh.ops.create_cube(bm, size=1.0)
+    bm.verts.new((9.0, 9.0, 9.0))  # held by no face: no shell of faces, one of vertices
+    bm.to_mesh(o.data)
+    bm.free()
+    _select_faces(o, [6])
+    before = [p.normal.copy() for p in o.data.polygons]
+    btk.propagate_normals(o, reverse=True)
+    turned = [p.normal.dot(n) < 0 for p, n in zip(o.data.polygons, before)]
+    check("propagate reaches the seed's own shell alone", turned == [False] * 6 + [True] * 6, turned)
+    shells = btk.EditUtils._count_shells(o.data)
+    check("a vertex no face holds is a shell", shells == 3, shells)
+    empty = bpy.data.meshes.new("no_shell")
+    check("an empty mesh has no shell", btk.EditUtils._count_shells(empty) == 0)
+
     # conform_normals (Maya polyNormal Conform): consistency, original majority wins.
     reset()
     bpy.ops.mesh.primitive_cube_add()
@@ -519,7 +622,8 @@ try:
         "via crease_edge attr",
     )
 
-    # crease_edges EDIT mode: creases only SELECTED edges (amount 5 -> 0.5)
+    # crease_edges EDIT mode: creases only SELECTED edges. Bug, fixed 2026-12-24: 5 of Maya's 10
+    # was half a crease, which Blender shows as sharp as Maya's 2.5: a crease is the root.
     reset()
     bpy.ops.mesh.primitive_cube_add()
     o = bpy.context.active_object
@@ -534,11 +638,11 @@ try:
     bpy.ops.object.mode_set(mode="OBJECT")
     cl = o.data.attributes.get("crease_edge")
     vals = sorted(round(d.value, 3) for d in cl.data) if cl else []
-    n_half = sum(1 for d in (cl.data if cl else []) if abs(d.value - 0.5) < 1e-4)
+    n_half = sum(1 for d in (cl.data if cl else []) if abs(d.value - math.sqrt(0.5)) < 1e-4)
     check(
-        "crease_edges edit-mode -> only 3 selected edges 0.5",
+        "crease_edges edit-mode -> only 3 selected edges, as sharp as Maya's 5",
         n_half == 3,
-        f"n_0.5={n_half}",
+        f"n={n_half}, {vals}",
     )
 
     # edit-mode guard: bmesh helper invoked from EDIT mode still applies + restores mode
@@ -1332,12 +1436,78 @@ try:
     bm.free()
     ob = bpy.data.objects.new("Two", me)
     bpy.context.collection.objects.link(ob)
+    # Centered, the parts would jump where something plays about the origin.
+    for playing, hold in PLAYS_ABOUT_ITS_ORIGIN.items():
+        held = bpy.data.objects.new("Held", me.copy())
+        bpy.context.collection.objects.link(held)
+        hold(held)
+        read = {}
+        for frame in (10, 1):
+            bpy.context.scene.frame_set(frame)
+            read[frame] = btk.Components.get_shape_check([held])
+        parts = [held, *btk.separate_objects([held], by_material=False)]
+        for frame, whole in read.items():
+            bpy.context.scene.frame_set(frame)
+            kept = btk.Components.compare_shape(parts, whole)
+            check(f"separate_objects: the parts of one with {playing} stay, frame {frame}", kept.ok and len(parts) == 2, f"{kept}")
+        for part in parts:
+            bpy.data.objects.remove(part)
     new = btk.separate_objects([ob], by_material=False)
     check(
         "separate_objects loose -> 1 new part from 2 shells",
         len(new) == 1,
         f"new={len(new)}",
     )
+
+    # separate_objects: each part of a skinned mesh is held and moved as the whole was, the rig posed
+    for by_material in (False, True):
+        reset()
+        rig = bpy.data.objects.new("Rig", bpy.data.armatures.new("Rig"))
+        bpy.context.collection.objects.link(rig)
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        for x in (0, 5):
+            bone = rig.data.edit_bones.new(f"Bone{x}")
+            bone.head, bone.tail = (x, 0, 0), (x, 0, 1)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        bm = bmesh.new()
+        for x in (0, 5):
+            moved = bmesh.ops.create_cube(bm, size=1.0)["verts"]
+            bmesh.ops.translate(bm, verts=moved, vec=(x, 0, 0))
+        me = bpy.data.meshes.new("Body")
+        bm.to_mesh(me)
+        bm.free()
+        ob = bpy.data.objects.new("Body", me)
+        bpy.context.collection.objects.link(ob)
+        ob.location.y = 2
+        for x in (0, 5):
+            group = ob.vertex_groups.new(name=f"Bone{x}")
+            for v in range(16):
+                group.add([v], (v + 1) / 17 if x else 16 / 17 - v / 17, "REPLACE")
+        ob.modifiers.new("Skin", "ARMATURE").object = rig
+        for name in ("M1", "M2"):
+            me.materials.append(bpy.data.materials.new(name))
+        for i, p in enumerate(me.polygons):
+            p.material_index = i % 2
+
+        def stand(objects, lift):
+            """Where the face corners are with the second bone raised, in an order of their own."""
+            rig.pose.bones["Bone5"].location.y = lift
+            bpy.context.view_layer.update()
+            graph, spots = bpy.context.evaluated_depsgraph_get(), []
+            for each in (o.evaluated_get(graph) for o in objects):
+                corners = [each.data.vertices[loop.vertex_index].co for loop in each.data.loops]
+                spots += [tuple(round(c, 3) + 0.0 for c in each.matrix_world @ co) for co in corners]
+            return sorted(spots)
+
+        wanted = [stand([ob], 1), stand([ob], 3)]
+        parts = [ob] + btk.separate_objects([ob], by_material=by_material)
+        got = [stand(parts, 1), stand(parts, 3)]
+        check(
+            f"separate_objects keeps a skin (by_material={by_material})",
+            len(parts) == 2 and wanted[0] != wanted[1] and got == wanted,
+            f"parts={len(parts)}",
+        )
 
     # combine_objects plain: two cubes -> one mesh (12 faces), named after the first
     reset()
@@ -1737,6 +1907,19 @@ try:
         and new[0].matrix_world.translation.length > 1e-4,
         f"loc={tuple(round(v, 4) for v in new[0].matrix_world.translation) if new else '?'}",
     )
+
+    # nor is one centered where something plays about its origin: it would move
+    for playing, hold in PLAYS_ABOUT_ITS_ORIGIN.items():
+        reset()
+        bpy.ops.mesh.primitive_cube_add()
+        o = bpy.context.active_object
+        hold(o)
+        bpy.context.scene.frame_set(1)
+        select_faces(o, [0])
+        new = btk.detach_components(duplicate=False, separate=True)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        check(f"detach_components: leaves the origin of one with {playing}",
+              len(new) == 1 and new[0].location == o.location, f"{[tuple(n.location) for n in new]}")
 
     # detach_components requires edit mode (object mode -> no-op, returns [])
     reset()
@@ -2159,6 +2342,30 @@ try:
     btk.EditUtils.decimate([tight], target=None, deviation=0.1, preserve_quads=False, note=said.append)
     check("a tighter deviation keeps more", _triangles(tight) > loose_count, f"{_triangles(tight)} vs {loose_count}")
 
+    # one with no surface has no shape to hold: it is said, and the rest are reduced
+    reset()
+    three = []
+    for number in range(3):
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=24)
+        three.append(bpy.context.active_object)
+    three[1].scale = (0, 0, 0)
+    bpy.context.view_layer.update()
+    whole, said = _triangles(three[0]), []
+    btk.EditUtils.decimate(three, target=None, deviation=2.0, preserve_quads=False, note=said.append)
+    counts = [_triangles(o) for o in three]
+    check("decimate held passes over a mesh with no surface",
+          counts[0] < whole and counts[1] == whole and counts[2] == counts[0] and len(said) == 1, (whole, counts, said))
+
+    # a kilometer out, a centimeter's detail is still in the mesh's own numbers
+    counts = []
+    for away in (0, 1000):
+        reset()
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=40, ring_count=40, radius=0.005, location=(away, 0, 0))
+        small = bpy.context.active_object
+        btk.EditUtils.decimate([small], target=None, deviation=1.0, preserve_quads=False, note=lambda sentence: None)
+        counts.append(_triangles(small))
+    check("decimate held reads a small mesh far from the origin", abs(counts[1] - counts[0]) <= 0.1 * counts[0], counts)
+
     # held, the modifier kept live: the count that holds is the modifier's ratio
     ball = _ball()
     btk.EditUtils.decimate([ball], target=None, deviation=1.0, preserve_quads=False, apply=False,
@@ -2218,6 +2425,375 @@ try:
     check("dissolve_coplanar preserve_hard_edges keeps the sharp seam (2 faces, not 1)",
           faces(grid) == 2, f"faces={faces(grid)}")
 
+
+    # ---- what is hidden, or in a collection the view layer leaves out, is worked on as the rest is
+    def two_shells(name, x):
+        bpy.ops.mesh.primitive_cube_add(size=2, location=(x, 0, 0))
+        a = bpy.context.active_object
+        bpy.ops.mesh.primitive_cube_add(size=2, location=(x + 6, 0, 0))
+        both = btk.combine_objects([a, bpy.context.active_object])
+        both.name = name
+        return both
+
+    def shown(o):
+        return ([c.name for c in o.users_collection], o.hide_viewport, o.visible_get())
+
+    for kind in ("hidden", "hide_viewport", "excluded"):
+        reset()
+        away, seen = two_shells("away1", 0), two_shells("seen", 20)
+        put_away([away], kind)
+        try:
+            parts = btk.separate_objects([away, seen])
+            got = sorted(round(o.location.x, 3) for o in parts + [away, seen])
+            like = [shown(o) == shown(away) for o in parts if o.name.startswith("away1")]
+        except Exception as e:
+            got, like = f"raised {type(e).__name__}: {e}", []
+        check(f"separate_objects: an object put away ({kind}) and the one beside it", got == [0, 6, 20, 26], got)
+        check(f"separate_objects: its parts are put away as it is ({kind})", like == [True], like)
+
+        reset()
+        away, seen = two_shells("away1", 0), two_shells("seen", 20)
+        put_away([away], kind)
+        try:
+            got = faces(btk.combine_objects([seen, away]))
+        except Exception as e:
+            got = f"raised {type(e).__name__}: {e}"
+        check(f"combine_objects: takes an object put away with the rest ({kind})", got == 24, got)
+
+        reset()
+        bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=3)
+        away = bpy.context.active_object
+        put_away([away], kind)
+        n0 = faces(away)
+        try:
+            btk.decimate(away, target=50.0)
+            got = faces(away) < n0 and not len(away.modifiers)
+        except Exception as e:
+            got = f"raised {type(e).__name__}: {e}"
+        check(f"decimate: an object put away ({kind})", got is True, got)
+
+    # ---- a modifier applied to a mesh that linked duplicates share, or that holds shape keys
+    def dense(name, x=0.0):
+        bpy.ops.mesh.primitive_plane_add(size=2, location=(x, 0, 0))
+        o = bpy.context.active_object
+        o.name = o.data.name = name
+        btk.EditUtils.subdivide_mesh([o], cuts=7)  # 64 faces, all in one plane
+        return o
+
+    def twin_of(o):
+        twin = bpy.data.objects.new("twin", o.data)
+        bpy.context.scene.collection.objects.link(twin)
+        return twin
+
+    def said_or(fn):
+        try:
+            return fn()
+        except Exception as e:
+            return f"raised {type(e).__name__}: {e}"
+
+    for label, tool in (
+        ("decimate", lambda objs: btk.decimate(objs, target=50.0, preserve_quads=False)),
+        ("dissolve_coplanar", lambda objs: btk.EditUtils.dissolve_coplanar(objs)),
+    ):
+        reset()
+        alone = dense("alone")
+        tool([alone])
+        want = faces(alone)
+        for given in ("one", "both"):
+            reset()
+            a = dense("shared")
+            b, named = twin_of(a), a.data.name
+            got = said_or(lambda: len(tool([a, b][: 1 if given == "one" else 2])))
+            check(
+                f"{label}: a shared mesh is worked on once, its duplicates follow ({given} given)",
+                (faces(a), a.data == b.data, a.data.name) == (want, True, named),
+                f"{got}: {faces(a)} faces of {a.data.name} for {want} of {named}",
+            )
+        reset()
+        keyed, rest = dense("keyed"), dense("rest", 5)
+        keyed.shape_key_add(name="Basis")
+        got = said_or(lambda: [o.name for o in tool([keyed, rest])])
+        check(
+            f"{label}: a mesh with shape keys is left as it is, the rest is done",
+            got == ["rest"] and faces(keyed) == 64 and not keyed.modifiers and len(rest.data.vertices) < 81,
+            f"{got} {faces(keyed)} {len(rest.data.vertices)}",
+        )
+
+    reset()
+    a = dense("smooth")
+    b = twin_of(a)
+    btk.EditUtils.set_subdivision([a], viewport_levels=1)
+    got = said_or(lambda: btk.EditUtils.apply_subdivision([a]))
+    check("apply_subdivision: a linked duplicate keeps its mesh", (faces(a), faces(b)) == (256, 64), got)
+
+    reset()
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    a = bpy.context.active_object
+    b = twin_of(a)
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(1, 1, 1))
+    cutter = bpy.context.active_object
+    got = said_or(lambda: btk.EditUtils.boolean_op([a, cutter]))
+    check("boolean_op: a linked duplicate keeps its mesh", faces(a) > 6 and faces(b) == 6, f"{got} {faces(a)} {faces(b)}")
+    reset()
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    a = bpy.context.active_object
+    a.shape_key_add(name="Basis")
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(1, 1, 1))
+    got = said_or(lambda: btk.EditUtils.boolean_op([a, bpy.context.active_object]))
+    check("boolean_op: a base with shape keys is refused", got is None and not a.modifiers, got)
+
+    # ---- what a library holds is left as it is, and said: a change to it would be lost, and is not undone
+    def corners(o):
+        return [loop.vertex_index for loop in o.data.loops]
+
+    for label, tool in (
+        ("cut_along_axis", lambda pair: btk.cut_along_axis(pair, axis="y", pivot="center")),
+        ("flip_normals", lambda pair: btk.flip_normals(pair)),
+        ("decimate", lambda pair: btk.decimate(pair, target=50.0)),
+        ("separate_objects", lambda pair: btk.separate_objects(pair)),
+    ):
+        reset()
+        pair = [linked(two_shells("theirs", 0)), two_shells("ours", 20)]
+        was = [corners(o) for o in pair]
+        said = tried(tool, pair)
+        now = [corners(o) for o in pair]
+        check(f"{label}: a linked mesh is left as it is, the rest is done", now[0] == was[0] and now[1] != was[1], said)
+        check(f"{label}: nothing is raised", "raised" not in said, said)
+
+    # ---- what nothing can select is left as it is, its modifiers too, and is said and not counted;
+    # what a driver hides is worked on as the rest is, and hidden after
+    import logging
+
+    heard = []
+    hearing = logging.Handler()
+    hearing.emit = lambda record: heard.append(record.getMessage())
+    logging.getLogger("blendertk").addHandler(hearing)
+
+    def cutter_at(x):
+        bpy.ops.mesh.primitive_cube_add(size=1, location=(x + 1, 1, 0))
+        return bpy.context.active_object
+
+    def sharp(o):
+        """*o* with a modifier of the person's own."""
+        o.modifiers.new("Mine", "EDGE_SPLIT")
+        return o
+
+    for label, tool, counts in (
+        ("decimate", lambda objs: btk.decimate(objs, target=50.0, preserve_quads=False), True),
+        ("dissolve_coplanar", lambda objs: btk.EditUtils.dissolve_coplanar(objs), True),
+        ("apply_subdivision", lambda objs: btk.EditUtils.apply_subdivision(objs), True),
+        ("boolean_op", lambda objs: [btk.EditUtils.boolean_op([o, cutter_at(o.location.x)]) for o in objs], False),
+    ):
+        reset()
+        del heard[:]
+        held, rest = sharp(dense("held")), sharp(dense("rest", 5))
+        if label == "apply_subdivision":
+            btk.EditUtils.set_subdivision([held, rest], viewport_levels=1)
+        was = ([m.name for m in held.modifiers], faces(held), len(held.vertex_groups))
+        got = []
+        with out_of_reach(held):
+            said = tried(lambda: got.extend(o.name if o else None for o in tool([held, rest])))
+        now = ([m.name for m in held.modifiers], faces(held), len(held.vertex_groups))
+        check(f"{label}: one that nothing can select is as it was", now == was, f"{was} {now}")
+        check(f"{label}: and is not counted, the rest is done",
+              got == (["rest"] if counts else [None, "rest"]) and (len(rest.data.vertices), faces(rest)) != (81, 64), (got, said))
+        check(f"{label}: and is named", "held" in said + "".join(heard) and "raised" not in said, (said, heard))
+        held_hidden(held)
+        said = tried(lambda: tool([held]))
+        check(f"{label}: one that a driver hides is worked on, and stays hidden",
+              (len(held.data.vertices), faces(held)) != (81, 64) and held.hide_viewport and "raised" not in said,
+              (faces(held), held.hide_viewport, said))
+    logging.getLogger("blendertk").removeHandler(hearing)
+
+    # ---- a join reads the meshes of the others: one a library holds is joined with the rest
+    reset()
+    first, second = dense("first"), dense("second", 5)
+    theirs = linked(dense("theirs", 10))
+    second.data = theirs.data
+    bpy.data.objects.remove(theirs)  # its mesh is the second's alone
+    got = said_or(lambda: faces(btk.combine_objects([first, second])))
+    check("combine_objects: an object of this file that draws a linked mesh", got == 128, got)
+
+    # ---- a join or a separation keeps what it cannot work on as it is, its links too, and names it
+    for label, tool in (("combine_objects", btk.combine_objects), ("separate_objects", btk.separate_objects)):
+        for kind in ("a library's", "an override", "one that nothing can select"):
+            reset()
+            left, ours = two_shells("left", 0), two_shells("ours", 20)
+            twin = ours.copy()
+            bpy.context.scene.collection.objects.link(twin)
+            left = left if "select" in kind else linked(left, override="override" in kind)
+            was = left.data, len(bpy.data.objects)
+            got = []
+            with out_of_reach(left) if "select" in kind else contextlib.nullcontext():
+                said = tried(lambda: got.append(tool([ours, left])))
+            check(f"{label}: {kind} is left as it is, and named",
+                  left.data == was[0] and "left" in said and "raised" not in said, said)
+            if label == "combine_objects":
+                check(f"{label}: nothing to join with {kind}, so the linked duplicate stays one",
+                      got == [None] and ours.data == twin.data, (got, ours.data, twin.data))
+            else:
+                check(f"{label}: the rest is done beside {kind}", len(bpy.data.objects) == was[1] + 1)
+
+    reset()
+    first, second = dense("first"), held_hidden(dense("second", 5))
+    got = said_or(lambda: faces(btk.combine_objects([first, second])))
+    check("combine_objects: one that a driver hides is joined too", got == 128, got)
+
+    # ---- what hangs from an object that is joined away stays, keyed or not, whatever it hangs by
+    for kind in ("OBJECT", "VERTEX"):
+        reset()
+        first, second, kid = dense("first"), dense("second", 5), dense("kid", 9)
+        second.rotation_euler, second.scale = (0.3, 0, 0.5), (2, 1, 1)
+        kid.parent, kid.parent_type, kid.rotation_euler = second, kind, (0, 0.4, 0)
+        for frame, x in ((10, 6), (1, 2)):
+            kid.location.x = x
+            kid.keyframe_insert("location", frame=frame)
+
+        def plays():
+            found = []
+            for frame in (1, 10):
+                bpy.context.scene.frame_set(frame)
+                found += [c for v in kid.data.vertices for c in kid.matrix_world @ v.co]
+            return found
+
+        was = plays()
+        btk.combine_objects([first, second])
+        off = max(abs(a - b) for a, b in zip(was, plays()))
+        check(f"combine_objects: a keyed child of what is joined away plays as it did ({kind})",
+              kid.parent == first and off < 1e-4, (kid.parent, off))
+
+    # ---- a join of skinned objects: what stays on its armature goes with it, what does not is named
+    def a_rig(name):
+        """An armature of one bone, *name* after it."""
+        bpy.ops.object.armature_add(location=(0, 0, 0))
+        rig = bpy.context.active_object
+        rig.name = rig.data.bones[0].name = name
+        return rig
+
+    def on_rig(name, x, rig=None):
+        """A cube called *name* at *x*, on *rig* where one is given."""
+        bpy.ops.mesh.primitive_cube_add(size=1, location=(x, 0, 0))
+        ob = bpy.context.active_object
+        ob.name = name
+        if rig:
+            ob.vertex_groups.new(name=rig.name).add(range(8), 1.0, "REPLACE")
+            ob.modifiers.new("Armature", "ARMATURE").object = rig
+        return ob
+
+    def raised(objects):
+        """How high the lowest vertex of each cube in *objects* is, from left to right."""
+        bpy.context.view_layer.update()
+        graph, spots = bpy.context.evaluated_depsgraph_get(), {}
+        for each in (o.evaluated_get(graph) for o in objects):
+            for co in (each.matrix_world @ v.co for v in each.data.vertices):
+                spots[round(co.x / 5)] = min(round(co.z, 3), spots.get(round(co.x / 5), 99.0))
+        return [spots[x] for x in sorted(spots)]
+
+    logging.getLogger("blendertk").addHandler(hearing)
+    for label, rigs, stays, named in (
+        ("one armature", ("A", "A"), [0.5, 0.5], None),
+        ("the second on none", ("A", None), [0.5, -0.5], None),
+        ("the first on none", (None, "A"), [-0.5, -0.5], "cube1 lost the skin on A"),
+        ("two armatures", ("A", "B"), [0.5, -0.5], "cube1 lost the skin on B"),
+    ):
+        reset()
+        del heard[:]
+        made = {name: a_rig(name) for name in ("A", "B")}
+        cubes = [on_rig(f"cube{i}", 5 * i, made.get(name)) for i, name in enumerate(rigs)]
+        joined = btk.combine_objects(cubes)
+        at_rest = raised([joined])
+        for rig, lift in zip(made.values(), (1, 3)):
+            rig.pose.bones[0].location.y = lift  # along the bone, which stands up
+        check(f"combine_objects, {label}: who follows its armature", (at_rest, raised([joined])) == ([-0.5, -0.5], stays), raised([joined]))
+        said = " ".join(heard)
+        check(f"combine_objects, {label}: who lost it is named", named in said if named else not said, said)
+        check(f"combine_objects, {label}: every weight is kept",
+              {g.name for g in joined.vertex_groups} == {name for name in rigs if name}, [g.name for g in joined.vertex_groups])
+
+    # What else is lost with the other objects' modifiers is in the same warning; what the first has too is not.
+    def modified(name, x, rig, *settings):
+        """A cube on *rig* with a modifier for each of *settings*: its type, and what is set on it."""
+        ob = on_rig(name, x, rig)
+        for kind, values in settings:
+            m = ob.modifiers.new(kind.title(), kind)
+            if "vertex_group" in values:
+                ob.vertex_groups.new(name=values["vertex_group"])  # or Blender takes no name
+            for key, value in values.items():
+                setattr(m, key, value)
+        return ob
+
+    for label, first, second, named in (
+        ("the same settings", {"thickness": 0.2}, {"thickness": 0.2}, None),
+        ("other settings", {"thickness": 0.2}, {"thickness": 0.3}, "cube1 lost Solidify."),
+        ("none on the first", None, {"thickness": 0.2}, "cube1 lost Solidify."),
+    ):
+        reset()
+        del heard[:]
+        rig = a_rig("A")
+        both = ("MIRROR", {"use_axis": (False, True, False)})
+        cubes = [
+            modified(f"cube{i}", 5 * i, rig, both, *([("SOLIDIFY", held)] if held else []))
+            for i, held in enumerate((first, second))
+        ]
+        btk.combine_objects(cubes)
+        check(f"combine_objects, a modifier with {label}: {'named' if named else 'not named'}",
+              [len(heard), bool(heard) and heard[0].endswith(named or "")] == [1 if named else 0, bool(named)], heard)
+    reset()
+    del heard[:]
+    rigs = [a_rig(name) for name in ("A", "B")]
+    cubes = [
+        modified("cube0", 0, rigs[0]),
+        modified("cube1", 5, rigs[1], ("SOLIDIFY", {}), ("ARRAY", {"count": 3})),
+        modified("cube2", 10, rigs[0], ("BEVEL", {})),
+    ]
+    btk.combine_objects(cubes)
+    check("combine_objects: one warning names all that each object loses",
+          len(heard) == 1 and "cube1 lost the skin on B, Solidify, Array; cube2 lost Bevel." in heard[0], heard)
+    # A modifier both have works from the first object's place now, and over the whole mesh: where that gives
+    # another shape it is named, and where not it is not. One armature may be worn with other settings.
+    deformed = {"object": "A"}
+    for label, stands, given, named in (
+        ("mirrors whose planes are apart", {}, [("MIRROR", {})] * 2, "the whole has another shape under Mirror."),
+        ("mirrors in one plane", {}, [("MIRROR", {"use_axis": (False, False, True)})] * 2, None),
+        ("arrays, one turned", {"rotation_euler": (0, 0, 1.57)}, [("ARRAY", {"use_relative_offset": False, "use_constant_offset": True})] * 2,
+         "the whole has another shape under Array."),
+        ("arrays that step by the whole width", {}, [("ARRAY", {})] * 2, "the whole has another shape under Array."),
+        ("arrays of one step", {}, [("ARRAY", {"use_relative_offset": False, "use_constant_offset": True})] * 2, None),
+        ("bevels, one scaled", {"scale": (2, 2, 2)}, [("BEVEL", {})] * 2, "the whole has another shape under Bevel."),
+        ("bevels", {}, [("BEVEL", {})] * 2, None),
+        ("skins, one that keeps its volume", {}, [("ARMATURE", deformed), ("ARMATURE", {**deformed, "use_deform_preserve_volume": True})],
+         "cube1 lost its settings for the skin on A."),
+        ("skins, one held by a group", {}, [("ARMATURE", deformed), ("ARMATURE", {**deformed, "vertex_group": "Held"})],
+         "cube1 lost its settings for the skin on A."),
+        ("skins, one drawn on its cage", {}, [("ARMATURE", deformed), ("ARMATURE", {**deformed, "show_on_cage": True})], None),
+    ):
+        reset()
+        del heard[:]
+        rig = a_rig("A")
+        cubes = [
+            modified(f"cube{i}", 5 * i, None, (kind, {k: rig if k == "object" else v for k, v in values.items()}))
+            for i, (kind, values) in enumerate(given)
+        ]
+        for key, value in stands.items():
+            setattr(cubes[1], key, value)
+        btk.combine_objects(cubes)
+        check(f"combine_objects, {label}: {'named' if named else 'not named'}",
+              [len(heard), bool(heard) and heard[0].endswith(named or "")] == [1 if named else 0, bool(named)], heard)
+    from blendertk.node_utils._node_groups import NodeInputs
+
+    for given, named in ((0.5, False), (0.7, True)):  # what a node group is given counts as a setting
+        reset()
+        del heard[:]
+        tree = bpy.data.node_groups.new("Push", "GeometryNodeTree")
+        for name, way, kind in (("Geometry", "INPUT", "Geometry"), ("By", "INPUT", "Float"), ("Geometry", "OUTPUT", "Geometry")):
+            tree.interface.new_socket(name, in_out=way, socket_type=f"NodeSocket{kind}")
+        cubes = [modified(f"cube{i}", 5 * i, None, ("NODES", {"node_group": tree})) for i in range(2)]
+        for cube, by in zip(cubes, (0.5, given)):
+            NodeInputs(cube.modifiers[0])["By"] = by
+        btk.combine_objects(cubes)
+        check(f"combine_objects, a node group given {'another value: named' if named else 'the same: not named'}",
+              bool(heard) == named, heard)
+    logging.getLogger("blendertk").removeHandler(hearing)
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")
     lines.append(traceback.format_exc())

@@ -83,7 +83,7 @@ class _LightUtilsInternal(object):
 
     @staticmethod
     def _world_node_tree(create=True):
-        """The scene world's node tree (creating the world / enabling nodes when needed)."""
+        """The scene world's node tree (making the world when *create*)."""
         import bpy
 
         scene = bpy.context.scene
@@ -93,14 +93,7 @@ class _LightUtilsInternal(object):
                 return None
             world = bpy.data.worlds.new("World")
             scene.world = world
-        if not create:
-            return world.node_tree
-        # Through the one ``use_nodes`` gate: on 4.x a world can carry a tree
-        # while nodes are off, and the renderer ignores it there -- the caller
-        # would edit nodes, report success, and still render flat.
-        from blendertk.mat_utils._mat_utils import MatUtils
-
-        return MatUtils.get_node_tree(world, create=True)
+        return world.node_tree
 
     @staticmethod
     def _node(nt, name, type_):
@@ -117,6 +110,43 @@ class _LightUtilsInternal(object):
 
 class LightUtils(_LightUtilsInternal):
     """Namespace mirror of mayatk's ``light_utils`` (helpers also exposed module-level)."""
+
+    @staticmethod
+    def world_nodes(world, image=None, raw=False):
+        """Wire *world* to be lit by the equirect *image*, or by a flat color with none.
+
+        Parameters:
+            world (bpy.types.World): Its nodes are found, or made, by their fixed names.
+            image (str/bpy.types.Image/None): The image, or its file.
+            raw (bool): Its numbers are taken as they are, not as a color.
+
+        Returns:
+            tuple: ``(the Background node, the Mapping node that turns the image)``, no
+            Mapping with no image.
+        """
+        import bpy
+
+        from blendertk.mat_utils._mat_utils import MatUtils
+
+        nt = MatUtils.get_node_tree(world, create=True)
+        bg = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeBackground"), None) or nt.nodes.new("ShaderNodeBackground")
+        out = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeOutputWorld"), None) or nt.nodes.new("ShaderNodeOutputWorld")
+        nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+        if image is None:
+            return bg, None
+        env, mapping, coords = (
+            _LightUtilsInternal._node(nt, name, kind)
+            for name, kind in ((_ENV_NODE, "ShaderNodeTexEnvironment"), (_MAPPING_NODE, "ShaderNodeMapping"), (_COORD_NODE, "ShaderNodeTexCoord"))
+        )
+        if isinstance(image, str):
+            image = bpy.data.images.load(os.path.abspath(os.path.expanduser(image)), check_existing=True)
+        env.image = image
+        if raw:
+            image.colorspace_settings.is_data = True
+        nt.links.new(coords.outputs["Generated"], mapping.inputs["Vector"])
+        nt.links.new(mapping.outputs["Vector"], env.inputs["Vector"])
+        nt.links.new(env.outputs["Color"], bg.inputs["Color"])
+        return bg, mapping
 
     @staticmethod
     def set_world_hdri(
@@ -152,29 +182,10 @@ class LightUtils(_LightUtilsInternal):
         import bpy
 
         nt = _LightUtilsInternal._world_node_tree()
-        env = _LightUtilsInternal._node(nt, _ENV_NODE, "ShaderNodeTexEnvironment")
-        mapping = _LightUtilsInternal._node(nt, _MAPPING_NODE, "ShaderNodeMapping")
-        coords = _LightUtilsInternal._node(nt, _COORD_NODE, "ShaderNodeTexCoord")
-        bg = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeBackground"), None)
-        out = next(
-            (n for n in nt.nodes if n.bl_idname == "ShaderNodeOutputWorld"), None
-        )
-        if bg is None:
-            bg = nt.nodes.new("ShaderNodeBackground")
-        if out is None:
-            out = nt.nodes.new("ShaderNodeOutputWorld")
-
-        if filepath:
-            env.image = bpy.data.images.load(
-                os.path.abspath(os.path.expanduser(filepath)), check_existing=True
-            )
-        elif env.image is None:
+        held = nt.nodes.get(_ENV_NODE)
+        if not filepath and getattr(held, "image", None) is None:
             raise ValueError("No HDR map assigned yet — a filepath is required.")
-
-        nt.links.new(coords.outputs["Generated"], mapping.inputs["Vector"])
-        nt.links.new(mapping.outputs["Vector"], env.inputs["Vector"])
-        nt.links.new(env.outputs["Color"], bg.inputs["Color"])
-        nt.links.new(bg.outputs["Background"], out.inputs["Surface"])
+        bg, mapping = LightUtils.world_nodes(bpy.context.scene.world, filepath or held.image)
 
         mapping.inputs["Rotation"].default_value[2] = math.radians(rotation)
 
@@ -345,15 +356,7 @@ class LightUtils(_LightUtilsInternal):
             world = getattr(scene, "world", None) if scene is not None else None
         if world is None:
             return False
-        # Note ``use_nodes`` is NOT consulted: it is deprecated on 5.x (where it is pinned
-        # True, so it decides nothing) and removed in 6.0 (where READING it would raise).
-        # The tree's presence is the one test that holds on every supported version -- and
-        # the flat-color fallback below is live, not dead: on the 4.x we also support a
-        # world can genuinely carry no tree.
-        node_tree = world.node_tree
-        if node_tree is None:
-            return any(c > 0.0 for c in world.color)
-        for node in node_tree.nodes:
+        for node in world.node_tree.nodes:  # every world renders through its tree
             if node.type not in {"BACKGROUND", "EMISSION"}:
                 continue
             strength = node.inputs.get("Strength")
@@ -427,8 +430,7 @@ class LightUtils(_LightUtilsInternal):
             color: Light RGB (a tint on top of *kelvin* when both are given).
             kelvin: (keyword-only) Color temperature. ``None`` leaves the light white.
                 Office troffers are 3500-4100K, which against a warm interior is the
-                cue that most decides whether a bake reads as a room or as CG. Needs
-                Blender >= 4.2; silently ignored on older builds (no such property).
+                cue that most decides whether a bake reads as a room or as CG.
             direction: ``"auto"`` aims each light along its thin axis toward *toward* —
                 a ceiling panel points down, a wall panel points inward, with no
                 per-object setup. Pass an explicit ``(x, y, z)`` to force one direction
@@ -501,8 +503,8 @@ class LightUtils(_LightUtilsInternal):
             data = bpy.data.lights.new(f"{prefix}{obj.name}", type="AREA")
             data.energy = float(power)
             data.color = tuple(color)[:3]
-            if kelvin and hasattr(data, "use_temperature"):
-                # Blender >= 4.2 owns the blackbody conversion; *color* stays a tint on
+            if kelvin:
+                # Blender owns the blackbody conversion; *color* stays a tint on
                 # top of it. Rolling our own Kelvin->RGB would be a second, worse copy
                 # of a conversion the renderer already agrees with.
                 data.use_temperature = True
@@ -578,10 +580,6 @@ class LightUtils(_LightUtilsInternal):
             return f"HDRI {os.path.basename(hdri)} @ {strength}"
 
         cls.clear_world_hdri()
-        # Find-or-create the world AND its tree through the one helper that owns that
-        # dance -- hand-rolling it here duplicated the logic and, worse, wrote the
-        # deprecated ``use_nodes`` UNGUARDED (removed in Blender 6.0; the helper only
-        # touches it when there is genuinely no tree, which 5.x worlds never hit).
         nt = _LightUtilsInternal._world_node_tree(create=True)
         background = next(
             (n for n in nt.nodes if n.type == "BACKGROUND"), None

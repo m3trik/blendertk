@@ -801,6 +801,39 @@ try:
     )
     check("objects_in_scope('all') takes it", hidden in S.objects_in_scope("all"))
     hidden.hide_set(False)
+    # Local View hides nothing on the object: one left out read visible (2026-12-23).
+    # Asked as a Qt panel asks it: with no 3D view in context.
+    view = btk.CoreUtils.get_view3d_context()
+    view = {k: view[k] for k in ("window", "area", "region")}
+    with bpy.context.temp_override(**view):
+        bpy.ops.view3d.localview()  # of the selection: ScopeA
+    shown = S.objects_in_scope("visible")
+    with bpy.context.temp_override(**view):
+        bpy.ops.view3d.localview()
+    check("objects_in_scope('visible'): in Local View, only what is in it", shown == [a],
+          [o.name for o in shown])
+    # Of two 3D views, the one the caller is in: the other's Local View was read (2026-12-23).
+    others = [r for r in view["window"].screen.areas if r.type != "VIEW_3D"]
+    second = max(others, key=lambda r: r.width * r.height)
+    was, second.type = second.type, "VIEW_3D"
+    local = {"window": view["window"], "area": second,
+             "region": next(r for r in second.regions if r.type == "WINDOW")}
+    with bpy.context.temp_override(**local):
+        bpy.ops.view3d.localview()
+    seen = []
+    for at in (local, view):
+        with bpy.context.temp_override(**at):
+            seen.append(S.objects_in_scope("visible"))
+            check("get_view3d_context is the view the caller is in",
+                  btk.CoreUtils.get_view3d_context()["area"] == at["area"])
+    check("objects_in_scope('visible'): with two views, the one in use is asked",
+          seen[0] == [a] and {a, hidden} <= set(seen[1]),
+          [[o.name for o in found] for found in seen])
+    with bpy.context.temp_override(**local):
+        bpy.ops.view3d.localview()
+    second.type = was
+    check("objects_in_scope('visible'): out of it, both again",
+          {a, hidden} <= set(S.objects_in_scope("visible")))
 
     check("Blender lists 18 conversions (no vertex faces, no UV component)",
           len(S.get_conversion_types()) == 18 and "uvs" not in S.get_conversion_types())

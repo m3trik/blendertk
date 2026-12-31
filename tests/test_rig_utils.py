@@ -15,7 +15,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MONO = os.path.dirname(REPO)
-for p in (REPO, os.path.join(MONO, "pythontk")):
+for p in (HERE, REPO, os.path.join(MONO, "pythontk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -30,10 +30,15 @@ def check(name, cond, detail=""):
 
 try:
     import bpy
+    from scene_states import linked, put_away
     from mathutils import Vector
+    from blendertk.anim_utils._anim_utils import AnimUtils
     from blendertk.node_utils._node_utils import NodeUtils
     from blendertk.rig_utils._rig_utils import RigUtils
     from blendertk.xform_utils._xform_utils import XformUtils
+    import pythontk as ptk
+
+    ptk.NamingConvention._cache = dict(ptk.NamingConvention.DEFAULTS)  # as shipped, not as this machine's own settings spell them
 
     def reset():
         if (
@@ -200,6 +205,45 @@ try:
         bpy.context.view_layer.objects.active is other,
     )
     check("_active_mode left everything in OBJECT mode", other.mode == "OBJECT")
+
+    # Bug, fixed 2026-12-30: the whole scene was worked out several times over for each armature whose
+    # bones were edited (1.2 s each beside 2,000 objects), so a scene of many took far longer than its parts.
+    worked = []
+
+    def tell(scene, *_):
+        worked.append(scene.name)
+
+    twin = bpy.data.objects.new("Twin", arm.data)
+    bpy.context.scene.collection.objects.link(twin)
+    arm.hide_viewport = arm.hide_select = True
+    bpy.context.view_layer.update()
+    here, scenes, objects = bpy.context.scene.name, len(bpy.data.scenes), len(bpy.data.objects)
+    bpy.app.handlers.depsgraph_update_post.append(tell)
+    try:
+        RigUtils.add_bone(arm, "beside", (0, 0, 1), (0, 0, 2))
+        with bpy.context.temp_override(window=None):  # as from a panel's timer
+            RigUtils.add_bone(arm, "windowless", (0, 0, 2), (0, 0, 3))
+    finally:
+        bpy.app.handlers.depsgraph_update_post.remove(tell)
+    check("bones are edited without the scene being worked out", here not in worked, f"{worked.count(here)} times for two bones")
+    check(
+        "every armature that wears edited bones has a pose of them at once",
+        all({"beside", "windowless"} <= {bone.name for bone in held.pose.bones} for held in (arm, twin)),
+        str([[bone.name for bone in held.pose.bones] for held in (arm, twin)]),
+    )
+    check("nothing bones were edited by is left", (len(bpy.data.scenes), len(bpy.data.objects)) == (scenes, objects) and bpy.context.scene.name == here)
+    arm.hide_viewport = arm.hide_select = False
+    bpy.context.view_layer.objects.active = arm
+    for mode in ("EDIT", "POSE"):  # a person's own, on that very armature
+        bpy.ops.object.mode_set(mode=mode)
+        RigUtils.add_bone(arm, f"from_{mode}", (0, 1, 0), (0, 1, 1))
+        check(f"bones are edited while a person has the armature in {mode} mode", f"from_{mode}" in arm.pose.bones and arm.mode == "OBJECT", arm.mode)
+    try:
+        with RigUtils._active_mode(arm, "EDIT"):
+            raise ValueError("on purpose")
+    except ValueError:
+        pass
+    check("a fault while bones are edited leaves Edit Mode", not arm.data.is_editmode and len(bpy.data.scenes) == scenes)
 
     # ============================ Controls shape factory ============================
     from blendertk.rig_utils.controls import Controls, ControlNodes
@@ -550,6 +594,28 @@ try:
         and _arm.hide_render,
         f"{_hidden_n} resized, hide_viewport={_arm.hide_viewport}",
     )
+    # One a rig's own switch hides was hidden again by its driver as the edit began.
+    _switch = _arm.driver_add("hide_viewport")
+    _switch.driver.expression = "1.0"
+    bpy.context.view_layer.update()
+    try:
+        _hidden_n = RigUtils.set_bone_lengths(_arm, {"j0": 0.006})
+    except RuntimeError as error:
+        _hidden_n = str(error)
+    check(
+        "set_bone_lengths: works on an armature a driver hides, which goes on hiding it",
+        _hidden_n == 1 and _arm.hide_viewport and not _switch.mute and _arm.mode == "OBJECT",
+        f"{_hidden_n} resized, hide_viewport={_arm.hide_viewport}, mute={_switch.mute}",
+    )
+    # Bug, fixed 2026-12-30: the pose of a hidden armature's new bone stood at nothing, till something showed it.
+    _unseen = RigUtils.create_armature("unseen")
+    _unseen.hide_viewport = True
+    RigUtils.add_bone(_unseen, "added", (0.0, 0.0, 1.0), (0.0, 0.0, 2.0))
+    _added = _unseen.pose.bones["added"]
+    check("add_bone: a hidden armature's pose has the bone where it was laid", [round(v, 4) for v in (*_added.head, *_added.tail)] == [round(v, 4) for v in (*_added.bone.head_local, *_added.bone.tail_local)] and _added.length > 0.0, (tuple(_added.head), tuple(_added.tail)))
+    bpy.data.objects.remove(_unseen)
+    _arm.driver_remove("hide_viewport")
+    RigUtils.set_bone_lengths(_arm, {"j0": 0.004})
     _arm.hide_viewport = False
     _arm.hide_render = False
 
@@ -648,7 +714,6 @@ try:
     )
 
     # ---- locator rigs: create_locator_at_object / remove_locator (mirror of mayatk's) ------
-    import pythontk as ptk
     from mathutils import Euler, Matrix
 
     def _close(a, b, tol=1e-5):
@@ -1142,26 +1207,19 @@ try:
     # Its channels ARE its animation, so they are not frozen -- the parent-inverse cancels
     # the pose the group took instead. mayatk freezes them and the keys then play offset
     # by that pose (measured: world x 5 -> 10 at frame 1, 15 -> 20 at frame 10; BACKLOG).
-    def _plays(o, frames):
-        out = []
-        for f in frames:
-            bpy.context.scene.frame_set(f)
-            out.append(o.matrix_world.translation.copy())
-        return out
-
     reset()
     _an = cube("Anim")
     for _f, _x in ((1, 5.0), (10, 15.0)):
         _an.location = (_x, 0.0, 0.5 * _f)
         _an.keyframe_insert("location", frame=_f)
-    _anw = _plays(_an, (1, 10))
+    _anw = AnimUtils.get_motion_check(_an, frames=(1, 10))
     bpy.context.scene.frame_set(1)
     _anloc = RigUtils.create_locator_at_object(_an)[0]
-    _ana = _plays(_an, (1, 10))
+    _ana = AnimUtils.compare_motion(None, _anw, ptk.MotionLimits(stray=1e-3))
     check(
         "create_locator_at_object: an animated object plays its keys in place",
-        all((a - b).length < 1e-5 for a, b in zip(_ana, _anw)),
-        f"{[tuple(v) for v in _ana]} vs {[tuple(v) for v in _anw]}",
+        _ana.ok,
+        str(_ana),
     )
     check(
         "create_locator_at_object: an animated object's locator is zeroed all the same",
@@ -1177,15 +1235,14 @@ try:
     _nla_track = _nl.animation_data.nla_tracks.new()
     _nla_track.strips.new("take", 1, _nl.animation_data.action)
     _nl.animation_data.action = None
-    _nlw = _plays(_nl, (1, 10))
+    _nlw = AnimUtils.get_motion_check(_nl, frames=(1, 10))
     bpy.context.scene.frame_set(1)
     RigUtils.create_locator_at_object(_nl)
-    _nla = _plays(_nl, (1, 10))
+    _nla = AnimUtils.compare_motion(None, _nlw, ptk.MotionLimits(stray=1e-3))
     check(
         "create_locator_at_object: an NLA-animated object plays its strip in place",
-        (_nlw[1] - _nlw[0]).length > 1.0
-        and all((a - b).length < 1e-5 for a, b in zip(_nla, _nlw)),
-        f"{[tuple(v) for v in _nla]} vs {[tuple(v) for v in _nlw]}",
+        _nla.ok and _nlw.tracks[0].matrices[1, 0, 3] - _nlw.tracks[0].matrices[0, 0, 3] > 100,
+        str(_nla),
     )
     bpy.context.scene.frame_set(1)
 
@@ -1225,6 +1282,36 @@ try:
         and _crt.name == "Crate_grp",
         f"moved {_delta(_btl.matrix_world, _btlw):.4f}, name {_crt.name}",
     )
+
+    # A group's origin is its pivot: its rig stands there, as an object's does. The center
+    # of the contents was taken whatever the origin, so one set at a hinge was lost. The
+    # origin nobody placed (the crate above: at its parent's, clear of the contents) is the
+    # one that gives way to it.
+    for _what, _at, _door_at, _parent_at in (
+        ("on its contents' edge", (4, 0, 0), (5, 0, 1), None),
+        ("clear of its contents", (9, 3, -2), (5, 0, 1), None),
+        ("in a moved parent", (4, 0, 0), (5, 0, 1), (0, 4, 0)),
+        ("at the origin, inside its contents", (0, 0, 0), (0, 0, 0.5), None),
+    ):
+        reset()
+        _hinge = _empty("Hinge_grp", Matrix.Translation(_at))
+        _door = cube("Door")
+        _door.parent = _hinge
+        _door.matrix_basis = Matrix.Translation(Vector(_door_at) - Vector(_at))
+        if _parent_at:
+            _outer = _empty("Outer_grp", Matrix.Translation(_parent_at))
+            _hinge.parent = _outer
+            _hinge.matrix_basis = _outer.matrix_basis.inverted() @ _hinge.matrix_basis
+        bpy.context.view_layer.update()
+        _doorw = [list(r) for r in _door.matrix_world]
+        _hloc = RigUtils.create_locator_at_object(_hinge)[0]
+        bpy.context.view_layer.update()
+        check(
+            f"create_locator_at_object: a group's locator sits on its own origin, {_what}",
+            (_hloc.matrix_world.translation - Vector(_at)).length < 1e-5
+            and _close(_door.matrix_world, _doorw),
+            f"{tuple(_hloc.matrix_world.translation)} vs {_at}",
+        )
 
     # ---- an object named exactly its stem hands that name to its locator ----------------
     # Blender names are global: built before the object was renamed, the locator found
@@ -1493,6 +1580,16 @@ try:
         and not any(len(fc.keyframe_points) for fc in _fcs),
         f"{tuple(_held.location)[:2]} keys {[len(fc.keyframe_points) for fc in _fcs]}",
     )
+    # Bug, fixed 2026-12-23: a property set since Blender last evaluated is not in its evaluated
+    # copy, and a driver then made to read it played 0 through every frame after.
+    _late, _reads = cube("LateHolder"), cube("LateReader")
+    bpy.context.view_layer.update()
+    _late["late"] = 3.0
+    _fc = RigUtils._driver_add(_reads, "location", 0)
+    RigUtils.add_prop_var(_fc, "u", _late, '["late"]')
+    _fc.driver.expression = "u"
+    bpy.context.view_layer.update()
+    check("a driver reads a property its owner was only just given", abs(_reads.location[0] - 3.0) < 1e-6, str(tuple(_reads.location)))
     _driven = cube("Switched")
     _driven.constraints.new(type="COPY_LOCATION").target = _src
     RigUtils.connect_switch_to_constraint(
@@ -1504,7 +1601,8 @@ try:
         and not any(len(fc.keyframe_points) for fc in _driven.animation_data.drivers),
         str([len(fc.keyframe_points) for fc in _driven.animation_data.drivers]),
     )
-    # Every driver the package builds is made through RigUtils._driver_add.
+    # Every driver the package builds is made through RigUtils._driver_add, but the one that only
+    # holds pointers (HeldBlocks): nothing reads its value.
     import re as _re
 
     _pkg = os.path.join(REPO, "blendertk")
@@ -1516,7 +1614,7 @@ try:
             _path = os.path.join(_root, _name)
             with open(_path, encoding="utf-8") as _fh:
                 for _no, _line in enumerate(_fh, 1):
-                    if _re.search(r"\.driver_add\(", _line) and "def _driver_add" not in _line:
+                    if _name != "held_blocks.py" and _re.search(r"\.driver_add\(", _line) and "def _driver_add" not in _line:
                         _direct.append(f"{os.path.relpath(_path, _pkg)}:{_no}")
     _helper = [d for d in _direct if d.startswith(os.path.join("rig_utils", "_rig_utils.py"))]
     check(
@@ -1535,6 +1633,57 @@ try:
           _gone and _rig_box.parent is None, str(_gone))
     CoreUtils.select([])
     check("remove_locator(None), nothing selected -> []", RigUtils.remove_locator() == [])
+
+    # ---- a mesh in an excluded collection is bound as the rest is
+    reset()
+    _bound = cube("bound")
+    _rig = RigUtils.create_armature("rig")
+    RigUtils.add_bone_chain(_rig, [(0, 0, -1), (0, 0, 0), (0, 0, 1)])
+    put_away(_bound)
+    try:
+        _mod = RigUtils.bind_armature(_bound, _rig)
+        got = (_mod.object == _rig, len(_bound.vertex_groups))
+    except Exception as e:
+        got = f"raised {type(e).__name__}: {e}"
+    check("bind_armature: a mesh in an excluded collection", got == (True, 2), got)
+
+    # ---- a rig a library holds is bound to as any other is: the bind only reads it
+    for _kind in ("linked", "override"):
+        reset()
+        _rig = RigUtils.create_armature("rig")
+        RigUtils.add_bone_chain(_rig, [(0, 0, -1), (0, 0, 0), (0, 0, 1)])
+        _rig = linked(_rig, override=_kind == "override")
+        _bound, _other = cube("bound"), cube("other")
+        CoreUtils.select([_other])
+        try:
+            _mod = RigUtils.bind_armature(_bound, _rig)
+            got = (_mod.object == _rig, len(_bound.vertex_groups))
+        except Exception as e:
+            got = f"raised {type(e).__name__}: {e}"
+        check(f"bind_armature: a rig a library holds ({_kind})", got == (True, 2), got)
+        check(f"bind_armature: the selection comes back ({_kind})",
+              CoreUtils.selected_objects() == [_other] and bpy.context.view_layer.objects.active == _other)
+
+    # ---- a bind is one undo step
+    reset()
+    _rig = RigUtils.create_armature("rig")
+    RigUtils.add_bone_chain(_rig, [(0, 0, -1), (0, 0, 0), (0, 0, 1)])
+    _bound, _pushed = cube("bound"), CoreUtils._undo_pushed
+    RigUtils.bind_armature(_bound, _rig)
+    check("bind_armature: is one undo step", CoreUtils._undo_pushed == _pushed + 1, CoreUtils._undo_pushed - _pushed)
+
+    # ---- Bug, fixed 2026-12-30: a turn is copied as an euler, of which no angle is told alone: a node whose X
+    # alone ran along its parent's took Y and Z off a target by the wrong angles
+    _one, _half = ((1, 0, 0), (0, 1, 0), (0, 0, 1)), ((1, 0, 0), (0, -1, 0), (0, 0, -1))
+    got = [RigUtils.channels_along(_axes, _family) for _axes in (_one, _half) for _family in ("rotate", "translate")]
+    check("channels_along: a turn runs along all three axes or along none", got == [{0: 0, 1: 1, 2: 2}, {0: 0, 1: 1, 2: 2}, {}, {0: 0, 1: 1, 2: 2}], got)
+
+    # ---- Bug, fixed 2026-12-31: a size a constraint leaves an axis of counted as keyed whole, where that axis alone was
+    reset()
+    _keyed = cube("keyed")
+    _keyed.keyframe_insert("scale", index=1, frame=1)
+    got = [RigUtils.own_keys(_keyed, ("scale",), skip) for skip in (None, {"scale": ["x"]}, {"scale": ["y"]}, {"translate": ["y"]})]
+    check("own_keys: keys on the axis of a size that is left alone are no matter", got == [True, True, False, True], got)
 
 except Exception:
     traceback.print_exc()

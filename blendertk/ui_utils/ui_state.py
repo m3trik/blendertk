@@ -172,12 +172,8 @@ class UiState(_UiStateInternal):
         """The saved state (``{"version", "workspaces": {name: {"hidden", "spaces"}}}``);
         an empty skeleton when missing or unreadable."""
         path = cls.state_path()
-        state = {}
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                state = json.load(f)
-        except Exception:  # missing / corrupt / unreadable -> nothing to restore
-            state = {}
+        # missing / corrupt / unreadable -> nothing to restore
+        state = ptk.FileUtils.read_json(path) if path else None
         if not isinstance(state, dict) or not isinstance(state.get("workspaces"), dict):
             state = {}
         state.setdefault("version", cls.VERSION)
@@ -381,16 +377,14 @@ class UiState(_UiStateInternal):
 
         handlers = bpy.app.handlers
         wired = []
-        for name, fn in (
-            ("load_pre", cls._on_load_pre),
-            ("load_post", cls._on_load_post),
-            ("load_post_fail", cls._on_load_post_fail),  # 4.1+; absent = skipped
+        for handler_list, fn in (
+            (handlers.load_pre, cls._on_load_pre),
+            (handlers.load_post, cls._on_load_post),
+            (handlers.load_post_fail, cls._on_load_post_fail),
         ):
-            handler_list = getattr(handlers, name, None)
-            if handler_list is not None:
-                fn = handlers.persistent(fn)
-                handler_list.append(fn)
-                wired.append((handler_list, fn))
+            fn = handlers.persistent(fn)
+            handler_list.append(fn)
+            wired.append((handler_list, fn))
         cls._handlers = tuple(wired)
         cls._timer_fn = cls._tick
         bpy.app.timers.register(

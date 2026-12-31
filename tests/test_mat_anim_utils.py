@@ -47,34 +47,17 @@ try:
         m1.name == "M1" and btk.MatUtils.get_node_tree(m1) is not None,
     )
 
-    # ---- get_node_tree: the one gate on the deprecated ``use_nodes`` --------
-    # Blender 5.x pins Material/World/Light ``use_nodes`` True and warns on every
-    # read and write; 6.0 removes it, so reading raises. The stand-ins model each
-    # version's RNA: 6.0 declares no ``use_nodes`` (and, slotted, has no
-    # attribute to write), 4.x a live one without which the tree is ignored.
+    # ---- get_node_tree: the tree, never the deprecated ``use_nodes`` --------
+    # Blender 5 pins Material/World/Light ``use_nodes`` True and warns on every
+    # read and write; 6.0 removes it, so reading raises. The stand-in is 6.0's:
+    # no ``use_nodes`` to read or (slotted) to write.
     import warnings
-
-    class _Prop:
-        def __init__(self, deprecated):
-            self.is_deprecated = deprecated
-
-    class _Rna:
-        def __init__(self, props):
-            self.properties = props
 
     class _Id60:
         __slots__ = ("node_tree",)
-        bl_rna = _Rna({})
 
         def __init__(self, tree):
             self.node_tree = tree
-
-    class _Id4x:
-        bl_rna = _Rna({"use_nodes": _Prop(False)})
-
-        def __init__(self, tree, use_nodes):
-            self.node_tree = tree
-            self.use_nodes = use_nodes  # probe: deprecated use_nodes
 
     tree60 = object()
     id60 = _Id60(tree60)
@@ -90,17 +73,8 @@ try:
         got60 == (tree60, tree60),
         repr(got60),
     )
-    tree4 = object()
-    id4 = _Id4x(tree4, use_nodes=False)
-    read4 = btk.MatUtils.get_node_tree(id4)
-    made4 = btk.MatUtils.get_node_tree(id4, create=True)
-    flag4 = id4.use_nodes  # probe: deprecated use_nodes
-    check(
-        "get_node_tree (4.x): a tree with nodes off is not rendered; create turns them on",
-        read4 is None and made4 is tree4 and flag4 is True,
-        f"read={read4!r} made={made4!r} use_nodes={flag4}",
-    )
     world_nt = bpy.data.worlds.new("W_node_tree")
+    light_nt = bpy.data.lights.new("L_node_tree", "POINT")
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         got_live = (
@@ -108,35 +82,32 @@ try:
             btk.MatUtils.get_node_tree(m1, create=True),
             btk.MatUtils.get_node_tree(world_nt, create=True),
             btk.MatUtils.get_node_tree(None),
+            btk.MatUtils.get_node_tree(light_nt),
         )
     use_nodes_warnings = [
         str(w.message) for w in caught if "use_nodes" in str(w.message)
     ]
     check(
-        "get_node_tree (live): material + world trees, the deprecated flag never touched",
+        "get_node_tree (live): material, world and light trees, the deprecated flag never touched",
         got_live[0] == m1.node_tree
         and got_live[1] == m1.node_tree
         and got_live[2] == world_nt.node_tree
         and got_live[3] is None
+        and got_live[4] is not None
+        and got_live[4] == light_nt.node_tree
         and not use_nodes_warnings,
         f"{got_live} warnings={use_nodes_warnings}",
     )
     bpy.data.worlds.remove(world_nt)
+    bpy.data.lights.remove(light_nt)
 
-    # Drift guard: every read/write of ``use_nodes`` -- package and tests --
-    # goes through ``MatUtils.get_node_tree``; a bare one warns on 5.x and
-    # raises on 6.0. Sanctioned: the gate itself, the package's 4.x compositor
-    # branch (``scene.use_nodes``, behind the ``compositing_node_group``
-    # probe), and a test line marked ``# probe: deprecated use_nodes`` (a
-    # stand-in, or a probe of the flag that runs only where it is declared).
+    # Drift guard: nothing reads or writes ``use_nodes``, package or tests: it warns,
+    # and raises on 6.0. Sanctioned: a test line marked ``# probe: deprecated
+    # use_nodes`` (a probe of the flag that runs only where it is declared).
     import io
     import tokenize
 
     pkg_root = os.path.join(REPO, "blendertk")
-    allowed = {
-        ("blendertk/mat_utils/_mat_utils.py", None),  # the gate itself
-        ("blendertk/mat_utils/texture_baker.py", "scene"),  # 4.x compositor only
-    }
     marker = "# probe: deprecated use_nodes"
     scanned = [
         os.path.join(folder, fname)
@@ -174,13 +145,11 @@ try:
                 receiver = "<getattr>"
             else:
                 continue
-            if (rel, None) in allowed or (rel, receiver) in allowed:
-                continue
             if rel.startswith("tests/") and marker in tok.line:
                 continue
             stray.append(f"{rel}:{tok.start[0]} {receiver}.use_nodes")
     check(
-        "use_nodes: no package module or test reads or writes it outside MatUtils.get_node_tree",
+        "use_nodes: no package module or test reads or writes it",
         not stray and len(scanned) > 100,
         f"{len(scanned)} files; " + "; ".join(stray),
     )
@@ -612,6 +581,22 @@ try:
         "same basename, different file content -> NOT duplicates (verified)",
         not find_pair(_find(materials=[m_cnt_a, m_cnt_b]), m_cnt_a, m_cnt_b),
     )
+
+    # (e2) same size, same first and last 64 KB, different between them: the quick id
+    # calls the two alike, so the whole bytes settle it (a merge deletes a material).
+    mids = []
+    for folder, middle in (("setD", b"OLD PAINT"), ("setE", b"NEW PAINT")):
+        path = os.path.join(dv_tmp, folder, "albedo.png")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(pA, "rb") as src, open(path, "wb") as dst:
+            dst.write(src.read() + b"\0" * 65536 + middle + b"\0" * 65536)
+        mids.append(pbr_mat(f"DupMid{folder}", path))
+    check(
+        "same basename, files that differ only mid-file -> NOT duplicates (verified)",
+        not find_pair(_find(materials=mids), *mids),
+    )
+    for _m in mids:
+        bpy.data.materials.remove(_m)
 
     # (f) same basename, IDENTICAL content in another folder -> verified duplicates
     # (the consolidation case the loose fingerprint exists for).
@@ -1283,8 +1268,7 @@ try:
         getattr(base_src, "type", "") == "TEX_IMAGE"
         and getattr(alpha_src, "type", "") == "TEX_IMAGE"
         and base_src.name == alpha_src.name
-        and n_at_imgs == 1
-        and atmat.blend_method == "HASHED",
+        and n_at_imgs == 1,
         f"base={getattr(base_src, 'name', None)} alpha={getattr(alpha_src, 'name', None)} imgs={n_at_imgs}",
     )
 
@@ -2530,8 +2514,7 @@ try:
     second = bpy.context.active_object
     second.animation_data_create()
     second.animation_data.action = first.animation_data.action
-    if hasattr(second.animation_data, "action_slot"):
-        second.animation_data.action_slot = first.animation_data.action_slot
+    second.animation_data.action_slot = first.animation_data.action_slot
     btk.optimize_keys([first, second])
     check(
         "optimize_keys releases every object of a slot it emptied",
@@ -2888,13 +2871,12 @@ try:
         f"{off} {len(_times(au, 1))}",
     )
 
-    # ---- flat-key pass: the bulk walk removes what the per-key walk removes ----
+    # ---- flat-key pass: unscoped and scoped remove the same keys ----
     # Unscoped, the pass reads a curve once and rebuilds it once, because a
     # remove() per key shifts the rest of the curve (quadratic on a per-frame
-    # bake). It must stay the SAME walk: from the end, each key judged against its
-    # predecessor and the next key still standing. A drift run -- every step inside
-    # the tolerance, the run as a whole not -- is where a walk against the ORIGINAL
-    # neighbors would diverge (it would also drop the 0.6 key).
+    # bake). A drift run -- every step inside the tolerance, the run as a whole
+    # not -- is no hold and keeps its keys: judged against its two neighbors alone, a
+    # key went where another had already gone, and one could end 1.8 tolerances off.
     reset()
     bpy.ops.mesh.primitive_cube_add()
     fl = bpy.context.active_object
@@ -2934,8 +2916,8 @@ try:
         ]
 
     check(
-        "flat-key bulk walk keeps exactly the keys the per-key walk keeps (drift run)",
-        [s[0] for s in _key_state(bulk_fc)] == [0.0, 20.0, 40.0, 50.0, 70.0, 80.0]
+        "flat-key pass, scoped or not, keeps a drift run and drops the hold's inner key",
+        [s[0] for s in _key_state(bulk_fc)] == [0.0, 10.0, 20.0, 30.0, 40.0, 50.0, 70.0, 80.0]
         and _key_state(bulk_fc) == _key_state(scoped_fc),
         f"bulk={_key_state(bulk_fc)} scoped={_key_state(scoped_fc)}",
     )
@@ -2946,6 +2928,7 @@ try:
     # every curve alike, and the reported deviation must be what Blender plays --
     # the reduction measures it from its own Hermite fit, not per-sample evaluate().
     reset()
+    bpy.context.scene.unit_settings.scale_length = 0.01  # a hold's tolerance is in centimeters
     bpy.ops.mesh.primitive_cube_add()
     ab = bpy.context.active_object
     wave = {}
@@ -3157,58 +3140,24 @@ try:
         isinstance(autosaves, list) and all(len(t) == 2 for t in autosaves),
     )
 
-    # ---- core scene info / cleanup -----------------------------------------
-    reset()
-    bpy.ops.mesh.primitive_cube_add()
-    cube = bpy.context.active_object
-    bpy.ops.mesh.primitive_cube_add(location=(3, 0, 0))
-    bpy.ops.object.light_add(type="POINT", location=(0, 0, 5))
-    bpy.ops.object.camera_add(location=(0, -5, 0))
-    info = btk.get_scene_info()
-    check(
-        "get_scene_info counts objects",
-        info["objects"] == 4 and info["meshes"] == 2,
-        f"{info}",
-    )
-    check(
-        "get_scene_info mesh stats (2 cubes)",
-        info["vertices"] == 16 and info["faces"] == 12 and info["triangles"] == 24,
-        f"{info}",
-    )
-    check(
-        "get_scene_info lights + cameras", info["lights"] == 1 and info["cameras"] == 1
-    )
-    check("get_scene_info no-material meshes", info["meshesWithoutMaterial"] == 2)
-    one = btk.get_scene_info([cube])
-    check(
-        "get_scene_info scoped to one object",
-        one["objects"] == 1 and one["meshes"] == 1,
-    )
-    html = btk.format_scene_info_html(info)
-    check(
-        "format_scene_info_html builds report",
-        "<h3>Scene Info" in html and "Triangles" in html and "Objects by type" in html,
-    )
-    check("format_scene_info_html empty -> ''", btk.format_scene_info_html({}) == "")
-
-    # ---- analyze_scene (budgeted, sectioned audit) -------------------------
+    # ---- the scene audit (budgeted, sectioned) ------------------------------
     reset()
     # one small cube (under budget) + one dense ico sphere (~80k tris: over the Generic 20k).
     bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=6)  # ~80k tris
     big = bpy.context.active_object
     bpy.ops.mesh.primitive_cube_add(location=(5, 0, 0))
-    rep = btk.analyze_scene(
-        adaptive=False, sections=("summary", "pareto", "offenders", "assumptions")
+    rep = btk.SceneAnalyzer.format_audit_html(
+        scope="all", adaptive=False, sections=("summary", "pareto", "offenders", "assumptions")
     )
     check(
-        "analyze_scene returns the header + only the requested sections",
+        "scene audit returns the header + only the requested sections",
         list(rep) == ["_header", "summary", "pareto", "offenders", "assumptions"],
         f"{list(rep)}",
     )
-    check("analyze_scene header names the Generic profile", "Generic" in rep["_header"])
-    check("analyze_scene pareto lists the dense mesh", big.name in rep["pareto"])
-    rep_a = btk.analyze_scene(adaptive=True, sections=("summary",))
-    check("analyze_scene adaptive profile labelled", "Adaptive" in rep_a["_header"])
+    check("scene audit header names the Generic profile", "Generic" in rep["_header"])
+    check("scene audit pareto lists the dense mesh", big.name in rep["pareto"])
+    rep_a = btk.SceneAnalyzer.format_audit_html(scope="all", adaptive=True, sections=("summary",))
+    check("scene audit adaptive profile labelled", "Adaptive" in rep_a["_header"])
     # textures + pipeline: a map the dense mesh's material reads, missing on disk
     img = bpy.data.images.new("Tex4K", width=4096, height=4096)
     img.source = "FILE"
@@ -3220,10 +3169,10 @@ try:
     bsdf = next(n for n in tex_mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED")
     tex_mat.node_tree.links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
     big.data.materials.append(tex_mat)
-    rep_t = btk.analyze_scene(sections=("textures", "pipeline"))
-    check("analyze_scene textures section present", "Textures" in rep_t["textures"])
+    rep_t = btk.SceneAnalyzer.format_audit_html(scope="all", sections=("textures", "pipeline"))
+    check("scene audit textures section present", "Textures" in rep_t["textures"])
     check(
-        "analyze_scene pipeline flags missing texture",
+        "scene audit pipeline flags missing texture",
         "missing_tex_4k_Base_Color" in rep_t["pipeline"],
         rep_t["pipeline"][:300],
     )
@@ -3347,11 +3296,7 @@ try:
         for f, v in ((0, 0.0), (8, 6.0), (15, -2.0), (24, 3.0)):
             ob.location.x = v
             ob.keyframe_insert(data_path="location", index=0, frame=f)
-        fc = (
-            ob.animation_data.action.fcurves[0]
-            if hasattr(ob.animation_data.action, "fcurves")
-            else btk.get_fcurves([ob])[0]
-        )
+        fc = btk.get_fcurves([ob])[0]
         for kp, interp in zip(fc.keyframe_points, interps):
             kp.interpolation = interp
             kp.handle_left_type, kp.handle_right_type = handle_types
@@ -3405,6 +3350,26 @@ try:
         f"err={kc_eased_err}",
     )
 
+    # ...as many as its shape needs, however long it is: a bounce has four arcs, an
+    # elastic one swings every few frames at first and dies away.
+    kc_worst_ease, kc_most = {}, 0
+    for kc_ease in ("BOUNCE", "ELASTIC", "EXPO", "BACK", "SINE"):
+        for kc_easing in ("EASE_IN", "EASE_OUT"):
+            kc_long = kc_curve("kcLong", ("LINEAR",) * 4)
+            for kp, (f, v) in zip(kc_long.keyframe_points, ((1, 0), (901, 100), (951, 100), (1000, -100))):
+                kp.co_ui = (f, v)
+                kp.interpolation, kp.easing = kc_ease, kc_easing
+            kc_long.update()
+            kc_off, kc_long_curve = kc_worst(kc_long, 0, 1001, 0.21)
+            kc_worst_ease[kc_ease, kc_easing] = round(kc_off, 3)
+            kc_most = max(kc_most, *(len(k.samples or ()) for k in kc_long_curve.keys))
+    check(
+        "get_key_curves: a long eased span is as close, within a fifth of a percent of its height",
+        max(kc_worst_ease.values()) <= 0.4,
+        kc_worst_ease,
+    )
+    check("get_key_curves: and is no key a frame", kc_most < 6000, f"{kc_most} samples")
+
     kc_inf = {}
     for kc_mode in ("CONSTANT", "LINEAR"):
         kc_fc = kc_curve(f"kcExt{kc_mode}", ("BEZIER",) * 4)
@@ -3416,6 +3381,12 @@ try:
         kc_mod.mode_before = kc_mod.mode_after = kc_mode
         kc_err, kc_c = kc_worst(kc_fc)
         kc_inf[kc_mode] = (round(kc_err, 6), kc_c.post_infinity)
+    kc_fc = kc_curve("kcExtEased", ("SINE",) * 4, ("FREE", "FREE"))
+    kc_fc.extrapolation = "LINEAR"
+    kc_fc.keyframe_points[-1].handle_right = (30.0, 9.0)
+    kc_fc.keyframe_points[0].handle_left = (-4.0, 2.0)
+    kc_fc.update()
+    kc_inf["eased"] = max(kc_worst(kc_fc, -30.0, 0.0)[0], kc_worst(kc_fc, 24.0, 60.0)[0])
     check(
         "get_key_curves: extrapolation and Cycles modes evaluate past both ends",
         all((v if isinstance(v, float) else v[0]) < 1e-4 for v in kc_inf.values())
@@ -3478,22 +3449,65 @@ try:
         "set_key_curves: what get_key_curves read writes back as it was",
         max(abs(kc_round.evaluate(t / 4.0) - kc_fc.evaluate(t / 4.0)) for t in range(-40, 120)) < 1e-6,
     )
-    # A shape Blender's keys cannot state is refused, the fcurve left as it was.
-    kc_next = kc_maya(False)
-    kc_next.keys[1].interpolation = "stepnext"
-    kc_mixed = kc_maya(False, "linear", "constant")
-    kc_refused = {}
-    for kc_name, kc_src in (("stepnext", kc_next), ("one end linear", kc_mixed)):
-        kc_fc = kc_blank("kcRefused_" + kc_name.replace(" ", "_"))
-        kc_refused[kc_name] = (
-            btk.AnimUtils.set_key_curves({kc_fc: kc_src}) == [kc_fc],
-            len(kc_fc.keyframe_points),
-        )
+    # What Blender's keys do not say alone: one end that holds beside one that goes on along
+    # a line, a step to the next key's value. Each plays, and reads back as it was.
+    # Bug, fixed 2026-12-24: either lost all it does past its ends.
+    def kc_ends(interps, pre, post):
+        CK = ptk.CurveKey
+        keys = [
+            CK(t, v, (-1.0, -0.4), (1.0, 0.4), interpolation=how)
+            for (t, v), how in zip(((1.0, 0.0), (12.0, 3.0), (30.0, -2.0)), interps)
+        ]
+        return ptk.KeyCurve(keys, weighted=False, pre_infinity=pre, post_infinity=post)
+
+    kc_off, kc_other = {}, {}
+    for kc_how in (
+        ("bezier",) * 3, ("linear",) * 3, ("step",) * 3, ("stepnext",) * 3,
+        ("linear", "bezier", "linear"), ("bezier", "stepnext", "bezier"),
+    ):
+        for kc_pre in ("constant", "linear", "cycle", "cycle_offset", "oscillate"):
+            for kc_post in ("constant", "linear", "cycle", "cycle_offset", "oscillate"):
+                kc_name = f"{kc_how[0]} {kc_how[1]} {kc_how[2]} {kc_pre} {kc_post}"
+                kc_src, kc_fc = kc_ends(kc_how, kc_pre, kc_post), kc_blank("kcE " + kc_name)
+                btk.AnimUtils.land_key_curve(kc_fc, kc_src)
+                kc_err = max(abs(kc_src.evaluate(t / 4.0) - kc_fc.evaluate(t / 4.0)) for t in range(-160, 281) if (t - 4) % 116)  # not where a repeat meets the next
+                if kc_err > 1e-4:
+                    kc_off[kc_name] = round(kc_err, 4)
+                kc_back = btk.AnimUtils.get_key_curves([kc_fc])[0]._without_hairs()
+                kc_said = [k.interpolation for k in kc_back.keys], kc_back.pre_infinity, kc_back.post_infinity
+                # A last key's own kind plays nothing past a held end: a straight one's is told
+                # by its span alone.
+                kc_last_how = "step" if kc_how[2] == "stepnext" else kc_how[2]
+                if (kc_pre, kc_post) == ("linear", "constant") and kc_how[1:] == ("bezier", "linear"):
+                    kc_last_how = "bezier"
+                if kc_said != ([kc_how[0], kc_how[1], kc_last_how], kc_pre, kc_post):
+                    kc_other[kc_name] = kc_said
+    check("land_key_curve: every pair of ends, over every kind of key, plays past both", not kc_off, kc_off)
+    check("get_key_curves: and reads back as it was", not kc_other, kc_other)
+    # The end that holds still does where its key is moved, and its span stays straight.
+    kc_moved = {}
+    for kc_how in ("bezier", "linear"):
+        kc_fc = kc_blank("kcMoved " + kc_how)
+        btk.AnimUtils.set_key_curves({kc_fc: kc_ends((kc_how,) * 3, "constant", "linear")})
+        kc_first = kc_fc.keyframe_points[0]
+        kc_first.co_ui = (4.0, 1.0)
+        kc_fc.update()
+        kc_moved[kc_how] = [round(kc_fc.evaluate(t), 3) for t in (-50.0, 3.0, 8.0)]
     check(
-        "set_key_curves: a span or an infinity Blender cannot state is refused",
-        all(v == (True, 1) for v in kc_refused.values()),
-        kc_refused,
+        "set_key_curves: an end that holds does where its key is moved to",
+        all(v[:2] == [1.0, 1.0] for v in kc_moved.values()) and kc_moved["linear"][2] == 2.0,
+        kc_moved,
     )
+    # A shape Blender's keys cannot state is refused, the fcurve left as it was; landed, it is
+    # refit, and goes on past its ends as it did.
+    kc_drawn = kc_ends(("linear",) * 3, "linear", "cycle")
+    kc_drawn.keys[0].samples = [(4.0, 2.0), (8.0, 1.0)]
+    kc_fc = kc_blank("kcRefused")
+    kc_refused = btk.AnimUtils.set_key_curves({kc_fc: kc_drawn}) == [kc_fc], len(kc_fc.keyframe_points)
+    check("set_key_curves: a span drawn through samples is refused", kc_refused == (True, 1), kc_refused)
+    btk.AnimUtils.land_key_curve(kc_fc, kc_drawn)
+    kc_err = [round(abs(kc_drawn.evaluate(t) - kc_fc.evaluate(t)), 4) for t in (-30.0, -5.0, 4.0, 40.0, 65.0)]
+    check("land_key_curve: one refit goes on past its ends as it did", max(kc_err) < 1e-3, kc_err)
     # A last key's interpolation has no span to draw: a step-next one writes.
     kc_last = kc_maya(False)
     kc_last.keys[-1].interpolation = "stepnext"

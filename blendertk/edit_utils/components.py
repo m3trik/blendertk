@@ -13,8 +13,11 @@ operation acts on the selected components, as Maya's do.
 ``import bpy`` is deferred into the call bodies (no import side effects).
 """
 
+import contextlib
+
 from blendertk.core_utils._core_utils import CoreUtils
 from blendertk.edit_utils._edit_utils import EditUtils
+from blendertk.xform_utils.matrices import Matrices
 
 
 class _ComponentsInternal(object):
@@ -47,12 +50,17 @@ class _ComponentsInternal(object):
         return [o for o in objects or () if getattr(o, "type", None) == "MESH"]
 
     @staticmethod
-    def _component_scope():
-        """True in Edit Mode: an operation then acts on the selected components
-        (falling back to whole meshes when none is selected), as Maya's do."""
-        active = CoreUtils.active_object()
-        return bool(active and active.mode == "EDIT")
-
+    def _scope(objects):
+        """``(meshes, selected_only)``: the meshes of *objects* that hold a component
+        selection in Edit Mode, each to be set at that selection alone; with none,
+        all of them whole, as Maya's operations take components or objects."""
+        meshes = _ComponentsInternal._meshes(objects)
+        held = [
+            o
+            for o in _ComponentsInternal._edit_meshes(meshes)
+            if o.data.total_vert_sel
+        ]
+        return (held, True) if held else (meshes, False)
 
     @staticmethod
     def _edit_meshes(objects):
@@ -65,6 +73,201 @@ class _ComponentsInternal(object):
             for o in ptk.make_iterable(objects or ())
             if getattr(o, "type", None) == "MESH" and getattr(o, "mode", None) == "EDIT"
         ]
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _worked_out(objects):
+        """The depsgraph with every one of *objects* worked out in it: Blender applies no constraint, no
+        modifier and no shape key to what no view shows, so that is shown meanwhile."""
+        depsgraph = CoreUtils._evaluated_depsgraph()  # the window layer's
+        unseen = [obj for obj in objects if not obj.evaluated_get(depsgraph).is_evaluated]
+        with CoreUtils.evaluable_override(unseen) if unseen else contextlib.nullcontext():
+            yield CoreUtils._evaluated_depsgraph()
+
+    @staticmethod
+    def _drawn_world(obj, depsgraph):
+        """Where *obj* stands. What no view shows Blender does not evaluate, so its
+        ``matrix_world`` is an old one: then it is read of its authored matrices, which
+        leave its constraints out."""
+        evaluated = obj.evaluated_get(depsgraph)
+        return evaluated.matrix_world if evaluated.is_evaluated else Matrices.authored_world(obj)
+
+    @staticmethod
+    def _drawn_mesh(obj, depsgraph):
+        """``(mesh, matrix)``: the mesh of the mesh object *obj* as it is drawn, its modifiers
+        applied, and its world matrix as numpy, ``(4, 4)``, a row each.
+
+        Blender applies no modifier to an object that no view shows (hidden, or in a collection
+        that is excluded): what is read is the mesh without them. So it is in Edit Mode, whose
+        evaluated mesh is empty, with the edits made there."""
+        import numpy as np
+
+        if obj.data.is_editmode:
+            obj.update_from_editmode()
+            mesh = obj.data
+        else:
+            mesh = obj.evaluated_get(depsgraph).data
+        return mesh, np.array(_ComponentsInternal._drawn_world(obj, depsgraph), dtype=float)
+
+    @staticmethod
+    def _read_corners(mesh, matrix=None):
+        """The Mesh *mesh* (``ptk.MeshCorners``) and its corners' normals, moved by
+        *matrix* (numpy, ``(4, 4)``) when one is given (``SurfaceRead.corners``)."""
+        from blendertk.edit_utils._surface_read import SurfaceRead
+
+        corners, normals = SurfaceRead.corners(mesh)
+        if matrix is None:
+            return corners, normals
+        return corners.placed(matrix), corners.turned(normals, matrix)
+
+    @staticmethod
+    def _write_normals(mesh, corners, own, normals, shown=None):
+        """Give the Mesh *mesh* custom *normals* (object space, by corner of *corners*,
+        *mesh* as read); *own* are those it has, in any space. *shown*, the same faces as
+        they are drawn, bent by shape keys or a skin, has the normals look so there.
+
+        An edge where they part turns hard, one where only its *own* did turns soft,
+        and the others keep their mark. A face marked flat with an edge that turns soft
+        is marked smooth, its other edges hard.
+        """
+        import numpy as np
+
+        from blendertk.edit_utils._surface_read import SurfaceRead
+
+        rows = SurfaceRead.rows
+        ends = [tuple(pair) for pair in np.sort(rows(mesh.edges, "vertices", 2, np.int32), axis=1).tolist()]
+        parted, was_parted = corners.parted(normals), corners.parted(own)
+        parted = np.array([pair in parted for pair in ends], dtype=bool)
+        soft = np.array([pair in was_parted for pair in ends], dtype=bool) & ~parted
+        hard = rows(mesh.edges, "use_edge_sharp", kind=bool)
+        smooth = rows(mesh.polygons, "use_smooth", kind=bool)
+        edges = rows(mesh.loops, "edge_index", kind=np.int32)
+        faces = np.repeat(np.arange(len(smooth)), corners.counts)
+        rounded = ~smooth & (np.bincount(faces, soft[edges], len(smooth)) > 0)
+        hard[edges[rounded[faces]]] = True
+        smooth |= rounded
+        parted[edges[~smooth[faces]]] = False  # hard by the flat face beside it, with no mark
+        mesh.polygons.foreach_set("use_smooth", smooth)
+        mesh.edges.foreach_set("use_edge_sharp", (hard & ~soft) | parted)
+        mesh.normals_split_custom_set(normals.tolist())
+        if shown is not None:  # a custom normal is stored as it leans off the face's own
+            for kind, name in (("polygons", "use_smooth"), ("edges", "use_edge_sharp")):
+                getattr(shown, kind).foreach_set(name, rows(getattr(mesh, kind), name, kind=bool))
+            shown.normals_split_custom_set(normals.tolist())
+            leans = rows(shown.attributes["custom_normal"].data, "value", 2, np.int32)
+            mesh.attributes["custom_normal"].data.foreach_set("value", leans.reshape(-1))
+        mesh.update()
+
+    @staticmethod
+    def _hard_edges(mesh):
+        """The edges of the Mesh *mesh* marked sharp: ``(k, 2)`` vertex numbers, the lower first."""
+        import numpy as np
+
+        from blendertk.edit_utils._surface_read import SurfaceRead
+
+        marked = SurfaceRead.rows(mesh.edges, "use_edge_sharp", kind=bool)
+        return np.sort(SurfaceRead.rows(mesh.edges, "vertices", 2, np.int32)[marked], axis=1).astype(np.int64)
+
+    @staticmethod
+    def _seams(mesh):
+        """The edges of the Mesh *mesh* that its look is parted along: where the UVs of any layer, or
+        the materials, of the faces on either side are not the same. ``(k, 2)`` vertex numbers, the lower
+        first; an edge of one face is none. Twin of mayatk's."""
+        import numpy as np
+
+        from blendertk.edit_utils._surface_read import SurfaceRead
+
+        corners = _ComponentsInternal._read_corners(mesh)[0]
+        worn = SurfaceRead.rows(mesh.polygons, "material_index", kind=np.int32)
+        found = corners.parted(np.repeat(worn.astype(float), corners.counts)[:, None], 0.5)
+        for layer in mesh.uv_layers:
+            found |= corners.parted(SurfaceRead.rows(layer.uv, "vector", 2, np.float32).astype(float), 1e-5)
+        return np.array(sorted(found), dtype=np.int64).reshape(-1, 2)
+
+    @staticmethod
+    def _drawn_on(mesh, triangles):
+        """What is drawn on the Mesh *mesh*, by the corners of its *triangles* as
+        :meth:`Components.get_world_triangles` names them: its ``uvs`` and its ``colors``, each layer
+        ``(m, 3, channels)``, as ``ptk.PartReduction`` takes them. Twin of mayatk's."""
+        import numpy as np
+
+        from blendertk.edit_utils._surface_read import SurfaceRead
+
+        held = _ComponentsInternal._read_corners(mesh)[0]
+        corners = held.triangles
+        if not np.array_equal(held.vertices[corners], triangles):
+            corners = corners[:, ::-1]  # drawn the other way round
+        uvs = [SurfaceRead.rows(layer.uv, "vector", 2, np.float32).astype(float)[corners] for layer in mesh.uv_layers]
+        return {"uvs": uvs, "colors": list(SurfaceRead._colors(mesh, held.vertices[corners], corners).values())}
+
+    @staticmethod
+    def _write_hard_edges(mesh, hard):
+        """Mark the edges *hard* of the Mesh *mesh*, as :meth:`_hard_edges` reads them, sharp, and no
+        other between two faces. Before its custom normals, which are stored by the edges marked."""
+        import numpy as np
+
+        from blendertk.edit_utils._surface_read import SurfaceRead
+
+        rows, wide = SurfaceRead.rows, [len(mesh.vertices), 1]
+        marked = rows(mesh.edges, "use_edge_sharp", kind=bool)
+        inner = np.bincount(rows(mesh.loops, "edge_index", kind=np.int32), minlength=len(marked)) > 1
+        ends = np.sort(rows(mesh.edges, "vertices", 2, np.int32), axis=1).astype(np.int64)
+        due = np.where(inner, np.isin(ends @ wide, hard @ wide), marked)
+        if (due != marked).any():
+            mesh.edges.foreach_set("use_edge_sharp", due)
+            mesh.update()
+
+    @staticmethod
+    def _shown_otherwise(obj, corners, depsgraph):
+        """The mesh object *obj* as it is drawn, as a Mesh for the caller to remove, where it has the
+        faces of its own mesh, *corners* as read, and stands otherwise: bent by shape keys or a skin.
+        ``None`` where it does not."""
+        import bpy
+        import numpy as np
+
+        shown = Components._drawn_mesh(obj, depsgraph)[0]
+        drawn = Components._read_corners(shown)[0]
+        if shown is obj.data or not drawn.same_faces(corners) or np.allclose(drawn.points, corners.points, atol=1e-6):
+            return None
+        return bpy.data.meshes.new_from_object(obj.evaluated_get(depsgraph), depsgraph=depsgraph)
+
+    @staticmethod
+    def _give_normals(meshes, space):
+        """The normals of the first of *meshes*, evaluated, to the rest (:meth:`Components.transfer_normals`)."""
+        import bpy
+        import numpy as np
+
+        in_world, by_place = space == "world", space in ("world", "local")
+        depsgraph = CoreUtils._evaluated_depsgraph()
+        drawn, matrix = Components._drawn_mesh(meshes[0], depsgraph)
+        sources = [Components._read_corners(drawn, matrix if in_world else None)]
+        if not by_place:  # where its modifiers make faces, its own are those to match
+            sources.append(Components._read_corners(meshes[0].data))
+        # Objects can share a mesh: each takes the normals once, the source's none.
+        editable = CoreUtils._editable(meshes[1:], "transfer_normals", data=True)
+        targets = {o.data: o for o in reversed(editable) if o.data != meshes[0].data}
+        asked, copies = [], []
+        try:
+            for mesh, obj in targets.items():
+                matrix = np.array(Components._drawn_world(obj, depsgraph), dtype=float) if in_world else None
+                rest = Components._read_corners(mesh)[0]
+                source, given = next((s for s in sources if s[0].same_faces(rest)), sources[0])
+                shown = Components._shown_otherwise(obj, rest, depsgraph)
+                if shown:
+                    copies.append(shown)
+                    if not by_place and source.same_faces(rest):  # those of the mesh at rest are for it at rest
+                        bent = Components._read_corners(shown)[0]
+                        shown = shown if source.most_like(rest, bent) == 1 else None
+                corners, own = Components._read_corners(shown or mesh, matrix)
+                normals = source.carry_normals(given, corners, own, by_place)
+                if in_world:
+                    normals = corners.turned(normals, matrix, back=True)
+                asked.append((mesh, corners, own, normals, shown))
+            for each in asked:
+                Components._write_normals(*each)
+        finally:
+            for copy in copies:
+                bpy.data.meshes.remove(copy)
 
     @staticmethod
     def _run_edit_op(objects, idname, **props):
@@ -175,7 +378,9 @@ class Components(_ComponentsInternal):
         (Maya's 0..180; Blender edges are binary, so under 90 is hard, ``None``
         leaves that bucket). Custom split normals are Blender's locked normals
         and block the update: ``unlock_normals`` clears them first; without it
-        the meshes carrying them are left untouched and returned.
+        the meshes carrying them are left untouched and returned. In Edit Mode only
+        the selected edges are set (and the normals cleared at their vertices), the
+        others keeping their flag and look.
 
         Returns:
             list: The names of the meshes skipped for locked normals; empty when
@@ -183,9 +388,9 @@ class Components(_ComponentsInternal):
         """
         if upper_hardness is None and lower_hardness is None:
             return []
-        meshes = Components._meshes(objects)
+        meshes, selected_only = Components._scope(objects)
         if unlock_normals:
-            EditUtils.clear_custom_split_normals(meshes)
+            EditUtils.clear_custom_split_normals(meshes, selected_only=selected_only)
         else:
             locked = [o.name for o in meshes if EditUtils.has_custom_split_normals([o])]
             if locked:
@@ -195,6 +400,7 @@ class Components(_ComponentsInternal):
             angle=angle_threshold,
             upper_hardness=upper_hardness,
             lower_hardness=lower_hardness,
+            selected_only=selected_only,
         )
         return []
 
@@ -203,8 +409,12 @@ class Components(_ComponentsInternal):
     @CoreUtils.selected
     def average_normals(objects, by_uv_shell=False):
         """Average the normals of *objects* (soften every edge); ``by_uv_shell``
-        keeps UV-island borders hard, so each shell smooths on its own."""
-        EditUtils.average_normals(Components._meshes(objects), by_uv_shell=by_uv_shell)
+        keeps UV-island borders hard, so each shell smooths on its own. In Edit
+        Mode, of the selected components."""
+        meshes, selected_only = Components._scope(objects)
+        EditUtils.average_normals(
+            meshes, by_uv_shell=by_uv_shell, selected_only=selected_only
+        )
 
     @staticmethod
     @CoreUtils.undoable
@@ -212,11 +422,8 @@ class Components(_ComponentsInternal):
     def set_edge_softness(objects, soft=True):
         """Soften (``soft=True``, smooth shading) or harden the edge normals of
         *objects*; in Edit Mode, of the selected components."""
-        EditUtils.set_shading(
-            Components._meshes(objects),
-            smooth=soft,
-            selected_only=Components._component_scope(),
-        )
+        meshes, selected_only = Components._scope(objects)
+        EditUtils.set_shading(meshes, smooth=soft, selected_only=selected_only)
 
     @staticmethod
     @CoreUtils.undoable
@@ -224,11 +431,8 @@ class Components(_ComponentsInternal):
     def set_to_face_normals(objects):
         """Set the vertex normals of *objects* to their faces' (flat shading); in
         Edit Mode, of the selected components."""
-        EditUtils.set_shading(
-            Components._meshes(objects),
-            smooth=False,
-            selected_only=Components._component_scope(),
-        )
+        meshes, selected_only = Components._scope(objects)
+        EditUtils.set_shading(meshes, smooth=False, selected_only=selected_only)
 
     @staticmethod
     @CoreUtils.undoable
@@ -247,22 +451,22 @@ class Components(_ComponentsInternal):
         elif mode == 4:
             EditUtils.propagate_normals(meshes, reverse=True)
         else:
-            EditUtils.flip_normals(
-                meshes, selected_only=Components._component_scope()
-            )
+            meshes, selected_only = Components._scope(objects)
+            EditUtils.flip_normals(meshes, selected_only=selected_only)
 
     @staticmethod
     @CoreUtils.undoable
     @CoreUtils.selected
     def toggle_normal_lock(objects):
         """Lock the normals of *objects* (bake them as custom split normals), or
-        unlock them (clear those) when every mesh is locked already.
+        unlock them (clear those) when every mesh is locked already. A mesh a
+        library holds is left as it is, and said.
 
         Returns:
             True when now locked, False when unlocked, None when *objects* hold
-            no mesh.
+            no mesh of this file.
         """
-        meshes = Components._meshes(objects)
+        meshes = CoreUtils._editable(Components._meshes(objects), "toggle_normal_lock", data=True)
         if not meshes:
             return None
         if EditUtils.has_custom_split_normals(meshes):
@@ -273,50 +477,56 @@ class Components(_ComponentsInternal):
 
     @staticmethod
     @CoreUtils.undoable
+    @CoreUtils._object_mode
     def transfer_normals(objects, space="world"):
         """Transfer normals from the first mesh of *objects* to the rest, as
-        custom split normals (native Data Transfer).
+        custom split normals.
 
         ``None`` takes the selection, the active mesh as the source (it must be
         selected); with nothing selected, ``[]`` (mayatk's ``CoreUtils.selected``
-        contract). ``space`` is mayatk's: ``"world"`` and ``"local"`` match the
-        nearest face (in world or object space), ``"component"`` and
-        ``"topology"`` by index, for meshes of one topology.
+        contract).
+
+        ``space`` is mayatk's. ``"world"`` and ``"local"`` go by where the meshes
+        stand (in the world, or each in its own space): corner to corner where the
+        same mesh stands in the same place, else each corner from the nearest
+        surface that looks its way (``ptk.MeshCorners.carry``), so hard edges stay
+        hard. ``"component"`` and ``"topology"`` go by number, wherever the meshes
+        stand, and need the same faces. In the world a normal keeps its direction
+        in the world, else its direction on the object. Not Blender's Data Transfer:
+        its nearest face is a tie at every edge, so hard ones went soft (measured).
+
+        A target bent by shape keys or a skin shows them as it stands; matched by
+        number with a mesh shaped as it is at rest, at rest. Objects can share a mesh:
+        it takes the normals once, as the first of them stands, and the source's own
+        takes none. A mesh a library holds is left as it is, and said.
 
         Raises:
-            ValueError: An unknown ``space``, fewer than two meshes, no selected
-                active mesh for ``None``, or the transfer failing.
+            ValueError: Before anything changes: an unknown ``space``, fewer than two
+                meshes, no selected active mesh for ``None``, or by number without the
+                same faces.
         """
-        mappings = {
-            "world": "POLYINTERP_NEAREST",
-            "local": "POLYINTERP_NEAREST",
-            "component": "TOPOLOGY",
-            "topology": "TOPOLOGY",
-        }
-        if space not in mappings:
-            raise ValueError(
-                f"space parameter must be one of: {', '.join(mappings)}"
-            )
-        targets = Components.transfer_mesh_data(
-            objects,
-            "CUSTOM_NORMAL",
-            loop_mapping=mappings[space],
-            use_object_transform=space != "local",
-        )
-        return targets if targets == [] else None  # mayatk's: None once it ran
+        spaces = ("world", "local", "component", "topology")
+        if space not in spaces:
+            raise ValueError(f"space parameter must be one of: {', '.join(spaces)}")
+        meshes = Components._transfer_order(objects)
+        if not meshes:
+            return []
+        with Components._worked_out(meshes):
+            Components._give_normals(meshes, space)
+        return None  # mayatk's, once it ran
 
     @staticmethod
     def transfer_mesh_data(objects, data_type, **options):
         """Copy *data_type* from the first mesh of *objects* to the rest with Blender's
         Data Transfer (``object.data_transfer``): the primitive under the transfer
-        operations (:meth:`transfer_normals`; UVs, colors, weights, creases).
+        operations (UVs, colors, weights, creases). Normals: :meth:`transfer_normals`, across no
+        hard edge.
 
         ``None`` takes the selection, the active mesh as the source (it must be
         selected); with nothing selected, ``[]`` (mayatk's ``CoreUtils.selected``
         contract). Blender's vocabulary, so no mayatk twin: an operation a panel
         shared by both hosts calls is named for what it transfers
-        (``transfer_normals``), its blendertk half built on this and its mayatk
-        half on ``transferAttributes``. No undo step of its own: its callers are.
+        (``transfer_creased_edges``). No undo step of its own: its callers are.
 
         Parameters:
             objects (list/None): The meshes, the source first; others are dropped.
@@ -678,35 +888,21 @@ class Components(_ComponentsInternal):
     @staticmethod
     def _world_meshes(objects):
         """``[(object, points, triangles, faces)]`` for each mesh in *objects*
-        as it is written: the depsgraph-evaluated geometry in world space, as
-        numpy arrays (``(n, 3)`` floats, ``(m, 3)`` vertex indices, ``(m,)``
-        the polygon each triangle is of).
+        as it is written: the depsgraph-evaluated geometry in world space
+        (:meth:`_drawn_mesh`), as numpy arrays (``(n, 3)`` floats, ``(m, 3)``
+        vertex indices, ``(m,)`` the polygon each triangle is of).
 
         Modifiers are the norm here and the FBX export bakes them, so
         ``obj.data`` would be a mesh that is not the one written (a Subsurf
         or Solidify source would come out short)."""
-        import numpy as np
         import pythontk as ptk
 
-        depsgraph = CoreUtils._evaluated_depsgraph()  # the window layer's
-        meshes = []
-        for obj in ptk.make_iterable(objects):
-            if getattr(obj, "type", None) != "MESH":
-                continue
-            evaluated = obj.evaluated_get(depsgraph)
-            mesh = evaluated.data
-            if not len(mesh.vertices):
-                continue
-            local = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
-            mesh.vertices.foreach_get("co", local)
-            matrix = np.array(evaluated.matrix_world, dtype=float)  # a row each
-            points = local.reshape(-1, 3).astype(float) @ matrix[:3, :3].T + matrix[:3, 3]
-            mesh.calc_loop_triangles()
-            triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
-            mesh.loop_triangles.foreach_get("vertices", triangles)
-            faces = np.empty(len(mesh.loop_triangles), dtype=np.int32)
-            mesh.loop_triangles.foreach_get("polygon_index", faces)
-            meshes.append((obj, points, triangles.reshape(-1, 3), faces))
+        objects, meshes = _ComponentsInternal._meshes(ptk.make_iterable(objects)), []
+        with _ComponentsInternal._worked_out(objects) as depsgraph:
+            for obj in objects:
+                mesh, matrix = _ComponentsInternal._drawn_mesh(obj, depsgraph)
+                if len(mesh.vertices):
+                    meshes.append((obj, *CoreUtils._world_triangles(mesh, matrix)))
         return meshes
 
     @classmethod
@@ -740,7 +936,8 @@ class Components(_ComponentsInternal):
         Returns ``(points, triangles, faces)`` as numpy arrays: every vertex
         in world space ``(n, 3)``, each triangle's three vertices ``(m, 3)``
         (in loop-triangle order, the one :meth:`get_surface_distances` names
-        a triangle by) and the polygon each triangle is of ``(m,)``. A later
+        a triangle by; wound to face as it is drawn, under a mirrored
+        transform too) and the polygon each triangle is of ``(m,)``. A later
         mesh's vertices and polygons are numbered on from the one before.
         Empty arrays for no mesh. Read off the evaluated geometry
         (:meth:`_world_meshes`).
@@ -759,34 +956,115 @@ class Components(_ComponentsInternal):
         return np.concatenate(points), np.concatenate(triangles), np.concatenate(faces)
 
     @classmethod
-    def get_surface_deviation(cls, mesh, reference, *, reference_points=None, samples=None):
-        """How far *mesh*'s surface strays from *reference*'s, as a percent
-        of *reference*'s size (``ptk.MeshReduction.deviation``: the "max
-        deviation" a reduction is held to) -- mirror of
-        ``mtk.Components.get_surface_deviation``. Points spread over each
-        surface, measured to the other, in the world, on the meshes as
-        written (:meth:`_world_meshes`). None when *reference* has no size.
+    def get_shape_check(cls, objects):
+        """The shape of the meshes in *objects*, read once where they stand, to hold any number of
+        changed ones to (:meth:`compare_shape`, :meth:`get_surface_deviation`) -- mirror of
+        ``mtk.Components.get_shape_check``. Read as they are written (:meth:`_world_meshes`).
 
-        *reference_points* is *reference*'s spread of points
-        (:meth:`get_surface_points` of *samples*), from a caller that
-        measures many meshes against it; spread here when ``None``.
-        *samples* is the points spread over each surface
-        (``ptk.MeshReduction.DEVIATION_SAMPLES`` where ``None``).
+        ``None`` where they hold no surface (no face, or all of it scaled to nothing), so one such
+        mesh stops no batch.
         """
         import pythontk as ptk
-        from mathutils import Vector
 
-        count = samples or ptk.MeshReduction.DEVIATION_SAMPLES
-        spread = cls.get_surface_points([mesh], count)
-        # A mesh with no surface to spread points over holds no shape.
-        outward = cls.get_surface_distances(spread, [reference]) if spread else []
-        if spread and reference_points is None:
-            reference_points = cls.get_surface_points([reference], count)
-        inward = cls.get_surface_distances(reference_points, [mesh]) if spread else []
-        evaluated = reference.evaluated_get(CoreUtils._evaluated_depsgraph())
-        corners = [evaluated.matrix_world @ Vector(corner) for corner in evaluated.bound_box]
-        box = tuple(min(c[i] for c in corners) for i in range(3)), tuple(max(c[i] for c in corners) for i in range(3))
-        return ptk.MeshReduction.deviation(outward, inward, box)
+        try:
+            return ptk.ShapeCheck(*cls.get_world_triangles(objects))
+        except ValueError:
+            return None
+
+    @classmethod
+    def compare_shape(cls, objects, original, limits=None, precision=None):
+        """Whether the meshes in *objects* still have the shape of those in *original*
+        (``ptk.ShapeCheck``) -- mirror of ``mtk.Components.compare_shape``: how far either surface
+        strays from the other and where, faces turned over or left with no width, parts lost, holes
+        opened. The two need no vertex or face in common, and are compared where they stand in the
+        world, as they are written (:meth:`_world_meshes`). Changes nothing.
+
+        *original* is meshes, or their :meth:`get_shape_check`, for a caller that compares many
+        with it; *limits* the most of each fault that passes (``ptk.ShapeLimits()`` where
+        ``None``); *precision* how closely the stray is known, in percent of the original's size
+        (``ptk.ShapeCheck.PRECISION`` where ``None``). Returns the ``ptk.ShapeReport``: ``ok``,
+        ``issues`` (each a sentence), and what was read, its faces numbered as
+        :meth:`get_world_triangles` numbers them. Raises ``ValueError`` where *original* holds no
+        surface.
+        """
+        import pythontk as ptk
+
+        check = original
+        if original is not None and not isinstance(original, ptk.ShapeCheck):
+            check = cls.get_shape_check(original)
+        if check is None:
+            raise ValueError("The original holds no surface to compare with.")
+        return check.compare(
+            *cls.get_world_triangles(objects), limits=limits or ptk.ShapeLimits(), precision=precision
+        )
+
+    @classmethod
+    def get_surface_deviation(cls, mesh, reference, *, limit=None):
+        """How far *mesh*'s surface strays from *reference*'s at the farthest, either way, as a
+        percent of *reference*'s size: the "max deviation" a reduction is held to
+        (``ptk.ShapeCheck.stray``), measured in the world on the meshes as written -- mirror of
+        ``mtk.Components.get_surface_deviation``.
+
+        *reference* is a mesh, or what :meth:`get_shape_check` read of it, for a caller that
+        measures many against it; *limit* the percent it is held to, where whether it holds is what is asked (one
+        that surely stays within it is measured no closer, which is many times as fast).
+        ``math.inf`` for a *mesh* with no surface, or blown up; ``None`` when *reference* has none
+        to measure against.
+        """
+        import pythontk as ptk
+
+        check = reference
+        if reference is not None and not isinstance(reference, ptk.ShapeCheck):
+            check = cls.get_shape_check(reference)
+        if check is None:
+            return None
+        return check.stray(*cls.get_world_triangles(mesh), limit=limit)
+
+    @classmethod
+    def get_surface_check(cls, objects):
+        """What the meshes in *objects* (all beneath them included) carry besides their shape, read
+        once where they stand, to hold any number of changed ones to (:meth:`compare_surface`):
+        normals, hard edges, every color attribute, in linear light, and the material of each face
+        -- mirror of ``mtk.Components.get_surface_check``. Several are read as one, each as it is
+        drawn (:meth:`_drawn_mesh`); one that no view shows, as it would be.
+
+        Returns the ``ptk.SurfaceCheck``; ``None`` where they hold no surface (no face, or all of
+        it scaled to nothing), so one such mesh stops no batch.
+        """
+        import pythontk as ptk
+        from blendertk.edit_utils._surface_read import SurfaceRead
+
+        try:
+            return ptk.SurfaceCheck(SurfaceRead.meshes(objects))
+        except ValueError:
+            return None
+
+    @classmethod
+    def compare_surface(cls, objects, original, limits=None):
+        """Whether the meshes in *objects* still carry what those in *original* do besides their
+        shape (``ptk.SurfaceCheck``) -- mirror of ``mtk.Components.compare_surface``: how far a
+        normal leans and a color is off at each face's corner, which edges are hard no more, which
+        color attributes are gone, which faces wear another material, by its name. By face and vertex
+        where the two have the same, else by the place each corner stands at in the world, so after a
+        reduction, a cut or a trip through a file too. Changes nothing.
+
+        *original* is meshes, or their :meth:`get_surface_check`, for a caller that compares many
+        with it, or that changes the original itself; *limits* the most of each fault that passes
+        (``ptk.SurfaceLimits()`` where ``None``; ``ptk.SurfaceLimits(lines=None)`` for a trip
+        through a file that writes its own hard edges). Returns the ``ptk.SurfaceReport``: ``ok``,
+        ``issues`` (each a sentence), and what was read, its faces numbered as
+        :meth:`get_world_triangles` numbers them. Raises ``ValueError`` where *original* holds no
+        surface.
+        """
+        import pythontk as ptk
+        from blendertk.edit_utils._surface_read import SurfaceRead
+
+        check = original
+        if original is not None and not isinstance(original, ptk.SurfaceCheck):
+            check = cls.get_surface_check(original)
+        if check is None:
+            raise ValueError("The original holds no surface to compare with.")
+        return check.compare(SurfaceRead.meshes(objects), limits)
 
     @classmethod
     def get_surface_distances(cls, points, target, triangles: bool = False):

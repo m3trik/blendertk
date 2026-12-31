@@ -856,7 +856,8 @@ try:
     check(
         "the lightmaps record survives the FBX round-trip as a user property",
         imported_carrier is not None
-        and imported_carrier.get("lightmaps") == payload,
+        and ptk.SceneRecords.LIGHTMAPS.without_ids(json.loads(imported_carrier.get("lightmaps") or "null"))
+        == json.loads(payload),
         f"{imported_carrier.get('lightmaps') if imported_carrier else None!r}",
     )
 
@@ -958,7 +959,7 @@ try:
     _sg_cube = bpy.context.active_object
     _sg_cube.name = "SidecarGlbCube"
     _sg_entry = {"name": "SidecarGlbCube", "map": "room_Lightmap.exr", "intensity": 1.0}
-    _sg_scene = {"version": 1, "objects": [_sg_entry]}
+    _sg_scene = {"version": ptk.SceneRecords.LIGHTMAPS.version, "objects": [_sg_entry]}
     _sg_shipped = {
         "version": 1,
         "objects": [dict(_sg_entry, map="room_Lightmap.png", intensity=0.5)],
@@ -968,7 +969,8 @@ try:
     _sg_fbx = os.path.join(out_dir, "sidecar_glb.fbx")
     _sg_tm = SceneExporter().task_manager
     _sg_tm.run = _sg_tm.run.replace(export_path=_sg_fbx)
-    _sg_tm.objects = [_sg_cube, DataNodes.get_export_node(create=False)]
+    _sg_tm.objects = [_sg_cube]
+    _sg_tm.export_data_node()
     with _sg_mock.patch.object(
         ptk.GlbPipeline,
         "build",
@@ -1415,7 +1417,7 @@ try:
 
     for _rb_extra in ({}, {"animation_write_back": True}):
         reset_scene()
-        for _rb_sid in list(_rb_SB.list_sessions()):
+        for _rb_sid in reversed(_rb_SB.list_sessions()):
             _rb_SB.restore(_rb_sid)
         _rb_target = bpy.data.objects.new("RbExportTarget", None)
         bpy.context.collection.objects.link(_rb_target)
@@ -1616,6 +1618,14 @@ try:
     # a caption the user just sees "16" with no idea it is a size budget.
     _tm_defs = SceneExporter().task_manager
     _defs = {**_tm_defs.task_definitions, **_tm_defs.check_definitions}
+    # The panel still opens when a row no longer fits pythontk's (it is left out, or its
+    # tooltip is blank), so this is where that shows (mirrors mayatk).
+    _misfits = ptk.ExportRows.mismatches(_tm_defs._task_part(), _tm_defs._check_part())
+    check(
+        "every row of the panel fits the shared tables",
+        not _misfits,
+        detail=f"{_misfits}",
+    )
     _captionless = {
         "ComboBox",
         "QLineEdit",
@@ -2509,7 +2519,9 @@ try:
 
     from blendertk.env_utils.webxr_preview import WebXrPreview as _WebXr
     from blendertk.ui_utils._ui_utils import UiUtils as _UiUtils
+    from blendertk.ui_utils.blender_ui_handler import BlenderUiHandler as _Handler
 
+    _Handler.wire_log_links()  # as the UI wires the panel's links
     _last = _panel_text.getvalue().strip().splitlines()[-1]
     _href = re.search(r'href="(action://preview[^"]+)"', _last)
     check("a GLB export ends with an Open in WebXR link", _href is not None, _last)
@@ -3162,7 +3174,7 @@ try:
     check(
         "the FBX carries the lods record with the group's heights",
         _ld_payload is not None
-        and _ld_payload.get("groups") == [
+        and ptk.SceneRecords.LODS.without_ids(_ld_payload).get("groups") == [
             {"name": "chair", "levels": ["chair_LOD0", "chair_LOD1", "chair_LOD2"], "heights": [0.6, 0.3, 0.0]}
         ],
         f"{_ld_payload}",
@@ -3339,7 +3351,18 @@ try:
     _ld_prop.location = (1, 2, 0)
     _ld_follow = _ld_mesh("follower", 40)
     _ld_follow.constraints.new("COPY_LOCATION").target = _ld_holder
+    bpy.ops.object.armature_add()
+    _ld_rig = bpy.context.active_object
+    _ld_worn = _ld_mesh("worn", 40, _ld_rig)
+    _ld_worn.parent_type, _ld_worn.parent_bone = "BONE", _ld_rig.pose.bones[0].name
+    _ld_worn.matrix_parent_inverse = _LdMatrix.Translation((0.25, 0, 0))
+    _ld_worn.location = (1, 2, 0)
     bpy.context.view_layer.update()
+
+    def _ld_link(o):
+        return o.parent, o.parent_type, o.parent_bone, o.matrix_parent_inverse.copy(), o.matrix_basis.copy(), o.matrix_world.copy()
+
+    _ld_worn_before = _ld_link(_ld_worn)
     _ld_before = (_ld_prop.parent, _ld_prop.matrix_parent_inverse.copy(), _ld_prop.matrix_basis.copy(), _ld_prop.matrix_world.copy())
     import logging as _ld_logging
 
@@ -3352,7 +3375,7 @@ try:
     _ld_exporter.logger.setLevel(_ld_logging.INFO)
     _ld_ok = _ld_exporter.perform_export(
         export_dir=_ld_dir,
-        objects=[_ld_holder, _ld_prop, _ld_follow],
+        objects=[_ld_holder, _ld_prop, _ld_follow, _ld_rig, _ld_worn],
         output_name="gen_parented",
         tasks={"lods": "generate"},
     )
@@ -3381,7 +3404,12 @@ try:
         "follower_LOD0" not in _ld_models_p and any("animated" in m and "follower" in m for m in _ld_log),
         [m for m in _ld_log if "Generate Missing" in m],
     )
-    for _o in (_ld_prop, _ld_follow, _ld_holder):
+    check(
+        "Generate Missing groups a mesh on a bone for the write and puts it back on it",
+        {"worn", "worn_LOD0", "worn_LOD1"} <= _ld_models_p and _ld_link(_ld_worn) == _ld_worn_before,
+        f"{sorted(_ld_models_p)} {_ld_link(_ld_worn)} {_ld_worn_before}",
+    )
+    for _o in (_ld_prop, _ld_follow, _ld_holder, _ld_worn, _ld_rig):
         bpy.data.objects.remove(_o, do_unlink=True)
     for _o in (*_ld_levels, _ld_lamp, _ld_group):
         bpy.data.objects.remove(_o, do_unlink=True)
@@ -3552,9 +3580,10 @@ try:
     ) as _Baker:
         _Baker.return_value.analyze.return_value = {"x": _NS(requires_bake=True)}
         _Baker.return_value.bake.return_value = _NS(
-            session_id="bake_s1", baked_count=1, time_range=(1, 10)
+            session_id="bake_s1", baked_count=1, time_range=(1, 10), declined={"Lid": "its bake keyed nothing"}
         )
-        _sb_tm.smart_bake()
+        with _sched_mock.patch.object(_sb_tm.logger, "warning") as _sb_said:
+            _sb_tm.smart_bake()
         _sb_staged = "smart_bake" in _sb_tm._deferred_restores
         _sb_tm.run_deferred_restores()
         _sb_restored = _Baker.restore.call_args_list == [_sched_mock.call("bake_s1")]
@@ -3563,6 +3592,31 @@ try:
         _sb_staged and _sb_restored and _sb_tm._bake_session_id is None,
         f"staged={_sb_staged} restore_calls={_Baker.restore.call_args_list}",
     )
+    check(
+        "smart_bake says what the bake declined, and why",
+        any("Lid (its bake keyed nothing)" in str(call.args[0]) for call in _sb_said.call_args_list),
+        f"{_sb_said.call_args_list}",
+    )
+
+    # Bug: a refused restore was said without its reason, and sent the person to one that is
+    # refused again. Fixed: 2026-12-27
+    _sb_tm.begin_run(ptk.ExportRun())
+    _sb_tm._bake_session_id = "bake_s1"
+    with _sched_mock.patch(
+        "blendertk.anim_utils.smart_bake._smart_bake.SmartBake"
+    ) as _Baker, _sched_mock.patch.object(_sb_tm.logger, "warning") as _sb_said:
+        _Baker.restore.return_value = _NS(success=False, warnings=["'Lid' was baked again in 'bake_s2'."])
+        _Baker.list_sessions.return_value = ["bake_s1", "bake_s2"]
+        _sb_tm._restore_bake_session()
+        _sb_tm._bake_session_id, _Baker.list_sessions.return_value = "bake_s1", []
+        _sb_tm._restore_bake_session()
+    *_sb_said, _sb_gone = [str(call.args[0]) for call in _sb_said.call_args_list]
+    check(
+        "a restore that is refused after the export says why, and names the session",
+        len(_sb_said) == 1 and "'Lid' was baked again in 'bake_s2'. Then retry with SmartBake.restore('bake_s1')." in _sb_said[0],
+        _sb_said,
+    )
+    check("...and one that found nothing left, its session gone, sends no one to retry", "'bake_s1'" in _sb_gone and "retry" not in _sb_gone, _sb_gone)
 
     # ---- Texture File Type: ONE container dial for every texture the export ships -------
     # Replaces the GLB-only carrier (glb_texture_format) and its redundant companion
@@ -4578,6 +4632,69 @@ try:
         "the hidden member is absent from the written FBX",
         {o.name.split(".")[0] for o in pf_imported} == {"PrefilterVisible"},
         f"{[o.name for o in pf_imported]}",
+    )
+
+    # Bug/Fixed 2026-12-29: one its keys hide at the export's frame alone was taken for
+    # hidden geometry: the visible scope and the write left it out, handed in it failed the
+    # check. mayatk's exporter ships it; its Visibility says when it is seen.
+    reset_scene()
+    kh_made = {}
+    for kh_name, kh_x in (("KeyedParent", 0), ("KeyedChild", 3), ("KeyedAway", 6), ("KeyedNever", 9), ("Driven", 12)):
+        bpy.ops.mesh.primitive_cube_add(location=(kh_x, 0, 0))
+        kh_made[kh_name] = bpy.context.active_object
+        bpy.context.active_object.name = kh_name
+    kh_made["KeyedChild"].parent = kh_made["KeyedParent"]
+    for kh_frame, kh_off in ((1, True), (10, False)):
+        for kh_name in ("KeyedParent", "KeyedChild"):
+            for kh_flag in ("hide_viewport", "hide_render"):
+                setattr(kh_made[kh_name], kh_flag, kh_off)
+                kh_made[kh_name].keyframe_insert(kh_flag, frame=kh_frame)
+    kh_made["KeyedAway"].hide_viewport = True
+    # One no key shows, and one a driver hides, stay left out: a stock importer would show them.
+    for kh_flag in ("hide_viewport", "hide_render"):
+        setattr(kh_made["KeyedNever"], kh_flag, True)
+        kh_made["KeyedNever"].keyframe_insert(kh_flag, frame=1)
+        kh_made["Driven"].driver_add(kh_flag).driver.expression = "1.0"
+    bpy.context.scene.frame_set(1)
+    check(
+        "the visible scope takes what its keys hide at this frame alone",
+        sorted(o.name for o in SceneExporter.objects_to_export("visible")) == ["KeyedChild", "KeyedParent"],
+        f"{SceneExporter.objects_to_export('visible')}",
+    )
+    result = SceneExporter().perform_export(
+        export_dir=out_dir,
+        objects=[kh_made["KeyedParent"]],  # its child comes with it
+        output_name="keyed_hidden",
+        tasks={"check_hidden_geometry": True},
+    )
+    kh_file = os.path.join(out_dir, "keyed_hidden.fbx")
+    kh_fbx = ptk.FbxFile.load(kh_file) if result and os.path.isfile(kh_file) else None
+    kh_models = sorted(kh_fbx.object_name(r) for r in kh_fbx.iter_objects() if r["name"] == "Model") if kh_fbx else []
+    check(
+        "it passes the hidden-geometry check and ships, its child too",
+        [n for n in kh_models if n.startswith("Keyed")] == ["KeyedChild", "KeyedParent"],
+        f"result={result} {kh_models}",
+    )
+    # Its USD too: the keys put the flags back at the first frame the writer samples, so
+    # the prim was not written, with a warning that it arrives visible.
+    result = SceneExporter().perform_export(
+        export_dir=out_dir,
+        objects=[kh_made["KeyedParent"]],
+        output_name="keyed_hidden_usd",
+        tasks={"output_format": "usd", "export_data_node": True},
+    )
+    from pxr import Usd as _KhUsd, UsdGeom as _KhGeom
+
+    kh_stage = _KhUsd.Stage.Open(os.path.join(out_dir, "keyed_hidden_usd.usdz")) if result else None
+    kh_seen = {
+        p.GetName(): [_KhGeom.Imageable(p).ComputeVisibility(t) for t in (1, 9, 10, 30)]
+        for p in (kh_stage.Traverse() if kh_stage else ())
+        if p.GetName().startswith("Keyed")
+    }
+    check(
+        "...and in a USD each is seen from the frame its keys show it at",
+        kh_seen == dict.fromkeys(("KeyedParent", "KeyedChild"), ["invisible"] * 2 + ["inherited"] * 2),
+        f"result={result} {kh_seen}",
     )
 
     # ---- data_export carrier in a hidden/EXCLUDED collection still ships ------------------
@@ -5720,7 +5837,7 @@ try:
     # `true` would select index 1 -- a mode nobody chose).
     _br_defs = SceneExporter().task_manager
     _br_spec = _br_defs.task_definitions["set_bake_animation_range"]
-    _br_rows = list(_br_defs._bake_range_options.items())
+    _br_rows = list(ptk.ExportProfile.BAKE_RANGE_OPTIONS.items())
     check(
         "Bake Range is a combo with OFF at index 0, defaulting to Auto",
         _br_spec["widget_type"] == "ComboBox"
@@ -5731,7 +5848,7 @@ try:
     )
     check(
         "every Bake Range row is a mode the task accepts",
-        sorted(v for v in _br_defs._bake_range_options.values() if v)
+        sorted(v for v in ptk.ExportProfile.BAKE_RANGE_OPTIONS.values() if v)
         == sorted(_br_defs.BAKE_RANGE_MODES),
     )
 
@@ -5739,7 +5856,7 @@ try:
     from blendertk.anim_utils._anim_utils import AnimUtils as _BrAnimUtils
 
     _ok_spec = _br_defs.task_definitions["optimize_keys"]
-    _ok_rows = list(_br_defs._optimize_keys_options.items())
+    _ok_rows = list(ptk.ExportProfile.OPTIMIZE_KEYS_OPTIONS.items())
     check(
         "Optimize Keys is a combo defaulting to the old checkbox's level",
         _ok_spec["widget_type"] == "ComboBox"
@@ -5750,7 +5867,7 @@ try:
     )
     check(
         "every Optimize Keys row is a level AnimUtils knows",
-        sorted(v for v in _br_defs._optimize_keys_options.values() if v)
+        sorted(v for v in ptk.ExportProfile.OPTIMIZE_KEYS_OPTIONS.values() if v)
         == sorted(_BrAnimUtils.OPTIMIZE_LEVELS),
     )
     check(
@@ -5906,6 +6023,24 @@ try:
             and _stages[-1] == ("finish", True)
             and FbxUtils._export_depth == 0,
             f"result={_bresult} stages={_stages} depth={FbxUtils._export_depth}",
+        )
+        # Export Scene Data Node off: the takes task publishes instead, before
+        # the checks, and what it staged stays staged through the write.
+        os.remove(_bracket_file)
+        _stages.clear()
+        _tresult = SceneExporter().perform_export(
+            export_dir=_pdir,
+            objects=[_pcube],
+            output_name="bracket_probe",
+            tasks={"export_data_node": False},
+        )
+        check(
+            "a run without the carrier task keeps its stagers down until the file is written",
+            _tresult is True
+            and _stages.count(("prepare", False)) > 1
+            and ("finish", False) not in _stages
+            and _stages[-1] == ("finish", True),
+            f"result={_tresult} stages={_stages}",
         )
         _stages.clear()
         _sresult = SceneExporter().perform_export(
@@ -6356,9 +6491,9 @@ try:
         tasks={"export_data_node": True},
     )
     _px_curves = ptk.MeshConvert.record_curves(
-        ptk.FbxMedia.record(
+        ptk.SceneRecords.VISIBILITY.without_ids(ptk.FbxMedia.record(
             os.path.join(_px_dir, "effect_scope.fbx"), ptk.SceneRecords.VISIBILITY.key
-        )
+        ))
     )
     check(
         "an export's record states its own objects' curves, never another's",
@@ -6403,12 +6538,11 @@ try:
     )
     _uw_scene.frame_start, _uw_scene.frame_end = _uw_range
 
-    # ---- a leftover carrier the publish removes leaves the export set (2026-11-03) -----
-    # A plain append's ``data_export.001`` holding nothing a reader takes goes at the
-    # commit (``ptk.SceneStoreBase.migrate``) and leaves the export set with it: left
-    # there, its removed object raised ``ReferenceError: StructRNA of type Object has
-    # been removed`` on the carrier task's first read. Mirror of mayatk's
-    # ``test_a_leftover_carrier_the_publish_removes_leaves_the_export_set``.
+    # ---- a module's carrier in the export set stays the scene's, out of the file -----
+    # A plain append's ``data_export.001``: every file held it, then the export
+    # deleted it. Mirror of mayatk's
+    # ``test_a_modules_carrier_in_the_export_set_is_left_out_of_the_file``.
+    # Added: 2026-11-03; Changed: 2026-12-26
     for _o in (bpy.data.objects, bpy.data.actions):
         for _block in list(_o):
             _o.remove(_block)
@@ -6433,18 +6567,14 @@ try:
         _lc_error = None
     except Exception as _e:  # the regression raised here
         _lc_result, _lc_error = None, _e
-    _lc_set = list(_lc_exp.task_manager.objects or [])
-    _lc_carrier = DataNodes.get_export_node(create=False)
+    _lc_file = ptk.FbxFile.load(os.path.join(_lc_dir, "leftover_carrier.fbx"))
     check(
-        "a leftover carrier the publish removes leaves the export set",
+        "a module's carrier in the export set is left out of the file, and in the scene",
         _lc_error is None
         and _lc_result is True
-        and bpy.data.objects.get("data_export.001") is None
-        and len(_lc_exp.task_manager._live_objects()) == len(_lc_set)
-        and _lc_carrier is not None
-        and _lc_carrier in _lc_set
-        and _lc_cube in _lc_set,
-        f"result={_lc_result} error={_lc_error!r}",
+        and bpy.data.objects.get("data_export.001") is _lc_stale
+        and sorted(_lc_file.object_names("Model")) == ["LeftoverCarrierCube", DataNodes.EXPORT],
+        f"result={_lc_result} error={_lc_error!r} models={sorted(_lc_file.object_names('Model'))}",
     )
 
     # ---- the write ships each object's hierarchy (mirror of mayatk's, whose
@@ -6626,6 +6756,140 @@ try:
         and _wo_seen.get("bake_anim_use_all_actions") is False
         and _wo_seen.get("path_mode") == "COPY",
         f"{_wo_seen}",
+    )
+
+    # ---- a run whose records cannot be published writes nothing --------------
+    # Bug: it only warned, and delivered a file with the records of an earlier
+    # publish, though a hand-off stops there. It stops in the same words now,
+    # whichever publish fails: the data node task's, or the write's own where no
+    # task named it. Added: 2026-12-24
+    from blendertk.env_utils.fbx_utils import FbxUtils as _UpFbx
+    from blendertk.node_utils.data_nodes import DataNodes as _UpNodes
+
+    reset_scene()
+    _up_out = tempfile.mkdtemp(prefix="btk_unpublished_", dir=tmp)
+    bpy.ops.mesh.primitive_cube_add()
+    _up_other = bpy.context.active_object
+    bpy.ops.mesh.primitive_cube_add()
+    _up_cube = bpy.context.active_object
+    _up_cube.name = "KeyedBox"
+    for _up_time, _up_value in ((1.5, 0.0), (8.0, 5.0)):
+        _up_cube.location.x = _up_value
+        _up_cube.keyframe_insert("location", index=0, frame=_up_time)
+
+    def _up_scene():
+        curves = _up_curves(_up_cube)
+        return (
+            sorted(point.co.x for curve in curves for point in curve.keyframe_points),
+            sorted(o.name for o in bpy.context.selected_objects),
+            dict(_UpNodes.values(ptk.Scope.DELIVERABLE)),
+            _UpFbx._export_depth,
+            set(_UpFbx._standing),
+        )
+
+    def _up_curves(obj):
+        from blendertk.anim_utils._anim_utils import AnimUtils
+
+        return AnimUtils.get_fcurves(obj)
+
+    def _up_export(**tasks):
+        return SceneExporter().perform_export(
+            export_dir=_up_out,
+            objects=[_up_cube],
+            output_name="asset",
+            tasks={"snap_keys_to_frame": True, **tasks},
+        )
+
+    _up_bare = bool(_UpNodes.values(ptk.Scope.DELIVERABLE))
+    _up_ok = _up_export(export_data_node=True)
+    check(
+        "a scene with no records exports",
+        _up_ok and not _up_bare and os.path.isfile(os.path.join(_up_out, "asset.fbx")),
+        f"result={_up_ok} records before={_up_bare}",
+    )
+    _UpNodes.write(ptk.Scope.DELIVERABLE, "probe", '"held"')
+    bpy.ops.object.select_all(action="DESELECT")
+    _up_other.select_set(True)
+    _up_before = _up_scene()
+    for _up_format, _up_named in (("fbx", True), ("fbx", None), ("usd", True), ("fbx_glb", True)):
+        _up_tasks = {"output_format": _up_format}
+        if _up_named is not None:
+            _up_tasks["export_data_node"] = _up_named
+        _up_last = os.path.join(_up_out, f"asset.{'usdz' if _up_format == 'usd' else 'fbx'}")
+        with open(_up_last, "w") as fh:
+            fh.write("the last delivery")
+        _up_held, _up_said = sorted(os.listdir(_up_out)), None
+        with mock.patch.object(
+            ptk.ExportSnapshot, "compose", side_effect=ValueError("the store refused")
+        ):
+            try:
+                _up_export(**_up_tasks)
+            except RuntimeError as error:
+                _up_said = str(error)
+        with open(_up_last, errors="replace") as fh:
+            _up_kept = fh.read() == "the last delivery"
+        check(
+            f"a {_up_format} run whose records cannot be published stops and says why, file and "
+            f"scene as they were (data node {'on' if _up_named else 'not named'})",
+            "The scene's records could not be published, so nothing was written: "
+            "ValueError: the store refused" in (_up_said or "")
+            and _up_kept
+            and sorted(os.listdir(_up_out)) == _up_held
+            and bool(_up_before[2])
+            and _up_scene() == _up_before,
+            f"said={_up_said} kept={_up_kept} files={sorted(os.listdir(_up_out))} "
+            f"scene={_up_scene()} before={_up_before}",
+        )
+    os.remove(os.path.join(_up_out, "asset.fbx"))
+    with mock.patch.object(
+        ptk.ExportSnapshot, "compose", side_effect=ValueError("the store refused")
+    ):
+        _up_off = _up_export(export_data_node=False)
+    check(
+        "...and one with the data node off goes on: its file holds no record",
+        _up_off and os.path.isfile(os.path.join(_up_out, "asset.fbx")),
+        f"result={_up_off} files={os.listdir(_up_out)}",
+    )
+    os.remove(os.path.join(_up_out, "asset.fbx"))
+
+    # --- a record the run cannot state is named in its result (2026-12-25) ---
+    # Bug: "EXPORT SUCCESSFUL" over a file that held the copy an earlier
+    # publish stored.
+    def _lr_broken(ctx):
+        raise ValueError("producer broke")
+
+    _lr_real = _StageFbxUtils.producers
+    _lr_key = ptk.SceneRecords.SHOTS.key
+    _lr_said = []
+
+    class _LrHandler(_std_logging.Handler):
+        def emit(self, record):
+            _lr_said.append(record.getMessage())
+
+    _lr_exporter = SceneExporter(log_level="INFO")
+    _lr_exporter.logger.addHandler(_LrHandler())
+    with mock.patch.object(
+        _StageFbxUtils,
+        "producers",
+        lambda only=None: {**_lr_real(only), ptk.SceneRecords.SHOTS: _lr_broken},
+    ):
+        _lr_ran = _lr_exporter.perform_export(
+            export_dir=_up_out,
+            objects=[o for o in bpy.context.scene.objects if o.type == "MESH"],
+            output_name="asset",
+            tasks={"export_data_node": True},
+        )
+    _lr_ships = ptk.FbxMedia.records(os.path.join(_up_out, "asset.fbx"), [_lr_key])
+    _lr_text = "\n".join(_lr_said)
+    check(
+        "a run that lost a record names it in the result, never a plain success",
+        _lr_ran
+        and _lr_exporter.lost_records == [_lr_key]
+        and f"Records Left Out: {_lr_key}" in _lr_text
+        and "producer broke" in _lr_text
+        and "EXPORT SUCCESSFUL" not in _lr_text
+        and _lr_key not in _lr_ships,
+        f"ran={_lr_ran} ships={_lr_ships} said={_lr_text[-1500:]}",
     )
 
     shutil.rmtree(tmp, ignore_errors=True)

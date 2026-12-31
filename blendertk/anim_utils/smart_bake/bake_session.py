@@ -14,12 +14,15 @@ export — that carrier is ``data_export``, which this module never touches.
 Divergence from mayatk (by design, not a gap to fill in later):
     * No curve stashing / driver-network reconnect machinery. ``bpy.ops.nla.bake`` never
       disconnects or deletes a constraint or driver (confirmed live) — there is nothing to rebuild
-      on restore except *mute state*. A bake here is: swap in a fresh baked Action, mute the
+      on restore except *mute state*, and the transform each object and bone held: Blender's bake
+      writes it over, keyed or not. A bake here is: swap in a fresh baked Action, mute the
       sources that would otherwise fight it every evaluation. Restore is the exact reverse: drop
       the baked Action, reassign the original one, unmute the sources back to their prior state.
-    * No UUID-based node references. Blender objects/actions carry no persistent id across a
-      save/reopen (``session_uid`` resets each process) but names ARE force-unique within
-      ``bpy.data.objects`` / ``bpy.data.actions`` — so a reference is just ``{"name", "kind"}``.
+    * A reference holds the object or the action itself, where mayatk's keeps a UUID: Blender has
+      no id that outlives a session, so a pushed session's ``{"name", "kind"}`` gets the ``held``
+      key it is found by (:class:`~blendertk.node_utils.held_blocks.HeldBlocks`), and its name is
+      for the message. One with no key, a released version's, is read by its name. A bone has no
+      pointer: it is found by its name in its armature, and one renamed since is said.
     * No separate IK-handle restore bucket. IK in Blender is an IK-type constraint on a pose
       bone; it restores through the same muted-constraint path as any other constraint.
     * Blend-shape (shape-key) drivers ARE destructively removed by the existing
@@ -38,18 +41,20 @@ Divergence from mayatk (by design, not a gap to fill in later):
 """
 
 import logging
+import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import pythontk as ptk
+
+from blendertk.core_utils._core_utils import CoreUtils
 
 logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Object / action references (plain-name based — Blender has no cross-session UUID; see module
-# docstring)
+# Object / action references (see the module docstring)
 # ---------------------------------------------------------------------------
 
 
@@ -88,15 +93,146 @@ _KEY_PROPERTIES = (
 class _BakeSessionStoreInternal(object):
     """Internal helpers for BakeSessionStore."""
 
-    @staticmethod
-    def _unrecorded_bake(ad, original_action):
-        """The Action a part-way bake left on *ad*, or ``None``.
+    #: What an object or a bone holds of its own transform, in the order a restore sets it: a
+    #: change of the mode turns the rotations.
+    _HELD = ("rotation_mode", *CoreUtils._TRANSFORM)
 
-        For a ``baked_objects`` entry with no ``baked_action`` -- joined before
-        ``nla.bake`` ran, by a bake that then raised. ``nla.bake``'s fresh Action
-        is the object's alone, so an Action that is still the original, or that
-        anything else also uses, is never taken for it.
+    @staticmethod
+    def _refs(record) -> Iterator[Dict[str, str]]:
+        """Every :meth:`BakeSessionStore.node_ref` in *record*, a session or a part of one."""
+        if isinstance(record, dict) and "kind" in record:
+            yield record
+        elif isinstance(record, (dict, list)):
+            for part in record.values() if isinstance(record, dict) else record:
+                yield from _BakeSessionStoreInternal._refs(part)
+
+    @staticmethod
+    def _missing(ref: Optional[Dict[str, str]]) -> str:
+        """What a message says of *ref*, which resolves to nothing: the name it had when it was
+        recorded, and why. After :meth:`_find_held`."""
+        ref = ref or {}
+        said = f"'{ref.get('name')}' not found"
+        if "held" not in ref:
+            return f"{said}."
+        if ref["held"] and "block" not in ref:
+            return f"{said}: its record came from another file."
+        return f"{said}: it was deleted since the bake."
+
+    @staticmethod
+    def _find_held(session: dict) -> None:
+        """Note on each ref of *session*, as loaded, the datablock held for it (``block``): in
+        one pass, for :meth:`BakeSessionStore.resolve_ref`."""
+        from blendertk.node_utils.held_blocks import HeldBlocks
+
+        blocks = HeldBlocks.by_key()
+        for ref in _BakeSessionStoreInternal._refs(session):
+            if ref.get("held") in blocks:
+                ref["block"] = blocks[ref["held"]]
+
+    @staticmethod
+    def _place(ref: Dict[str, Any]) -> str:
+        """Where a message says the constraint or driver of *ref* is not found: its object, by
+        its name now, and the bone; or that the object is not (:meth:`_missing`)."""
+        obj = BakeSessionStore.resolve_ref(ref.get("object"))
+        if obj is None:
+            return _BakeSessionStoreInternal._missing(ref.get("object"))
+        bone = f"bone '{ref['bone']}' of " if ref.get("bone") else ""
+        return f"{bone}'{obj.name}' not found."
+
+    @staticmethod
+    def _held_transform(owner) -> Dict[str, Any]:
+        """What *owner*, an object or a pose bone, holds of its own transform, less what is at
+        rest: each value as the shortest number that gives its float again."""
+        held = {}
+        for name in _BakeSessionStoreInternal._HELD:
+            value, rest = getattr(owner, name), owner.bl_rna.properties[name]
+            if name == "rotation_mode":
+                if value != rest.default:
+                    held[name] = value
+            elif tuple(value) != tuple(rest.default_array):
+                held[name] = [float(f"{v:.9g}") for v in value]
+        return held
+
+    @staticmethod
+    def _hold_transform(owner, held: Dict[str, Any]) -> None:
+        """Give *owner* back what :meth:`_held_transform` read, what it left out at rest."""
+        for name in _BakeSessionStoreInternal._HELD:
+            rest = owner.bl_rna.properties[name]
+            if name == "rotation_mode":
+                value = held.get(name, rest.default)
+                if getattr(owner, name) != value:
+                    setattr(owner, name, value)
+            else:
+                setattr(owner, name, held.get(name, rest.default_array))
+
+    @staticmethod
+    def _restore_transforms(obj, record: Dict[str, Any], warnings: List[str]) -> None:
+        """Put back what :meth:`BakeSessionStore.snapshot_transforms` recorded of *obj*; a bone
+        that is no longer there by its name is said."""
+        bones = obj.pose.bones if obj.pose else {}
+        owners = [(obj, record.get("object", {}))]
+        for name, held in record.get("bones", {}).items():
+            if name in bones:
+                owners.append((bones[name], held))
+            else:
+                warnings.append(
+                    f"Bone '{name}' of '{obj.name}' not found: its transform was not put back, "
+                    "and keys of its own play only under that name."
+                )
+        for owner, held in owners:
+            try:
+                _BakeSessionStoreInternal._hold_transform(owner, held)
+            except Exception as error:  # noqa: BLE001 -- a restore never raises
+                warnings.append(f"Could not put back the transform of '{obj.name}': {error}")
+                return
+
+    @staticmethod
+    def _stands_at(obj, action) -> bool:
+        """Whether *obj*, its bones with it, stands where *action*'s keys put it on some
+        frame: left there by them, not placed since. One with no such key says yes."""
+        from blendertk.anim_utils._anim_utils import AnimUtils
+
+        held = _BakeSessionStoreInternal._HELD
+        curves = [fc for fc in AnimUtils._slot_fcurves(action) if fc.data_path.rpartition(".")[2] in held]
+        try:
+            now = [obj.path_resolve(fc.data_path)[fc.array_index] for fc in curves]
+        except ValueError:  # it has no such bone: another object by the name
+            return False
+        keyed = {key.co.x for fc in curves for key in fc.keyframe_points} or {0.0}
+        frames = keyed.union(range(int(min(keyed)), int(max(keyed))))
+        return any(
+            all(math.isclose(fc.evaluate(frame), value, rel_tol=1e-6, abs_tol=1e-4) for fc, value in zip(curves, now))
+            for frame in frames
+        )
+
+    @staticmethod
+    def _baked(session: dict) -> Dict[Any, str]:
+        """What *session* baked, each with the name of its object: the objects, and the shape keys
+        of those whose shapes it baked, which every object of the mesh plays."""
+        _BakeSessionStoreInternal._find_held(session)
+        found: Dict[Any, str] = {}
+        for part in ("baked_objects", "blend_shape_drivers", "blend_shape_actions", "blend_shape_key_actions"):
+            for entry in session.get(part, []):
+                obj = BakeSessionStore.resolve_ref(entry.get("object"))
+                if obj is None:
+                    continue
+                found[obj] = obj.name
+                shapes = getattr(obj.data, "shape_keys", None)
+                if shapes is not None and part != "baked_objects":
+                    found[shapes] = obj.name
+        return found
+
+    @staticmethod
+    def _baked_action(ad, entry: Dict[str, Any], original_action):
+        """The Action the bake *entry* records made, or ``None``.
+
+        An entry with no ``baked_action`` -- joined before the bake wrote, by one that
+        then raised, or a shape key's of a released version -- names none: the Action
+        on *ad* is it. The bake's is its owner's alone, so an Action that is still the
+        original, or that anything else also uses, is never taken for it.
         """
+        if "baked_action" in entry:
+            return BakeSessionStore.resolve_ref(entry["baked_action"])
         current = getattr(ad, "action", None) if ad is not None else None
         if current is None or current == original_action:
             return None
@@ -105,9 +241,37 @@ class _BakeSessionStoreInternal(object):
         return current
 
     @staticmethod
+    def _give_back(ad, original, bake, entry: Dict[str, Any], name: str, warnings: List[str], spent: set) -> None:
+        """Have *ad*, the animation of *name*, play *original* again (``None``: nothing), and
+        join *bake* to *spent*, to be removed, while it is still the bake's own: called what
+        *entry* recorded, and used by nothing else. What a person kept of it (renamed, given a
+        fake user, played by another object), or gave *name* since, stays in the file
+        unassigned, by a fake user, and is said.
+        """
+        playing = getattr(ad, "action", None)
+        if ad is not None:
+            ad.action = original
+            for track in list(ad.nla_tracks) if bake else ():
+                pushed_down = [strip for strip in track.strips if strip.action == bake]
+                for strip in pushed_down:
+                    track.strips.remove(strip)
+                if pushed_down and not track.strips:
+                    ad.nla_tracks.remove(track)
+        if playing not in (None, bake, original):
+            playing.use_fake_user = True
+            warnings.append(f"'{name}' was given '{playing.name}' since the bake: it is kept, unassigned.")
+        if bake is None:
+            return
+        if not bake.users and bake.name == (entry.get("baked_action") or {}).get("name", bake.name):
+            spent.add(bake)
+            return
+        bake.use_fake_user = True
+        warnings.append(f"'{bake.name}', the bake of '{name}', is kept, unassigned: it was renamed, or is used.")
+
+    @staticmethod
     def _slot_id(ad) -> Optional[str]:
         """The identifier of the slot *ad* animates through, or ``None``."""
-        slot = getattr(ad, "action_slot", None) if ad is not None else None
+        slot = ad.action_slot if ad is not None else None
         return slot.identifier if slot is not None else None
 
     @staticmethod
@@ -122,7 +286,7 @@ class _BakeSessionStoreInternal(object):
         """
         if ad is None or action is None or not identifier:
             return
-        for slot in getattr(action, "slots", None) or ():
+        for slot in action.slots:
             if slot.identifier == identifier:
                 if ad.action_slot != slot:
                     ad.action_slot = slot
@@ -140,8 +304,7 @@ class _BakeSessionStoreInternal(object):
         """
         from blendertk.anim_utils._anim_utils import AnimUtils
 
-        action = getattr(ad, "action", None)
-        slot = getattr(ad, "action_slot", None)
+        action, slot = ad.action, ad.action_slot
         return {
             "object": BakeSessionStore.node_ref(obj),
             "action": BakeSessionStore.node_ref(action),
@@ -154,22 +317,19 @@ class _BakeSessionStoreInternal(object):
         }
 
     @staticmethod
-    def _restore_key_action(entry: dict, warnings: List[str]) -> None:
+    def _restore_key_action(entry: dict, warnings: List[str], spent: set) -> None:
         """Put back what :meth:`_snapshot_key_action` recorded on a Key.
 
-        The bake's Action is unassigned (and deleted when nothing else uses it,
-        as the transform restore deletes its baked Action); the original, if
-        any, is reassigned on its slot, and the fcurves the bake added to it for
+        The original, if any, is reassigned on its slot in place of the bake's
+        Action (:meth:`_give_back`), and the fcurves the bake added to it for
         driven weights are removed.
         """
-        import bpy
-
         from blendertk.anim_utils._anim_utils import AnimUtils
 
-        object_ref = entry.get("object") or {}
-        obj = BakeSessionStore.resolve_ref(object_ref)
+        obj = BakeSessionStore.resolve_ref(entry.get("object"))
         if obj is None:
-            warnings.append(f"Blend-shape object '{object_ref.get('name')}' not found.")
+            missing = _BakeSessionStoreInternal._missing(entry.get("object"))
+            warnings.append(f"Blend-shape object {missing}")
             return
         shape_keys = getattr(obj.data, "shape_keys", None)
         ad = getattr(shape_keys, "animation_data", None) if shape_keys else None
@@ -177,22 +337,17 @@ class _BakeSessionStoreInternal(object):
             return  # nothing is animating the Key: nothing of the bake is left
         original = BakeSessionStore.resolve_ref(entry.get("action"))
         if entry.get("action") and original is None:
-            warnings.append(
-                f"'{obj.name}' shape keys' original action "
-                f"'{entry['action'].get('name')}' not found."
-            )
+            missing = _BakeSessionStoreInternal._missing(entry["action"])
+            warnings.append(f"'{obj.name}' shape keys' original action {missing}")
             return
-        current = ad.action
-        if current is not None and current != original:
-            ad.action = original
-            if current.users - int(current.use_fake_user) <= 0:
-                bpy.data.actions.remove(current)
+        bake = _BakeSessionStoreInternal._baked_action(ad, entry, original)
+        _BakeSessionStoreInternal._give_back(ad, original, bake, entry, obj.name, warnings, spent)
         if original is None:
             return
         _BakeSessionStoreInternal._select_slot(ad, original, entry.get("slot"))
         before = {(path, index) for path, index in entry.get("fcurves", [])}
         driven = set(entry.get("driven_paths", []))
-        slot = getattr(ad, "action_slot", None)
+        slot = ad.action_slot
         for fc in list(AnimUtils._slot_fcurves(original, slot)):
             if fc.data_path in driven and (fc.data_path, fc.array_index) not in before:
                 AnimUtils._remove_fcurve(original, slot, fc)
@@ -204,10 +359,10 @@ class _BakeSessionStoreInternal(object):
         Returns ``"object.key_block"`` on success, or ``None`` (with a warning appended) when the
         object/key is missing or the snapshot was marked non-rebuildable.
         """
-        object_ref = entry.get("object") or {}
-        obj = BakeSessionStore.resolve_ref(object_ref)
+        obj = BakeSessionStore.resolve_ref(entry.get("object"))
         if obj is None:
-            warnings.append(f"Blend-shape object '{object_ref.get('name')}' not found.")
+            missing = _BakeSessionStoreInternal._missing(entry.get("object"))
+            warnings.append(f"Blend-shape object {missing}")
             return None
 
         shape_keys = getattr(obj.data, "shape_keys", None)
@@ -261,9 +416,10 @@ class _BakeSessionStoreInternal(object):
             name = var_entry.get("name") or "var"
             target_obj = BakeSessionStore.resolve_ref(var_entry.get("target"))
             if target_obj is None:
+                missing = _BakeSessionStoreInternal._missing(var_entry.get("target"))
                 warnings.append(
-                    f"Driver variable '{name}' target not found while rebuilding "
-                    f"'{obj.name}' shape key '{key_block.name}'."
+                    f"Driver variable '{name}' of '{obj.name}' shape key '{key_block.name}' "
+                    f"has no target: {missing}"
                 )
                 continue
             RigUtils.add_prop_var(
@@ -279,10 +435,10 @@ class _BakeSessionStoreInternal(object):
         Returns ``"object.key_block"`` on success, or ``None`` (with a warning appended) when the
         object/key/fcurve is missing.
         """
-        object_ref = entry.get("object") or {}
-        obj = BakeSessionStore.resolve_ref(object_ref)
+        obj = BakeSessionStore.resolve_ref(entry.get("object"))
         if obj is None:
-            warnings.append(f"Blend-shape object '{object_ref.get('name')}' not found.")
+            missing = _BakeSessionStoreInternal._missing(entry.get("object"))
+            warnings.append(f"Blend-shape object {missing}")
             return None
 
         shape_keys = getattr(obj.data, "shape_keys", None)
@@ -368,6 +524,19 @@ class BakeSessionStore(_BakeSessionStoreInternal):
 
     @classmethod
     def push(cls, session: dict) -> None:
+        """Save *session* on top, each object and action it names held for the restore, and the
+        scene it is on, which a copy's is not (:meth:`elsewhere`)."""
+        import bpy
+        from blendertk.node_utils.held_blocks import HeldBlocks
+
+        keys: Dict[tuple, Optional[str]] = {}
+        for ref in cls._refs(session):
+            which = (ref["kind"], ref["name"])
+            if which not in keys:
+                block = cls.resolve_ref(ref)  # by name: nothing has renamed it yet
+                keys[which] = HeldBlocks.hold(block) if block else None
+            ref["held"] = keys[which]  # None: gone already, a bake the key tasks emptied
+        session["scene"] = HeldBlocks.hold(bpy.context.scene)
         sessions = cls.load()
         sessions.append(session)
         cls.save(sessions)
@@ -381,13 +550,69 @@ class BakeSessionStore(_BakeSessionStoreInternal):
     @classmethod
     def pop(cls, session_id: Optional[str] = None) -> Optional[dict]:
         """Remove and return the latest session (or the matching one;
-        ``ptk.SceneRecords.pop_entry``), saving only when one was taken."""
+        ``ptk.SceneRecords.pop_entry``), saving only when one was taken, and let go of what
+        only it held."""
+        from blendertk.node_utils.held_blocks import HeldBlocks
+
         sessions = cls.load()
         count = len(sessions)
         session = ptk.SceneRecords.pop_entry(sessions, session_id)
         if len(sessions) != count:
             cls.save(sessions)
+            HeldBlocks.prune()
         return session
+
+    @classmethod
+    def last_here(cls) -> Optional[dict]:
+        """The latest session to restore in this scene, past those that are restored elsewhere and
+        what they baked again; the latest of all where none is."""
+        sessions = cls.load()
+        here = (s for s in reversed(sessions) if not (cls.elsewhere(s) or cls.baked_since(s)))
+        return next(here, sessions[-1] if sessions else None)
+
+    @classmethod
+    def elsewhere(cls, session: dict) -> Optional[str]:
+        """Where *session* is to be restored instead, for a message; ``None``: in this scene, which
+        it was made in, or which has its very objects, those deleted since apart (a linked copy).
+        Any other copy, full or appended, came with a record of the first scene's objects. An older
+        session holds no scene: it is restored in one that has any of its objects."""
+        import bpy
+        from blendertk.node_utils.held_blocks import HeldBlocks
+
+        scene, blocks = bpy.context.scene, HeldBlocks.by_key()
+        baked = {block for block in cls._baked(session) if isinstance(block, bpy.types.Object)}
+        if "scene" in session:
+            first = blocks.get(session["scene"])
+        else:
+            first = next((s for s in (scene, *bpy.data.scenes) if baked & set(s.objects)), scene)
+        if first == scene or (baked and baked <= set(scene.objects)):
+            return None
+        if first:
+            return f"'{first.name}'"
+        return "the scene it was made in, deleted since" if session["scene"] in blocks else "the file it came from"
+
+    @classmethod
+    def baked_since(cls, session: dict) -> Optional[Tuple[str, str]]:
+        """The newest session that baked an object of *session* again, or its mesh's shapes
+        through another, by its id, and that object's name; ``None`` where *session* is the
+        latest bake of each."""
+        mine = cls._baked(session)
+        for later in reversed(cls.load()):
+            if later.get("id") == session.get("id"):
+                break
+            again = mine.keys() & cls._baked(later).keys()
+            if again:
+                return later.get("id"), min(mine[block] for block in again)
+        return None
+
+    @classmethod
+    def tweaked(cls, session: dict) -> Optional[str]:
+        """The name of an object *session* baked that plays a strip in Tweak Mode, itself or in
+        its shape keys: Blender lets no action be given to it then. ``None`` where none does."""
+        for block, name in cls._baked(session).items():
+            if block.animation_data is not None and block.animation_data.use_tweak_mode:
+                return name
+        return None
 
     @classmethod
     def list_ids(cls) -> List[str]:
@@ -407,11 +632,13 @@ class BakeSessionStore(_BakeSessionStoreInternal):
 
     @staticmethod
     def node_ref(obj_or_action) -> Optional[Dict[str, str]]:
-        """Return a plain-name reference ``{"name", "kind"}`` for a live object or action.
+        """Return a reference ``{"name", "kind"}`` for a live object or action, held once its
+        session is pushed (:meth:`push`).
 
         ``kind`` is ``"action"`` for a ``bpy.types.Action``, else ``"object"``. Every reference this
-        system records points at a local datablock (never a linked-library one), so a name lookup
-        against ``bpy.data.objects``/``bpy.data.actions`` is unambiguous. Returns ``None`` for ``None``.
+        system records points at a local datablock (never a linked-library one), so until then a name
+        lookup against ``bpy.data.objects``/``bpy.data.actions`` is unambiguous. Returns ``None`` for
+        ``None``.
         """
         if obj_or_action is None:
             return None
@@ -421,10 +648,31 @@ class BakeSessionStore(_BakeSessionStoreInternal):
         return {"name": obj_or_action.name, "kind": kind}
 
     @staticmethod
+    def snapshot_transforms(obj) -> Dict[str, Any]:
+        """The transform *obj* and each of its bones holds, before a bake writes over it: that
+        of one with no key of it is held nowhere else. ``{"object": values, "bones": {name:
+        values}}``, less what is at rest."""
+        held = _BakeSessionStoreInternal._held_transform
+        record = {"object": held(obj)}
+        if obj.pose:
+            record["bones"] = {bone.name: held(bone) for bone in obj.pose.bones}
+        return record
+
+    @staticmethod
     def resolve_ref(ref: Optional[Dict[str, str]]):
-        """Resolve a :func:`node_ref` back to a live ``bpy.types.Object``/``Action``, or ``None``."""
+        """Resolve a :func:`node_ref` back to a live ``bpy.types.Object``/``Action``: the one held,
+        whatever its name, or ``None``. One that was never held, a released version's, by name."""
         if not ref:
             return None
+        if "block" in ref:
+            return ref["block"]
+        if "held" in ref:
+            from blendertk.node_utils.held_blocks import HeldBlocks
+
+            try:
+                return HeldBlocks.find(ref["held"]) if ref["held"] else None
+            except KeyError:  # another file's record: a name could be another object's here
+                return None
         import bpy
 
         name = ref.get("name")
@@ -561,37 +809,51 @@ class BakeSessionStore(_BakeSessionStoreInternal):
 
         import bpy
 
-        # 1. Swap each baked object's action back, then delete the action nla.bake created.
+        found = _BakeSessionStoreInternal._baked(session)
+        #: The objects that keep their bake, and what it muted; the bakes to delete.
+        left, spent = set(), set()
+        # 1. Swap each baked object's action back.
         for entry in session.get("baked_objects", []):
-            object_ref = entry.get("object") or {}
-            obj = BakeSessionStore.resolve_ref(object_ref)
+            obj = BakeSessionStore.resolve_ref(entry.get("object"))
             if obj is None:
-                result.warnings.append(
-                    f"Baked object '{object_ref.get('name')}' not found."
-                )
+                missing = _BakeSessionStoreInternal._missing(entry.get("object"))
+                result.warnings.append(f"Baked object {missing}")
                 continue
             ad = getattr(obj, "animation_data", None)
             original_action = BakeSessionStore.resolve_ref(entry.get("original_action"))
-            if "baked_action" in entry:
-                baked_action = BakeSessionStore.resolve_ref(entry["baked_action"])
-            else:
-                # Recorded before nla.bake ran (bake() joins each object ahead of
-                # its first mutation), so a bake that raised part-way names no
-                # baked action: the one the object holds now is it, unless it is
-                # still the original or something else also uses it.
-                baked_action = _BakeSessionStoreInternal._unrecorded_bake(
-                    ad, original_action
-                )
+            baked_action = _BakeSessionStoreInternal._baked_action(ad, entry, original_action)
+            plays_bake = baked_action is not None and getattr(ad, "action", None) == baked_action
+            if entry.get("original_action") and not original_action:
+                missing = _BakeSessionStoreInternal._missing(entry["original_action"])
+                if plays_bake:  # all that is left of the motion, which what it muted would add to
+                    left.add(obj)
+                    result.warnings.append(
+                        f"'{obj.name}' keeps its bake '{baked_action.name}', and what that muted "
+                        f"stays muted. Its own action {missing}"
+                    )
+                    continue
+                result.warnings.append(f"'{obj.name}' has no action to go back to: {missing}")
+            # Another object by the name, or this one freed of the bake's keys and placed
+            # since: where it stands is the person's. A bake the key tasks emptied is gone
+            # altogether.
+            theirs = baked_action is not None and not plays_bake
+            theirs = theirs and not _BakeSessionStoreInternal._stands_at(obj, baked_action)
             if ad is None and original_action is not None:
                 # Cleared since, with a bake the key tasks emptied
                 # (``AnimUtils.optimize_keys``): the original needs the data back.
                 ad = obj.animation_data_create()
+            _BakeSessionStoreInternal._give_back(
+                ad, original_action, baked_action, entry, obj.name, result.warnings, spent
+            )
             if ad is not None:
-                ad.action = original_action
                 _BakeSessionStoreInternal._select_slot(
                     ad, original_action, entry.get("original_slot")
                 )
                 result.restored_actions.append(obj.name)
+            if "transforms" in entry and not theirs:  # an older session has none
+                _BakeSessionStoreInternal._restore_transforms(
+                    obj, entry["transforms"], result.warnings
+                )
             if (
                 original_action is not None
                 and "original_action_prior_fake_user" in entry
@@ -600,23 +862,17 @@ class BakeSessionStore(_BakeSessionStoreInternal):
                 # it wasn't the active action — revert to the value it had before the bake so a
                 # restored action doesn't stay permanently pinned against orphans_purge.
                 original_action.use_fake_user = entry["original_action_prior_fake_user"]
-            if baked_action is not None:
-                try:
-                    bpy.data.actions.remove(baked_action)
-                except Exception as e:
-                    result.warnings.append(
-                        f"Could not remove baked action '{baked_action.name}': {e}"
-                    )
 
         # 2. Unmute constraints to their recorded prior state (may already have been muted before the
         # bake for unrelated reasons — restoring the recorded value, not forcing False, honors that).
         for entry in session.get("muted_constraints", []):
             ref = entry.get("ref") or {}
+            if BakeSessionStore.resolve_ref(ref.get("object")) in left:
+                continue
             constraint = BakeSessionStore.resolve_constraint(ref)
             if constraint is None:
                 result.warnings.append(
-                    f"Constraint '{ref.get('name')}' on "
-                    f"'{(ref.get('object') or {}).get('name')}' not found."
+                    f"Constraint '{ref.get('name')}' on {_BakeSessionStoreInternal._place(ref)}"
                 )
                 continue
             constraint.mute = entry.get("prior_mute", False)
@@ -625,18 +881,24 @@ class BakeSessionStore(_BakeSessionStoreInternal):
         # 3. Unmute drivers to their recorded prior state.
         for entry in session.get("muted_drivers", []):
             ref = entry.get("ref") or {}
+            if BakeSessionStore.resolve_ref(ref.get("object")) in left:
+                continue
             fcurve = BakeSessionStore.resolve_driver(ref)
             if fcurve is None:
                 result.warnings.append(
-                    f"Driver '{ref.get('data_path')}' on "
-                    f"'{(ref.get('object') or {}).get('name')}' not found."
+                    f"Driver '{ref.get('data_path')}' on {_BakeSessionStoreInternal._place(ref)}"
                 )
                 continue
             fcurve.mute = entry.get("prior_mute", False)
             result.unmuted_drivers.append(fcurve.data_path)
 
         # 4. Best-effort rebuild of blend-shape drivers bake_blend_shapes removed.
+        rebuilt = set()
         for entry in session.get("blend_shape_drivers", []):
+            shape = getattr(BakeSessionStore.resolve_ref(entry.get("object")), "data", None), entry.get("key_block")
+            if shape[0] is not None and shape in rebuilt:
+                continue  # each object of one mesh recorded it
+            rebuilt.add(shape)
             restored = _BakeSessionStoreInternal._restore_blend_shape_driver(
                 entry, result.warnings
             )
@@ -656,9 +918,12 @@ class BakeSessionStore(_BakeSessionStoreInternal):
         # every driven weight into its Action (a new one for a driver-only Key),
         # and the drivers rebuilt in step 4 do not take those keys away.
         for entry in session.get("blend_shape_key_actions", []):
-            _BakeSessionStoreInternal._restore_key_action(entry, result.warnings)
+            _BakeSessionStoreInternal._restore_key_action(entry, result.warnings, spent)
 
-        result.success = True
+        # 7. Delete the actions the bake made, together: two objects of one mesh name one.
+        bpy.data.batch_remove(spent)
+        own = {BakeSessionStore.resolve_ref(entry.get("object")) for entry in session.get("baked_objects", [])} - left
+        result.success = any(block in own or isinstance(block, bpy.types.Key) for block in found)
         return result
 
 
@@ -672,7 +937,7 @@ class RestoreResult:
     """Result container for ``SmartBake.restore()``."""
 
     success: bool = False
-    """True if the session was found, restorable, and processed."""
+    """True if the session was found, restorable, and anything of it was restored."""
 
     session_id: Optional[str] = None
     """The session that was restored (or attempted)."""

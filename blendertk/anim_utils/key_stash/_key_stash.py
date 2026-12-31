@@ -7,7 +7,7 @@ Blender's).
 
 **Storage.** One orphan :class:`bpy.types.Action` per clip, ``use_fake_user``
 so it survives save/reload, holding a copy of the stashed keys in a slot per
-object (4.4+ slotted actions: ``layers → strips → channelbag(slot)``).  An
+object (``layers → strips → channelbag(slot)``).  An
 action assigned to nothing is evaluated by nothing, and the FBX exporter is
 run with ``bake_anim_use_all_actions`` off (``handoff_export`` /
 ``fbx_utils``), so a clip that is never retrieved has zero effect on the scene
@@ -35,13 +35,14 @@ nothing.
 
 import logging
 import math
-from typing import Any, ContextManager, Dict, List, Optional, Sequence, Tuple
+from typing import Any, ContextManager, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import pythontk as ptk
 
 from blendertk.anim_utils._anim_utils import AnimUtils, _AnimUtilsInternal
 from blendertk.anim_utils.shots._shots import (
     BlenderScenePersistence,
+    _SceneState,
     BlenderShotsHost,
 )
 from blendertk.core_utils._core_utils import CoreUtils
@@ -218,17 +219,6 @@ class _KeyStashInternal(object):
         cls._restore_playback(payload)
 
 
-class _KeyStashState(object):
-    """What Blender keeps per key stash (:meth:`BlenderKeyStashHost.store_state`):
-    ``flush_pending``, a deferred write queued for it -- the flag the shot
-    store's coalescer keeps (``BlenderShotsHost.schedule_flush``)."""
-
-    __slots__ = ("flush_pending",)
-
-    def __init__(self):
-        self.flush_pending = False
-
-
 class BlenderKeyStashHost(object):
     """Blender's half of the key stash: the :class:`pythontk.KeyStashHost` the
     one :class:`pythontk.KeyStash` asks about the file (:attr:`KeyStash.HOST`).
@@ -252,9 +242,9 @@ class BlenderKeyStashHost(object):
         return BlenderScenePersistence(attr_name=store_cls.ATTR_NAME, store_cls=store_cls)
 
     @staticmethod
-    def store_state() -> "_KeyStashState":
-        """A new store's pending-write flag (:class:`_KeyStashState`)."""
-        return _KeyStashState()
+    def store_state() -> _SceneState:
+        """A new store's scene and pending-write flag (:class:`_SceneState`)."""
+        return _SceneState()
 
     @staticmethod
     def scene_fps() -> float:
@@ -528,6 +518,56 @@ class KeyStash(ptk.KeyStash, _KeyStashInternal):
                     live_action, live_slot = self._live(o)
                     if live_action is not None:
                         _AnimUtilsInternal._remove_fcurve(live_action, live_slot, fc)
+        return clip
+
+    def key_curves(self, clip_id: int) -> List[Tuple[str, str, int, ptk.KeyCurve]]:
+        """The keys of the clip *clip_id*, still stored: ``(object's name, data path, index,
+        curve)`` of each (``AnimUtils.get_key_curves``)."""
+        import bpy
+
+        out = []
+        for rec in getattr(self.get_clip(clip_id), "curves", ()):
+            fcurve = self._stash_fcurve(bpy.data.actions.get(rec.get("action") or ""), rec)[1]
+            for curve in AnimUtils.get_key_curves([fcurve] if fcurve is not None else ()):
+                out.append((rec["object"], rec["data_path"], int(rec["array_index"]), curve))
+        return out
+
+    def park(
+        self,
+        actions: Mapping[Any, Any],
+        label: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        created: str = "",
+        source_shot_id: Optional[int] = None,
+    ) -> Optional[ptk.StashedClip]:
+        """Park keys a file brought beside what plays: *actions*, ``{object: the action
+        that holds its keys}``, each whole, as one clip; the actions go. What each object
+        plays is as it was. The rest is :meth:`stash`'s, and *created*, when the keys were
+        first parked. ``None`` where the actions hold no key."""
+        import bpy
+
+        held = []
+        for obj, action in actions.items():
+            ad = obj.animation_data or obj.animation_data_create()
+            held.append((obj, ad.action, ad.action_slot))
+            ad.action, ad.action_slot = action, action.slots[0]
+        try:
+            clip = self.stash(
+                targets=[(obj, None, *action.frame_range) for obj, action in actions.items()],
+                label=label,
+                metadata=metadata,
+                source_shot_id=source_shot_id,
+            )
+        finally:
+            for obj, action, slot in held:
+                obj.animation_data.action = action
+                if action is not None and slot is not None:
+                    obj.animation_data.action_slot = slot
+        for action in actions.values():
+            bpy.data.actions.remove(action)
+        if clip is not None and created:
+            clip.created = created
+            self.mark_dirty()
         return clip
 
     def retrieve(

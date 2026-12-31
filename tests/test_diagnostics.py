@@ -14,7 +14,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MONO = os.path.dirname(REPO)
-for p in (REPO, os.path.join(MONO, "pythontk")):
+for p in (HERE, REPO, os.path.join(MONO, "pythontk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -29,6 +29,7 @@ def check(name, cond, detail=""):
 
 try:
     import bpy
+    from scene_states import put_away
     from mathutils import Euler
     import blendertk as btk
     from blendertk.core_utils.diagnostics.mesh_diag import MeshDiagnostics
@@ -275,8 +276,8 @@ try:
         "un-freeze cannot reverse an unstamped axis fix",
     )
 
-    # ---- slotted actions: the flat action.fcurves is GONE on Blender 5.x ----
-    # Both helpers below reached for it, so EVERY animated object raised
+    # ---- keyed channels: an action has no flat fcurves ----------------------
+    # Both helpers below reached for them, so EVERY animated object raised
     # AttributeError -- in the check that decides whether a freeze would be
     # silently overwritten. The existing break_connections cases above cover the
     # DRIVER branch only, which is why this survived.
@@ -483,6 +484,23 @@ try:
         len(o.data.vertices) == v0,
         f"{v0}->{len(o.data.vertices)}",
     )
+
+    # ---- an object in an excluded collection is straightened as the rest is
+    reset()
+    turned = bpy.data.objects.new("turned", None)
+    turned.scale, turned.rotation_euler.z = (1, 3, 1), 0.6
+    bpy.context.scene.collection.objects.link(turned)
+    bpy.ops.mesh.primitive_cube_add()
+    sheared = bpy.context.view_layer.objects.active
+    sheared.parent, sheared.rotation_euler.z = turned, 0.5
+    bpy.context.view_layer.update()
+    put_away(sheared)
+    try:
+        TransformDiagnostics.fix_non_orthogonal_axes([sheared])
+        got = sheared.parent
+    except Exception as e:
+        got = f"raised {type(e).__name__}: {e}"
+    check("fix_non_orthogonal_axes: an object in an excluded collection", got is None, got)
 
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")

@@ -23,6 +23,8 @@ OPERATIONS = (
         effect="code",
         title="Run Python in Blender",
         host="blender",
+        note="`import blendertk as btk; print(btk.Trial(tool).run())` tries a tool over awkward scenes. It "
+        "starts new ones, so unsaved work here is lost without a question.",
     ),
     Operation(
         "blender.scene.view",

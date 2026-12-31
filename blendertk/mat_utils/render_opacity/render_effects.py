@@ -24,9 +24,12 @@ channels (an opacity at 0 is presence, by the ``render_effects`` contract).
 ``import bpy`` is deferred into the call bodies so the module resolves headless / under the .venv.
 """
 
-from typing import Optional
+from typing import Optional, Tuple
 
 import pythontk as ptk
+
+from blendertk.node_utils.data_nodes import DataNodes
+from blendertk.node_utils.properties import Properties
 
 
 class RenderEffects(ptk.LoggingMixin):
@@ -85,8 +88,7 @@ class RenderEffects(ptk.LoggingMixin):
 
     @staticmethod
     def _fcurve(obj, data_path, index=-1):
-        """*obj*'s fcurve for *data_path* (slot-aware via the shared anim_utils helper — Blender
-        4.4+/5.x drop the legacy flat ``action.fcurves``)."""
+        """*obj*'s fcurve for *data_path* (slot-aware via the shared anim_utils helper)."""
         from blendertk.anim_utils._anim_utils import AnimUtils
 
         for fc in AnimUtils.get_fcurves([obj]):
@@ -102,9 +104,7 @@ class RenderEffects(ptk.LoggingMixin):
         ad = getattr(obj, "animation_data", None)
         if ad and ad.action is not None and fc is not None:
             try:
-                AnimUtils._remove_fcurve(
-                    ad.action, getattr(ad, "action_slot", None), fc
-                )
+                AnimUtils._remove_fcurve(ad.action, ad.action_slot, fc)
             except (RuntimeError, ReferenceError, ValueError):
                 pass
 
@@ -129,6 +129,15 @@ class RenderEffects(ptk.LoggingMixin):
         except (AttributeError, TypeError, KeyError):
             subtype = None
         return "RGB" if subtype in ("COLOR", "COLOR_GAMMA") else "XYZ"
+
+    @classmethod
+    def _parts(cls, obj, prop: str) -> list:
+        """The labels the numbers of *obj*'s property *prop* travel under, in order, as a
+        ``.ma`` calls them (``ptk.MaText.parts_of``); ``[]`` where it is no row of numbers."""
+        value = obj.get(prop)
+        if isinstance(value, (int, float, str)) or not hasattr(value, "__len__") or hasattr(value, "keys"):
+            return []
+        return ptk.MaText.parts_of(ptk.UsdLayers.spelled(prop), len(value), cls._axes_for(obj, prop) == "RGB")
 
     @classmethod
     def _fc_keys(cls, fc) -> list:
@@ -164,7 +173,7 @@ class RenderEffects(ptk.LoggingMixin):
             if getattr(obj, "animation_data", None):
                 for fc in AnimUtils.get_fcurves(obj):
                     path = fc.data_path
-                    if path.startswith('["') and path.endswith('"]'):
+                    if path.startswith('["') and path.endswith('"]') and not fc.mute:
                         fcurves.setdefault(path[2:-2], {})[fc.array_index] = fc
             records: dict = {}
             for prop in dict.fromkeys(list(declared) + list(fcurves)):
@@ -182,37 +191,40 @@ class RenderEffects(ptk.LoggingMixin):
                     components = [float(c) for c in value]
                 except (TypeError, ValueError):
                     continue  # a string or a nested property: not a channel
-                axes = cls._axes_for(obj, prop)
-                for index, component in enumerate(components[: len(axes)]):
-                    records[f"{prop}{axes[index]}"] = {
-                        "value": component,
-                        "keys": cls._fc_keys(curves.get(index)),
-                    }
+                for index, (part, component) in enumerate(zip(cls._parts(obj, prop), components)):
+                    records[part] = {"value": component, "keys": cls._fc_keys(curves.get(index))}
             if records:
                 out[obj.name] = records
         return out
 
     @classmethod
-    def _channel_slot(cls, obj, label: str) -> tuple:
-        """``(property, array index)`` a transfer *label* lands on for *obj*."""
+    def channel_slot(cls, obj, label: str) -> tuple:
+        """``(property, array index)`` a transfer *label* lands on for *obj*: the property
+        another app has by that name (``Properties.named``), ``-1`` where it is no vector's."""
         if label in cls.CHANNELS:
             return label, -1
+        named = Properties.named(obj, label)
+        if named is not None:
+            return named, -1
         stem, suffix = label[:-1], label[-1:]
         if stem in cls.HIGHLIGHT_COLOR_STOPS.keys and suffix in "RGB":
             return stem, "RGB".index(suffix)
-        if stem in obj.keys() and not isinstance(obj[stem], (int, float, str)):
-            axes = cls._axes_for(obj, stem)
-            if suffix in axes:
-                return stem, axes.index(suffix)
+        spelled = ptk.UsdLayers.spelled(label)
+        for prop in obj.keys():
+            parts = cls._parts(obj, prop)
+            if spelled in parts:
+                return prop, parts.index(spelled)
         return label, -1
 
     @staticmethod
     def _set_prop(obj, prop: str, index: int, value: float) -> None:
-        """Set a custom property, or one component of a vector one."""
-        if index < 0:
-            obj[prop] = value
-            return
+        """Set a custom property, or one component of a vector one. A whole number (a
+        switch, a count, a choice) stays one where *value* is: set as another kind, Blender
+        drops what it knows of the property, its limits and its choices."""
         current = obj.get(prop)
+        if index < 0:
+            obj[prop] = type(current)(value) if isinstance(current, int) and float(value).is_integer() else value
+            return
         try:
             components = [float(c) for c in current]
         except TypeError:
@@ -239,7 +251,7 @@ class RenderEffects(ptk.LoggingMixin):
             return 0
         written = 0
         for label, rec in (records or {}).items():
-            prop, index = cls._channel_slot(obj, label)
+            prop, index = cls.channel_slot(obj, label)
             if prop in cls.CHANNELS or prop in cls.HIGHLIGHT_COLOR_STOPS.keys:
                 channel = cls.ATTR_NAME if prop == cls.ATTR_NAME else cls.HIGHLIGHT_ATTR
                 cls._ensure_channel(
@@ -300,8 +312,28 @@ class RenderEffects(ptk.LoggingMixin):
     def objects_with_visibility_keys(cls, objects) -> list:
         """The subset of *objects* that already have keyframes on render visibility."""
         return [
-            o for o in cls._resolve(objects) if cls._fcurve(o, cls.VIS_PATH) is not None
+            o for o in cls._resolve(objects) if cls._fcurve(o, cls.vis_channel(o)[0]) is not None
         ]
+
+    @classmethod
+    def vis_channel(cls, obj, keying: bool = False) -> Tuple[str, bool]:
+        """``(the data path, whether it says hidden)`` *obj*'s own render visibility is keyed
+        on: :attr:`VIS_PATH`, or its property ``visibility`` where the flag reads that
+        (``AnimUtils.visibility_channel``, with *keying*)."""
+        from blendertk.anim_utils._anim_utils import AnimUtils
+
+        paths, hides = AnimUtils.visibility_channel(obj, keying)
+        return (cls.VIS_PATH if hides else paths[0]), hides
+
+    @classmethod
+    def _unkey_visibility(cls, obj) -> None:
+        """Take the keys of *obj*'s own render visibility, and show it."""
+        path, hides = cls.vis_channel(obj)
+        cls._remove_fc(obj, cls._fcurve(obj, path))
+        if hides:
+            obj.hide_render = False
+        else:
+            obj[ptk.MaNodes.SHOWN] = 1.0
 
     # ------------------------------------------------------------------ create / remove
     @classmethod
@@ -345,8 +377,7 @@ class RenderEffects(ptk.LoggingMixin):
             names = [o.name for o in vis_keyed]
             if delete_visibility_keys:
                 for o in vis_keyed:
-                    cls._remove_fc(o, cls._fcurve(o, cls.VIS_PATH))
-                    o.hide_render = False
+                    cls._unkey_visibility(o)
                 cls.logger.info("Deleted visibility keys on: %s", ", ".join(names))
             else:
                 raise RuntimeError(
@@ -551,7 +582,7 @@ class RenderEffects(ptk.LoggingMixin):
         """The WebXR-push overlay that previews one effect on *objects* at *keys*.
 
         Mirror of mayatk's ``RenderEffects.preview_channels``: nothing is
-        created, keyed or colored. The objects' names go into
+        created, keyed or colored. The objects' names and places go into
         ``ptk.MeshConvert.effect_preview_channels``, and the result goes to
         ``WebXrPreview.push(data_export=...)``, which builds the GLB as if these
         keys had been authored -- with whatever the objects already carry left
@@ -575,7 +606,7 @@ class RenderEffects(ptk.LoggingMixin):
                 f"Known: {', '.join(cls.CHANNELS)}."
             )
         return ptk.MeshConvert.effect_preview_channels(
-            [obj.name for obj in cls._resolve(list(objects or []))],
+            [(obj.name, DataNodes.places(obj)) for obj in cls._resolve(list(objects or []))],
             channel,
             keys,
             colors=colors,
@@ -831,34 +862,44 @@ class RenderEffects(ptk.LoggingMixin):
                 pass
 
     @classmethod
-    def _keyed_channels(cls, obj) -> list:
+    def _keyed_channels(cls, obj, fades=()) -> list:
         """``(channel, fcurve, options)`` for every channel of *obj* the
         record states (:meth:`effect_curves`): each keyed render-effect
-        property, and a keyed ``hide_render`` no ``opacity`` mirrors onto --
+        property, and a keyed visibility no ``opacity`` mirrors onto --
         *options* map its values to the contract's (shown at 1) and step it
-        (:meth:`_segment_keys`). Empty for an un-animated object."""
+        (:meth:`_segment_keys`). A muted curve plays nothing, so it is none.
+        Empty for an un-animated object. An object of *fades* has its
+        ``opacity`` keys stated by another record (:meth:`effect_curves`):
+        its own keyed visibility stands, else shown over those keys."""
         if not getattr(obj, "animation_data", None):
             return []
-        staged = []
+        staged, faded = [], None
         for attr in cls.CHANNELS:
             fc = cls._fcurve(obj, f'["{attr}"]')
-            if fc is not None and len(fc.keyframe_points):
-                staged.append((attr, fc, {}))
-        vis = cls._fcurve(obj, cls.VIS_PATH)
+            if fc is not None and not fc.mute and len(fc.keyframe_points):
+                if attr == cls.ATTR_NAME and obj in fades:
+                    faded = fc
+                else:
+                    staged.append((attr, fc, {}))
+        path, hides = cls.vis_channel(obj)
+        vis = cls._fcurve(obj, path)
         if (
             vis is not None
+            and not vis.mute
             and len(vis.keyframe_points)
             and cls.ATTR_NAME not in {attr for attr, _fc, _o in staged}
         ):
-            # ``hide_render`` is hidden at 1: the contract's channel is
-            # shown at 1, stepped.
+            # The contract's channel is shown at 1, stepped; a flag is hidden there.
             staged.append(
                 (
                     "visibility",
                     vis,
-                    {"value": lambda v: 0.0 if v >= 0.5 else 1.0, "interpolation": "CONSTANT"},
+                    {"value": lambda v: float((abs(v) >= 0.5) != hides), "interpolation": "CONSTANT"},
                 )
             )
+        elif faded is not None:
+            shown = {"value": lambda _v: 1.0, "interpolation": "CONSTANT"}
+            staged.append(("visibility", faded, shown))
         return staged
 
     @classmethod
@@ -870,7 +911,10 @@ class RenderEffects(ptk.LoggingMixin):
         Each key is ``[frame, value, interpolation]`` -- its segment's: ``"step"``
         (``CONSTANT``) or ``"linear"``, and any other segment as the curve's
         own values at each frame inside it, linear between. ``visibility`` is
-        ``hide_render`` inverted (the contract's 1 is shown), stepped. Each
+        ``hide_render`` inverted (the contract's 1 is shown), stepped. A fade
+        another record states (an old shadow bake's: ``FbxUtils.HOOKS``,
+        ``"stated_fades"``) is no curve here, so no reader plays it twice: its
+        object is stated as shown, or by its own keyed visibility. Each
         animated emissive-group copy's weight rides as its material's
         ``emission`` (``EmissiveGroups.weight_curves``), a keyed tint as its
         ``tint_r``, ``tint_g`` and ``tint_b`` (``EmissiveGroups.tint_curves``).
@@ -885,14 +929,19 @@ class RenderEffects(ptk.LoggingMixin):
         """
         import bpy
 
+        from blendertk.env_utils.fbx_utils import FbxUtils
+
         curves = []
+        found = FbxUtils.hook("stated_fades")
+        fades = set(found()) if found else ()
         for obj in bpy.data.objects:
             if ctx is not None and not ctx.ships(obj.name):
                 continue
-            for channel, fc, options in cls._keyed_channels(obj):
+            for channel, fc, options in cls._keyed_channels(obj, fades):
                 keys = cls._segment_keys(fc, **options)
                 if keys:
-                    curves.append({"target": obj.name, "channel": channel, "keys": keys})
+                    path = DataNodes.record_paths(target=obj)
+                    curves.append({"target": obj.name, **path, "channel": channel, "keys": keys})
         # Each animated emissive-group copy's weight, as its material's
         # ``emission``.
         from blendertk.mat_utils.emissive_groups import EmissiveGroups
@@ -961,8 +1010,7 @@ class RenderEffects(ptk.LoggingMixin):
                 # visibility keys and its hidden-from-render flag are the user's.
                 continue
             # The mirrored visibility curve, and the hidden state it may have left.
-            cls._remove_fc(obj, cls._fcurve(obj, cls.VIS_PATH))
-            obj.hide_render = False
+            cls._unkey_visibility(obj)
             del obj[cls.ATTR_NAME]
 
     # ------------------------------------------------------------------ keying
@@ -1017,8 +1065,7 @@ class RenderEffects(ptk.LoggingMixin):
                 if channel in o:
                     continue
                 if delete_visibility_keys and channel == cls.ATTR_NAME:
-                    cls._remove_fc(o, cls._fcurve(o, cls.VIS_PATH))
-                    o.hide_render = False
+                    cls._unkey_visibility(o)
                 if channel == cls.HIGHLIGHT_ATTR:
                     cls.ensure_highlight_props(o, *(colors or (None, None)))
                 else:
@@ -1109,17 +1156,18 @@ class RenderEffects(ptk.LoggingMixin):
             held = "step" if interp == "CONSTANT" else "linear"
             frames = cls._mirror_visibility(obj, [(frame, value, held) for frame, value in keys])
             if curve_key is not None:
-                written.extend((curve_key(obj.name, cls.VIS_PATH), frame) for frame in frames)
+                written.extend((curve_key(obj.name, cls.vis_channel(obj)[0]), frame) for frame in frames)
         return written
 
     @classmethod
     def _mirror_visibility(cls, obj, keys) -> list:
-        """Key the stepped ``hide_render`` that follows *keys* (``(frame, value,
+        """Key the stepped visibility (:meth:`vis_channel`) that follows *keys* (``(frame, value,
         interpolation)``, ``ptk.RampKeys.switch``); the frames keyed. Mirror of
         mayatk's ``OpacityAttributeMode._mirror_visibility``."""
         switched = ptk.RampKeys.switch(keys)
+        path, hides = cls.vis_channel(obj, keying=True)
         for frame, shown in switched:
-            cls.set_key(obj, cls.VIS_PATH, frame, float(not shown), "CONSTANT")
+            cls.set_key(obj, path, frame, float(bool(shown) != hides), "CONSTANT")
         return [frame for frame, _shown in switched]
 
     @staticmethod
@@ -1127,8 +1175,6 @@ class RenderEffects(ptk.LoggingMixin):
         """The class holding the scene's effect recipe -- the shot store. It
         sits above this layer, so it is reached through the record owners
         (``DataNodes.owner``), never imported; ``None`` when unavailable."""
-        from blendertk.node_utils.data_nodes import DataNodes
-
         return DataNodes.owner(ptk.SceneRecords.SHOT_STORE.key)
 
     @classmethod
@@ -1212,7 +1258,7 @@ class RenderEffects(ptk.LoggingMixin):
             fc = cls._fcurve(obj, f'["{cls.ATTR_NAME}"]')
             if fc is None or not fc.keyframe_points:
                 continue
-            cls._remove_fc(obj, cls._fcurve(obj, cls.VIS_PATH))
+            cls._unkey_visibility(obj)
             cls._mirror_visibility(
                 obj,
                 [
@@ -1271,7 +1317,7 @@ class RenderEffects(ptk.LoggingMixin):
                 except (TypeError, ValueError):
                     pass
             if len(track) > 1:
-                tracks.append(track)
+                tracks.append({**track, **DataNodes.record_paths(node=obj)})
         return tracks
 
     @classmethod
@@ -1342,8 +1388,7 @@ class RenderEffects(ptk.LoggingMixin):
 
     @staticmethod
     def _scene_fps() -> float:
-        """The scene's playback rate (``fps / fps_base``)."""
-        import bpy
+        """The scene's frame rate (``CoreUtils.frame_rate``)."""
+        from blendertk.core_utils._core_utils import CoreUtils
 
-        render = bpy.context.scene.render
-        return float(render.fps) / float(render.fps_base or 1.0)
+        return CoreUtils.frame_rate()

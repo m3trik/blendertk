@@ -37,6 +37,9 @@ The engine surface is Qt-free and defers ``import bpy`` (headless-importable). I
 is tentacle's Lightmap Baker (``slots/tools/lightmap_baker.py``): one Slots class over this
 engine and mayatk's, its GI Samples dial (Arnold's: one Cycles sample count covers every
 ray) hidden here, where :attr:`LightmapBaker.PRESET_INT_KEYS` has no ``gi_samples``.
+The workflow itself -- its order, the re-bakes, the cells of an atlas, the file names,
+Combine -- is ``ptk.LightmapBakerBase``'s, over the scene (``ptk.LightmapHost``); this
+module is Blender's half: what lights, renders, lays out and writes a map.
 Both packing modes are live: "Atlas by Material" (per-material consolidation via
 :meth:`LightmapBaker.pack_atlas`, the Blender port of mayatk's atlas packer) and
 "Per-Object" (one full-resolution map each).
@@ -47,10 +50,10 @@ import hashlib
 import json
 import math
 import os
-from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import pythontk as ptk
+from pythontk import LightmapBakeResult  # noqa: F401 -- what a bake here returns
 
 from blendertk.core_utils._core_utils import CoreUtils
 from blendertk.light_utils._light_utils import LightUtils
@@ -62,174 +65,7 @@ from blendertk.uv_utils._uv_utils import UvUtils, LIGHTMAP_UV_SET, LIGHTMAP_UV_T
 from blendertk.mat_utils.texture_baker import TextureBaker
 
 
-@dataclass
-class LightmapBakeResult:
-    """What one :meth:`LightmapBaker.bake` did -- the same shape in mayatk and blendertk.
-
-    Attributes:
-        maps: ``{object: map path}``, every map the bake wrote and recorded.
-        rects: ``{object: [scaleX, scaleY, offsetX, offsetY]}``, each object's
-            engine binding into its map (the identity for a map of its own).
-        excluded: Objects the scene's lightmap exclusion set left out. They
-            keep any map they already had.
-        hidden: Objects left out because the renderer shows nothing of them.
-            Always empty here: Cycles bakes a hidden object like any other
-            (:meth:`LightmapBaker.bake_targets`); mayatk's Arnold bake is the
-            one that has to leave them out.
-        unbaked: Objects the bake was asked for and produced nothing for (a
-            cancel, a failed render, a re-bake's way of baking that was
-            refused while another baked: the log says why). They keep any map
-            they already had.
-        moving: Objects left out because the scene's animation moves them
-            (``XformUtils.moving``): a map baked in one pose is wrong in every
-            other (a door baked shut shows the cabinet's dark on its inside
-            once it opens). They are out of the bake's render and the probe's
-            room, the room's probe lights them, and a map one had is dropped.
-        retired: Map files the bake superseded and set aside (the Recycle
-            Bin, or the ``superseded`` temp store) -- what its objects
-            read before, that nothing reads now
-            (:meth:`LightmapRecords.superseding`).
-        refused: Why nothing was baked, as a sentence for the artist, or
-            ``None``.
-        verdict: A warning about the finished maps' level (an unlit or a
-            blown-out bake), as a sentence, or ``None``.
-        probe: The reflection probe the bake captured of the room it lit
-            (:meth:`LightmapBaker.bake_probe`), or ``None``.
-        in_place: Objects written back into the cells they own in the atlas
-            they read (:meth:`LightmapBaker._in_place_plan`): every other
-            object reading it keeps every texel it had.
-        repacked: ``{atlas file name: why}`` -- the atlases whose whole
-            group re-baked into a fresh layout rather than in place, and why
-            (a cell that no longer fits, a member new to it, one baked before
-            cells were recorded).
-        report: What :meth:`LightmapBaker.rebake_changed` found changed and
-            re-baked (``ptk.StaleReport``), its ``in_place`` / ``repack`` as
-            the bake did them; ``None`` for any other bake.
-        cancelled: The artist cancelled it (``on_progress`` answered
-            ``False``): what it finished is kept, nothing after it ran.
-    """
-
-    maps: Dict[str, str] = field(default_factory=dict)
-    rects: Dict[str, List[float]] = field(default_factory=dict)
-    excluded: List[str] = field(default_factory=list)
-    hidden: List[str] = field(default_factory=list)
-    unbaked: List[str] = field(default_factory=list)
-    moving: List[str] = field(default_factory=list)
-    retired: List[str] = field(default_factory=list)
-    refused: Optional[str] = None
-    verdict: Optional[str] = None
-    probe: Optional[str] = None
-    in_place: List[str] = field(default_factory=list)
-    repacked: Dict[str, str] = field(default_factory=dict)
-    report: Optional["ptk.StaleReport"] = None
-    cancelled: bool = False
-
-    def __bool__(self) -> bool:
-        return bool(self.maps)
-
-    @property
-    def files(self) -> List[str]:
-        """The distinct map files, sorted: an atlas 40 objects share counts once."""
-        return sorted(set(self.maps.values()))
-
-    @property
-    def folders(self) -> List[str]:
-        """The distinct folders the maps go in, compared the way the disk does
-        -- a map waiting in the session for the save, its home's."""
-        spelled: Dict[str, str] = {}
-        for path in self.maps.values():
-            folder = os.path.dirname(LightmapRecords._home(path))
-            spelled.setdefault(os.path.normcase(os.path.abspath(folder)), folder)
-        return sorted(spelled.values())
-
-
-@dataclass
-class _BakeLights:
-    """Which of the scene's light objects one bake renders with, by name.
-
-    :meth:`LightmapBaker._bake_lights` answers it once for the bake, its
-    reflection probe, the all-lights-off refusal and the light audit, so none
-    of them can disagree about what lights a map. Mirror of mayatk's. The world is not in it: a
-    world is not a light object, and ``include_environment`` alone decides it
-    (:meth:`LightmapBaker._muted_environment`).
-
-    Attributes:
-        lights: Every light object the bake renders with, on or off as
-            authored: the scene's, or the Scope's with Include Scene Lighting
-            off.
-        outside: The lights the Scope leaves out (Include Scene Lighting off),
-            hidden from the render for the bake.
-        hidden: The *lights* hidden from the render as authored, at a non-zero
-            power, that Include Hidden Lights switches on (empty with it off).
-    """
-
-    lights: List[str] = field(default_factory=list)
-    outside: List[str] = field(default_factory=list)
-    hidden: List[str] = field(default_factory=list)
-
-
-@dataclass
-class _InPlacePlan:
-    """Which of a bake's targets write back into their own atlas cells.
-
-    :meth:`LightmapBaker._in_place_plan` decides it once per bake: the one
-    decision point between writing an atlas in place and re-packing its whole
-    group. Mirror of mayatk's.
-
-    Attributes:
-        in_place: ``{atlas path: [targets]}`` -- written into their cells.
-        readers: ``{atlas path: [objects]}`` -- every object reading each of
-            those atlases, the targets among them.
-        entries: ``{object: baseline entry}`` for every reader -- its cell,
-            extent and size (``ptk.BakeBaseline``).
-        rects: ``{object: [sx, sy, ox, oy]}`` -- each reader's published
-            binding (its marker's ``scaleOffset``): where a held cell's seam
-            is read.
-        repack: ``{atlas file name: why}`` -- the atlases whose whole group
-            re-bakes instead, and why.
-        expand: The members those groups add to the bake.
-        forks: ``{atlas path: the file that wrote it}`` -- in-place atlases
-            another file wrote (a Save As copy's source): their cells are
-            written into this file's own copy of the atlas.
-    """
-
-    in_place: Dict[str, List[str]] = field(default_factory=dict)
-    readers: Dict[str, List[str]] = field(default_factory=dict)
-    entries: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    rects: Dict[str, List[float]] = field(default_factory=dict)
-    repack: Dict[str, str] = field(default_factory=dict)
-    expand: List[str] = field(default_factory=list)
-    forks: Dict[str, str] = field(default_factory=dict)
-
-    @property
-    def placed(self) -> List[str]:
-        """Every target written in place."""
-        return [obj for objs in self.in_place.values() for obj in objs]
-
-
-
-@dataclass
-class _AtlasBake:
-    """What :meth:`LightmapBaker._bake_atlas` did -- what the public
-    :meth:`~LightmapBaker.bake_atlas` returns of it is :attr:`packed`.
-    Mirror of mayatk's.
-
-    Attributes:
-        packed: ``{object: (map path, rect)}``.
-        cells: ``{object: {"cell", "extent", "size", "packing"}}`` -- where
-            in its map each object was written, for the bake baseline
-            (:meth:`LightmapRecords.commit`'s ``cells``).
-        in_place: Objects written back into their own cells.
-        repacked: ``{atlas file name: why}`` -- groups re-packed whole.
-    """
-
-    packed: Dict[str, Tuple[str, List[float]]] = field(default_factory=dict)
-    cells: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    in_place: List[str] = field(default_factory=list)
-    repacked: Dict[str, str] = field(default_factory=dict)
-
-
-class LightmapBaker(ptk.LoggingMixin):
+class LightmapBaker(ptk.LightmapBakerBase, ptk.LoggingMixin):
     """Orchestrate the Blender lightmap workflow: UV2 -> Cycles bake -> engine export prep.
 
     Usage::
@@ -246,57 +82,17 @@ class LightmapBaker(ptk.LoggingMixin):
     ``lightmapScaleOffset``), so instances/linked duplicates are first-class.
     """
 
-    # The scene record's names, kept here for the callers that read them off the baker;
-    # the record itself is :class:`LightmapRecords`.
-    #: The kind folder lightmaps go to under the scene project's texture
-    #: folder when no output directory is given -- by the API and by the
-    #: panel's empty field alike, in both DCCs (``TextureBaker.default_output_dir``).
-    OUTPUT_SUBDIR: str = "lightmaps"
+    RECORDS = LightmapRecords
     LIGHTMAP_INFO_PROP: str = LightmapRecords.LIGHTMAP_INFO_PROP
-    LIGHTMAP_INFO_ATTR: str = LightmapRecords.LIGHTMAP_INFO_ATTR  # mayatk's name
-    FOUND_BY_HINT: str = LightmapRecords.FOUND_BY_HINT
-    FOUND_BY_SEARCH: str = LightmapRecords.FOUND_BY_SEARCH
-
-    # Identity atlas transform: the object's 0-1 lightmap UVs map to the whole texture.
-    _IDENTITY_SCALE_OFFSET: Tuple[float, float, float, float] = (
-        LightmapRecords.IDENTITY_SCALE_OFFSET
+    EXCLUDE_SET = LightmapExcludeSet.SET_NAME
+    LOG_NAME = "the console"
+    LIGHT_DIAL = "power"
+    UNLIT_FIX = (
+        "check light power (W) and that the lights are visible to the RENDER (not "
+        "just the viewport) -- the default gray world alone bakes about 0.05, and an "
+        "emissive material lights a Cycles bake only while its object is "
+        "render-visible."
     )
-
-    # Rendered-dead rescue (twin of mayatk LightmapBaker._DEAD_TEXEL_*): Cycles
-    # bakes every UV texel of the target regardless of world occlusion, so
-    # geometry buried below a floor slab / behind trim bakes full-coverage
-    # ~black. Tile texels at or below max(_DEAD_TEXEL_ABS,
-    # _DEAD_TEXEL_FRACTION * the tile's median lit luminance) are treated as
-    # empty and refilled from lit neighbors -- left in, the atlas downscale
-    # and every bilinear/mip tap smear them into visible dark borders at the
-    # junctions they hide behind. 1% of median sits ~20x under real contact
-    # shadow.
-    _DEAD_TEXEL_ABS: float = 1e-4
-    _DEAD_TEXEL_FRACTION: float = 0.01
-
-    # An atlas tile is cropped to its lightmap island's bounds when either axis
-    # covers less than this (``ptk.ImgUtils.crop_to_uv_bbox``; twin of mayatk
-    # LightmapBaker._CROP_MAX_COVERAGE). A generated unwrap spans the whole
-    # square and is never cropped; a REUSED one need not -- the production
-    # walls' Maya set spans u 0..1/3, which uncropped left two thirds of every
-    # wall cell to the margin fill.
-    _CROP_MAX_COVERAGE: float = 0.85
-
-    #: Whether the bake under way records its maps (:meth:`bake`): its maps
-    #: then wait in the session until the file is saved
-    #: (``LightmapRecords._stage``). Off for the mechanisms called alone -- the
-    #: Blender bridge's bake, which ships its maps to Maya from the folder it
-    #: names and records nothing here. mayatk's twin is its ``record``.
-    _staging: bool = False
-
-    @contextlib.contextmanager
-    def _staged(self):
-        """:attr:`_staging` on for the block (re-entrant)."""
-        was, self._staging = self._staging, True
-        try:
-            yield
-        finally:
-            self._staging = was
 
     def __init__(
         self,
@@ -363,8 +159,8 @@ class LightmapBaker(ptk.LoggingMixin):
         # The lights the bake in progress renders with (see :meth:`_lighting`);
         # ``None`` outside a bake. The last bake's stay readable for the light
         # audit a verdict on its maps carries.
-        self._lit: Optional[_BakeLights] = None
-        self._last_lit: Optional[_BakeLights] = None
+        self._lit: Optional["LightmapBaker._BakeLights"] = None
+        self._last_lit: Optional["LightmapBaker._BakeLights"] = None
         # The recorded lighting rule a re-bake lights by (see :meth:`_lit_as`);
         # ``None``: the switches above and the Scope a bake is handed.
         self._rule: Optional[Dict[str, Any]] = None
@@ -438,15 +234,6 @@ class LightmapBaker(ptk.LoggingMixin):
     #: travels. ``bounces`` is mayatk's ``gi_depth`` under Cycles' own name, and
     #: there is no ``gi_samples``: Cycles traces every path from ``samples``.
     PRESET_INT_KEYS: Tuple[str, ...] = ("resolution", "samples", "bounces")
-    PRESET_BOOL_KEYS: Tuple[str, ...] = (
-        "adaptive",
-        "include_scene_lights",
-        "include_environment",
-        "include_hidden_lights",
-        "denoise",
-        "beside_textures",
-        "reflection_probe",
-    )
     #: The Samples range a panel offers, in this renderer's units: Cycles
     #: paths, which every tier counts in the hundreds or thousands (mayatk's
     #: are Arnold AA samples, squared: up to 256).
@@ -467,109 +254,11 @@ class LightmapBaker(ptk.LoggingMixin):
         builtin = os.path.join(os.path.dirname(__file__), "presets")
         return ptk.PresetStore("lightmap", package="blendertk", builtin_dir=builtin)
 
-    @classmethod
-    def from_preset(cls, name: str, **overrides) -> "LightmapBaker":
-        """Construct a baker from a named preset.
-
-        A preset is a small JSON dict of :attr:`PRESET_INT_KEYS` (the quality dials
-        every built-in stores) and :attr:`PRESET_BOOL_KEYS` (the switches a preset
-        saved from the panel adds). ``overrides`` win over the preset (e.g.
-        ``from_preset("mobile", resolution=1536)``); extra preset keys
-        (``description``, the panel's ``packing``) are ignored.
-        Built-ins (denoised): ``preview``, ``mobile``, ``desktop`` and ``hero``, whose
-        dials are the ``presets/*.json`` beside this module -- read them there, not from
-        a copy here. The tiers name an ATLAS size, and an atlas is shared by a whole
-        material group -- a 40-piece room on one material gets 1/40th of it each, which
-        is why an environment needs a tier above its per-object intuition.
-
-        ``bounces`` rides the tier for the same reason mayatk's ``gi_depth`` does: in a
-        closed room it is the biggest quality-per-second lever, and a preset that named
-        only resolution and samples would leave the bake at whatever the scene last
-        rendered with. Each tier bakes mayatk's depth for the tier of the same name:
-        both renderers count bounces alike -- a calibration room on one lambert agreed
-        with Arnold and the analytic value to 2% -- and the gap once measured on a
-        production room was the scene (no white card then, :meth:`_white_card` now, and
-        mis-crossed area lights), not the depth. The samples are Cycles paths, matched
-        to the Arnold tier's shadow noise rather than copied from its AA count.
-        ``mobile`` is the default tier on both the panel and the Maya bridge. A name the
-        store lacks raises -- the retired ``quest`` (``mobile`` since 2026-09-23) too,
-        since 0.23.0 (mirror of mayatk).
-        """
-        store = cls.preset_store()
-        if not store.exists(name):
-            raise ValueError(
-                f"Unknown lightmap preset {name!r}. Available: {store.list()}"
-            )
-        data = {**store.load(name), **overrides}
-        # Pass only the keys the preset provides; absent ones fall back to the
-        # constructor's own defaults (no duplicated default literals to drift).
-        kwargs: Dict[str, Any] = {
-            k: int(data[k]) for k in cls.PRESET_INT_KEYS if k in data
-        }
-        kwargs.update({k: bool(data[k]) for k in cls.PRESET_BOOL_KEYS if k in data})
-        # ...and the knob a preset never stores but an override legitimately
-        # passes. Filtering to the preset keys alone silently dropped it, so
-        # from_preset(name, device="CPU") built a GPU baker and nothing said so.
-        if "device" in overrides:
-            kwargs["device"] = overrides["device"]
-        return cls(**kwargs)
-
-    @classmethod
-    def bake_targets(cls, objects=None) -> List[str]:
-        """The names of the meshes a bake of *objects* acts on (default: the selection).
-
-        :meth:`TextureBaker.resolve_meshes` -- the one definition of a bakeable
-        mesh -- minus the file's :class:`LightmapExcludeSet`, a member counting
-        everything under it. An excluded mesh is only left without a map of its
-        own: it stays in the render, so it still casts shadows and bounces light
-        onto the meshes that bake. Every bake entry point filters through here, so
-        the panel, a headless bake and a preset run of the same file all skip the
-        same objects. Mirror of mayatk's.
-
-        Unlike mayatk's, a HIDDEN mesh is not left out: Arnold renders no hidden
-        object, but :meth:`TextureBaker.bake` reveals each object for its own bake,
-        so here a hidden mesh bakes like any other. A mesh the file's animation
-        moves (``XformUtils.moving``) is left out altogether, as in mayatk.
-        """
-        return cls._targets(objects)[0]
-
-    @classmethod
-    def _targets(cls, objects=None) -> Tuple[List[str], List[str], List[str]]:
-        """``(targets, excluded, moving)`` names for *objects*: the one scoping every
-        bake entry runs -- :meth:`TextureBaker.resolve_meshes` (sets, groups,
-        anything not a mesh), minus the Exclude set and what the animation moves
-        (mirror of mayatk's, which also partitions out the hidden)."""
-        meshes = TextureBaker.resolve_meshes(objects, descendants=True)
-        if not meshes:
-            return [], [], []
-        in_set = set(LightmapExcludeSet.meshes())
-        excluded = [obj.name for obj in meshes if obj in in_set]
-        if excluded:
-            cls.logger.info(
-                "Skipping %d object(s) in the lightmap exclusion set (%s); they "
-                "still light the bake: %s",
-                len(excluded),
-                LightmapExcludeSet.SET_NAME,
-                ", ".join(excluded[:8]) + (" ..." if len(excluded) > 8 else ""),
-            )
-        rest = [obj.name for obj in meshes if obj not in in_set]
-        moving = cls._moving(rest)
-        if moving:
-            cls.logger.info(
-                "Leaving out %d mesh(es) the animation moves: a map baked in one "
-                "pose is wrong in every other, so they are out of the bake and its "
-                "render, and the room's probe lights them: %s",
-                len(moving),
-                ", ".join(moving[:8]) + (" ..." if len(moving) > 8 else ""),
-            )
-        return [n for n in rest if n not in set(moving)], excluded, moving
-
     @staticmethod
-    def _moving(names) -> List[str]:
-        """The names among *names* the animation moves (``XformUtils.moving``)."""
-        if not names:
-            return []
-        return XformUtils.moving(list(names))
+    def _unrendered(names: List[str]) -> List[str]:
+        """None of *names*: ``TextureBaker.bake`` reveals each object for its own bake,
+        so a hidden mesh bakes like any other."""
+        return []
 
     @classmethod
     def _staying(cls, names) -> set:
@@ -577,374 +266,9 @@ class LightmapBaker(ptk.LoggingMixin):
         names = set(names)
         return names - set(cls._moving(sorted(names)))
 
-    def _drop_moving(self, moving) -> List[str]:
-        """Drop the maps the objects among *moving* were baked with before.
-
-        Mirror of mayatk's (every bake here records itself: there is no measuring
-        bake). Returns those dropped.
-        """
-        if not moving:
-            return []
-        baked = set(LightmapRecords.baked_objects())
-        dropped = [n for n in moving if n in baked]
-        if dropped:
-            LightmapRecords.revert(dropped)
-            self.logger.info(
-                "Dropped the maps of %d mesh(es) the animation moves (baked in one pose, "
-                "wrong in every other); the room's probe lights them: %s",
-                len(dropped),
-                ", ".join(dropped[:8]) + (" ..." if len(dropped) > 8 else ""),
-            )
-        return dropped
-
-    # ------------------------------------------------------------------
-    # The workflow -- what the panel runs, and what a script should
-    # ------------------------------------------------------------------
-
-    @CoreUtils.undoable(name="Bake Lightmaps")
-    def bake(
-        self,
-        objects=None,
-        packing: str = "atlas",
-        output_dir: Optional[str] = None,
-        prefix: str = "",
-        suffix: str = "_Lightmap",
-        on_progress: Optional[Callable[[int, int, str], bool]] = None,
-        intensity: float = 1.0,
-        **kwargs,
-    ) -> LightmapBakeResult:
-        """Bake *objects*' lightmaps and record them: the whole workflow, as the panel runs it.
-
-        Mirror of mayatk's :meth:`LightmapBaker.bake`:
-
-        1. The mesh objects in *objects* (default: the selection), minus the
-           file's :class:`LightmapExcludeSet` (:meth:`bake_targets`).
-        2. :meth:`preflight` -- a refusal when the scene has lights and none of
-           them can light the bake.
-        3. The bake: :meth:`bake_atlas` (``packing="atlas"``, one shared map
-           per material) or :meth:`bake_separated` (``"per_object"``). An
-           atlas bake of part of a material group writes those objects back
-           into the cells they own in the atlas the rest of the group reads
-           (:meth:`_in_place_plan`, ``in_place``), every other cell kept
-           texel for texel; a target that no longer fits its cell, or is new
-           to the group, re-bakes the whole group into a fresh layout
-           instead (``repacked``, logged with why). Both
-           migrate the targets' legacy markers first
-           (:meth:`LightmapRecords.migrate_legacy`). The scene's lights are
-           set for it as :meth:`_bake_lights` says -- every one, or the
-           Scope's (:attr:`include_scene_lights`), the world by its own
-           switch, the hidden ones switched on (:attr:`include_hidden_lights`);
-           inside :meth:`_lit_as`, as a recorded rule says -- and handed back
-           after.
-        4. *intensity*, when not 1.0, scaled into the maps this bake just
-           wrote -- once, so re-recording them can never apply it twice; a
-           cell written in place is scaled as its tile, never the atlas
-           around it.
-        5. :meth:`LightmapRecords.commit` records each map with its rect, and
-           in the bake baseline its cell, the lighting it rendered with and
-           the rule that chose those lights (:meth:`_lighting_state`) -- what
-           :meth:`rebake_changed` diffs against and re-lights by. The maps the
-           baked objects read before -- when this file
-           wrote them and nothing reads them now -- are set aside
-           (:meth:`LightmapRecords.superseding`).
-        6. :meth:`bake_verdict` reads the finished maps' level.
-        7. :meth:`bake_probe` captures the room as a reflection probe
-           (:attr:`reflection_probe`) -- not after a cancel, and a probe that
-           fails is logged, never raised: the bake is committed by then.
-
-        Nothing is reverted first. An object the bake does not finish keeps the
-        map it had, and that map is intact: a bake never changes the texels
-        another object reads. It replaces a file only the objects it rewrote
-        read (:meth:`LightmapRecords.claims`), or writes the cells those
-        objects own in an atlas they share -- and the only files it sets aside
-        are ones no object reads any more.
-
-        One undo step (``CoreUtils.undoable``), as mayatk's: one Undo takes back
-        every change it made to the scene -- the markers, the records, the
-        lights preflight upgraded. The files it wrote are not the scene's to
-        undo: a map waits in the session until the save, so one the scene no
-        longer reads goes nowhere (:meth:`LightmapRecords._commit_pending`),
-        but a map an unsaved bake had written there already keeps what this
-        one wrote over it.
-
-        Parameters:
-            objects: Mesh objects; ``None`` for the selection. Anything without
-                a mesh of its own (an Empty, a light) bakes nothing; a light
-                among them, or under them, is the Scope's own -- what lights
-                the bake with :attr:`include_scene_lights` off.
-            packing: ``"atlas"`` or ``"per_object"``.
-            output_dir: Where the maps go (see :meth:`bake_separated`).
-            prefix / suffix: Name affix around each map's texture-set stem.
-            on_progress: ``(done, total, name) -> bool`` per object; return
-                ``False`` to cancel the rest (and the probe).
-            intensity: A multiplier baked into the texels. 1.0 matches the
-                render in every reader: a texel is a white card's radiance,
-                and Unity's Lit, the WebXR viewer and Arnold all draw it as
-                stored, ``texel x albedo`` (``HandoffRecord``'s probe clause).
-                Recorded in the markers, informationally.
-            kwargs: Forwarded to the bake mechanism.
-
-        Returns:
-            :class:`LightmapBakeResult`: the maps and rects, the
-            excluded and unbaked objects, the reflection probe, and the
-            ``refused`` / ``verdict`` sentences for the artist.
-
-        Raises:
-            ValueError: *packing* is neither ``"atlas"`` nor ``"per_object"``.
-        """
-        if packing not in ("atlas", "per_object"):
-            raise ValueError(
-                f"packing must be 'atlas' or 'per_object', got {packing!r}"
-            )
-        result = LightmapBakeResult()
-        # Read once: the Scope's lights are found in what the bake was handed,
-        # and the bake itself selects along the way.
-        if objects is None:
-            objects = CoreUtils.selected_objects()
-        # The Exclude set comes off BEFORE anything else touches the scene.
-        targets, result.excluded, result.moving = self._targets(objects)
-        if not (targets or result.excluded or result.moving):
-            result.refused = "Nothing to bake: no mesh among the given objects."
-            return result
-        self._drop_moving(result.moving)
-        if not targets:
-            count = len(result.excluded) or len(result.moving)
-            if result.excluded and result.moving:
-                # Each reason with its count, as mayatk's _nothing_to_bake.
-                result.refused = (
-                    f"Nothing to bake: {len(result.excluded)} in the Exclude set, "
-                    f"{len(result.moving)} moved by the animation."
-                )
-                return result
-            result.refused = (
-                "Nothing to bake: "
-                + ("the object is" if count == 1 else f"all {count} objects are")
-                + (
-                    " in the Exclude set."
-                    if result.excluded
-                    else " moved by the animation, and a map baked in one pose is wrong in "
-                    "every other; the room's probe lights them."
-                )
-            )
-            return result
-        result.refused = self.preflight(objects)
-        if result.refused:
-            return result
-
-        # A cancel ends the bake, not just its renders: the maps it finished
-        # are committed, but no reflection probe follows -- one more render,
-        # and one the artist cannot stop.
-        cancelled = False
-
-        def tick(done: int, total: int, name: str) -> bool:
-            nonlocal cancelled
-            keep = on_progress(done, total, name)
-            cancelled = cancelled or keep is False
-            return keep
-
-        common = dict(
-            output_dir=output_dir,
-            prefix=prefix,
-            suffix=suffix,
-            on_progress=tick if on_progress is not None else None,
-            **kwargs,
-        )
-        # Posed as the file rests, whatever frame it was saved on
-        # (XformUtils.at_rest), for the lighting read and the renders
-        # alike: one bracket, so the frame moves once (mirror of mayatk's).
-        with XformUtils.at_rest():
-            # The lighting the maps are about to see, as the baseline records
-            # it (:meth:`_lighting_state`): read as authored, before the bake
-            # switches anything.
-            try:
-                lighting = self._lighting_state(objects)
-            except Exception as e:  # the baseline is never what loses a bake
-                self.logger.warning("Bake lighting not recorded: %s", e)
-                lighting = None
-            # Lit for what the bake was HANDED: the mechanisms below see meshes
-            # alone, and keep this (re-entrant) rather than re-reading the
-            # Scope. Recorded below: every map waits in the session until the
-            # file is saved (LightmapRecords._stage) -- an unsaved bake changes
-            # no file the saved .blend reads.
-            with self._lighting(objects), self._staged():
-                if packing == "atlas":
-                    atlas = self._bake_atlas(targets, intensity=intensity, **common)
-                    packed, cells = atlas.packed, atlas.cells
-                    result.in_place, result.repacked = atlas.in_place, atlas.repacked
-                else:
-                    packed = {
-                        n: (path, None)
-                        for n, path in self.bake_separated(targets, **common).items()
-                    }
-                    cells = {
-                        n: {"packing": "per_object", "size": int(self.resolution)}
-                        for n in packed
-                    }
-        result.maps = {n: path for n, (path, _rect) in packed.items()}
-        result.rects = {
-            n: [float(v) for v in (rect or self._IDENTITY_SCALE_OFFSET)]
-            for n, (_path, rect) in packed.items()
-        }
-        result.unbaked = [n for n in targets if n not in result.maps]
-        result.cancelled = cancelled
-        if result.unbaked:
-            self.logger.warning(
-                "%d object(s) were not baked (cancelled, or failed); they keep "
-                "the lightmap they had: %s",
-                len(result.unbaked),
-                ", ".join(result.unbaked[:8])
-                + (" ..." if len(result.unbaked) > 8 else ""),
-            )
-        if not result.maps:
-            return result
-        # An atlas bake scaled its own maps -- a cell written in place, into
-        # the tile alone (:meth:`_bake_atlas`).
-        if float(intensity) != 1.0 and packing != "atlas":
-            self._apply_intensity(result.maps.values(), intensity)
-        with LightmapRecords.superseding(list(result.maps)) as retired:
-            LightmapRecords.commit(
-                result.maps,
-                scale_offsets=result.rects,
-                intensity=intensity,
-                cells={n: cells[n] for n in result.maps if n in cells},
-                lighting=lighting,
-            )
-        result.retired = retired
-        result.verdict = self.bake_verdict(result.maps.values())
-        if self.reflection_probe and not cancelled:
-            # After the commit, so it must never be what loses the bake: a
-            # render that fails, or a probe file held open, costs the probe.
-            # Lit as the maps were: a probe of other lights is another room.
-            try:
-                with self._lighting(objects), self._staged():
-                    result.probe = self.bake_probe(result.maps)
-            except Exception as e:
-                self.logger.warning("Reflection probe not captured: %s", e)
-        return result
-
     # ------------------------------------------------------------------
     # Re-bake Changed -- what changed since the last bake, and only that
     # ------------------------------------------------------------------
-
-    def stale_report(
-        self,
-        objects=None,
-        reach: Optional[float] = None,
-        output_dir: Optional[str] = None,
-        relocate: bool = False,
-    ):
-        """What a re-bake of the changed objects would redo, and why -- the dry run.
-
-        Mirror of mayatk's. The file (:meth:`LightmapRecords.scene_state`)
-        read against what each map was baked against
-        (:meth:`LightmapRecords.bake_state`) by ``ptk.BakeBaseline.assess``,
-        the stale rule both DCCs share. Stale: an object whose own state
-        changed (moved, deformed, remodelled, its lightmap UVs re-laid, its
-        material regrouped, shown to or hidden from the render), whose map is
-        missing, or whose lighting changed (:meth:`_lighting_state`: the
-        lights its bake rendered with, the world when it was included, and
-        every setting that changes the light) -- and every static object a
-        change reaches, a neighbour. Each map's lighting is read again by the
-        rule it was baked by (:meth:`_lit_as`: its switches and, Scope-lit,
-        its lights by name) whatever this baker's switches say, so a light
-        renamed, deleted, changed, or added where the rule reaches is a
-        lighting change for what it lit. The report's packing plan
-        (:meth:`_planned`) says which targets would be written back into
-        their atlas cells, which atlases re-pack whole and what they bring in
-        (``joining``); ``out_of_bake`` names the visible meshes no bake
-        renders (:meth:`_out_of_bake`). Nothing is rendered or written.
-
-        Not seen: an emissive material's strength and an albedo edit change
-        the bounce, not any state the baseline records (:meth:`rebake` redoes
-        given objects for those). An object hidden from the render reads as
-        one that cannot bake (the shared rule), though a Selected bake still
-        bakes it (:meth:`bake_targets`).
-
-        Parameters:
-            objects: Report only these objects (names or datablocks) and what
-                lies under them; ``None`` reports the file. Causes come from
-                the whole file either way. A lighting recorded before rules
-                were is read by this baker's switches over them (every baked
-                object for ``None``), and reads as changed once.
-            reach: A multiplier on how far a change reaches its neighbours
-                (``ptk.BakeBaseline.STALE_REACH``); 0 names none. ``None``: 1.
-            output_dir: The folder the re-bake would write to, as
-                :meth:`rebake_changed` is handed it; ``None``: the bake's
-                default.
-            relocate: As :meth:`rebake_changed`.
-
-        Returns:
-            ``ptk.StaleReport`` -- ``summary()`` for a footer, ``lines()`` for
-            a log, ``doc()`` for a viewer.
-        """
-        with self._keeping_folders(not relocate):
-            return self._stale_report(objects, reach, output_dir=output_dir)
-
-    def _stale_report(
-        self,
-        objects=None,
-        reach: Optional[float] = None,
-        lighting: bool = True,
-        intensity: Optional[float] = None,
-        output_dir: Optional[str] = None,
-    ):
-        """:meth:`stale_report`; *lighting* ``False`` leaves the lights out,
-        *intensity* is the one the re-bake applies (``None``: not asked)."""
-        ids = None
-        if objects is not None:
-            ids = [
-                obj.name
-                for obj in TextureBaker.resolve_meshes(list(objects), descendants=True)
-            ]
-        scope = (
-            list(objects) if objects is not None else LightmapRecords.baked_objects()
-        )
-
-        def lit(rule):
-            # The lighting now, read by a recorded rule as a re-bake lights by
-            # it; ``None`` (recorded without one): this baker's over *scope*.
-            with self._lit_as(rule):
-                return self._lighting_state(scope)
-
-        # The file and its lighting read as the bake rendered them, at rest
-        # (XformUtils.at_rest): one bracket, the frame moved once.
-        with XformUtils.at_rest():
-            current = LightmapRecords.scene_state()
-            report = ptk.BakeBaseline.assess(
-                LightmapRecords.bake_state(),
-                current,
-                lighting=lit if lighting else None,
-                missing=LightmapRecords._missing_maps(),
-                reach=1.0 if reach is None else float(reach),
-                objects=ids,
-            )
-        report = replace(
-            report, out_of_bake=tuple(self._out_of_bake(ids)), **self._split_fields()
-        )
-        return self._planned(report, intensity, output_dir)
-
-    def _planned(
-        self, report, intensity: Optional[float] = None, output_dir: Optional[str] = None
-    ):
-        """*report* with the packing plan its targets would bake by
-        (:meth:`_in_place_plan`, into the folders :meth:`_bake_folders`
-        names): ``in_place``, ``repack``, ``joining`` and ``forked``.
-        Read-only. Mirror of mayatk's."""
-        if not report.targets:
-            return report
-        targets = list(report.targets)
-        try:
-            folders = self._bake_folders(targets, output_dir)
-        except ValueError:  # no project: the bake refuses before it plans
-            folders = None
-        placing = self._in_place_plan(targets, intensity=intensity, folders=folders)
-        return replace(
-            report,
-            in_place=tuple(sorted(placing.placed)),
-            repack=dict(placing.repack),
-            joining=tuple(sorted(placing.expand)),
-            forked={os.path.basename(a): w for a, w in placing.forks.items()},
-        )
 
     def _out_of_bake(self, ids: Optional[List[str]] = None) -> List[str]:
         """The rendered meshes no bake renders, sorted by name: neither baked
@@ -968,337 +292,12 @@ class LightmapBaker(ptk.LoggingMixin):
             names = [n for n in names if n in wanted]
         return sorted(names)
 
-    @CoreUtils.undoable(name="Re-bake Changed Lightmaps")
-    def rebake_changed(
-        self,
-        packing: Optional[str] = None,
-        reach: Optional[float] = None,
-        lighting: bool = True,
-        relocate: bool = False,
-        **bake_kwargs,
-    ) -> LightmapBakeResult:
-        """Re-bake what changed since the last bake, and what that change shades.
-
-        Mirror of mayatk's. :meth:`stale_report`'s targets through
-        :meth:`bake`, so every check, the record and the verdict are the
-        bake's own. Each target re-bakes the way it was RECORDED as baked
-        (:meth:`_rebake`): packed so (*packing* forces one way for all), lit
-        so -- by the rule its lighting recorded (:meth:`_lit_as`), whatever
-        this baker's lighting switches say, so the next dry run reads what it
-        rendered -- and written back to the folder its map is in
-        (:meth:`_keeping_folders`). An atlas target is written back into the
-        cell it owns where it still fits (:meth:`_in_place_plan`), so each
-        material keeps ONE atlas and every other cell keeps its texels; each
-        way of baking is one :meth:`bake` call, the reflection probe captured
-        after the last. A lighting change stales everything lit by it, said
-        before anything renders. One undo step, as :meth:`bake` is.
-
-        Parameters:
-            packing: ``"atlas"`` or ``"per_object"`` for every target;
-                ``None`` re-bakes each the way it was baked (an atlas when no
-                record says).
-            reach: As :meth:`stale_report`.
-            lighting: Whether a lighting change counts. ``False`` re-bakes
-                only what changed in the file itself.
-            relocate: Write every map it rewrites to ``output_dir`` (the
-                bake's default when not given) instead of the folder it is
-                in -- an atlas elsewhere then re-packs whole into it.
-            bake_kwargs: Forwarded to :meth:`bake` (``output_dir``,
-                ``prefix``, ``suffix``, ``on_progress``, ``intensity``, ...);
-                ``output_dir`` takes only a map with no file yet unless
-                *relocate*.
-
-        Returns:
-            :class:`LightmapBakeResult` -- its ``report`` the dry run it acted
-            on, ``in_place`` / ``repack`` as done. With nothing changed: no
-            maps, and ``refused`` says so.
-
-        Raises:
-            ValueError: *packing* is not ``None``, ``"atlas"`` or
-                ``"per_object"``.
-        """
-        self._check_rebake_packing(packing)
-        # A baked mesh the animation now moves leaves the room first: its map
-        # dropped, the baseline reads it gone, and what it shaded re-bakes.
-        self._drop_moving(self._moving(LightmapRecords.baked_objects()))
-        with self._keeping_folders(not relocate):
-            report = self._stale_report(
-                reach=reach,
-                lighting=lighting,
-                intensity=float(bake_kwargs.get("intensity", 1.0)),
-                output_dir=bake_kwargs.get("output_dir"),
-            )
-            return self._rebake(report, packing, "Re-bake Changed", bake_kwargs)
-
-    def rebake_report(
-        self,
-        objects=None,
-        output_dir: Optional[str] = None,
-        relocate: bool = False,
-        intensity: Optional[float] = None,
-    ):
-        """What :meth:`rebake` of *objects* would redo -- its dry run.
-
-        Mirror of mayatk's. The baked meshes among *objects* (default: the
-        selection; names or datablocks, a parent standing for the meshes
-        under it), with the packing plan they would bake by
-        (:meth:`_planned`). Nothing is rendered or written.
-        """
-        objects = self._handed(objects)
-        meshes = (
-            TextureBaker.resolve_meshes(list(objects), descendants=True)
-            if objects
-            else []
-        )
-        baked = LightmapRecords.baked_objects(meshes) if meshes else []
-        with self._keeping_folders(not relocate):
-            return self._planned(
-                ptk.StaleReport(targets=tuple(sorted(set(baked)))),
-                intensity,
-                output_dir,
-            )
-
-    @CoreUtils.undoable(name="Re-bake Lightmaps")
-    def rebake(
-        self,
-        objects=None,
-        packing: Optional[str] = None,
-        relocate: bool = False,
-        **bake_kwargs,
-    ) -> LightmapBakeResult:
-        """Re-bake *objects* the way each was baked, changed or not.
-
-        Mirror of mayatk's. What the bake baseline cannot see -- an albedo or
-        emissive edit, a noisy render -- redone for exactly these objects, as
-        :meth:`rebake_changed` redoes what it can see: each packed, lit and
-        placed as recorded (:meth:`_rebake`), an atlas member written back
-        into its own cell where it fits. Objects with no lightmap yet are left
-        out: :meth:`bake` bakes them. One undo step, as :meth:`bake` is.
-
-        Parameters:
-            objects: Default: the selection (:meth:`rebake_report`).
-            packing / relocate / bake_kwargs: As :meth:`rebake_changed`.
-
-        Returns:
-            :class:`LightmapBakeResult`; ``refused`` when none of *objects*
-            has a lightmap.
-
-        Raises:
-            ValueError: *packing* is not ``None``, ``"atlas"`` or
-                ``"per_object"``.
-        """
-        self._check_rebake_packing(packing)
-        with self._keeping_folders(not relocate):
-            report = self.rebake_report(
-                objects,
-                output_dir=bake_kwargs.get("output_dir"),
-                relocate=relocate,
-                intensity=float(bake_kwargs.get("intensity", 1.0)),
-            )
-            if not report.targets:
-                return LightmapBakeResult(
-                    report=report,
-                    refused="None of these objects is baked yet; Bake them first.",
-                )
-            return self._rebake(report, packing, "Re-bake", bake_kwargs)
-
-    @staticmethod
-    def _check_rebake_packing(packing: Optional[str]) -> None:
-        if packing not in (None, "atlas", "per_object"):
-            raise ValueError(
-                f"packing must be None, 'atlas' or 'per_object', got {packing!r}"
-            )
-
-    def _rebake(
-        self,
-        report,
-        packing: Optional[str],
-        label: str,
-        bake_kwargs: Dict[str, Any],
-    ) -> LightmapBakeResult:
-        """Bake *report*'s targets the way each was RECORDED as baked.
-
-        One :meth:`bake` per way of baking -- packed (atlases first; *packing*
-        forces one way) and lit (the recorded rule, :meth:`_lit_as`; ``None``:
-        none recorded) -- the reflection probe after the last (that way
-        refused, once after the ways, lit as the last that baked). A way refused
-        (its lights all off, say) costs only its own objects: they are
-        reported unbaked and the rest still bake; ``refused`` only when every
-        way was. The shared body of :meth:`rebake_changed` and :meth:`rebake`;
-        the caller holds the folders (:meth:`_keeping_folders`). Mirror of
-        mayatk's.
-        """
-        result = LightmapBakeResult(report=report)
-        if not report.targets:
-            result.refused = report.summary()
-            return result
-        self.logger.info("%s: %s", label, report.summary())
-        for line in report.lines():
-            self.logger.info("  %s", line)
-        recorded = LightmapRecords.bake_state()
-        rules = ptk.BakeBaseline.lighting_rules(recorded)
-        passes: List[Tuple[str, Optional[Dict[str, Any]], List[str]]] = []
-        for target in report.targets:
-            chosen = packing or (recorded["objects"].get(target) or {}).get("packing")
-            chosen = chosen if chosen in ("atlas", "per_object") else "atlas"
-            rule = rules.get(target)
-            same = next((p for p in passes if p[:2] == (chosen, rule)), None)
-            if same is None:
-                passes.append((chosen, rule, [target]))
-            else:
-                same[2].append(target)
-        passes.sort(key=lambda p: p[0] != "atlas")
-
-        bake_kwargs = dict(bake_kwargs)
-        on_progress = bake_kwargs.pop("on_progress", None)
-        cancelled = False
-
-        def tick(done: int, total: int, name: str) -> bool:
-            nonlocal cancelled
-            keep = on_progress(done, total, name)
-            cancelled = cancelled or keep is False
-            return keep
-
-        probe = self.reflection_probe
-        not_baked: List[str] = []
-        part = None
-        lit_last = None  # the rule of the last way that baked
-        try:
-            for i, (chosen, rule, targets) in enumerate(passes):
-                # One probe, of the room as the LAST bake leaves it.
-                self.reflection_probe = probe and i == len(passes) - 1
-                with self._lit_as(rule):
-                    part = self.bake(
-                        targets,
-                        packing=chosen,
-                        on_progress=tick if on_progress is not None else None,
-                        **bake_kwargs,
-                    )
-                self._merge_result(result, part)
-                if part.maps:
-                    lit_last = rule
-                if cancelled:
-                    break
-                if part.refused and not part.maps:
-                    # The objects the refusal did not already report (one
-                    # left nothing to bake names its hidden, excluded, moving).
-                    told = set(part.excluded) | set(part.hidden) | set(part.moving)
-                    missed = [t for t in targets if t not in told]
-                    if missed:
-                        self.logger.warning(
-                            "%s: %d not baked: %s", label, len(missed), part.refused
-                        )
-                    not_baked.extend(missed)
-        finally:
-            self.reflection_probe = probe
-        last_refused = part is not None and not part.maps
-        if probe and not cancelled and result.maps and last_refused:
-            # The probe was the last way's to take, and that way was refused:
-            # taken once, lit as the last way that baked (bake's own guard).
-            try:
-                with self._lit_as(lit_last), self._lighting(list(result.maps)):
-                    with self._staged():
-                        result.probe = self.bake_probe(result.maps)
-            except Exception as e:
-                self.logger.warning("Reflection probe not captured: %s", e)
-        if result.maps:
-            result.refused = None
-            result.unbaked.extend(o for o in not_baked if o not in result.unbaked)
-        result.report = replace(
-            report, in_place=tuple(result.in_place), repack=dict(result.repacked)
-        )
-        return result
-
-    def map_folders(self, objects=None) -> Dict[str, List[str]]:
-        """``{folder: [map file names]}`` -- where the maps *objects* (names)
-        read are on disk (default: every baked object), a map waiting in the
-        session for the save by its home, the folder the save puts it in. A
-        missing map is in none. Mirror of mayatk's."""
-        wanted = None if objects is None else {getattr(o, "name", o) for o in objects}
-        out: Dict[str, List[str]] = {}
-        for name, map_name, path in LightmapRecords._reads():
-            if path and (wanted is None or name in wanted):
-                home = os.path.dirname(LightmapRecords._home(path))
-                names = out.setdefault(os.path.normpath(home), [])
-                if map_name not in names:
-                    names.append(map_name)
-        return out
-
-    def bake_breakdown(self, output_dir: Optional[str] = None, relocate: bool = False):
-        """The file's bake state, map by map -- the Bake State viewer.
-
-        Mirror of mayatk's: every lightmap the file reads and its reflection
-        probe -- the file and its folder, who reads it, its size, which scene
-        file wrote it, and whether it is up to date, missing, or re-bakes (and
-        how) -- with what :meth:`stale_report` would redo and why, and the
-        visible meshes out of the bake (``ptk.StaleReport.doc``). Read-only.
-
-        Parameters:
-            output_dir / relocate: As :meth:`stale_report`.
-        """
-        report = self.stale_report(output_dir=output_dir, relocate=relocate)
-        return report.doc(self._map_records())
-
-    def bake_maps(
-        self,
-        report: Optional["ptk.StaleReport"] = None,
-        output_dir: Optional[str] = None,
-        relocate: bool = False,
-    ) -> List[Dict[str, Any]]:
-        """The lightmaps the file reads, each with its state -- the Lightmap
-        Baker's Manage table (``ptk.StaleReport.map_rows``). Mirror of mayatk's.
-
-        Parameters:
-            report: The dry run the states read; default :meth:`stale_report`
-                with *output_dir* / *relocate*.
-            output_dir / relocate: As :meth:`stale_report`.
-
-        Returns:
-            One dict per map: ``map``, ``path`` (``None`` when missing),
-            ``folder``, ``objects`` (its readers), ``writer`` (the other scene
-            file that wrote it, or ``None``), ``size``, ``probe``, ``state``,
-            ``level`` and ``stale``.
-        """
-        if report is None:
-            report = self.stale_report(output_dir=output_dir, relocate=relocate)
-        return report.map_rows(self._map_records())
-
-    @staticmethod
-    def _map_records() -> List[Dict[str, Any]]:
-        """Every lightmap the file reads, as :meth:`ptk.StaleReport.doc` takes
-        it: file, folder, readers, writer and size; the probe has no readers.
-        A map waiting in the session for the save (``LightmapRecords._stage``)
-        gives the file it becomes then (``saves_to``), and that one's folder.
-        Mirror of mayatk's."""
-        writers = LightmapRecords._writers()
-        rows = []
-        for dep in LightmapRecords.lightmap_dependencies() or []:
-            path = dep.get("path") or None
-            readers = list(dep.get("objects") or [])
-            home = LightmapRecords._home(path) if path else None
-            saves_to = home if home != path else None
-            rows.append(
-                {
-                    "map": dep["map"],
-                    "path": path,
-                    "saves_to": saves_to,
-                    "folder": LightmapRecords._portable_dir(saves_to)
-                    if saves_to
-                    else dep.get("dir"),
-                    "objects": readers,
-                    "writer": LightmapRecords.foreign_writer(dep["map"], writers),
-                    "size": ptk.ImgUtils.get_image_size(path) if path else None,
-                    "probe": not readers,
-                }
-            )
-        return rows
-
     @classmethod
     def _atlas_keys(cls, names) -> Dict[str, str]:
         """``{object name: its atlas group}`` -- the objects one atlas holds
         share a key. Mirror of mayatk's.
 
-        The key is the object's primary material (:meth:`_primary_material`),
+        The key is the object's primary material (``BlenderLightmapHost.primary_material``),
         or the one it duplicates (:meth:`_duplicate_pairs`: the same textures
         by content, mapping and settings): a duplicate material bakes one
         atlas with the material it duplicates, as if it never existed --
@@ -1315,7 +314,7 @@ class LightmapBaker(ptk.LoggingMixin):
         mats = {}
         for name in names:
             obj = bpy.data.objects.get(name)
-            mats[name] = cls._primary_material(obj) if obj is not None else None
+            mats[name] = cls.RECORDS.HOST.primary_material(obj) if obj is not None else None
         into = cls._duplicate_pairs(mats.values())
         return {
             name: into.get(mat, mat) if mat else "__no_material__"
@@ -1335,19 +334,6 @@ class LightmapBaker(ptk.LoggingMixin):
             return {}
         groups = MatUtils.find_materials_with_duplicate_textures(found)
         return {dup.name: group[0].name for group in groups for dup in group[1:]}
-
-    @staticmethod
-    def _merge_result(into: LightmapBakeResult, part: LightmapBakeResult) -> None:
-        """Fold one of :meth:`rebake_changed`'s bakes into its result."""
-        into.maps.update(part.maps)
-        into.rects.update(part.rects)
-        for name in ("excluded", "hidden", "unbaked", "moving", "retired", "in_place"):
-            getattr(into, name).extend(getattr(part, name))
-        into.repacked.update(part.repacked)
-        into.refused = into.refused or part.refused
-        into.cancelled = into.cancelled or part.cancelled
-        into.verdict = part.verdict or into.verdict
-        into.probe = part.probe or into.probe
 
     def _lighting_state(self, scope=None) -> Dict[str, Any]:
         """The lighting a bake of *scope* renders with, as the bake baseline records it.
@@ -1391,70 +377,6 @@ class LightmapBaker(ptk.LoggingMixin):
         return ptk.BakeBaseline.lighting_state(
             lights, world, settings, rule=self._light_rule(lights)
         )
-
-    #: The lighting switches a recorded rule carries, by attribute name.
-    _RULE_SWITCHES: Tuple[str, ...] = (
-        "include_scene_lights",
-        "include_environment",
-        "include_hidden_lights",
-    )
-
-    def _light_rule(self, ids) -> Dict[str, Any]:
-        """The rule a bake lights by, as the baseline records it (``@rule``).
-
-        The lighting switches, and with Include Scene Lighting off the
-        Scope's lights by id (*ids*: those the bake resolved, the environment
-        not among them) -- what :meth:`_lit_as` re-applies, so a re-bake and
-        a dry run read the lights this bake did. Inside :meth:`_lit_as`, the
-        rule in force, as recorded. Mirror of mayatk's: one shape in both.
-        """
-        held = getattr(self, "_rule", None)
-        if held is not None:
-            return dict(held)
-        rule: Dict[str, Any] = {k: bool(getattr(self, k)) for k in self._RULE_SWITCHES}
-        rule["scope"] = None if self.include_scene_lights else sorted(ids)
-        return rule
-
-    @contextlib.contextmanager
-    def _keeping_folders(self, keep: bool = True):
-        """Place each map the bakes in this block rewrite in the folder it is
-        in now -- handed back after. How a re-bake updates a bake where it
-        lies: the output folder takes only a map with no file yet
-        (:meth:`_homes`). *keep* ``False`` leaves the bake's folders as they
-        are (a re-bake told to relocate). Mirror of mayatk's."""
-        held = self._keep_folders
-        self._keep_folders = bool(keep)
-        try:
-            yield
-        finally:
-            self._keep_folders = held
-
-    @contextlib.contextmanager
-    def _lit_as(self, rule: Optional[Dict[str, Any]]):
-        """Light the bakes in this block by a recorded *rule* -- handed back after.
-
-        Its switches (:attr:`_RULE_SWITCHES`), whatever this baker's say, and
-        with Include Scene Lighting off its Scope's lights by id
-        (:meth:`_bake_lights`), whatever a bake is handed: how a re-bake
-        lights each object the way it was baked, and a dry run reads the
-        lights that bake used. ``None`` (no rule recorded): this baker's own.
-        Mirror of mayatk's.
-        """
-        if not rule:
-            yield
-            return
-        was = {k: getattr(self, k) for k in self._RULE_SWITCHES}
-        held = getattr(self, "_rule", None)
-        try:
-            for k in self._RULE_SWITCHES:
-                if k in rule:
-                    setattr(self, k, bool(rule[k]))
-            self._rule = dict(rule)
-            yield
-        finally:
-            for k, value in was.items():
-                setattr(self, k, value)
-            self._rule = held
 
     #: A light's RNA values that are bookkeeping, not light (:meth:`_rna_values`).
     _NOT_LIGHT: Tuple[str, ...] = ("name", "use_fake_user", "use_extra_user")
@@ -1525,7 +447,7 @@ class LightmapBaker(ptk.LoggingMixin):
         JSON-plain, so the baseline can digest and compare them. Read-only
         values (users, flags Blender keeps for itself) are not authored and
         are left out, as are pointers, collections and a deprecated value
-        (reading one warns; the node-tree flag of 5.x is pinned anyway).
+        (reading one warns; a node tree's ``use_nodes`` is pinned anyway).
         """
         values: Dict[str, Any] = {}
         for prop in struct.bl_rna.properties:
@@ -1609,11 +531,9 @@ class LightmapBaker(ptk.LoggingMixin):
     # The reflection probe -- the room the bake lit, as an HDR
     # ------------------------------------------------------------------
 
-    #: The probe's width bounds in texels (its height is half): half the bake's
-    #: resolution, so it follows the tier -- 512 for mobile, 1024 for desktop.
-    PROBE_WIDTH_RANGE: Tuple[int, int] = (256, 1024)
-
-    def bake_probe(self, maps: Optional[Dict[str, str]] = None) -> Optional[str]:
+    def bake_probe(
+        self, maps: Optional[Dict[str, str]] = None, room: List[str] = ()
+    ) -> Optional[str]:
         """Capture the room the file's bake lit as a reflection probe, and record it.
 
         Mirror of mayatk's. What a lightmap cannot hold: a lightmap is diffuse
@@ -1660,6 +580,7 @@ class LightmapBaker(ptk.LoggingMixin):
                 folder most of them did, and their objects are the room
                 whether or not they are recorded yet. Default: the first
                 folder the file's recorded maps are found in.
+            room: Static meshes no map marks: what a bake left unbaked.
 
         Returns:
             The probe's path, or ``None`` when nothing baked shows in the
@@ -1692,8 +613,8 @@ class LightmapBaker(ptk.LoggingMixin):
         # The Exclude set is the room too: static, in the bake's render.
         baked += [
             obj.name
-            for obj in LightmapExcludeSet.meshes()
-            if obj.name not in baked and obj.name not in isolated and shows(obj)
+            for obj in [*LightmapExcludeSet.meshes(), *map(bpy.data.objects.get, room)]
+            if shows(obj) and obj.name not in baked and obj.name not in isolated
         ]
         room = self._staying(baked)  # what moves is no room: the probe is placed over it
         baked = [n for n in baked if n in room]
@@ -1773,17 +694,6 @@ class LightmapBaker(ptk.LoggingMixin):
         conversion Blender's glTF and FBX exporters both make."""
         x, y, z = (float(c) for c in point)
         return [x, z, 0.0 - y]  # never -0.0 for a y of 0
-
-    @staticmethod
-    def _probe_folder(maps: Optional[Dict[str, str]]) -> Optional[str]:
-        """The folder most of *maps* landed in, else the file's first lightmap folder."""
-        from collections import Counter
-
-        folders = Counter(os.path.dirname(path) for path in (maps or {}).values())
-        if folders:
-            return folders.most_common(1)[0][0]
-        found = LightmapRecords.search_dirs()
-        return found[0] if found else None
 
     def preflight(self, objects=None) -> Optional[str]:
         """Why this file cannot bake *objects* now, or ``None`` (mirror of mayatk's).
@@ -1901,58 +811,8 @@ class LightmapBaker(ptk.LoggingMixin):
         walk(view_layer.layer_collection, True)
         return names
 
-    def bake_verdict(self, paths) -> Optional[str]:
-        """A warning about a finished bake's level, or ``None`` when it is plausible.
-
-        Both directions, because a lightmap has no correct ABSOLUTE level and
-        each failure is a *successful* render of a wrong scene: nothing
-        upstream errors, and the artist otherwise finds out in the web preview,
-        where it reads as a pipeline bug. The unlit half catches a room no
-        light reached (the default world alone bakes ~0.05); the blown half was
-        missing until a Maya-bridge send crossed at 5.4e8 W per fixture,
-        saturated every atlas at the half-float ceiling and reported success
-        (mayatk CHANGELOG 2026-08-29). Measured by
-        :meth:`peak_level`; logged with a light audit, so a bad result carries
-        its own diagnosis. Mirror of mayatk's, its lines and words included.
-        """
-        try:
-            peak = self.peak_level(paths)
-        except Exception:  # the check must never break a finished bake
-            return None
-        if peak is None:
-            return None
-        _path, mean, saturated = peak
-        if mean < self.UNLIT_BAKE_MEAN:
-            self.logger.warning(
-                "Bake is essentially UNLIT (brightest map mean %.4f, expected "
-                "1.0+). The bake renders the scene's own lights: check light "
-                "power (W) and that the lights are visible to the RENDER (not "
-                "just the viewport) -- the default gray world alone bakes about "
-                "0.05, and an emissive material lights a Cycles bake only while "
-                "its object is render-visible.\n"
-                "Scene lights at bake time:\n%s",
-                mean,
-                self._light_audit(getattr(self, "_last_lit", None)),
-            )
-            return "bake is essentially UNLIT — check light power (see the console)."
-        if mean >= self.BLOWN_BAKE_MEAN:
-            self.logger.warning(
-                "Bake is BLOWN OUT (brightest map mean %.4g%s). A lightmap is "
-                "scene-relative irradiance and should land within a few multiples "
-                "of 1.0 whatever the exposure, so this is a light-POWER problem "
-                "rather than a bright room.\nScene lights at bake time:\n%s",
-                mean,
-                ", %.0f%% of it at the half-float ceiling — data lost"
-                % (saturated * 100.0)
-                if saturated > 0.001
-                else "",
-                self._light_audit(getattr(self, "_last_lit", None)),
-            )
-            return "bake is BLOWN OUT — check light power (see the console)."
-        return None
-
     @staticmethod
-    def _light_audit(plan: Optional[_BakeLights] = None) -> str:
+    def _light_audit(plan: Optional["LightmapBaker._BakeLights"] = None) -> str:
         """One line per light the bake renders with: the attrs that decide whether it is lit.
 
         Attached to the level verdict and the lights-off refusal so a dark
@@ -2123,6 +983,7 @@ class LightmapBaker(ptk.LoggingMixin):
         size: Optional[Any] = None,
         heal: bool = True,
         claims: Optional[Dict[str, Any]] = None,
+        in_render: List[str] = (),
     ) -> Dict[str, str]:
         """Bake one HDR lightmap per object into the lightmap UV channel.
 
@@ -2157,8 +1018,11 @@ class LightmapBaker(ptk.LoggingMixin):
                 objects read, which no map of this bake may take (forwarded to
                 :meth:`TextureBaker.bake`). ``None`` for maps that are not
                 deliverables: an atlas's tiles, baked into a work dir.
+            in_render: Meshes that get no map and light the rest all the same:
+                the ones :meth:`bake_atlas` found no lightmap UVs on.
 
-        Returns ``{object_name: lightmap_path}`` for each successful bake.
+        Returns ``{object_name: lightmap_path}`` for each successful bake. An
+        object without lightmap UVs is not among them (:meth:`_layouts`).
         """
         meshes = TextureBaker.resolve_meshes(objects)
         if not meshes:
@@ -2173,7 +1037,14 @@ class LightmapBaker(ptk.LoggingMixin):
 
         uv_set = uv_set or LIGHTMAP_UV_SET
         if create_uvs:
-            UvUtils.create_lightmap_uvs(meshes, uv_set=uv_set, quiet=True)
+            UvUtils.create_lightmap_uvs(meshes, uv_set=uv_set, map_size=self.resolution, quiet=True)
+
+        # Each object's own lightmap UV layer, whatever its name.
+        layouts, _without = self._layouts(meshes, uv_set)
+        if not layouts:
+            return {}
+        room = TextureBaker.resolve_meshes([*meshes, *in_render])
+        meshes = [obj for obj in meshes if obj.name in layouts]
 
         # Every target in the render of every other's: a bake's whole list
         # reaches here once, whether its maps ship apart or as one atlas --
@@ -2194,13 +1065,13 @@ class LightmapBaker(ptk.LoggingMixin):
         # The scene's lights as this bake renders them (:meth:`_lighting`):
         # already set by the entry point that was handed the Scope, else set
         # here from the meshes (and what is under them).
-        with self._lighting(meshes), self._white_card() as card:
+        with self._lighting(room), self._white_card() as card:
             for members, keep in passes:
                 if cancelled:
                     break
                 # The whole bake's targets stay static in every pass: one not
                 # isolated is not baked before until the commit at the end.
-                with self._out_of_render(meshes, isolated, keep):
+                with self._out_of_render(room, isolated, keep):
                     result.update(
                         self._texture_baker.bake(
                             members,
@@ -2215,11 +1086,7 @@ class LightmapBaker(ptk.LoggingMixin):
                             prefix=prefix,
                             suffix=suffix,
                             margin=margin,
-                            # Per-object: target the object's own lightmap UV
-                            # (robust to a pre-existing, differently-named
-                            # lightmap layer; falls back to the standard set
-                            # name).
-                            uv_set=lambda o: UvUtils.find_lightmap_uv_set(o) or uv_set,
+                            uv_set=lambda o: layouts[o.name],
                             stem=stem,
                             size=size,
                             on_progress=(
@@ -2255,6 +1122,15 @@ class LightmapBaker(ptk.LoggingMixin):
                     on_progress(i, len(result), f"{name} (finishing)")
                 self._heal_dead_texels(path)
         return result
+
+    def _layouts(self, meshes: List[Any], uv_set: str) -> Tuple[Dict[str, str], List[str]]:
+        """``({object name: its lightmap UV layer}, [names without one])``, the
+        latter named in the log (``ptk.BakeBaseline.layouts``)."""
+        rows = [
+            (obj.name, UvUtils.find_lightmap_uv_set(obj), obj.data.uv_layers.keys())
+            for obj in meshes
+        ]
+        return ptk.BakeBaseline.layouts(rows, uv_set, self.logger)
 
     # ------------------------------------------------------------------
     # Atlas consolidation ("Atlas by Material" packing — cmb002 index 1)
@@ -2349,7 +1225,7 @@ class LightmapBaker(ptk.LoggingMixin):
         claims: Optional[Dict[str, Any]] = None,
         intensity: float = 1.0,
         **kwargs,
-    ) -> _AtlasBake:
+    ) -> "LightmapBaker._AtlasBake":
         """:meth:`bake_atlas`, with what :meth:`bake` records beside the maps.
 
         *intensity* is scaled into what this writes, once: an atlas laid out
@@ -2357,7 +1233,7 @@ class LightmapBaker(ptk.LoggingMixin):
         it lands -- the atlas around it carries it already. Mirror of
         mayatk's.
         """
-        done = _AtlasBake()
+        done = self._AtlasBake()
         # What was handed stays the Scope its lights are read from (:meth:`_lighting`).
         scope = self._handed(objects)
         targets = self.bake_targets(scope)
@@ -2372,13 +1248,20 @@ class LightmapBaker(ptk.LoggingMixin):
         create_uvs = kwargs.pop("create_uvs", True)
         uv_set = kwargs.get("uv_set") or LIGHTMAP_UV_SET
 
-        def prepare(names: List[str]) -> None:
+        without: List[str] = []  # no layout: they take no cell, and stay in the render
+
+        def prepare(names: List[str]) -> List[str]:
             meshes = TextureBaker.resolve_meshes(names)
             LightmapRecords.migrate_legacy([obj.name for obj in meshes])
             if create_uvs:
-                UvUtils.create_lightmap_uvs(meshes, uv_set=uv_set, quiet=True)
+                UvUtils.create_lightmap_uvs(meshes, uv_set=uv_set, map_size=self.resolution, quiet=True)
+            layouts, missing = self._layouts(meshes, uv_set)
+            without.extend(missing)
+            return list(layouts)
 
-        prepare(targets)
+        targets = prepare(targets)
+        if not targets:
+            return done
         output_dir = output_dir or TextureBaker.default_output_dir(self.OUTPUT_SUBDIR)
         if claims is None:
             claims = LightmapRecords.claims()
@@ -2400,7 +1283,7 @@ class LightmapBaker(ptk.LoggingMixin):
             for name, why in placing.repack.items():
                 self.logger.info("%s: re-packed whole -- %s", name, why)
             if placing.expand:
-                extra, excluded, moving = self._targets(placing.expand)
+                extra, _hidden, excluded, moving = self._targets(placing.expand)
                 excluded = excluded + moving
                 if excluded:
                     self.logger.warning(
@@ -2411,7 +1294,7 @@ class LightmapBaker(ptk.LoggingMixin):
                         ", ".join(excluded),
                     )
                 if extra:
-                    prepare(extra)
+                    extra = prepare(extra)
                     if homes is not None:
                         homes.update(self._homes(extra) or {})
                     targets = targets + extra
@@ -2460,6 +1343,7 @@ class LightmapBaker(ptk.LoggingMixin):
                 # deliverables, against the file's claims.
                 claims=None,
                 create_uvs=False,  # built above, before the plan
+                in_render=without,
                 **kwargs,
             )
             if not baked:
@@ -2529,204 +1413,6 @@ class LightmapBaker(ptk.LoggingMixin):
             done.cells.update(self._plan_cells(plan, packed))
         return done
 
-    def _plan_cells(
-        self,
-        plan: Dict[str, List[Tuple[str, List[float]]]],
-        packed: Dict[str, Tuple[str, List[float]]],
-    ) -> Dict[str, Dict[str, Any]]:
-        """``{object: {"cell", "extent", "size", "packing"}}`` for the bake baseline.
-
-        Each packed object's plan cell, the :meth:`_atlas_extent` it was sized
-        for and the atlas size -- what a later bake checks before writing it
-        back in place (:meth:`_in_place_plan`). A group whose members did not
-        land in one file (its pack failed, each kept its own map) is recorded
-        per-object, with no cell. Mirror of mayatk's.
-        """
-        import bpy
-
-        cells: Dict[str, Dict[str, Any]] = {}
-        for entries in plan.values():
-            files = {packed[n][0] for n, _rect in entries if n in packed}
-            for name, rect in entries:
-                if name not in packed:
-                    continue
-                if len(files) == 1:
-                    cells[name] = {
-                        "cell": [float(v) for v in rect],
-                        "extent": [
-                            float(v)
-                            for v in self._atlas_extent(bpy.data.objects.get(name))
-                        ],
-                        "size": int(self.resolution),
-                        "packing": "atlas",
-                    }
-                else:
-                    cells[name] = {
-                        "packing": "per_object",
-                        "size": int(self.resolution),
-                    }
-        return cells
-
-    #: How far, per axis, a re-baked object's atlas extent may drift from the
-    #: one its cell was sized for and still be written back into it
-    #: (``ptk.BakeBaseline.cell_fits``); ``None`` is the baseline's own
-    #: ``CELL_TOLERANCE`` (10%). Mirror of mayatk's.
-    _IN_PLACE_TOLERANCE: Optional[float] = None
-
-    def _in_place_plan(
-        self,
-        targets: List[str],
-        intensity: Optional[float] = None,
-        folders: Optional[Dict[str, str]] = None,
-        expand: bool = True,
-    ) -> _InPlacePlan:
-        """Which *targets* write back into their own atlas cells -- the one decision point.
-
-        Mirror of mayatk's. Each atlas group (:meth:`_atlas_keys`) is decided
-        whole, against the atlases it owns (:meth:`_atlas_files`) -- an
-        atlas is the group's most of whose readers are. One that owns none
-        bakes as any group does. One that owns ONE goes in place when every
-        target of it can (:meth:`_in_place_refusal`): the atlas is on disk at
-        this bake's :attr:`resolution` and in the folder the bake writes the
-        group to, every object reading it has a recorded cell (the bake
-        baseline, :meth:`LightmapRecords.bake_state`) at the intensity this
-        bake applies, and each target reads it already and still fits its
-        cell. An atlas another file wrote (a Save As copy's source,
-        :meth:`LightmapRecords.foreign_writer`) goes in place too, into this
-        file's own copy of it (``forks``): the source keeps its file.
-
-        Otherwise -- or when the group owns two atlases, a split an earlier
-        partial bake left, or a duplicate material baked before it was one
-        group with what it duplicates (a map an atlas bake gave a group of one
-        counts; :meth:`_splits`) -- its WHOLE group re-bakes into a
-        fresh layout: with
-        *expand*, every object reading those atlases whose primary material is
-        still the group's joins the bake (``repack`` says why, once). That
-        heals a legacy split, and a legacy atlas baked before cells were
-        recorded, once; their next partial re-bake goes in place.
-
-        Read-only: nothing is baked or written.
-
-        Parameters:
-            targets: The mesh object names the bake renders.
-            intensity: The multiplier the bake applies; ``None`` does not ask
-                (the dry run, which does not know it).
-            folders: ``{target: folder}`` the bake writes each to; ``None``
-                does not ask.
-            expand: Whether a group that cannot go in place brings its other
-                members into the bake (a pack of maps already rendered cannot).
-        """
-        plan = _InPlacePlan()
-        if not targets:
-            return plan
-        targets = list(dict.fromkeys(getattr(t, "name", t) for t in targets))
-        found = self._atlas_files(targets)
-        if found is None:
-            return plan  # every map is its object's own
-        markers, entries, group = found.markers, found.entries, found.group
-        by_file, spelled, lone = found.by_file, found.spelled, found.lone
-        chosen = set(targets)
-        for key in dict.fromkeys(group[t] for t in targets):
-            files = sorted(found.owned.get(key, ()))
-            if not files or (len(files) == 1 and files[0] in lone):
-                continue
-            members = [t for t in targets if group[t] == key]
-            if len(files) > 1:
-                why = (
-                    f"{len(files)} atlases split this material ("
-                    + ", ".join(os.path.basename(spelled[f]) for f in files)
-                    + ")"
-                )
-            elif set(by_file[files[0]]) <= chosen:
-                # In place pays only for a partial re-bake (twin of mayatk's).
-                why = "every object reading it re-bakes: laid out afresh"
-            else:
-                why = self._in_place_refusal(
-                    spelled[files[0]],
-                    members,
-                    by_file[files[0]],
-                    entries,
-                    markers,
-                    intensity,
-                    folders,
-                )
-            if why is None:
-                atlas = spelled[files[0]]
-                plan.in_place[atlas] = members
-                plan.readers[atlas] = list(by_file[files[0]])
-                writer = LightmapRecords.foreign_writer(os.path.basename(atlas))
-                if writer:  # a Save As copy's source still reads it
-                    plan.forks[atlas] = writer
-                for reader in by_file[files[0]]:
-                    plan.entries[reader] = entries[reader]
-                    plan.rects[reader] = [
-                        float(v)
-                        for v in markers[reader].get(
-                            "scaleOffset", self._IDENTITY_SCALE_OFFSET
-                        )
-                    ]
-                continue
-            extra = list(
-                dict.fromkeys(
-                    r
-                    for f in files
-                    for r in by_file[f]
-                    if r not in chosen and group[r] == key
-                )
-            )
-            if expand and extra:
-                n = len(extra)
-                why += f"; its {n} other member{'s' if n != 1 else ''} re-bake with it"
-                plan.expand.extend(r for r in extra if r not in plan.expand)
-            for f in files:
-                plan.repack[os.path.basename(spelled[f])] = why
-        return plan
-
-    def _atlas_files(
-        self, objects: List[str] = ()
-    ) -> Optional["ptk.BakeBaseline.AtlasFiles"]:
-        """The atlases the file's objects read and the atlas group owning
-        each, with *objects*' groups read beside theirs; ``None`` when every
-        map is its object's own (nothing to write into, nothing split).
-        Mirror of mayatk's.
-
-        Each atlas is the group's most of its readers belong to: a reader
-        whose material changed since (Texture Combine's merge, a reassigned
-        object) is new to its NEW group's atlas, never the owner of its old.
-        Groups are :meth:`_atlas_keys`', so a duplicate material owns the map
-        it baked beside the one of the material it duplicates -- a split.
-        Read-only.
-        """
-        markers = {obj.name: info for obj, info in LightmapRecords._marker_records()}
-        path_of = {name: p for name, _n, p in LightmapRecords._reads() if p}
-        return ptk.BakeBaseline.atlas_files(
-            markers, path_of, LightmapRecords.bake_state(), self._atlas_keys, objects
-        )
-
-    def _splits(self) -> Dict[str, Tuple[List[str], List[str]]]:
-        """``{atlas group: (map paths, objects)}`` -- each group that reads
-        more than one map (a duplicate material baked apart before
-        :meth:`_atlas_keys` grouped it with what it duplicates): its maps,
-        most-read first, and the group's objects reading them. What
-        :meth:`combine` packs into one atlas, and what the Manage table names
-        *split*. Read-only. Mirror of mayatk's."""
-        found = self._atlas_files()
-        return {} if found is None else found.splits()
-
-    def _split_fields(self) -> Dict[str, Dict[str, Tuple[str, ...]]]:
-        """``ptk.StaleReport``'s ``split`` and ``split_materials`` from
-        :meth:`_splits`: each split map's group maps, and the materials its
-        objects use -- more than one is a duplicate still in the file. Mirror
-        of mayatk's."""
-        split: Dict[str, Tuple[str, ...]] = {}
-        materials: Dict[str, Tuple[str, ...]] = {}
-        for paths, readers in self._splits().values():
-            names = tuple(os.path.basename(p) for p in paths)
-            used = tuple(sorted(set(self._materials_of(readers))))
-            for name in names:
-                split[name], materials[name] = names, used
-        return {"split": split, "split_materials": materials}
-
     @classmethod
     def _materials_of(cls, names) -> List[str]:
         """The primary material name of each object named in *names* that has one."""
@@ -2735,143 +1421,16 @@ class LightmapBaker(ptk.LoggingMixin):
         out = []
         for name in names:
             obj = bpy.data.objects.get(name)
-            mat = cls._primary_material(obj) if obj is not None else None
+            mat = cls.RECORDS.HOST.primary_material(obj) if obj is not None else None
             if mat:
                 out.append(mat)
         return out
-
-    def _in_place_refusal(
-        self,
-        atlas: str,
-        members: List[str],
-        readers: List[str],
-        entries: Dict[str, Dict[str, Any]],
-        markers: Dict[str, Dict[str, Any]],
-        intensity: Optional[float],
-        folders: Optional[Dict[str, str]],
-    ) -> Optional[str]:
-        """Why *members* cannot be written back into their cells of *atlas*, or ``None``.
-
-        The checks :meth:`_in_place_plan` documents, cheapest first, the
-        first that fails worded for the log and the report. Mirror of mayatk's.
-        """
-        import bpy
-
-        name = os.path.basename(atlas)
-        res = int(self.resolution)
-        size = ptk.ImgUtils.get_image_size(atlas)
-        if not size:
-            return f"{name} cannot be read"
-        if tuple(size) != (res, res):
-            return f"it is {size[0]} x {size[1]} px, this bake {res} px"
-        if folders:
-            home = os.path.normcase(
-                os.path.dirname(os.path.abspath(LightmapRecords._home(atlas)))
-            )
-            wanted = {
-                os.path.normcase(os.path.abspath(folders[m]))
-                for m in members
-                if folders.get(m)
-            }
-            if wanted and wanted != {home}:
-                return "this bake writes its maps to another folder"
-        untracked = [r for r in readers if not (entries.get(r) or {}).get("cell")]
-        if untracked:
-            return (
-                f"{len(untracked)} of its {len(readers)} readers have no recorded "
-                "cell (baked before change tracking)"
-            )
-        other = [
-            r
-            for r in readers
-            if entries[r].get("packing") != "atlas"
-            or entries[r].get("size") != res
-            or entries[r].get("map") != name.lower()
-        ]
-        if other:
-            return f"{len(other)} of its readers were recorded against another map"
-        if intensity is not None:
-            for reader in readers:
-                was = float(markers[reader].get("intensity", 1.0))
-                if abs(was - float(intensity)) > 1e-6 * max(1.0, abs(was)):
-                    return f"it holds intensity {was:g}, this bake {float(intensity):g}"
-        for member in members:
-            if member not in readers:
-                return f"{member} is new to it"
-            recorded = entries[member]["extent"]
-            now = [float(v) for v in self._atlas_extent(bpy.data.objects.get(member))]
-            if not ptk.BakeBaseline.cell_fits(recorded, now, self._IN_PLACE_TOLERANCE):
-                area = (now[0] * now[1]) / max(
-                    (recorded or [1.0, 1.0])[0] * (recorded or [1.0, 1.0])[1], 1e-12
-                )
-                return f"{member}: its cell no longer fits ({area - 1.0:+.0%} area)"
-        return None
-
-    def _write_in_place(
-        self,
-        atlas: str,
-        tiles: Dict[str, str],
-        placing: _InPlacePlan,
-        intensity: float = 1.0,
-        regions: Optional[Dict[str, Tuple[float, float, float, float]]] = None,
-        claims: Optional[Dict[str, FrozenSet[str]]] = None,
-        used: Optional[set] = None,
-    ) -> Dict[str, Tuple[str, List[float]]]:
-        """:meth:`_pack_in_place` -- into this file's own copy of an atlas
-        another file wrote (:attr:`_InPlacePlan.forks`, a Save As copy's
-        source), whose file stays as it was: every reader here then reads
-        the copy (``LightmapRecords.fork_lightmap``). The one way every
-        in-place write goes, so none writes a file another file reads -- nor
-        the one the .blend on disk reads: the atlas, cells and all, is written
-        to the session until the file is saved (``LightmapRecords._stage``).
-
-        A fork's name is the bake's once chosen: taken in *used* (the paths
-        this bake has named) and claimed by its readers in *claims* (mutated),
-        which were read before the copy existed -- so neither the next fork
-        nor :meth:`pack_atlas`'s groups, handed the same two, can name an
-        atlas of their own onto it. Mirror of mayatk's.
-
-        Raises:
-            Whatever :meth:`_pack_in_place` raises; nothing is re-stamped.
-        """
-        dest = LightmapRecords._stage(atlas)
-        forked = atlas in placing.forks
-        if forked:
-            if claims is None:
-                claims = LightmapRecords.claims()
-            dest = self._unique_atlas_path(
-                LightmapRecords._pending().folder(os.path.dirname(atlas)),
-                os.path.splitext(os.path.basename(atlas))[0],
-                set() if used is None else used,
-                claims=claims,
-                owners=placing.readers[atlas],
-            )
-        written = self._pack_in_place(
-            atlas, tiles, placing, intensity, regions, dest=dest
-        )
-        if written and forked:
-            key = os.path.basename(dest).lower()
-            claims[key] = claims.get(key, frozenset()) | frozenset(
-                placing.readers[atlas]
-            )
-        if written and os.path.basename(dest) != os.path.basename(atlas):
-            LightmapRecords.fork_lightmap(
-                os.path.basename(atlas), os.path.basename(dest)
-            )
-            self.logger.info(
-                "%s was written by %s: copied to %s, which its readers here "
-                "now read; the original is as it was.",
-                os.path.basename(atlas),
-                placing.forks[atlas],
-                os.path.basename(dest),
-            )
-        return written
 
     def _pack_in_place(
         self,
         atlas: str,
         tiles: Dict[str, str],
-        placing: _InPlacePlan,
+        placing: "LightmapBaker._InPlacePlan",
         intensity: float = 1.0,
         regions: Optional[Dict[str, Tuple[float, float, float, float]]] = None,
         dest: Optional[str] = None,
@@ -2968,33 +1527,6 @@ class LightmapBaker(ptk.LoggingMixin):
             n: (dest, self._onto_layout(self._aimed_rect(rect, bounds), n, regions))
             for n, (rect, bounds) in zip(names, published)
         }
-
-    def _cells_mask(self, cells: List[List[float]]) -> Any:
-        """``(resolution, resolution)`` bool, rows top-down: the texels of *cells*
-        -- exact (``ptk.ImgUtils.atlas_pixel_rects``, the rounding placement
-        uses), clamped to the frame both ways. Mirror of mayatk's."""
-        import numpy as np
-
-        mask = np.zeros((self.resolution, self.resolution), dtype=bool)
-        h, w = mask.shape
-        for row0, row1, col0, col1 in ptk.ImgUtils.atlas_pixel_rects(
-            cells, self.resolution
-        ):
-            mask[
-                max(row0, 0) : min(max(row1, 0), h), max(col0, 0) : min(max(col1, 0), w)
-            ] = True
-        return mask
-
-    @staticmethod
-    def _edges_in_atlas(edges, rect):
-        """:meth:`_boundary_edges` rows with their UVs taken through *rect* --
-        atlas space, so members with different rects can be matched as one.
-        Mirror of mayatk's."""
-        sx, sy, ox, oy = (float(v) for v in rect)
-        out = edges.copy()
-        out[:, [6, 8]] = edges[:, [6, 8]] * sx + ox
-        out[:, [7, 9]] = edges[:, [7, 9]] * sy + oy
-        return out
 
     @staticmethod
     def _reload_images(path: str) -> List[str]:
@@ -3117,21 +1649,6 @@ class LightmapBaker(ptk.LoggingMixin):
                 )
             plan[key] = [(n, [float(v) for v in rect]) for n, rect in zip(group, rects)]
         return plan
-
-    #: Smallest atlas cell, in texels per axis (mirror of mayatk's).
-    _ATLAS_MIN_TEXELS: int = 4
-
-    #: The slot grid every atlas cell's padded slot lies on: the 4 x 4 blocks BC6H /
-    #: UASTC / ASTC encode, so no block mixes two objects' light (mirror of mayatk's).
-    _ATLAS_BLOCK: int = 4
-
-    #: Island coverage assumed for an object with no lightmap layer yet.
-    _UNWRAP_FILL: float = 0.75
-
-    #: A fresh pack re-lays the lightmap layers that are its own to move
-    #: (:meth:`_refittable`) to the cells it plans for them (twin of mayatk's).
-    #: Off: every layer keeps its shape.
-    refit_layouts: bool = True
 
     def _refittable(self, obj) -> bool:
         """Whether *obj*'s lightmap layer is this baker's to re-lay (twin of
@@ -3264,6 +1781,7 @@ class LightmapBaker(ptk.LoggingMixin):
         to that box's shape on the surface (``ptk.ImgUtils.uv_axis_scale``), so a layout
         stretched to fill its square still gets square texels on the mesh.
         """
+        obj = self.RECORDS.HOST.node(obj)
         area = self._surface_area(obj) if obj is not None else 1.0
         tris = points = None
         if obj is not None:
@@ -3278,27 +1796,6 @@ class LightmapBaker(ptk.LoggingMixin):
             max_coverage=self._CROP_MAX_COVERAGE,
             fill=self._UNWRAP_FILL,
         )
-
-    def plan_sizes(
-        self, plan: Dict[str, List[Tuple[str, List[float]]]]
-    ) -> Dict[str, Tuple[int, int]]:
-        """``{object_name: (width, height)}`` — the pixel footprint each object occupies.
-
-        The cell each tile is fitted into: assembling the atlas resizes each tile's island
-        into these dimensions, so :meth:`bake_atlas` renders a full-coverage island at
-        exactly this size and a partial one only as far above it as its crop takes
-        (:meth:`_tile_size`). Derived through ``ptk.ImgUtils.atlas_pixel_rects``, the same
-        rounding SSoT :meth:`_assemble_atlas_exr` places with, so a full-coverage tile
-        never needs rescaling.
-        """
-        sizes: Dict[str, Tuple[int, int]] = {}
-        for entries in plan.values():
-            pixel_rects = ptk.ImgUtils.atlas_pixel_rects(
-                [rect for _n, rect in entries], self.resolution
-            )
-            for (name, _rect), (row0, row1, col0, col1) in zip(entries, pixel_rects):
-                sizes[name] = (max(1, col1 - col0), max(1, row1 - row0))
-        return sizes
 
     def _tile_size(
         self, obj, cell: Optional[Tuple[int, int]]
@@ -3342,10 +1839,6 @@ class LightmapBaker(ptk.LoggingMixin):
         flat = tris.reshape(-1, 2)
         (u0, v0), (u1, v1) = flat.min(axis=0), flat.max(axis=0)
         return (float(u0), float(v0), float(u1), float(v1))
-
-    def _atlas_gutter(self) -> int:
-        """Bleed margin (px) freed around each rect, scaled to the atlas resolution."""
-        return max(2, self.resolution // 256)
 
     def pack_atlas(
         self,
@@ -3525,22 +2018,6 @@ class LightmapBaker(ptk.LoggingMixin):
                             self._onto_layout(self._IDENTITY_SCALE_OFFSET, n, regions),
                         )
         return out
-
-    @staticmethod
-    def _to_region_rect(region: Tuple[float, float, float, float]) -> List[float]:
-        """The ``scaleOffset`` taking layout uv into *region*'s own 0-1 frame."""
-        u0, v0, u1, v1 = region
-        su, sv = u1 - u0, v1 - v0
-        return [1.0 / su, 1.0 / sv, -u0 / su, -v0 / sv]
-
-    @classmethod
-    def _onto_layout(cls, rect, name, regions) -> List[float]:
-        """*rect*, which maps the map *name*'s own 0-1 (its region's, when
-        *regions* names it), as the binding the engine applies to LAYOUT uv
-        (twin of mayatk ``_pack_group``'s ``onto_layout``)."""
-        if not regions or name not in regions:
-            return list(rect)
-        return list(ptk.ImgUtils.compose_rect(rect, cls._to_region_rect(regions[name])))
 
     @classmethod
     def _in_region(cls, bbox, region):
@@ -3734,82 +2211,6 @@ class LightmapBaker(ptk.LoggingMixin):
         used.add(LightmapRecords._home(dst))
         return dst
 
-    @staticmethod
-    def _move_into_place(source: str, destination: str) -> None:
-        """Move *source* onto *destination*, never deleting what is there first.
-
-        ``ptk.FileUtils.move_file`` replaces it in one rename (across volumes it
-        stages the source beside it and swaps it in), so a failure leaves the
-        destination's old file as it was -- the object keeps its map -- and a
-        swap that fails puts the source back, for the caller's next name.
-        Mirror of mayatk's.
-
-        Raises:
-            OSError: The move or the swap failed; *destination* is untouched.
-        """
-        destination = os.path.abspath(destination)
-        ptk.FileUtils.move_file(
-            source, os.path.dirname(destination), new_name=os.path.basename(destination)
-        )
-
-    def _bake_folders(
-        self,
-        targets: List[str],
-        output_dir: Optional[str] = None,
-        homes: Optional[Dict[str, str]] = None,
-    ) -> Dict[str, str]:
-        """``{target: folder}`` -- where a bake of *targets* writes each map.
-
-        Its entry in *homes* (:meth:`_homes`, read here when ``None``: the
-        folder its map is in while a re-bake keeps folders, else its texture
-        folder under :attr:`beside_textures`), else *output_dir* (``None``:
-        the bake's default). One answer for the bake's in-place plan and the
-        dry run's (:meth:`_in_place_plan`'s *folders*). Mirror of mayatk's.
-
-        Raises:
-            ValueError: *output_dir* is ``None`` and the file has no project.
-        """
-        output_dir = output_dir or TextureBaker.default_output_dir(self.OUTPUT_SUBDIR)
-        if homes is None:
-            homes = self._homes(targets)
-        return {t: (homes or {}).get(t) or output_dir for t in targets}
-
-    def _homes(self, objects) -> Optional[Dict[str, str]]:
-        """``{object name: folder}`` a bake places each map in, or ``None``:
-        every map in the bake's output folder. Mirror of mayatk's.
-
-        While a re-bake keeps folders (:meth:`_keeping_folders`), the folder
-        of the map each object reads now; else, with :attr:`beside_textures`,
-        its texture set's (:meth:`_texture_homes`). An object with neither
-        takes the output folder -- as does one whose map is outside the
-        file's project and not this file's own (a Save As source's in another
-        project): a re-bake there wrote this file's maps into a folder it
-        does not own.
-        """
-        if not (self._keep_folders or self.beside_textures):
-            return None
-        homes = self._texture_homes(objects) if self.beside_textures else {}
-        if self._keep_folders:
-            wanted = {getattr(o, "name", o) for o in objects}
-            project = LightmapRecords.project_root()
-            writers = LightmapRecords._writers()
-            # A map waiting in the session for the save is placed by its home.
-            homes.update(
-                (name, os.path.dirname(path))
-                for name, map_name, path in (
-                    (n, m, LightmapRecords._home(p) if p else p)
-                    for n, m, p in LightmapRecords._reads()
-                )
-                if path
-                and name in wanted
-                and (
-                    not project
-                    or ptk.FileUtils.is_under(os.path.abspath(path), project)
-                    or LightmapRecords.wrote(map_name, writers)
-                )
-            )
-        return homes
-
     def _texture_homes(self, objects) -> Dict[str, str]:
         """``{object_name: folder}`` -- where :attr:`beside_textures` puts each map.
 
@@ -3849,116 +2250,6 @@ class LightmapBaker(ptk.LoggingMixin):
             )
         return homes
 
-    def _place_unpacked(
-        self,
-        packed: Dict[str, Tuple[str, Optional[List[float]]]],
-        output_dir: str,
-        homes: Optional[Dict[str, str]] = None,
-        claims: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Tuple[str, Optional[List[float]]]]:
-        """Move each map still outside its folder into it; return the fixed mapping.
-
-        A map's folder is its object's entry in *homes* (the texture folders
-        :attr:`beside_textures` places maps in), else *output_dir*. One move per
-        unique file -- an atlas shared by six objects is not moved six times, and
-        the first of them (plan order) decides its folder. No file lands on a name
-        *claims* (:meth:`LightmapRecords.claims`) gives to an object the file is not
-        placed for, nor over a file on disk the objects it is placed for do not ALL
-        read: a texture folder other files share holds their maps under the same
-        names, and replacing one hands that file this one's lighting. Mirror of
-        mayatk's.
-
-        A map that cannot be placed at all is left out of the returned mapping --
-        the caller reports its objects unbaked, and they keep the map and marker
-        they had. Handing back its work-dir path would point the marker at a file
-        the caller is about to sweep.
-
-        A recorded bake (:attr:`_staging`) places each map in the session
-        instead (``LightmapRecords._stage``), named as above for its folder,
-        which it reaches when the file is saved.
-        """
-        homes = homes or {}
-        claims = claims or {}
-
-        def staged(path: str) -> str:
-            return LightmapRecords._stage(path) if self._staging else path
-
-        failed: set = set()
-        # The objects each source file is placed for: a name only they read is
-        # theirs to replace, a name anyone else reads is not.
-        placed_for: Dict[str, set] = {}
-        for name, (path, _rect) in packed.items():
-            placed_for.setdefault(os.path.abspath(path), set()).add(name)
-        moved: Dict[str, str] = {}
-        out: Dict[str, Tuple[str, Optional[List[float]]]] = {}
-        for name, (path, rect) in packed.items():
-            source = os.path.abspath(path)
-            if source in moved:
-                out[name] = (moved[source], rect)
-                continue
-            if source in failed:
-                continue
-            folder = homes.get(name) or output_dir
-            if os.path.normcase(
-                os.path.dirname(LightmapRecords._home(source))
-            ) == os.path.normcase(os.path.abspath(folder)):
-                moved[source] = path
-                out[name] = (path, rect)
-                continue
-            stem, ext = os.path.splitext(os.path.basename(path))
-            if not self._staging:  # a session folder is made as it is staged
-                os.makedirs(folder, exist_ok=True)
-            # An adjacent name rather than a refusal when the destination is held
-            # open: the source sits in a work dir the caller is about to sweep, so
-            # refusing loses the bake outright. Nothing placed earlier in this call
-            # is replaced at all.
-            placed = {os.path.normcase(LightmapRecords._home(p)) for p in moved.values()}
-            owners = placed_for.get(source, set())
-            dst, error = None, None
-            k = attempts = 0
-            while attempts < 4:
-                candidate = os.path.join(
-                    folder, f"{stem}{ext}" if k == 0 else f"{stem}_{k}{ext}"
-                )
-                k += 1
-                readers = claims.get(os.path.basename(candidate).lower())
-                mine = bool(readers) and set(readers) <= owners
-                if (
-                    os.path.normcase(candidate) in placed
-                    or (readers and not mine)
-                    or (os.path.exists(candidate) and not mine)
-                ):
-                    continue
-                attempts += 1
-                try:
-                    target = staged(candidate)
-                    self._move_into_place(source, target)
-                    dst = target
-                    break
-                except OSError as e:
-                    error = e
-            if dst is None:
-                self.logger.error(
-                    "Could not place %s in %s (%s); %s keep the map they had.",
-                    os.path.basename(path),
-                    folder,
-                    error,
-                    ", ".join(sorted(owners)) or name,
-                )
-                failed.add(source)
-                continue
-            if os.path.basename(dst) != f"{stem}{ext}":
-                self.logger.warning(
-                    "%s%s is held by another process or another file's map; "
-                    "wrote %s instead.",
-                    stem,
-                    ext,
-                    os.path.basename(dst),
-                )
-            moved[source] = dst
-            out[name] = (dst, rect)
-        return out
-
     @classmethod
     def _signal_mask(cls, rgb):
         """Bool mask of the texels in *rgb* that are this bake's own lighting.
@@ -3968,7 +2259,8 @@ class LightmapBaker(ptk.LoggingMixin):
         (:meth:`_assemble_atlas_exr`) so a map cannot mean one thing on its own
         and another inside an atlas. Everything at or below
         ``max(_DEAD_TEXEL_ABS, _DEAD_TEXEL_FRACTION * the map's own lit median)``
-        is background or rendered-dead occlusion, not lighting.
+        is background or rendered-dead occlusion, not lighting; nor is a texel the
+        renderer could not shade (``ptk.ImgUtils.sound_texels``).
 
         Parameters:
             rgb: HxWx3 float array (a linear lightmap's colour channels).
@@ -3980,7 +2272,7 @@ class LightmapBaker(ptk.LoggingMixin):
         """
         import numpy as np
 
-        lum = rgb.max(axis=-1)
+        lum = np.where(ptk.ImgUtils.sound_texels(rgb), rgb.max(axis=-1), 0.0)
         lit = lum > cls._DEAD_TEXEL_ABS
         if not lit.any():
             return None
@@ -4036,10 +2328,10 @@ class LightmapBaker(ptk.LoggingMixin):
     #: float, lossless ZIP). ``Image.save()`` cannot be told either -- it wrote
     #: uncompressed 32-bit, 16.8 MB per 1024 atlas against Arnold's ~2 MB for
     #: the same production room (2026-10-01). Applied in this order and put
-    #: back in it: ``media_type`` leads because Blender 5.x offers only the
+    #: back in it: ``media_type`` leads because Blender offers only the
     #: ``file_format`` values its media type allows, so a scene saved with
     #: Video or Multi-Layer EXR output refused ``OPEN_EXR`` and no map was
-    #: written. 4.x has no ``media_type``; a key the build lacks is skipped.
+    #: written.
     _EXR_SETTINGS: Dict[str, str] = {
         "media_type": "IMAGE",
         "file_format": "OPEN_EXR",
@@ -4076,8 +2368,7 @@ class LightmapBaker(ptk.LoggingMixin):
         scene = bpy.context.scene
         settings = scene.render.image_settings
         wanted = dict(cls._EXR_SETTINGS, color_mode=color_mode)  # in its order
-        pinned = {k: v for k, v in wanted.items() if hasattr(settings, k)}
-        prior = {key: getattr(settings, key) for key in pinned}
+        prior = {key: getattr(settings, key) for key in wanted}
         img = bpy.data.images.new(
             os.path.basename(path), width, height, alpha=True, float_buffer=True
         )
@@ -4086,7 +2377,7 @@ class LightmapBaker(ptk.LoggingMixin):
             # discarded or the save goes through a view transform.
             img.colorspace_settings.name = "Non-Color"
             img.pixels.foreach_set(rgba.reshape(-1))
-            for key, value in pinned.items():
+            for key, value in wanted.items():
                 setattr(settings, key, value)
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             img.save_render(path, scene=scene)
@@ -4272,18 +2563,6 @@ class LightmapBaker(ptk.LoggingMixin):
             )[0]
         )
 
-    #: Seam matching (``ptk.ImgUtils.atlas_seam_pairs``; mirror of mayatk's): two
-    #: open edges are one 3D edge when both of one's endpoints lie this close to
-    #: the other's line -- as a fraction of the atlas group's extent, never more
-    #: than a thousandth of its median edge -- so float noise in a duplicate's
-    #: transform passes and a baseboard ~1 cm in front of a wall's edge does not.
-    #: Their faces must also face the same way within :attr:`_SEAM_COPLANAR` (a
-    #: wall meeting a floor shares an edge but not its light) and lie on
-    #: OPPOSITE sides of the edge (a decal along a panel's border is not its
-    #: neighbour).
-    _SEAM_TOLERANCE: float = 1e-4
-    _SEAM_COPLANAR: float = 0.99
-
     @classmethod
     def _boundary_edges(cls, obj, region=None):
         """*obj*'s open mesh edges in world space with their lightmap UVs, or ``None``.
@@ -4367,14 +2646,6 @@ class LightmapBaker(ptk.LoggingMixin):
             return None
 
     @staticmethod
-    def _primary_material(obj) -> Optional[str]:
-        """Name of the material covering the most faces of *obj* (its group key); ``None`` if
-        nothing is assigned. A single-material object wins outright. The rule is
-        :meth:`LightmapRecords._primary_material`, which the bake baseline records as each
-        object's group (mirror of mayatk's)."""
-        return LightmapRecords._primary_material(obj)
-
-    @staticmethod
     def _surface_area(obj) -> float:
         """World-space surface area of *obj* (atlas texel weight); 1.0 on failure."""
         import bmesh
@@ -4435,32 +2706,6 @@ class LightmapBaker(ptk.LoggingMixin):
         )
         return found[0] if found else None
 
-    @staticmethod
-    def _unique_atlas_path(
-        output_dir, name, used, avoid=frozenset(), claims=None, owners=()
-    ) -> str:
-        """Atlas path for *name*, unique within one pack (``used``), clear of any other
-        group's not-yet-consumed source maps (*avoid*, a set of abspaths), and of any
-        file name an object outside *owners* still reads (*claims*,
-        :meth:`LightmapRecords.claims`). Overwriting the group's OWN prior atlas is
-        allowed (that's the point of consolidation). The rule is
-        :meth:`ptk.FileUtils.unique_path` -- mayatk's twin calls it too, so a fix to
-        one can no longer miss the other (it did: this copy never learned the claims).
-
-        A session folder (``LightmapRecords._stage``) is named for as its home
-        -- the folder the name lands in at the save -- and the path handed back
-        is in the session folder. Mirror of mayatk's."""
-        home = LightmapRecords._home(output_dir)
-        # Nor onto another scene's file the claims cannot see (one sharing
-        # this folder and texture set): LightmapRecords.strangers.
-        avoid = {LightmapRecords._home(p) for p in avoid} | LightmapRecords.strangers(
-            home, name, ".exr", claims
-        )
-        path = ptk.FileUtils.unique_path(
-            home, name, ".exr", used, claims=claims, owners=owners, avoid=avoid
-        )
-        return path if home == output_dir else LightmapRecords._stage(path)
-
     def _apply_intensity(self, paths, intensity: float) -> None:
         """Scale each unique lightmap file's texels by *intensity*, once.
 
@@ -4497,318 +2742,12 @@ class LightmapBaker(ptk.LoggingMixin):
                     bpy.data.images.remove(img)
 
     # ------------------------------------------------------------------
-    # The record -- LightmapRecords, reached through the baker
-    # ------------------------------------------------------------------
-    #
-    # Mirror of mayatk: what a bake leaves in the file is LightmapRecords'. The
-    # workflow verbs a baker is asked for stay here as delegates; the
-    # dependency and manifest calls moved there outright -- they never needed
-    # a baker.
-
-    def commit_lightmap(
-        self,
-        mapping: Dict[str, str],
-        *,
-        scale_offsets: Optional[Dict[str, List[float]]] = None,
-    ) -> Dict[str, str]:
-        """Record maps baked elsewhere: :meth:`LightmapRecords.commit`.
-
-        :meth:`bake` records its own maps; this is for a caller that ran
-        :meth:`bake_separated` / :meth:`bake_atlas` itself. *mapping* is
-        ``{object_name: lightmap_path}`` and *scale_offsets* each object's atlas
-        rect (see :meth:`pack_atlas`). Mirror of mayatk's.
-        """
-        return LightmapRecords.commit(mapping, scale_offsets=scale_offsets)
-
-    def revert(self, objects=None) -> List[str]:
-        """Take the lightmaps off *objects*, or off every baked object for ``None``.
-
-        :meth:`LightmapRecords.revert`: the markers go (a legacy UV remap is
-        restored first) and the manifest is republished. The materials were
-        never changed and the EXR files stay on disk. Returns the names cleared.
-        """
-        return LightmapRecords.revert(objects)
-
-    def revert_lightmap(self, objects=None) -> List[str]:
-        """:meth:`revert`, under its original name."""
-        return LightmapRecords.revert(objects)
-
-    def baked_objects(self, objects=None) -> List[str]:
-        """The objects :meth:`revert` would take the lightmap from (names).
-
-        :meth:`LightmapRecords.baked_objects` (mirror of mayatk's).
-        """
-        return LightmapRecords.baked_objects(objects)
-
-    def track(self, objects=None) -> List[str]:
-        """Start tracking *objects*' untracked maps as they stand -- no render.
-
-        :meth:`LightmapRecords.track`, under the lighting this baker would
-        bake *objects* with (:meth:`_lighting_state`). Returns the names now
-        tracked (mirror of mayatk's).
-        """
-        return LightmapRecords.track(objects, lighting=self._lighting_state(objects))
-
-    # ------------------------------------------------------------------
     # Combine -- a split group's maps packed into one atlas, no render
     # ------------------------------------------------------------------
 
-    #: The largest atlas :meth:`combine_sizes` offers, in px.
-    COMBINE_MAX_SIZE: int = 8192
-
-    #: The share of every object's cell edge a size must keep to count as
-    #: keeping all its detail (:meth:`combine_sizes`). Mirror of mayatk's.
-    COMBINE_KEEP: float = 0.97
-
-    def combine_sizes(self, maps=None) -> List[Tuple[int, float]]:
-        """``[(size, kept)]`` -- the atlas sizes :meth:`combine` of *maps* can
-        take, smallest first: from the largest map the groups read now, by
-        powers of two, up to the first that keeps every object's detail
-        (``kept``: the least of any object's new cell edge over its old one,
-        1.0 at most), at most :attr:`COMBINE_MAX_SIZE`. Nothing written.
-        Mirror of mayatk's."""
-        groups = self._combine_groups(maps)
-        if not groups:
-            return []
-        readers = [r for _paths, objs in groups for r in objs]
-        dims = {p: self._map_dims(p) for paths, _objs in groups for p in paths}
-        old = self._cell_texels(readers, dims)
-        # A map that cannot be read sizes nothing: the baker's own resolution.
-        largest = max(max(d) for d in dims.values()) or int(self.resolution)
-        size = 1 << max(0, int(math.ceil(math.log2(max(largest, 1)))))
-        out: List[Tuple[int, float]] = []
-        while True:
-            with self._at_resolution(size):
-                new = self.plan_sizes(self.atlas_plan(readers))
-            kept = min(
-                (
-                    min(1.0, new[o][0] / max(old[o][0], 1.0), new[o][1] / max(old[o][1], 1.0))
-                    for o in new
-                    if o in old
-                ),
-                default=1.0,
-            )
-            out.append((size, kept))
-            if kept >= self.COMBINE_KEEP or size >= self.COMBINE_MAX_SIZE:
-                return out
-            size *= 2
-
-    def combine(
-        self,
-        maps=None,
-        size: Optional[int] = None,
-        merge_materials: bool = True,
-        on_progress: Optional[Callable[[int, int, str], Any]] = None,
-    ) -> LightmapBakeResult:
-        """Pack each split group *maps* belong to into one atlas -- no render.
-
-        Mirror of mayatk's: each object's lighting cut from the map it reads
-        now (:meth:`_reused_tile`) and packed as a fresh bake packs it
-        (:meth:`atlas_plan`, :meth:`pack_atlas`) into the group's folder,
-        under a name no other file reads; the maps nothing reads any more set
-        aside (:meth:`LightmapRecords.superseding`); each object keeps when,
-        and under what lighting, it was baked. *size* ``None``: the last of
-        :meth:`combine_sizes`. *merge_materials* merges the group's duplicate
-        materials (``MatUtils.reassign_duplicate_materials``) last, once every
-        object is cut: a cancel, or a map that cannot be read, merges nothing.
-        *on_progress* ``(done, total, object) -> bool`` per object cut;
-        ``False`` cancels before anything is written. One undo step for the
-        file's part.
-        """
-        result = LightmapBakeResult()
-        groups = self._combine_groups(maps)
-        if not groups:
-            result.refused = "Nothing to combine: no map is split."
-            return result
-        with CoreUtils.undo_chunk("Combine Lightmaps"):
-            for paths, readers in groups:
-                names = [os.path.basename(p) for p in paths]
-                # An earlier group's merge can mend a later one: no longer
-                # split, it has nothing to combine and no size to offer.
-                if not self._combine_groups(names):
-                    continue
-                chosen = size or self.combine_sizes(names)[-1][0]
-                part = self._combine_group(
-                    paths, readers, chosen, merge_materials, on_progress
-                )
-                self._merge_result(result, part)
-                if part.refused and not part.maps:
-                    break
-        if not result.maps and not result.refused:
-            result.refused = "Nothing to combine: no map is split."
-        return result
-
-    def _combine_groups(self, maps=None) -> List[Tuple[List[str], List[str]]]:
-        """The :meth:`_splits` groups ``(maps, objects)`` reading any of *maps*."""
-        groups = list(self._splits().values())
-        if maps is None:
-            return groups
-        wanted = {os.path.basename(str(m)).lower() for m in maps}
-        return [
-            (paths, readers)
-            for paths, readers in groups
-            if wanted & {os.path.basename(p).lower() for p in paths}
-        ]
-
-    def _combine_group(
-        self,
-        paths: List[str],
-        readers: List[str],
-        size: int,
-        merge: bool,
-        on_progress: Optional[Callable[[int, int, str], Any]] = None,
-    ) -> LightmapBakeResult:
-        """:meth:`combine` of one split group, into a *size* px atlas."""
-        import numpy as np
-
-        result = LightmapBakeResult()
-        # A legacy marker's squeezed UVs become its binding first, as a bake
-        # migrates them: the cut reads each cell through its binding.
-        LightmapRecords.migrate_legacy(readers)
-
-        def read(path):  # None: it does not load (cut short, gone)
-            try:
-                image = self._read_exr_top_down(path)
-            except Exception:
-                return None
-            return image if image.size else None
-
-        # Every map is read first: one that does not load leaves its objects
-        # their map -- named below -- and holds back the merge, which deletes
-        # the duplicates (mirror of mayatk's).
-        reads = LightmapRecords._reads()
-        path_of = {name: p for name, _n, p in reads if p}
-        cache: Dict[str, Any] = {
-            p: read(p) for p in {path_of.get(r) for r in readers} if p
-        }
-        group = set(readers)
-        unread = sorted(
-            {n for t, n, _p in reads if t in group and cache.get(path_of.get(t)) is None}
-        )
-        before = LightmapRecords.bake_state()
-        markers = {obj.name: info for obj, info in LightmapRecords._marker_records()}
-        levels = {r: float(markers[r].get("intensity", 1.0)) for r in readers}
-        # One intensity per atlas: a minority cell is rescaled to the most
-        # common one, which the marker then records.
-        values = list(levels.values())
-        intensity = max(set(values), key=values.count)
-        with self._at_resolution(size), ptk.TempArtifacts(
-            "lightmap_combine", policy="scoped"
-        ) as tmp:
-            plan = self.atlas_plan(readers)
-            sizes = self.plan_sizes(plan)
-            tiles: Dict[str, str] = {}
-            for i, obj in enumerate(sorted(sizes)):
-                name = obj.rsplit("|", 1)[-1]
-                if on_progress is not None and on_progress(i, len(sizes), name) is False:
-                    result.refused = "Combine cancelled: nothing written."
-                    result.cancelled = True
-                    return result
-                image = cache.get(path_of.get(obj))
-                if image is None:  # unreadable: it keeps its map (below)
-                    continue
-                tile = self._reused_tile(
-                    image, self._binding(markers[obj]), obj, sizes[obj]
-                )
-                tiles[obj] = os.path.join(tmp.dir_path(), f"tile_{i}.exr")
-                # A map baked at intensity 0 holds no light to rescale.
-                scale = intensity / levels[obj] if levels[obj] else 1.0
-                # The writer takes rows bottom-up.
-                self._write_lightmap_exr(tiles[obj], np.flipud(tile * scale))
-            # Merged last: the plan already groups the duplicates as one
-            # (_atlas_keys), so nothing above needs it, and a cancel or a map
-            # that cannot be read leaves every material as it was.
-            if merge and unread:
-                self.logger.warning(
-                    "Combine: no material merged -- %s could not be read.",
-                    ", ".join(unread),
-                )
-            elif merge:
-                self._merge_duplicates(readers)
-            # A map this file did not write (another file's, a library's, or
-            # one older than the writer record) is never written over: the
-            # atlas takes a name of its own, and the old file stays.
-            claims = LightmapRecords.claims()
-            for path in paths:
-                key = os.path.basename(path).lower()
-                if not LightmapRecords.wrote(key):
-                    claims[key] = claims.get(key, frozenset()) | {LightmapRecords.FOREIGN}
-            # Into the session, its own name kept: the file the .blend on disk
-            # reads is untouched until the file is saved (_stage).
-            packed = self.pack_atlas(
-                tiles,
-                output_dir=LightmapRecords._pending().folder(os.path.dirname(paths[0])),
-                plan=plan,
-                claims=claims,
-            )
-            cells = self._plan_cells(plan, packed)
-        left = sorted(set(readers) - set(packed))
-        if left:
-            self.logger.warning(
-                "Combine: %d object(s) keep their map (excluded or unreadable): %s",
-                len(left),
-                ", ".join(left),
-            )
-        result.maps = {o: p for o, (p, _rect) in packed.items()}
-        result.rects = {o: [float(v) for v in r] for o, (_p, r) in packed.items()}
-        if not result.maps:
-            result.refused = "Combine wrote nothing (see the console)."
-            return result
-        with LightmapRecords.superseding(list(result.maps)) as retired:
-            LightmapRecords.commit(
-                result.maps, scale_offsets=result.rects, intensity=intensity, cells=cells
-            )
-        result.retired = retired
-        # Packed, not re-baked: each keeps when and how it was lit.
-        LightmapRecords._keep_bake_state(before, list(result.maps))
-        return result
-
-    def _reused_tile(self, image, scale_offset, obj: str, cell: Tuple[int, int]):
-        """*obj*'s lighting cut from *image* (top-down rows), the map it reads:
-        its whole layout (uv 0-1) through its binding *scale_offset*, as a
-        bake renders a tile -- at the old cell's density or the new *cell*'s,
-        whichever is finer (``ptk.ImgUtils.warp_quad``, supersampled where it
-        shrinks). Top-down, as :meth:`_read_exr_top_down` reads. Mirror of
-        mayatk's."""
-        height, width = image.shape[:2]
-        sx, sy, ox, oy = (float(v) for v in scale_offset)
-        u0, v0, u1, v1 = self._lightmap_uv_bbox(obj) or (0.0, 0.0, 1.0, 1.0)
-        span_u, span_v = max(u1 - u0, 1e-6), max(v1 - v0, 1e-6)
-        cap = self.COMBINE_MAX_SIZE
-        out = (
-            int(min(cap, math.ceil(max(sx * width, cell[0] / span_u)))),
-            int(min(cap, math.ceil(max(sy * height, cell[1] / span_v)))),
-        )
-
-        def at(u, v):  # layout uv -> the map's pixel-edge coordinates, rows down
-            return ((u * sx + ox) * width, (1.0 - (v * sy + oy)) * height)
-
-        corners = [at(0.0, 1.0), at(1.0, 1.0), at(1.0, 0.0), at(0.0, 0.0)]
-        return ptk.ImgUtils.warp_quad(image[..., :3], corners, out)
-
-    def _cell_texels(
-        self, objects, dims: Dict[str, Tuple[int, int]]
-    ) -> Dict[str, Tuple[float, float]]:
-        """``{object: (w, h)}`` -- the texels of its cropped cell in the map it
-        reads now (*dims*: ``{path: (width, height)}``): its binding's span of
-        the map over its island's span."""
-        markers = {obj.name: info for obj, info in LightmapRecords._marker_records()}
-        path_of = {name: p for name, _n, p in LightmapRecords._reads() if p}
-        out: Dict[str, Tuple[float, float]] = {}
-        for obj in objects:
-            path = path_of.get(obj)
-            if path not in dims or obj not in markers:
-                continue
-            width, height = dims[path]
-            sx, sy = self._binding(markers[obj])[:2]
-            u0, v0, u1, v1 = self._lightmap_uv_bbox(obj) or (0.0, 0.0, 1.0, 1.0)
-            out[obj] = (sx * width * (u1 - u0), sy * height * (v1 - v0))
-        return out
-
-    @classmethod
-    def _binding(cls, marker: Dict[str, Any]) -> List[float]:
-        """A marker's ``scaleOffset`` -- the identity for one that predates it."""
-        return [float(v) for v in marker.get("scaleOffset") or cls._IDENTITY_SCALE_OFFSET]
+    def _write_tile(self, path: str, texels: Any, obj: str) -> None:
+        """Write *obj*'s tile; the pack fills its gutters."""
+        self.RECORDS.HOST.write_map(path, texels)
 
     @staticmethod
     def _map_dims(path: str) -> Tuple[int, int]:
@@ -4849,25 +2788,9 @@ class LightmapBaker(ptk.LoggingMixin):
                 MatUtils.find_materials_with_duplicate_textures(found), delete=True
             )
 
-    # ------------------------------------------------------------------ guards
     # ------------------------------------------------------------------
     # Level check -- did the finished bake land in a plausible range?
     # ------------------------------------------------------------------
-
-    #: The brightest map's mean RGB, below which a bake is not a dark look but an
-    #: unlit render -- mayatk's line, name and value. Measured here on 5.1: no
-    #: lights under Blender's default gray world bakes a 0.047 peak, one 300 W
-    #: area light 1.42; the 0.02 this was before let the first ship unsaid.
-    UNLIT_BAKE_MEAN: float = 0.2
-    #: ...and above which it is not a bright room but a unit error upstream. A
-    #: lightmap is scene-relative irradiance, so a correctly translated room lands
-    #: within a few multiples of 1.0 whatever its exposure; this sits ~2 orders above
-    #: a hot-but-real bake and ~4 below the failure it was written for (a Maya area
-    #: light that crossed the bridge at 5.4e8 W -- see mayatk's CHANGELOG 2026-08-29).
-    BLOWN_BAKE_MEAN: float = 64.0
-    #: The exact value a saturated texel holds: EXRs are written half-float, so a map
-    #: sitting AT this has not merely gone bright, it has lost data.
-    HALF_FLOAT_MAX: float = 65504.0
 
     @classmethod
     def map_levels(cls, paths) -> Dict[str, Tuple[float, float]]:
@@ -4918,20 +2841,6 @@ class LightmapBaker(ptk.LoggingMixin):
                 if image is not None:
                     bpy.data.images.remove(image)
         return levels
-
-    @classmethod
-    def peak_level(cls, paths) -> Optional[Tuple[str, float, float]]:
-        """``(path, mean, saturated)`` for the BRIGHTEST map, or ``None`` if unreadable.
-
-        Both level guards judge a bake by its brightest map -- a black one because a
-        single lit map disproves "unlit", a blown one because the worst offender is
-        what the artist has to be shown -- so the reduction lives here once.
-        """
-        levels = cls.map_levels(paths)
-        if not levels:
-            return None
-        path = max(levels, key=lambda p: levels[p][0])
-        return (path, *levels[path])
 
     @staticmethod
     @contextlib.contextmanager
@@ -5010,15 +2919,7 @@ class LightmapBaker(ptk.LoggingMixin):
     # Which lights light the bake (Include Scene Lighting / Hidden Lights)
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _handed(objects):
-        """*objects*, or the selection when ``None``: what a bake was handed,
-        read once (its lights are the Scope's own -- :meth:`_scope_lights`)."""
-        if objects is not None:
-            return objects
-        return CoreUtils.selected_objects()
-
-    def _bake_lights(self, scope=None) -> _BakeLights:
+    def _bake_lights(self, scope=None) -> "LightmapBaker._BakeLights":
         """Which of the file's lights a bake of *scope* renders with (mirror of mayatk's).
 
         One answer for the bake, :meth:`preflight`'s refusal and
@@ -5034,7 +2935,7 @@ class LightmapBaker(ptk.LoggingMixin):
         """
         import bpy
 
-        plan = _BakeLights()
+        plan = self._BakeLights()
         scene = bpy.context.scene
         if scene is None:
             return plan
@@ -5338,27 +3239,6 @@ class LightmapBaker(ptk.LoggingMixin):
             + (" ..." if len(alone) > 8 else ""),
         )
         return ([(rest, [])] if rest else []) + alone, isolated
-
-    @staticmethod
-    def _claimed_by(claims, outputs: Dict[str, str]):
-        """*claims* plus each map *outputs* (``{object: path}``) wrote, read by its object.
-
-        What a later pass of one bake (:meth:`_isolation_passes`) hands
-        ``ptk.FileUtils.unique_path``: its names stay clear of the earlier
-        passes' maps as one batch's stay clear of each other. *claims* is a
-        ``{file name: readers}`` map or ``None``; returned as given when there
-        is nothing to add.
-        """
-        if not outputs:
-            return claims
-        return ptk.FileDependencies.claims(
-            [
-                (reader, name)
-                for name, readers in (claims or {}).items()
-                for reader in readers
-            ]
-            + list(outputs.items())
-        )
 
     @contextlib.contextmanager
     def _out_of_render(self, targets, isolated: set = frozenset(), keep=()):

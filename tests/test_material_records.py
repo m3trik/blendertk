@@ -297,27 +297,16 @@ try:
     # decides from the base color's alpha alone, so a transparent material
     # reached WebXR OPAQUE -- its silhouette embedded, a solid square. The
     # boundary is the point: Blender's defaults are not neutral -- a brand-new
-    # material already reads ``blend_method='HASHED'`` /
-    # ``surface_render_method='DITHERED'`` -- so a reader keying off "not
-    # OPAQUE" would mark every material in the file transparent.
+    # material already reads ``surface_render_method='DITHERED'`` -- so a reader
+    # keying off it would mark every material in the file transparent.
     def mode_of(mat):
         return MaterialRecords._alpha_mode_of(mat)
 
     plain = fresh("Plain")
     check(
-        "a default material is omitted (HASHED/DITHERED are defaults, not intent)",
+        "a default material is omitted (DITHERED is a default, not intent)",
         mode_of(plain) is None,
-        f"blend={plain.blend_method} render={getattr(plain, 'surface_render_method', '-')}",
-    )
-
-    # `blend_method = "CLIP"` does NOT stick on 4.2+: the property is a shim
-    # over `surface_render_method`, and EEVEE Next kept only DITHERED/BLENDED.
-    shim = fresh("ClipShim")
-    shim.blend_method = "CLIP"
-    check(
-        "blend_method CLIP does not survive on this Blender (so it cannot be the signal)",
-        shim.blend_method != "CLIP",
-        f"came back {shim.blend_method!r}",
+        plain.surface_render_method,
     )
 
     # MatUtils marks a cutout with a labeled GREATER_THAN node on the alpha,
@@ -353,13 +342,7 @@ try:
         mode_of(plain_math),
     )
 
-    legacy = fresh("LegacyBlend")
-    legacy.blend_method = "BLEND"
-    check(
-        "blend_method BLEND reads as BLEND",
-        (mode_of(legacy) or {}).get("mode") == "BLEND",
-    )
-    blended = fresh("EeveeNextBlend")
+    blended = fresh("Blended")
     blended.surface_render_method = "BLENDED"
     check(
         "surface_render_method BLENDED reads as BLEND",
@@ -406,7 +389,7 @@ try:
     )
     plane_like = fresh("ShadowPlaneLike")
     mixed_over(plane_like, plane_like.node_tree.nodes.new("ShaderNodeEmission").outputs[0])
-    plane_like.blend_method = "BLEND"
+    plane_like.surface_render_method = "BLENDED"
     check(
         "the shadow-plane material shape reads as BLEND",
         (mode_of(plane_like) or {}).get("mode") == "BLEND",
@@ -502,6 +485,32 @@ try:
         abs((alpha_of(swapped) or 0.0) - 0.25) < 1e-5,
         alpha_of(swapped),
     )
+    # --- a status light whose first state is off keeps its lens's image: it lit up plain
+    # white (mirror of mayatk's). A glow nothing lights later still states none. Bug, fixed
+    # 2026-12-25 -----------------------------------------------------------------------------
+    from blendertk.mat_utils.emissive_groups import EmissiveGroups
+
+    for name in ("Lens", "Dark"):
+        dark = fresh(name)
+        glow = dark.node_tree.nodes.new("ShaderNodeTexImage")
+        glow.image = image(name + "_Emissive", (0.0, 1.0, 0.0, 1.0))
+        dark.node_tree.links.new(principled(dark).inputs["Emission Color"], glow.outputs["Color"])
+        principled(dark).inputs["Emission Strength"].default_value = 1.0 if name == "Lens" else 0.0
+        worn(dark, name + "Cube")
+    (lit,) = EmissiveGroups.add_group("LENS_IND", {"LensCube": list(range(6))})
+    white = [1.0, 1.0, 1.0]
+    EmissiveGroups.set_states(
+        "LENS_IND", {"off": {"tint": white, "weight": 0.0}, "green": {"tint": white, "weight": 1.0}}
+    )
+    EmissiveGroups.set_state("LENS_IND", "off")
+    found = entries([bpy.data.objects["LensCube"], bpy.data.objects["DarkCube"]])
+    check(
+        "an indicator that starts dark keeps its glow map",
+        (found[lit].get("emissiveTexture"), found[lit]["emissiveFactor"]) == ("Lens_Emissive.png", [0.0, 0.0, 0.0]),
+        found[lit],
+    )
+    check("a glow nothing lights states no map", "emissiveTexture" not in found["Dark"], found["Dark"])
+
     tint = fresh("Tint")
     principled(tint).inputs["Alpha"].default_value = 0.5
     check(
@@ -560,23 +569,17 @@ try:
         got,
     )
 
-    # --- transient: the bracket's write carries it, the file does not keep it --
+    # --- transient: the bracket's write states it, the scene never holds it --
     from blendertk.env_utils.fbx_utils import FbxUtils
     from blendertk.node_utils.data_nodes import DataNodes
 
     path = os.path.join(folder, "carried.fbx")
-    ctx = FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF)
-    with FbxUtils.export_prepared(ctx, only=[ptk.SceneRecords.MATERIALS]):
-        held = ptk.SceneRecords.MATERIALS.load(DataNodes)
-        carrier = DataNodes.get_export_node(create=False)
-        FbxUtils.export(path, objects=[cube, carrier])
-    check("the bracket's publish holds it for the write", bool(held), held)
+    ctx = FbxUtils.export_context()
+    with FbxUtils.export_prepared(ctx, only=[ptk.SceneRecords.MATERIALS]) as snapshot:
+        FbxUtils.export(path, objects=[cube])
+    check("the bracket's publish states it", bool(snapshot.record(ptk.SceneRecords.MATERIALS)), snapshot)
     check(
-        "the file does not keep it once the bracket closes",
-        ptk.SceneRecords.MATERIALS.load(DataNodes) is None,
-    )
-    check(
-        "nor the carrier the write alone needed",
+        "the scene is given neither it nor a carrier",
         DataNodes.get_export_node(create=False) is None,
     )
     carried = ptk.FbxMedia.record(path, "materials") or {}
@@ -691,7 +694,7 @@ try:
     real = os.path.join(folder, "real.fbx")
     shipped = ("PackedCube", "HotCube", "GlowCube", "TiledCube")
     objects = [bpy.data.objects[n] for n in shipped]
-    scoped = FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF, scope=shipped)
+    scoped = FbxUtils.export_context(scope=shipped)
     with FbxUtils.export_prepared(scoped, only=[ptk.SceneRecords.MATERIALS]):
         FbxUtils.export(real, objects=objects + [DataNodes.get_export_node(create=False)])
     ptk.FbxMedia.embed_dependencies(real, search_dirs=[folder])

@@ -3,33 +3,28 @@
 """UV diagnostics -- the Blender counterpart of mayatk's
 ``core_utils.diagnostics.uv_diag`` (``UvDiagnostics``).
 
-Holds :meth:`UvDiagnostics.is_bakeable_lightmap`, the mirror name of the
-reuse-or-regenerate test the lightmap UV stage asks; the check itself is
+Holds :meth:`UvDiagnostics.is_bakeable_lightmap`, the reuse-or-regenerate test the
+lightmap UV stage asks, by mayatk's one rule (``ptk.UvLimits.lightmap``); its body is
 ``UvUtils._is_bakeable_lightmap``, beside ``create_lightmap_uvs`` (uv_utils ranks below
 the diagnostics). :meth:`UvDiagnostics.find_lightmap_uv_set` is mayatk's home for the
 lightmap-layer lookup; its body is ``UvUtils.find_lightmap_uv_set``, which the parts
-below the diagnostics (the lightmap baker, the UV stage) call. mayatk answers it with Maya's own ``polyUVOverlap`` /
-``polyEvaluate``; Blender has no such query, so the overlap is measured by
-``ptk.UvTransfer.layout_overlaps`` over the mesh's loop triangles.
+below the diagnostics (the lightmap baker, the UV stage) call.
 ``import bpy`` is never needed: everything is read off the mesh datablock.
 """
 
 # Eager: ``CoreUtils.undoable`` decorates ``cleanup_uv_sets`` while the class body runs.
 from blendertk.core_utils._core_utils import CoreUtils
-from blendertk.uv_utils._uv_utils import LIGHTMAP_OVERLAP_TOLERANCE, UvUtils
+from blendertk.uv_utils._uv_utils import UvUtils
 
 
 class UvDiagnostics(object):
     """UV layout checks (mirror of ``mtk.UvDiagnostics``)."""
 
-    #: Overlapping texels a layout may carry and still count as clean
-    #: (``uv_utils``' ``LIGHTMAP_OVERLAP_TOLERANCE``, where the check lives).
-    OVERLAP_TOLERANCE: float = LIGHTMAP_OVERLAP_TOLERANCE
-
-    @classmethod
-    def is_bakeable_lightmap(cls, obj, uv_set: str) -> bool:
-        """True if *uv_set* is usable as a lightmap: has UVs, non-overlapping, and
-        packed within the 0-1 unit square (a single tile).
+    @staticmethod
+    def is_bakeable_lightmap(obj, uv_set: str, map_size: int = 1024) -> bool:
+        """True if *uv_set* is usable as a lightmap: every face has room of its own inside
+        the 0-1 square, none on another by more than a texel of a map *map_size* pixels a
+        side (``ptk.UvLimits.lightmap``; ``UvUtils.get_uv_check`` names the faces at fault).
 
         Same contract as mayatk's: a layout that passes is REUSED by the lightmap
         UV stage rather than regenerated, so an artist's (or a previous bake's)
@@ -39,8 +34,9 @@ class UvDiagnostics(object):
         Parameters:
             obj: A mesh object.
             uv_set: The UV layer's name.
+            map_size: The size the map is baked at.
         """
-        return UvUtils._is_bakeable_lightmap(obj, uv_set, cls.OVERLAP_TOLERANCE)
+        return UvUtils._is_bakeable_lightmap(obj, uv_set, map_size)
 
     @staticmethod
     def find_lightmap_uv_set(obj):

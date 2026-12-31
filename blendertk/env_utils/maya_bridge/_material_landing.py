@@ -8,7 +8,7 @@ One part of what :class:`~blendertk.env_utils.maya_bridge._scene_import.MayaScen
 
 from __future__ import annotations
 
-from typing import Any, List, Optional
+from typing import Any, Iterable, List, Mapping, Optional
 
 import pythontk as ptk
 
@@ -21,24 +21,54 @@ class _MaterialLanding:
     def __init__(self, logger: Any) -> None:
         self.logger = logger
 
+    @staticmethod
+    def _became(names: _LandedNames, material: Any, entry: Mapping[str, Any], maps: Iterable[Mapping[str, Any]], output: Any) -> None:
+        """Tell *names* what the Maya nodes *entry* states became in *material*
+        (``_LandedNames.became``): its shader the material, what binds it the Material
+        Output (*output*; named as the entry names it, else as Maya names a shader's own),
+        each node of a map a person named the node of that name. Then the links that waited
+        for them are pointed (``_LandedNames.settle``). A lit material whose shader is another of
+        Maya's than one made here is written as (``ptk.MaShading.SHADER``) is marked with its
+        type (``NodeUtils.MAYA_NODE_TYPE_PROP``), so it returns as that shader."""
+        from blendertk.mat_utils.mat_manifest import MatManifest
+        from blendertk.node_utils._node_utils import NodeUtils
+
+        shader = entry.get("shader_type")
+        if shader and not entry.get("unlit") and shader != ptk.MaShading.SHADER and shader not in MatManifest.NODE_TABLE:
+            material[NodeUtils.MAYA_NODE_TYPE_PROP] = str(shader)
+        worn = entry.get("name")
+        if not worn:
+            return
+        names.became.setdefault(str(worn), material)
+        if output is not None:
+            names.became.setdefault(str(entry.get("group") or ptk.MaShaders.group_name(str(worn))), NodeUtils.link_to(output))
+        tree = getattr(material, "node_tree", None)
+        nodes = tree.nodes if tree is not None else {}
+        for given in (given for stated in maps for given in (stated.get("names") or {}).values()):
+            node = nodes.get(str(given))
+            if node is not None:
+                names.became.setdefault(str(given), NodeUtils.link_to(node))
+        names.settle()
+
     def rebuild(
         self,
         manifest: Any,
         imported: List[Any],
         ambient_occlusion: bool = True,
         names: Optional[_LandedNames] = None,
+        replays: Optional[Mapping[str, Any]] = None,
     ) -> None:
         """Build the manifest's materials, each in place of the plain one its faces
-        arrived with.
+        arrived with, whose own properties it takes over (``Properties.carry``).
 
         An entry states a material as its source reads it (a ``ptk.MaterialReading``
         and what binds it, ``MaterialReading.entry``):
         its maps, and the values its shader holds beside them (``props``),
-        which are set on the rebuilt Principled BSDF wherever no map placed
+        which are set on the rebuilt shader (``MatManifest.kind_of``) wherever no map placed
         here feeds the socket (``MatManifest.set_values``). A material of
         values alone is rebuilt from them.
         Each map goes one of two ways (``MaterialReading.placement``). A map
-        the Principled BSDF takes through nodes (``MatManifest.builds``) is
+        that shader takes through nodes (``MatManifest.builds``) is
         built as stated, from its image where it lives (``MatManifest.wire``:
         the component read, an inversion), whatever its file is named: what
         else a name says of a file, which nothing states, is not read (a
@@ -53,23 +83,29 @@ class _MaterialLanding:
         on disk is named all the same, where the source's material names it
         (said in one warning), so a person relinks the one path. What cannot be
         placed is logged by material: what the source's reader could not read, a
-        file left unwired, a map the Principled BSDF has no input for. An entry
+        file left unwired, a map the shader has no input for. An entry
         that places nothing and states no value keeps the plain material
         (logged); one whose images could not be placed is built from its
         values, and warned of by name. Per-entry failures degrade, never
         abort the import.
 
-        Where no slot carries the entry's material, it is assigned whole-object
-        to the entry's ``objects``, each the object *names* says its node landed as
-        (:class:`_LandedNames`; by default the object of that name), and to no other
-        that shares their mesh.
+        An entry takes the place of the material made of its own shader, and of no other,
+        however like their names are: *names* says which that is (``_LandedNames.shaders``;
+        by default the one *imported* wear under the entry's name).
 
         *ambient_occlusion*: ``False`` builds for a path-traced bake (mayatk's
         bridge bake template): without the AO multiply, and without the images
         that are not on disk, whose magenta would light the bake.
+
+        *replays*: what each entry states otherwise as the scene plays, by its shader's name
+        (``ptk.MaReading.replays``), keyed on the material built of it.
         """
+        from blendertk.core_utils._core_utils import CoreUtils
         from blendertk.mat_utils._mat_utils import MatUtils
+        from blendertk.env_utils.ma_file._replays import Replays
+        from blendertk.env_utils.ma_file._settings import Settings
         from blendertk.mat_utils.mat_manifest import MatManifest
+        from blendertk.node_utils.properties import Properties
 
         manifest = ptk.HandoffManifest.of(manifest)
         if manifest.unreadable or manifest.refused:
@@ -77,23 +113,21 @@ class _MaterialLanding:
             self.logger.warning(f"{why} Keeping the plain materials.")
             return
 
-        # Fallback matching only (see below): an entry's objects.
         names = names or _LandedNames.as_named(imported)
-        landed = {obj.name: obj for obj in imported}
 
         for entry in manifest.get(ptk.HandoffManifest.MATERIALS) or []:
             if not isinstance(entry, dict):
                 continue
-            name = entry.get("name") or "?"
+            node = str(entry.get("name") or "")  # its shader's own name in the file
+            plain, name = names.shaders.get(node, (None, node or "?"))
+            if plain is None:
+                self.logger.warning(f"{name}: nothing that landed wears it.")
+                continue
             try:
                 for line in entry.get("unread") or ():
                     self.logger.info(f"{name}: not read at its source: {line}")
-                placed = ptk.MaterialReading.placement(
-                    entry,
-                    built=lambda stated: MatManifest.builds(
-                        "ShaderNodeBsdfPrincipled", stated
-                    ),
-                )
+                shader = MatManifest.kind_of(entry)
+                placed = ptk.MaterialReading.placement(entry, built=lambda stated: MatManifest.builds(shader, stated))
                 # What is built of it and what is said, decided as Maya's side decides it.
                 plan = ptk.MaterialReading.plan(
                     entry,
@@ -107,6 +141,10 @@ class _MaterialLanding:
                 if not plan["builds"]:
                     continue
                 files, maps, props = plan["files"], plan["maps"], plan["props"]
+                if shader != MatManifest.PRINCIPLED:  # the one an engine builds: what the names of its files tell is built as stated
+                    driven = {stated["channel"] for stated in maps}
+                    told = [told for told in ptk.MaterialReading.named_maps(files) if told["channel"] not in driven]
+                    files, maps = [], [*maps, *(told for told in told if MatManifest.builds(shader, told))]
                 occluded = any(m["channel"] == "ambientOcclusion" for m in maps)
                 material = (
                     MatUtils.create_pbr_material(
@@ -124,7 +162,7 @@ class _MaterialLanding:
                     # No file was placed by name, but the manifest states where
                     # these images belong, or what the shader holds: a bare
                     # material takes them.
-                    material = MatUtils.create_mat(name=name)
+                    material = MatUtils.create_mat(shader, name=name)
                 if material is None:  # nothing placed -- keep the plain one
                     self.logger.warning(
                         f"{name}: no texture classified by filename and no map "
@@ -133,12 +171,19 @@ class _MaterialLanding:
                     continue
                 # Over whatever a named file put on that channel: the reading
                 # is what the source held.
-                for why in MatManifest.wire(material, maps) if maps else ():
+                replay = (replays or {}).get(node)
+                seen = Settings.of_images(plain, [stated["channel"] for stated in maps])
+                for why in MatManifest.wire(material, maps, replay.said if replay else (), seen) if maps else ():
                     self.logger.warning(f"{name}: {why}")
                 if props:
                     # After the maps: a value is the shader's wherever none of
                     # them feeds its socket.
                     MatManifest.set_values(material, props)
+                if "base_weight" in props and "base_weight" not in ptk.MaterialReading.moved_values(replay.said if replay else ()):
+                    MatManifest.weigh(material, float(props["base_weight"]))
+                if replay:
+                    Replays.land(material, replay, MatManifest.player(material, replay.said), CoreUtils.bag_of)
+                self._became(names, material, entry, maps, MatManifest.name_group(material, entry.get("group")))
                 count = len(files) + len({m["file"] for m in maps})
                 # What it was rebuilt from, for the log.
                 built = " and ".join(
@@ -147,50 +192,22 @@ class _MaterialLanding:
                     if part
                 )
 
-                # Primary: swap at the SLOT level, keyed by the material's name
-                # (a name taken here already is suffixed ``.001``). Preserves
-                # multi-material/per-face layouts — assign_mat would clobber every
-                # slot on the mesh — and is immune to duplicate object leaf names.
-                worn = entry.get("name") or ""
-                replaced, swapped = [], 0
-                if worn:
-                    for obj in imported:
-                        for slot in getattr(obj, "material_slots", []):
-                            old = slot.material
-                            if old is not None and old.name.split(".")[0] == worn:
-                                slot.material = material
-                                swapped += 1
-                                if old not in replaced:
-                                    replaced.append(old)
-                if swapped:
-                    # Purge FIRST: the source name is only free once the
-                    # plain material holding it is gone.
-                    self._purge_orphans(replaced)
-                    self._claim_material_name(material, name)
-                    self.logger.info(
-                        f"Rebuilt material {material.name} from {built} "
-                        f"into {swapped} slot(s)."
-                    )
-                    continue
-
-                # Fallback (no slot holds the material): whole-object assign.
-                found = (landed.get(names.resolve(member) or "") for member in entry.get("objects", []))
-                targets = [obj for obj in found if obj is not None]
-                if not targets:
-                    self._purge_orphans([material])  # nothing to attach it to
-                    self.logger.warning(f"{name}: no matching slot or object found.")
-                    continue
-                MatUtils.assign_mat(targets, material, own=True)
+                # Slot by slot, so each face keeps its own.
+                slots = [slot for obj in imported for slot in getattr(obj, "material_slots", ()) if slot.material == plain]
+                for slot in slots:
+                    slot.material = material
+                Properties.carry(plain, material)
+                Settings.carry(plain, material)
+                names.shaders[node] = material, name
+                # Purge FIRST: the name is only free once the plain material holding it is gone.
+                self._purge_orphans([plain])
                 self._claim_material_name(material, name)
-                self.logger.info(
-                    f"Rebuilt material {material.name} from {built} "
-                    f"on {len(targets)} object(s) (object-level fallback)."
-                )
+                self.logger.info(f"Rebuilt material {material.name} from {built} into {len(slots)} slot(s).")
             except Exception as e:
                 self.logger.warning(f"Manifest entry {name} skipped: {e}")
 
     def _claim_material_name(self, material: Any, desired: str) -> None:
-        """Rename *material* to *desired* once that name is free.
+        """Rename *material* to *desired* once that name is free, else have it carry that.
 
         The rebuild is necessarily created while the plain material still
         owns the name, so Blender hands it the clash spelling ("M_x.001"); the
@@ -199,9 +216,9 @@ class _MaterialLanding:
         material library, the next round-trip) binds by material NAME, and the
         suffix compounds on every re-import.
 
-        Yields silently whenever the name is still taken: the object-level
-        fallback runs exactly when the plain material was never matched, so it may
-        still be in use and keeps its claim. Cosmetic and best-effort; the
+        Yields silently whenever the name is still taken, by a material the scene
+        held before or by another of the file's: it goes home by the one it carries
+        (``NodeUtils.keep_name``). Cosmetic and best-effort; the
         material is already correctly assigned either way. Mirror of the
         Maya-side ``_MaterialLanding._claim_material_name``.
         """
@@ -209,12 +226,14 @@ class _MaterialLanding:
             import bpy
         except ImportError:
             return
-        if not desired or material is None or material.name == desired:
+        from blendertk.node_utils._node_utils import NodeUtils
+
+        if not desired or material is None:
             return
         try:
-            if desired in bpy.data.materials:
-                return
-            material.name = desired
+            if desired not in bpy.data.materials:
+                material.name = desired
+            NodeUtils.keep_name(material, desired)
         except Exception as e:  # noqa: BLE001
             self.logger.debug(f"Name reclaim skipped: {e}")
 

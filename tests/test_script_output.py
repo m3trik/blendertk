@@ -134,6 +134,9 @@ try:
             json.dump({"visible": True, "height": 180}, f)
         with open(state, encoding="utf-8") as f:
             before = f.read()
+        ScriptConsole._save_state(object())  # no JSON value: it emptied the file as it failed
+        with open(state, encoding="utf-8") as f:
+            check("a state that cannot be written leaves the saved one whole", f.read() == before)
         window = bpy.context.window_manager.windows[0]
         areas = len(window.screen.areas)
         console = ScriptConsole.restore()

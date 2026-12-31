@@ -16,6 +16,7 @@ Maya event          Blender backing
 ``NewSceneOpened``  ``bpy.app.handlers.load_post`` (Blender doesn't distinguish open vs. new)
 ``SceneBeforeSave`` ``bpy.app.handlers.save_pre`` (Maya: ``MSceneMessage.kBeforeSave`` OM callback)
 ``SceneSaved``      ``bpy.app.handlers.save_post``
+``SceneSaveFailed`` ``bpy.app.handlers.save_post_fail`` (a ``SceneBeforeSave`` was no save; no Maya event)
 ``timeChanged``     ``bpy.app.handlers.frame_change_post``
 ``SelectionChanged``  ``bpy.app.handlers.depsgraph_update_post`` (filtered by a selection diff)
 ``DepsgraphUpdated``  ``bpy.app.handlers.depsgraph_update_post`` (every update; the callback
@@ -62,6 +63,7 @@ _HANDLER_EVENTS: Dict[str, str] = {
     "NewSceneOpened": "load_post",
     "SceneBeforeSave": "save_pre",
     "SceneSaved": "save_post",
+    "SceneSaveFailed": "save_post_fail",
     "timeChanged": "frame_change_post",
     "SelectionChanged": "depsgraph_update_post",
     "DepsgraphUpdated": "depsgraph_update_post",
@@ -108,6 +110,13 @@ class ScriptJobManager:
     #: open or save stands in (a session-pin change shows on the next one). Mirror
     #: of mayatk's ``ScriptJobManager.WORKSPACE_EVENTS`` (``workspaceChanged``).
     WORKSPACE_EVENTS = ("SceneOpened", "SceneSaved")
+
+    #: The events after which what the 3D view shows may have changed (an object
+    #: hidden or shown, Local View, a collection switched, a material assigned).
+    #: Blender updates the scene for each, and many times a second while anything
+    #: moves or plays: a listener only restarts a timer, and reads the scene once
+    #: that runs out. Mirror of mayatk's ``ScriptJobManager.VIEW_EVENTS``.
+    VIEW_EVENTS = ("DepsgraphUpdated",)
 
     _instance: Optional["ScriptJobManager"] = None
 

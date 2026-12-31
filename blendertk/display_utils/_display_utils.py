@@ -233,6 +233,10 @@ class DisplayUtils(_DisplayUtilsInternal):
         pool = objects if objects is not None else vl.objects
         return [o for o in pool if o.type == "MESH" and o.visible_get(view_layer=vl)]
 
+    #: :meth:`CoreUtils.shown_in_view`, where mayatk's is too: the parts that rank
+    #: below this one read it there. An alias, so the flat name has one owner.
+    shown_in_view = staticmethod(CoreUtils.shown_in_view)
+
     @staticmethod
     def set_viewport_overlay(**flags):
         """Set ``View3DOverlay`` properties on every 3D viewport of the file -- each
@@ -312,11 +316,8 @@ class DisplayUtils(_DisplayUtilsInternal):
         else:
             objects = _DisplayUtilsInternal._objects(elements)
         if affect_layers:
-            stack = list(vl.layer_collection.children)
-            while stack:
-                layer = stack.pop()
-                layer.hide_viewport = not visibility
-                stack.extend(layer.children)
+            for held in list(CoreUtils.layer_collections(vl))[1:]:  # all but the scene's own
+                held.hide_viewport = not visibility
         targets = list(objects)
         if include_ancestors:
             for o in objects:

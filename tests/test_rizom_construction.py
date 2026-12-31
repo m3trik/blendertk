@@ -82,6 +82,11 @@ try:
         check("tokens: one nothing provides is refused", False)
     except ValueError as error:
         check("tokens: one nothing provides is refused", "__ITERATION__" in str(error) and "__ITERATIONS__" in str(error))
+    try:
+        tokens._construct_full_script(';ZomSet({Path="Vars", Value=__TYPO__})')
+        check("tokens: a line that opens with ; is code", False)
+    except ValueError as error:
+        check("tokens: a line that opens with ; is code", "__TYPO__" in str(error))
     check("tokens: a comment may name one",
           "ZomUnfold" in tokens._construct_full_script("-- see __NOT_A_SETTING__\nZomUnfold({Iterations=__ITERATIONS__})"))
 
@@ -346,9 +351,27 @@ try:
               for p in (one.export_path, one.script_path)))
 
     # ---- the no-save error diagnoses a clobber instead of promising a traceback ---
-    script_text = _Path(one.script_path).read_text(encoding="utf-8")
-    intact = one._no_save_diagnosis(script_text)
-    clobbered = one._no_save_diagnosis(script_text + "-- not what we wrote\n")
+    def no_save_message(clobber):
+        """What a run says when RizomUV ends well and saves nothing, *clobber* replacing
+        its script meanwhile."""
+        def idle(exe, **_):
+            if clobber:
+                _Path(one.script_path).write_text("-- another run's", encoding="utf-8")
+            return subprocess.CompletedProcess(args=[exe], returncode=0, stdout="")
+
+        one.script_path = 'ZomSelect({PrimType="Edge"})'
+        _Path(one.export_path).write_bytes(b"pre-run FBX")
+        real = ptk.AppLauncher.run
+        ptk.AppLauncher.run = staticmethod(idle)
+        try:
+            one._execute_uv_script()
+        except RuntimeError as error:
+            return str(error)
+        finally:
+            ptk.AppLauncher.run = real
+        return ""
+
+    intact, clobbered = no_save_message(False), no_save_message(True)
     check("no-save error names the script path", str(_Path(one.script_path)) in intact)
     check("no-save error names the FBX path", str(_Path(one.export_path)) in intact)
     check("intact script -> no clobber claim", "no longer matches" not in intact)

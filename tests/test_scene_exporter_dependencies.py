@@ -4,7 +4,7 @@ The user's decision (2026-10-05): "all dependencies should be embedded into the
 fbx. 0 sidecar." A cube with a committed lightmap and a HORIZON shadow rig is
 exported through the real ``SceneExporter.perform_export``: the FBX must embed
 its material's texture (``embed_textures``, pinned over any preset), the
-lightmap, the silhouette and the horizon map -- ``FbxUtils.embed_dependencies``
+lightmap, the silhouette and the horizon map -- ``FbxUtils.finish_deliverable``
 (``pythontk.FbxMedia.embed_dependencies``), the same post-write step as mayatk's
 -- and nothing may land beside it: processed maps stage in scratch, and the
 exporter's own ``.scene_data.json`` record lives in the per-user store. The
@@ -16,9 +16,11 @@ exporter's among them, and held to the same tests).
 Run: blender --background --factory-startup --python blendertk/tests/test_scene_exporter_dependencies.py
 """
 
+import contextlib
 import os
 import sys
 import traceback
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -47,7 +49,9 @@ def check(name, cond, detail=""):
 try:
     import bpy
     from blendertk.mat_utils._mat_utils import MatUtils
+    from blendertk.env_utils.fbx_utils import FbxUtils
     from blendertk.env_utils.scene_exporter._scene_exporter import SceneExporter
+    from blendertk.env_utils.scene_exporter.task_manager import TaskManager
     from blendertk.light_utils.lightmap_baker.lightmap_baker import LightmapBaker
     from blendertk.rig_utils.shadow_rig import ShadowRig
 
@@ -305,10 +309,13 @@ try:
     )
     from_fbx = ptk.FbxMedia.records(fbx)
     from_usd = ptk.UsdDelivery.records(usdz) if os.path.isfile(usdz) else {}
-    # The note describes its own file, and each file names the materials'
-    # images its own way; every other record is the FBX's, value for value.
+    # The note describes its own file, each file names the materials' images its
+    # own way and draws its own ids; every other record is the FBX's, value for value.
     own = {ptk.SceneRecords.HANDOFF.key, ptk.SceneRecords.MATERIALS.key}
-    differing = [k for k in sorted(set(from_fbx) - own) if from_usd.get(k) != from_fbx[k]]
+    differing = [
+        k for k in sorted(set(from_fbx) - own)
+        if len({json.dumps(ptk.SceneRecords.by_key(k).without_ids(r.get(k)), sort_keys=True) for r in (from_usd, from_fbx)}) > 1
+    ]
     check(
         "the package states the records the FBX of the scene carries",
         sorted(from_usd) == sorted(from_fbx) and not differing,
@@ -537,6 +544,251 @@ try:
         ),
         f"{[(i.name, i.filepath, i.has_data, tuple(i.size)) for i in read]}",
     )
+
+    # Bug: a delivered file's records know a material by its name, and a library's may have
+    # the name of the file's own or of another library's: one entry was stated for both, both
+    # maps shipped by one file name, and a GLB drew one's on both. Fixed: 2026-12-26
+    kits = os.path.join(root, "kits")
+    RED, GREEN, BLUE = (1, 0, 0), (0, 1, 0), (0, 0, 1)
+
+    def panel(name, color, mapped):
+        """An object *name* on a material ``Panel``, *color* its map or its own value."""
+        material = bpy.data.materials.new("Panel")
+        tree = MatUtils.get_node_tree(material, create=True)
+        surface = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+        if mapped:
+            folder = os.path.join(kits, f"{name}_maps")
+            os.makedirs(folder, exist_ok=True)
+            image = bpy.data.images.new("Panel.png", 4, 4)
+            image.pixels = [*color, 1.0] * 16
+            image.filepath_raw, image.file_format = os.path.join(folder, "Panel.png"), "PNG"
+            image.save()
+            texture = tree.nodes.new("ShaderNodeTexImage")
+            texture.image = image
+            tree.links.new(texture.outputs["Color"], surface.inputs["Base Color"])
+        else:
+            surface.inputs["Base Color"].default_value = (*color, 1.0)
+        bpy.ops.mesh.primitive_plane_add()
+        made = bpy.context.object
+        made.name = made.data.name = name
+        made.data.materials.append(material)
+
+    def drawn(path):
+        """What each object of the GLB at *path* draws: ``{object: (material, color)}``."""
+        found = {}
+        with ptk.MeshConvert.open_glb(path) as edit:
+            document = edit.gltf
+            for node in (n for n in document["nodes"] if n.get("mesh") is not None):
+                worn = document["meshes"][node["mesh"]]["primitives"][0]["material"]
+                shades = document["materials"][worn]["pbrMetallicRoughness"]
+                color = shades.get("baseColorFactor", [1, 1, 1, 1])[:3]
+                if "baseColorTexture" in shades:
+                    shown = document["textures"][shades["baseColorTexture"]["index"]]["source"]
+                    copied = os.path.join(kits, "shown.png")
+                    with open(copied, "wb") as file:
+                        file.write(edit.image_bytes(document["images"][shown]))
+                    image = bpy.data.images.load(copied, check_existing=False)
+                    color = image.pixels[:3]
+                    bpy.data.images.remove(image)
+                found[node["name"]] = document["materials"][worn]["name"], tuple(round(c) for c in color)
+        return found
+
+    def worn(path):
+        """The material each object of the FBX at *path* wears, by its name in the file."""
+        file = ptk.FbxFile.load(path)
+        called = {o["props"][0]: (o["name"], file.object_name(o)) for o in file.iter_objects() if o["props"]}
+        links = [(called.get(child, ("", "")), called.get(parent, ("", ""))) for _, child, parent, _ in file.connections()]
+        return {model: material for (kind, material), (of, model) in links if (kind, of) == ("Material", "Model")}
+
+    def holds():
+        """What the open file holds of its materials and images."""
+        return (
+            {o.name: [slot.material for slot in o.material_slots] for o in bpy.data.objects},
+            [(m.name_full, m.users) for m in bpy.data.materials],
+            [(i.name_full, i.filepath) for i in bpy.data.images],
+        )
+
+    for mapped in (True, False):
+        # In one library each; the last two alike.
+        for name, color in (("First", RED), ("Second", GREEN), ("Third", GREEN)):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            panel(name, color, mapped)
+            bpy.ops.wm.save_as_mainfile(filepath=os.path.join(kits, f"{name}_{mapped}.blend"))
+        for own in (True, False):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            wanted = {"First": RED, "Second": GREEN, "Third": GREEN}
+            if own:
+                panel("Own", BLUE, mapped)
+                wanted["Own"] = BLUE
+            for name in ("First", "Second", "Third"):
+                with bpy.data.libraries.load(os.path.join(kits, f"{name}_{mapped}.blend"), link=True) as (_, to):
+                    to.objects = [name]
+                bpy.context.scene.collection.objects.link(to.objects[0])
+            bpy.context.view_layer.update()
+            before = holds()
+            out = os.path.join(kits, f"out_{mapped}_{own}")
+            os.makedirs(out)
+            shipped = SceneExporter(log_level="ERROR").perform_export(
+                out,
+                objects=list(bpy.context.scene.objects),
+                output_name="kit",
+                tasks={"export_data_node": True, "output_format": "fbx_glb"},
+            )
+            which = f"({'mapped' if mapped else 'plain'}, {'beside the own' if own else 'libraries alone'})"
+            shows = drawn(os.path.join(out, "kit.glb")) if shipped else {}
+            check(
+                f"materials of one name ship as each is {which}",
+                {name: color for name, (_, color) in shows.items()} == wanted,
+                shows,
+            )
+            names = {name: material for name, (material, _) in shows.items()}
+            check(
+                f"...the first by its own name, two alike by one {which}",
+                names.get("Own" if own else "First") == "Panel"
+                and names.get("Second") == names.get("Third")
+                and len(set(names.values())) == len(set(wanted.values())),
+                names,
+            )
+            stated = ptk.FbxMedia.record(os.path.join(out, "kit.fbx"), "materials") or {}
+            media = [entry["name"] for entry in ptk.FbxMedia.embedded(os.path.join(out, "kit.fbx"))]
+            check(
+                f"...and so does the FBX name and state them {which}",
+                worn(os.path.join(out, "kit.fbx")) == names
+                and sorted(entry["name"] for entry in stated.get("materials", ())) == sorted(set(names.values()))
+                and len(set(media)) == (len(set(wanted.values())) if mapped else 0),
+                f"{worn(os.path.join(out, 'kit.fbx'))} "
+                f"{[entry['name'] for entry in stated.get('materials', ())]} {media}",
+            )
+            check(f"...the scene is as it was {which}", holds() == before, (before, holds()))
+
+            # And after a run that wrote nothing: canceled or failed at the write, or stopped
+            # between two objects.
+            named, wear = [], TaskManager._wear
+
+            def apart():
+                """Notes whether a linked object wears a copy now."""
+                linked = [bpy.data.objects[name] for name in ("First", "Second", "Third")]
+                named.append(any(o.material_slots[0].material.library is None for o in linked))
+
+            def cancel(_current, _total, message):
+                if (message or "").startswith("Writing"):
+                    apart()
+                    return False
+
+            def fail(*_args, **_options):
+                apart()
+                raise OSError("disk full")
+
+            def fail_after_one(*args):
+                wear(*args)
+                if not named:
+                    fail()
+
+            for how, broken in (
+                ("canceled", {}),
+                ("failed", {"target": FbxUtils, "attribute": "export_selection_fbx", "new": fail}),
+                ("stopped halfway", {"target": TaskManager, "attribute": "_wear", "new": staticmethod(fail_after_one)}),
+            ):
+                named.clear()
+                with mock.patch.object(**broken) if broken else contextlib.nullcontext():
+                    try:
+                        shipped = SceneExporter(log_level="CRITICAL").perform_export(
+                            out,
+                            objects=list(bpy.context.scene.objects),
+                            output_name=how,
+                            tasks={"export_data_node": True, "output_format": "fbx_glb"},
+                            progress_callback=None if broken else cancel,
+                        )
+                    except (OSError, RuntimeError):
+                        shipped = False
+                check(
+                    f"...and after a write that is {how} {which}",
+                    not shipped and named == [True] and holds() == before,
+                    (shipped, named, before, holds()),
+                )
+
+    # Bug: with Convert To Relative Paths, on in the panel, a linked kit's picture was looked
+    # for beside the open file: it shipped without, and its path grew at each export. Fixed: 2026-12-26
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    with bpy.data.libraries.load(os.path.join(kits, "First_True.blend"), link=True) as (_, to):
+        to.objects = ["First"]
+    bpy.context.scene.collection.objects.link(to.objects[0])
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(root, "opener.blend"))
+    before = holds()
+    for turn in ("once", "twice"):
+        SceneExporter(log_level="ERROR").perform_export(
+            root,
+            objects=list(bpy.context.scene.objects),
+            output_name=f"relative_{turn}",
+            tasks={"convert_to_relative_paths": True, "output_format": "fbx_glb"},
+        )
+        shows = drawn(os.path.join(root, f"relative_{turn}.glb"))
+        check(
+            f"a linked kit ships its picture with paths made relative ({turn})",
+            shows == {"First": ("Panel", RED)} and holds() == before,
+            (shows, before, holds()),
+        )
+
+    # Bug: of two libraries called alike the second's number stood first (2_kit_Panel), a name
+    # a USD cannot spell, so its material matched none. Fixed: 2026-12-26
+    for folder, name, color in (("a", "First", RED), ("b", "Second", GREEN)):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        panel(name, color, True)
+        os.makedirs(os.path.join(kits, folder))
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(kits, folder, "kit.blend"))
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    panel("Own", BLUE, True)
+    for folder, name in (("a", "First"), ("b", "Second")):
+        with bpy.data.libraries.load(os.path.join(kits, folder, "kit.blend"), link=True) as (_, to):
+            to.objects = [name]
+        bpy.context.scene.collection.objects.link(to.objects[0])
+    SceneExporter(log_level="ERROR").perform_export(
+        root, objects=list(bpy.context.scene.objects), output_name="alike", tasks={"output_format": "fbx_glb"}
+    )
+    shows = drawn(os.path.join(root, "alike.glb"))
+    check(
+        "the materials of two libraries called alike are numbered behind the library",
+        shows == {"Own": ("Panel", BLUE), "First": ("kit_Panel", RED), "Second": ("kit_2_Panel", GREEN)},
+        shows,
+    )
+
+    # Bug: the materials an instance of a linked collection shows were not told apart from the
+    # file's own, which shipped the kit's picture, nor stated at all. Fixed: 2026-12-26
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    panel("First", RED, True)
+    inner, outer = bpy.data.collections.new("Inner"), bpy.data.collections.new("Outer")
+    inner.objects.link(bpy.data.objects["First"])
+    holder = bpy.data.objects.new("Holder", None)
+    holder.instance_type, holder.instance_collection = "COLLECTION", inner
+    outer.objects.link(holder)
+    outer.use_fake_user = True
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(kits, "instanced.blend"))
+    for within in ("Inner", "Outer"):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        panel("Own", BLUE, True)
+        with bpy.data.libraries.load(os.path.join(kits, "instanced.blend"), link=True) as (_, to):
+            to.collections = [within]
+        shown = bpy.data.objects.new("Shown", None)
+        shown.instance_type, shown.instance_collection = "COLLECTION", to.collections[0]
+        bpy.context.scene.collection.objects.link(shown)
+        bpy.context.view_layer.update()
+        before = holds()
+        SceneExporter(log_level="ERROR").perform_export(
+            root,
+            objects=list(bpy.context.scene.objects),
+            output_name=f"shown_{within}",
+            tasks={"export_data_node": True, "output_format": "fbx_glb"},
+        )
+        shows = drawn(os.path.join(root, f"shown_{within}.glb"))
+        stated = ptk.FbxMedia.record(os.path.join(root, f"shown_{within}.fbx"), "materials") or {}
+        check(
+            f"what an instance of a linked collection shows ships as it is ({within})",
+            shows.pop("Own", None) == ("Panel", BLUE)
+            and list(shows.values()) == [("instanced_Panel", RED)]
+            and sorted(entry["name"] for entry in stated.get("materials", ())) == ["Panel", "instanced_Panel"]
+            and holds() == before,
+            (shows, stated.get("materials"), before, holds()),
+        )
 
     bpy.ops.wm.read_factory_settings(use_empty=True)
 

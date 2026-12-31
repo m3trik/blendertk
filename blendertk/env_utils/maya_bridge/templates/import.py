@@ -7,14 +7,15 @@ clean-slate and frame-on-import behaviors.
 The single Maya-side recipe for the bridge. Two booleans pick the variant the artist wants
 (this replaces what used to be three near-identical templates):
 
-- ``CLEAR_SCENE`` -- open a new (empty) Maya scene first (clean-slate hand-off).
+- ``CLEAR_SCENE`` -- open a new (empty) Maya scene first (on by default), which takes the sent
+  scene's clock.
 - ``FRAME_VIEW``  -- after import, select the new top-level objects and frame them (viewFit).
 
 With both off this is a plain additive import into the current scene; both on clears then frames.
 
 The payload states its nodes as Maya's own: groups and locators, meshes with their skins and
 shapes, curves, cameras, lights, keys, the rig where it can be stated, and each material as a
-standardSurface over the sending scene's own images. mayatk finishes what a plain import
+standardSurface (or the shader it was in Maya) over the sending scene's own images. mayatk finishes what a plain import
 cannot (``BlenderSceneImport.import_payload``, the ONE consumer of every Blender payload in
 Maya): what came from this scene goes onto its originals, a material that asks for another
 shader (``SHADER_TYPE``) gets it, an image stored only in the .blend is copied into the Maya
@@ -31,18 +32,20 @@ The import itself is ``_landing.py``, the one text every landing script runs.
 # Export settings applied Blender-side before launch (read by MayaBridge; echoed here so the panel
 # exposes them): scope=__SCOPE__ materials=__INCLUDE_MATERIALS__ apply_unit_scale=__APPLY_UNIT_SCALE__ include_animation=__INCLUDE_ANIMATION__ triangulate=__TRIANGULATE__ scene_data=__INCLUDE_SCENE_DATA__
 #
-# ``scene_data`` changes what rides in the payload: on, the scene's shots travel in its
-# manifest and mayatk rebuilds them 1:1 in its Shot Sequencer.
+# ``scene_data`` changes what rides in the payload: on, the scene's shots and sounds are nodes
+# of it, which mayatk's Shot Sequencer reads as its own.
 
-# The payload, its manifest inside it.
+# The payload.
 PAYLOAD = r"__PAYLOAD_PATH__"
 # The .blend this was sent from: what media with no file of its own is named after.
 SOURCE_SCENE = r"__SOURCE_SCENE__"
 CLEAR_SCENE = __CLEAR_SCENE__
 FRAME_VIEW = __FRAME_VIEW__
-# Which Maya shader the manifest rebuild targets (GameShader's vocabulary:
-# standard_surface / open_pbr / stingray).
+# Which Maya shader the materials become (GameShader's vocabulary: standard_surface /
+# open_pbr / stingray; auto keeps the shader the payload states).
 SHADER_TYPE = __SHADER_TYPE__
+# How the keys a rig's motion was baked into are thinned: None keeps every key.
+REDUCE_KEYS = __REDUCE_KEYS__
 
 
 __LANDING__
@@ -77,7 +80,7 @@ def main():
     if CLEAR_SCENE:
         cmds.file(new=True, force=True)
 
-    imported = import_payload(PAYLOAD, SHADER_TYPE, media_home)
+    imported = import_payload(PAYLOAD, SHADER_TYPE, media_home, REDUCE_KEYS)
     release_payload()
 
     if not FRAME_VIEW:

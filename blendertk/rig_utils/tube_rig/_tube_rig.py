@@ -131,38 +131,49 @@ class _TubeRigInternal(object):
     #: stretch): Step 2 refuses a chain carrying one rather than stacking a second rig on it.
     _CONTROL_CONSTRAINTS = ("SPLINE_IK", "COPY_LOCATION", "STRETCH_TO", "DAMPED_TRACK")
 
-    #: The rig's own record on its group, which a pull lands on the rig's armature (mayatk's
-    #: ``TubeRig.DATA_ATTR``): its name and how it was built.
+    #: The rig's own record on its group (mayatk's ``TubeRig.DATA_ATTR``): its name and how it was
+    #: built. A pull lands that group as the rig's armature, or as an object that holds it.
     DATA_ATTR = "tubeRigData"
+
+    #: The joints of an anchored tube made in Maya, start then end (mayatk's ``for_node``).
+    MAYA_ENDS = ("{}_start_jnt", "{}_end_jnt")
 
     @classmethod
     def _record(cls, armature) -> dict:
-        """The record a rig made in Maya carries (:attr:`DATA_ATTR`); empty for one made here."""
+        """The record a rig made in Maya carries (:attr:`DATA_ATTR`), on *armature* or on what holds
+        it, where that names a bone of it; empty for one made here."""
+        own = armature
+        while own is not None and not own.get(cls.DATA_ATTR):
+            own = own.parent
         try:
-            held = json.loads(armature.get(cls.DATA_ATTR) or "{}")
+            held = json.loads(own[cls.DATA_ATTR]) if own is not None else {}
         except (TypeError, ValueError):
             return {}
-        return held if isinstance(held, dict) else {}
+        held = held if isinstance(held, dict) else {}
+        named = own is armature or any(bone.name.startswith(f"{held.get('name')}_") for bone in armature.data.bones)
+        return held if named else {}
 
     @classmethod
     def _ordered_chain(cls, armature):
         """Bone names root->tip for the deform chain — Spline IK needs the chain order (``bones[-1]``
-        is the tip it constrains). Walks parent→first-child from a root, and picks the parentless
-        root whose chain the bound mesh hangs on (most of its vertex groups), else the LONGEST one:
-        isolated control bones (an ``enable_twist`` roll control, end-anchor bones — all parentless
-        AND childless) can't be mistaken for the deform chain, nor the helper chains a rig from Maya
-        carries beside it, which are as long (order-independent, unlike picking the first root)."""
+        is the tip it constrains). Walks parent→first deform child from each deform bone no deform
+        bone holds (a bone that deforms nothing, as one a group of a rig from Maya landed as, is
+        no part of a chain), and picks the chain the bound mesh hangs on (most of its vertex
+        groups), else the LONGEST one: isolated control bones (an ``enable_twist`` roll control,
+        end-anchor bones — all parentless AND childless) can't be mistaken for the deform chain,
+        nor the helper chains a rig from Maya carries beside it, which are as long
+        (order-independent, unlike picking the first root)."""
 
         def walk(root):
             chain, b = [], root
             while b is not None:
                 chain.append(b.name)
-                b = b.children[0] if b.children else None
+                b = next((kid for kid in b.children if kid.use_deform), None)
             return chain
 
         mesh = cls._bound_mesh(armature)
         groups = set(mesh.vertex_groups.keys()) if mesh else ()
-        chains = [walk(b) for b in armature.data.bones if b.parent is None]
+        chains = [walk(b) for b in armature.data.bones if b.use_deform and not (b.parent and b.parent.use_deform)]
         return max(chains, key=lambda c: (sum(n in groups for n in c), len(c))) if chains else []
 
     @staticmethod
@@ -614,8 +625,9 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         return controls
 
     def _end_control(self, armature, bones, index):
-        """Resolve the rig's start (``0``) / end (``-1``/last) control Empty, or ``None``
-        for a bare chain — the Blender analog of mayatk's ``_end_control``.
+        """Resolve the rig's start (``0``) / end (``-1``/last) control (an Empty, or a
+        bone a rig from Maya keeps it as), or ``None`` for a bare chain — the Blender
+        analog of mayatk's ``_end_control``.
 
         Scene-derived (no build registry, so post-restart rigs still resolve): the
         Spline IK constraint on the chain carries the driver curve, and each of the
@@ -629,9 +641,10 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         stem = re.escape(self.rig_name)
         ends = re.compile(rf"{stem}_{'start' if index == 0 else 'end'}_CTRL")
         numbered = re.compile(rf"{stem}_(?:ctrl_)?(\d+)_CTRL")
-        named = [o for o in bpy.context.scene.objects if ends.fullmatch(o.name)]
+        held = [*bpy.context.scene.objects, *(p for a in bpy.context.scene.objects if a.type == "ARMATURE" for p in a.pose.bones)]
+        named = [o for o in held if ends.fullmatch(o.name)]
         if not named:
-            counted = [(int(m.group(1)), o) for o in bpy.context.scene.objects for m in [numbered.fullmatch(o.name)] if m]
+            counted = [(int(m.group(1)), o) for o in held for m in [numbered.fullmatch(o.name)] if m]
             named = [o for _n, o in sorted(counted, key=lambda pair: pair[0])]
         if named:
             return named[0 if index == 0 else -1]
@@ -666,6 +679,21 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         head, tail = frame @ bone.head, frame @ bone.tail
         _at, along = intersect_point_line(point, head, tail)
         return (head.lerp(tail, min(max(along, 0.0), 1.0)) - point).length
+
+    @staticmethod
+    def _stands(owner):
+        """Where *owner* (an object, or a pose bone) stands in the world."""
+        if hasattr(owner, "matrix_world"):
+            return owner.matrix_world.copy()
+        return owner.id_data.matrix_world @ owner.matrix
+
+    @staticmethod
+    def _stand(owner, world) -> None:
+        """Stand *owner* (an object, or a pose bone) at *world*."""
+        if hasattr(owner, "matrix_world"):
+            owner.matrix_world = world
+        else:
+            owner.matrix = owner.id_data.matrix_world.inverted() @ world
 
     @staticmethod
     def _follow(anchor):
@@ -709,7 +737,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
                     owner.constraints.remove(c)
 
         if control is not None:
-            stood = control.matrix_world.copy()
+            stood = self._stands(control)
             count = len(control.constraints)
             let_go(
                 control,
@@ -722,7 +750,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
             )
             if len(control.constraints) != count:
                 bpy.context.view_layer.update()
-                control.matrix_world = stood
+                self._stand(control, stood)
         for name in gone:
             vg = mesh.vertex_groups.get(name) if mesh else None
             if vg is not None:
@@ -897,15 +925,20 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         read from the scene: its root is the armature's parent, its mesh the one an Armature
         modifier binds to it, its name the armature's minus the ``_arm`` :meth:`create_armature`
         adds (*rig_name* names a hand-made armature's rig). A rig made in Maya carries its name in
-        its own record (:meth:`_record`)."""
+        its own record (:meth:`_record`), and its joints are found as mayatk's finds them: the
+        chain, else an anchored tube's two end joints (:attr:`MAYA_ENDS`), which stand side by
+        side and make no chain."""
         name = armature.name
         if name.endswith("_arm"):
             rig_name = name[: -len("_arm")]
-        rig_name = cls._record(armature).get("name") or rig_name
-        rig = cls(cls._bound_mesh(armature), rig_name=rig_name or name)
+        said = cls._record(armature).get("name")
+        rig = cls(cls._bound_mesh(armature), rig_name=said or rig_name or name)
         rig._root = armature.parent
         rig.armature = armature
         rig.joints = cls._ordered_chain(armature)
+        ends = [end.format(said) for end in cls.MAYA_ENDS] if said else []
+        if ends and len(rig.joints) < 2 and all(end in armature.data.bones for end in ends):
+            rig.joints = ends
         return rig
 
     @staticmethod

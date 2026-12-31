@@ -455,7 +455,12 @@ class Channels:
 
     @classmethod
     def format_value(cls, val):
-        """Convert a channel value to a display string (``"*"`` marks a mixed multi-selection)."""
+        """Convert a channel value to a display string (``"*"`` marks a mixed multi-selection;
+        a property that links a datablock shows its name)."""
+        import bpy
+
+        if isinstance(val, bpy.types.ID):
+            return val.name
         if isinstance(val, str) and val == "*":
             return "*"
         if val is None:
@@ -562,42 +567,11 @@ class Channels:
     # Connection / animation classification
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _iter_fcurves(obj):
-        """Yield every animation F-curve owned by *obj*'s action.
-
-        Handles both legacy (``action.fcurves``) and 4.4+ slotted actions (layers → strips →
-        channelbag). Drivers are queried separately (``animation_data.drivers``).
-        """
-        ad = getattr(obj, "animation_data", None)
-        if not ad:
-            return
-        act = getattr(ad, "action", None)
-        if not act:
-            return
-        layers = getattr(act, "layers", None)
-        if not layers:
-            # Legacy (pre-4.4) action. On 4.4-5.0 ``action.fcurves`` survives only
-            # as a proxy for the FIRST slot, so a layered action never reads it.
-            yield from getattr(act, "fcurves", []) or []
-            return
-        # Slotted-action API (Blender 4.4+): resolve the object's bound slot's channelbag.
-        slot = getattr(ad, "action_slot", None)
-        for layer in layers:
-            for strip in getattr(layer, "strips", []) or []:
-                cb = None
-                try:
-                    cb = strip.channelbag(slot) if slot is not None else None
-                except Exception:
-                    cb = None
-                if cb is not None:
-                    yield from getattr(cb, "fcurves", []) or []
-
     @classmethod
     def _find_fcurve(cls, obj, descriptor):
         """Return the F-curve animating *descriptor*, or ``None``."""
         dp, idx = descriptor["data_path"], descriptor["index"]
-        for fc in cls._iter_fcurves(obj):
+        for fc in CoreUtils.animating_fcurves(obj):
             if fc.data_path == dp and (idx is None or fc.array_index == idx):
                 return fc
         return None
@@ -757,13 +731,14 @@ class Channels:
         One undo step; none when nothing took the value (unparseable, or no object has
         the channel).
         """
-        with CoreUtils.undo_chunk(f"Edit Attr: {cls._channel_name(descriptor)}") as step:
+        with CoreUtils.undo_chunk(f"Edit Attr: {cls._channel_name(descriptor)}", may_cancel=True) as step:
             changed = False
             for obj in objects:
                 d = cls._channel(obj, descriptor)
                 value = cls.parse_value(text, d) if d is not None else None
                 if value is None:
                     continue
+                step.begin()
                 try:
                     if d["kind"] == "transform":
                         getattr(obj, d["data_path"])[d["index"]] = value
@@ -866,45 +841,26 @@ class Channels:
             return False
         broke = False
         dp, idx = descriptor["data_path"], descriptor["index"]
-        with CoreUtils.undo_chunk("Break Connection") as step:
+        with CoreUtils.undo_chunk("Break Connection", may_cancel=True) as step:
             for obj in objects:
                 ad = getattr(obj, "animation_data", None)
                 if not ad:
                     continue
                 drv = cls._find_driver(obj, descriptor)
                 if drv is not None:
+                    step.begin()
                     try:
                         obj.driver_remove(dp, -1 if idx is None else idx)
                         broke = True
                     except (RuntimeError, TypeError):
                         pass
                 fc = cls._find_fcurve(obj, descriptor)
-                if fc is not None and cls._remove_fcurve(obj, fc):
-                    broke = True
+                if fc is not None:
+                    step.begin()
+                    broke = CoreUtils.remove_animating_fcurve(obj, fc) or broke
             if not broke:
                 step.cancel()
         return broke
-
-    @staticmethod
-    def _remove_fcurve(obj, fcurve):
-        """Remove *fcurve* from whichever container owns it. ``True`` on success.
-
-        Delegates to the package's one slot-aware remover rather than repeating that
-        traversal. This copy used to try the flat ``action.fcurves`` first and catch
-        (RuntimeError, TypeError, ReferenceError); Blender 5.x REMOVED that attribute,
-        so the access raises AttributeError -- not in that tuple -- and the slotted
-        branch beneath it was unreachable. :meth:`break_connections` propagated
-        instead of removing anything (measured on 5.1.2: 3 curves before and after).
-        """
-        from blendertk.anim_utils._anim_utils import _AnimUtilsInternal
-
-        anim = getattr(obj, "animation_data", None)
-        action = getattr(anim, "action", None)
-        if action is None:
-            return False
-        return _AnimUtilsInternal._remove_fcurve(
-            action, getattr(anim, "action_slot", None), fcurve
-        )
 
     @classmethod
     def set_mute(cls, objects, descriptors, mute=True):
@@ -915,7 +871,7 @@ class Channels:
         silently. Returns ``True`` when anything was toggled.
         """
         changed = False
-        with CoreUtils.undo_chunk(f"{'Mute' if mute else 'Unmute'} Attrs") as step:
+        with CoreUtils.undo_chunk(f"{'Mute' if mute else 'Unmute'} Attrs", may_cancel=True) as step:
             for obj in objects:
                 for channel in descriptors:
                     d = cls._channel(obj, channel)
@@ -923,6 +879,7 @@ class Channels:
                         continue
                     drv = cls._find_driver(obj, d)
                     if drv is not None:
+                        step.begin()
                         try:
                             drv.mute = bool(mute)
                             changed = True
@@ -931,6 +888,7 @@ class Channels:
                             pass
                     fc = cls._find_fcurve(obj, d)
                     if fc is not None:
+                        step.begin()
                         try:
                             fc.mute = bool(mute)
                             changed = True
@@ -1112,10 +1070,11 @@ class Channels:
         if not new_name or new_name == old_name:
             return False
         renamed = False
-        with CoreUtils.undo_chunk("Rename Attribute") as step:
+        with CoreUtils.undo_chunk("Rename Attribute", may_cancel=True) as step:
             for obj in objects:
                 if old_name not in obj.keys() or new_name in obj.keys():
                     continue
+                step.begin()
                 try:
                     obj[new_name] = obj[old_name]
                     try:  # carry the UI metadata across
@@ -1141,7 +1100,8 @@ class Channels:
         """
         if not new_name or obj is None:
             return obj
-        with CoreUtils.undo_chunk("Rename Node") as step:
+        with CoreUtils.undo_chunk("Rename Node", may_cancel=True) as step:
+            step.begin()
             try:
                 obj.name = new_name
             except Exception:
@@ -1379,12 +1339,13 @@ class Channels:
     def set_numeric_values(cls, values, attr_name):
         """Set *attr_name* on each object of *values* (``{object: value}``, display units:
         degrees for a rotation) as one undo step; an int property stays int."""
-        with CoreUtils.undo_chunk(f"Edit Attr: {attr_name}") as step:
+        with CoreUtils.undo_chunk(f"Edit Attr: {attr_name}", may_cancel=True) as step:
             changed = False
             for obj, value in values.items():
                 d = cls._channel(obj, attr_name)
                 if d is None:
                     continue
+                step.begin()
                 try:
                     if d["kind"] == "transform":
                         if d["is_angle"]:

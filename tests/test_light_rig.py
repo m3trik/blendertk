@@ -384,17 +384,26 @@ try:
     bpy.context.scene.collection.objects.link(mesh)
     driven = lamp.data.driver_add("color", 0)
     driven.driver.expression = "0.5"
+    lamp.data.shadow_soft_size = 0.25
+    lamp.data.keyframe_insert("shadow_soft_size", frame=1)
     report = rig.apply(
         {
             "version": 2,
             "lights": [],
             "fixtures": [{"name": "shade", "mode": "lamp", "meshes": ["Shade"], "lamps": {"Bulb": 40}}],
-            "existing": {"Bulb": {"color": [1, 0, 0]}, "Ghost": {"energy": 1}},
+            "existing": {"Bulb": {"color": [1, 0, 0], "shadow_soft_size": 50.0}, "Ghost": {"energy": 1}},
         }
     )
     check("a fixture's lamp turns on", lamp.data.energy == 40)
     check("a fixture's mesh stops lighting the room", mesh.visible_diffuse is False)
     check("a driven plug is left alone and said", any("Bulb.color: driven" in s for s in report["skipped"]), report["skipped"])
+    # The keys were looked for in ``Action.fcurves``, which Blender 5 has not: the value was
+    # written, and the next frame played the key over it without a word.
+    check(
+        "a keyed plug is left alone and said",
+        any("Bulb.shadow_soft_size: animated" in s for s in report["skipped"]) and lamp.data.shadow_soft_size == 0.25,
+        (report["skipped"], lamp.data.shadow_soft_size),
+    )
     check("a missing node is said", any(s.startswith("Ghost: not in the scene") for s in report["skipped"]), report["skipped"])
     rig.swap_back()
     check("swap back puts the fixture back", lamp.data.energy == 10.0 and mesh.visible_diffuse is True)

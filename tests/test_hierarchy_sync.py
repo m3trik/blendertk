@@ -11,6 +11,8 @@ paths, dialogs) is tentacle's ``tests/test_hierarchy_sync_panel.py``.
 Run: blender --background --factory-startup --python blendertk/tests/test_hierarchy_sync.py
 """
 
+import io
+import logging
 import sys
 import os
 import tempfile
@@ -146,34 +148,31 @@ try:
         str(d_off.get("extra")),
     )
 
-    # ------------------------------------------------------------------ pure detection passes
+    # ------------------------------------------------------------------ what pairs off
+    # The passes are ptk.HierarchyAnalyzer.pair_differences (pythontk tests them).
+    # build_path reads a name and a parent, so plain stand-ins may share a leaf.
+    from types import SimpleNamespace
+
+    def named(path):
+        node = None
+        for name in path.split("|"):
+            node = SimpleNamespace(name=name, parent=node)
+        return node
+
     hm = HierarchySync(dry_run=True)
-    rep, rem_m, rem_e = hm._detect_reparented(["Grp|Leaf"], ["Other|Leaf"])
-    check(
-        "_detect_reparented pairs same-leaf across parents",
-        len(rep) == 1
-        and rep[0]["reference_path"] == "Grp|Leaf"
-        and rep[0]["current_path"] == "Other|Leaf"
-        and not rem_m
-        and not rem_e,
-    )
-
-    fz, rem_m, rem_e = hm._detect_fuzzy_renames(["Grp|Switchh"], ["Grp|Switch"])
-    check(
-        "_detect_fuzzy_renames pairs near-identical leaves",
-        len(fz) == 1
-        and fz[0]["target_name"] == "Grp|Switchh"
-        and fz[0]["current_name"] == "Grp|Switch",
-    )
-
-    sfx, rem_m, rem_e = hm._detect_suffix_flattening(
-        ["Grp|Boost"], ["Grp|Console_Boost"]
+    paired = hm.analyze_hierarchies(
+        [named(p) for p in ("Other|Leaf", "Grp|Switch", "Grp|A_Long_Console_Boost")],
+        [named(p) for p in ("Grp|Leaf", "Grp|Switchh", "Grp|Boost", "Grp|Gone")],
+        filter_meshes=False,
     )
     check(
-        "_detect_suffix_flattening pairs FBX name-flattening",
-        len(sfx) == 1
-        and sfx[0]["target_name"] == "Grp|Boost"
-        and sfx[0]["current_name"] == "Grp|Console_Boost",
+        "analyze pairs a move, a rename and a flattened name; the rest is missing",
+        [p["reference_path"] for p in paired["reparented"]] == ["Grp|Leaf"]
+        and [p["target_name"] for p in paired["fuzzy_matches"]]
+        == ["Grp|Switchh", "Grp|Boost"]
+        and hm.missing_objects == ["Grp|Gone"]
+        and not hm.extra_objects,
+        detail=str(paired),
     )
 
     # ------------------------------------------------------------------ create_stubs
@@ -504,8 +503,7 @@ try:
         "unsupported format is rejected",
         HierarchySync.stage_reference_blend(os.path.join(tmp, "x.obj")) == (None, None),
     )
-    # The staging gate and the reference browser share ONE format contract
-    # (mirror of mayatk's NamespaceSandbox.get_supported_formats): every listed
+    # The staging gate and the reference browser share ONE format contract: every listed
     # extension is accepted, everything else refused -- so the dialog filter
     # built from this list can never offer a file the gate then rejects.
     formats = HierarchySync.get_supported_formats()
@@ -632,7 +630,7 @@ try:
         bool(ma_diff) and list(ma_diff.get("missing", [])) == ["MaGrp|MaLost"] and not ma_diff.get("extra"),
         detail=str(ma_diff and {k: ma_diff.get(k) for k in ("missing", "extra")}),
     )
-    staged_ma = (ma_session._cached_reference_import or {}).get("temp_blend")
+    staged_ma = ma_session._held.reference.temp_blend
     check("its converted file is the session's to remove", bool(staged_ma) and os.path.isfile(staged_ma))
     ma_session.release_reference()
     check("and goes with the reference", bool(staged_ma) and not os.path.exists(staged_ma))
@@ -825,9 +823,50 @@ try:
         "session: clear_analysis drops the diff and releases the library",
         session.diff_result is None
         and not bpy.data.libraries
-        and bpy.data.collections.get(HierarchySyncSession.REFERENCE_SANDBOX_COLLECTION) is None
+        and bpy.data.collections.get(HierarchySyncSession.HOST.REFERENCE_SANDBOX_COLLECTION) is None
         and not session.is_loaded(s_ref),
     )
+
+    # The repair and the pull: each live one is one undo step, a dry one none.
+    from unittest import mock
+
+    with mock.patch.object(btk.CoreUtils, "undo_push") as pushed:
+        session.analyze(s_ref, fuzzy_matching=False)
+        session.repair(quarantine_extras=False, dry_run=True)
+        session.pull(["SRoot|SOnlyRef"], s_ref, dry_run=True)
+        check(
+            "session: a dry repair and pull change nothing and take no undo step",
+            bpy.data.objects.get("SOnlyRef").library is not None
+            and not pushed.called
+            and session.diff_result is not None,
+        )
+        repaired = session.repair(quarantine_extras=False, dry_run=False)
+        stub = next((o for o in session.current_scene_nodes() if o.name == "SOnlyRef"), None)
+        check(
+            "session: a live repair stubs what is missing, in one undo step",
+            repaired and stub is not None and stub.parent == s_root
+            and [c.args for c in pushed.call_args_list]
+            == [("Hierarchy Sync: Repair Hierarchies",)]
+            and session.diff_result is None
+            and session.is_loaded(s_ref),
+            detail=str(pushed.call_args_list),
+        )
+        bpy.data.objects.remove(stub, do_unlink=True)
+        pushed.reset_mock()
+        pulled = session.pull(["SRoot|SOnlyRef"], s_ref, dry_run=False)
+        landed = bpy.data.objects.get("SOnlyRef")
+        check(
+            "session: a live pull brings a local copy, in one undo step",
+            pulled and landed is not None and landed.library is None
+            and landed.parent == s_root
+            and [c.args for c in pushed.call_args_list]
+            == [("Hierarchy Sync: Pull Objects",)]
+            and session.is_loaded(s_ref),
+            detail=str(pushed.call_args_list),
+        )
+        bpy.data.objects.remove(landed, do_unlink=True)
+    session.release_reference()
+    check("session: a release leaves nothing linked", not bpy.data.libraries)
 
     s_kid = bpy.data.objects["SKid"]
     items, roots = HierarchySyncSession.hierarchy_structure([s_root, s_kid])
@@ -883,6 +922,595 @@ try:
         {".blend", ".fbx"} <= set(HierarchySyncSession.reference_formats())
         and HierarchySyncSession.SCENE_FILE_TYPES == ("*.blend",),
     )
+
+    # Undone for real, the reference held and asked for again as the panel's refresh does.
+    sandbox = HierarchySyncSession.HOST.REFERENCE_SANDBOX_COLLECTION
+
+    def local():
+        return sorted(o.name for o in bpy.data.objects if o.library is None)
+
+    def one_undo(edit):
+        """What the scene holds after *edit* on a held session, and after one undo."""
+        reset()
+        empty("SKid", parent=empty("SRoot"))
+        bpy.ops.ed.undo_push(message="baseline")
+        empty("Mine")
+        bpy.ops.ed.undo_push(message="mine")
+        held = HierarchySyncSession()
+        held.analyze(s_ref, fuzzy_matching=False)
+        edit(held)
+        held.load_reference(s_ref)
+        edited = local()
+        bpy.ops.ed.undo()
+        undone = local()
+        again = held.load_reference(s_ref)
+        linked = bool(again) and all(o.library is not None for o in again)
+        held.clear_analysis()
+        left = [lib.name for lib in bpy.data.libraries], bpy.data.collections.get(sandbox)
+        return edited, undone, linked, left
+
+    for name, edit, brought, undone in (
+        (
+            "repair",
+            lambda s: s.repair(quarantine_extras=False, dry_run=False),
+            ["SOnlyRef"],
+            ["Mine", "SKid", "SRoot"],
+        ),
+        (
+            "pull",
+            lambda s: s.pull(["SRoot|SOnlyRef"], s_ref, dry_run=False),
+            ["SOnlyRef"],
+            ["Mine", "SKid", "SRoot"],
+        ),
+        (
+            "dry pull",
+            lambda s: s.pull(["SRoot|SOnlyRef"], s_ref, dry_run=True),
+            [],
+            ["SKid", "SRoot"],
+        ),
+    ):
+        got = one_undo(edit)
+        check(
+            f"session: one undo after a {name}, and the session still works",
+            got == (sorted(["Mine", "SKid", "SRoot"] + brought), undone, True, ([], None)),
+            detail=str(got),
+        )
+
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from scene_states import undone_in_sculpt_mode
+
+    for name, edit in (
+        ("repair", lambda s: s.repair(quarantine_extras=False, dry_run=False)),
+        ("pull", lambda s: s.pull(["SRoot|SOnlyRef"], s_ref, dry_run=False)),
+        ("delete", lambda s: s.delete_nodes([bpy.data.objects["SKid"]])),
+    ):
+        reset()
+        empty("SKid", parent=empty("SRoot"))
+        held = HierarchySyncSession()
+
+        def run():
+            if name != "delete":
+                held.analyze(s_ref, fuzzy_matching=False)
+            edit(held)
+            held.clear_analysis()
+
+        fault = undone_in_sculpt_mode(run)
+        check(f"session: in Sculpt Mode, one undo takes a {name} back", not fault, fault)
+        # the steps hold the reference the edit was made with
+        held.load_reference(s_ref)
+        held.clear_analysis()
+        left = [o.name for o in bpy.data.objects if o.library], bpy.data.collections.get(sandbox)
+        check(f"session: ... and no reference stays after a {name}", left == ([], None), left)
+
+    # Two objects of one leaf name, told apart by Blender's suffix: a pull takes the one at the path.
+    reset()
+    for place, x in (("DupA", 1.0), ("DupB", 2.0)):
+        empty("DupBox", loc=(x, 0.0, 0.0), parent=empty(place))
+    d_ref = os.path.join(tmp, "dup_ref.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=d_ref, copy=True)
+
+    def dup_boxes():
+        """The scene's own boxes: ``{their group: where they stand}``."""
+        return {
+            o.parent.name: round(o.matrix_world.translation.x, 3)
+            for o in bpy.data.objects
+            if o.library is None and o.name.startswith("DupBox")
+        }
+
+    for target, got in (("DupA|DupBox", {"DupA": 1.0}), ("DupB|DupBox.001", {"DupB": 2.0})):
+        for mode in ("Add to Scene", "Merge Hierarchies"):
+            for children in (False, True):
+                reset()
+                dup = HierarchySyncSession()
+                keys = [dup.node_path(o) for o in dup.load_reference(d_ref)]
+                ok = dup.pull([target], d_ref, dry_run=False, pull_mode=mode, pull_children=children)
+                bpy.context.view_layer.update()
+                check(
+                    f"session: a pull brings the one object at its path ({target}, {mode}, {children})",
+                    target in keys and ok and dup_boxes() == got,
+                    detail=f"{keys} {dup_boxes()}",
+                )
+                dup.release_reference()
+    # A merge leaves another group's object of that name alone.
+    reset()
+    empty("DupBox", loc=(20.0, 0.0, 0.0), parent=empty("DupB"))
+    dup = HierarchySyncSession()
+    dup.pull(["DupA|DupBox"], d_ref, dry_run=False, pull_mode="Merge Hierarchies")
+    bpy.context.view_layer.update()
+    check(
+        "session: a merge replaces only what stands at the target's path",
+        dup_boxes() == {"DupA": 1.0, "DupB": 20.0},
+        detail=str(dup_boxes()),
+    )
+    check(
+        "session: a path the reference lacks is no match",
+        not dup.pull(["DupC|DupBox"], d_ref, dry_run=True),
+    )
+    dup.release_reference()
+
+    # One that cannot be linked is refused: the open file itself, no .blend at all.
+    reset()
+    empty("Own")
+    own = os.path.join(tmp, "own.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=own)
+    broken_blend = os.path.join(tmp, "broken.blend")
+    with open(broken_blend, "w", encoding="utf-8") as file:
+        file.write("no scene")
+    for path in (own, broken_blend):
+        loaded = HierarchySyncSession().load_reference(path)
+        check(
+            f"session: a reference that cannot be linked is refused ({os.path.basename(path)})",
+            loaded is None and not bpy.data.collections and not bpy.data.libraries,
+            detail=f"{loaded} {list(bpy.data.collections)}",
+        )
+
+    # A reference that brings no object in leaves nothing behind.
+    for name, collections in (("no_objects", ()), ("empty_collection", ("Bare",))):
+        reset()
+        for coll in collections:
+            SCOLL().children.link(bpy.data.collections.new(coll))
+        bare = os.path.join(tmp, f"{name}.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=bare, copy=True)
+        reset()
+        loaded = HierarchySyncSession().load_reference(bare)
+        check(
+            f"session: a reference with nothing in it is refused and gone ({name})",
+            loaded is None and not bpy.data.libraries and not bpy.data.collections,
+            detail=f"{loaded} {list(bpy.data.libraries)} {list(bpy.data.collections)}",
+        )
+
+    # Bug: a save while a reference was held wrote it into the file, and what gathers
+    # the scene to deliver it or to record it took it too. Fixed: 2026-12-24
+    from blendertk.core_utils.diagnostics.scene_audit import SceneAnalyzer
+    from blendertk.env_utils.handoff_export import BlenderExportMixin, BridgeHost
+    from blendertk.env_utils.ma_file.ma_stating import MaStating
+
+    def dressed(name):
+        """A cube in a collection of its own, a material on it, keyed."""
+        cube_ = cube(name)
+        material = bpy.data.materials.new(f"{name}_MAT")
+        cube_.data.materials.append(material)
+        key_loc(cube_)
+        collection = bpy.data.collections.new(f"{name}_COLL")
+        SCOLL().children.link(collection)
+        collection.objects.link(cube_)
+        SCOLL().objects.unlink(cube_)
+        return cube_
+
+    def scene_record():
+        """All a file holds that a person sees."""
+        return {
+            kind: sorted(block.name for block in getattr(bpy.data, kind))
+            for kind in ("objects", "meshes", "materials", "actions", "collections", "libraries")
+        }
+
+    reset()
+    dressed("REF_BOX")
+    held_ref = os.path.join(tmp, "held_ref.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=held_ref, copy=True)
+    reset()
+    dressed("MINE")
+    mine, audited = scene_record(), SceneAnalyzer._collect_overview()
+    session = HierarchySyncSession()
+    session.load_reference(held_ref)
+
+    names = lambda objs: sorted(o.name for o in objs)
+    for scope in ("selected", "visible", "all"):
+        for what, taken in (
+            ("exporter", btk.SceneExporter.objects_to_export(scope)),
+            ("bridge", BridgeHost.resolve_scope(scope)),
+            ("hand-off", BridgeHost.resolve_scope(scope, BlenderExportMixin())),
+        ):
+            check(
+                f"held reference: no part of the {what}'s '{scope}'",
+                names(taken) == ([] if scope == "selected" else ["MINE"]),
+                detail=names(taken),
+            )
+    now = SceneAnalyzer._collect_overview()
+    check(
+        "held reference: no part of the scene audit",
+        now == audited,
+        detail={k: (audited[k], now[k]) for k in now if now[k] != audited[k]},
+    )
+    # Whole without it: the scene's markers cross with the whole scene alone.
+    bpy.context.scene.timeline_markers.new("HELD_MARK", frame=3)
+    stated = os.path.join(tmp, "stated.ma")
+    for what, objects in (
+        ("the scene", None),
+        ("a whole-scene send", BlenderExportMixin()._scene_objects()),
+    ):
+        sent = names(MaStating.save(stated, objects).sent)
+        with open(stated, encoding="utf-8") as file:
+            marked = "HELD_MARK" in file.read()
+        check(
+            f"held reference: the Maya scene of {what} is whole without it",
+            sent == ["MINE"] and marked,
+            detail=f"{sent}, markers {marked}",
+        )
+    exported = os.path.join(tmp, "exported.blend")
+    btk.EnvUtils.export_scene(exported, "blend")
+    saved = os.path.join(tmp, "saved.blend")
+    for _ in range(2):  # what the first save left costs the second nothing
+        bpy.ops.wm.save_as_mainfile(filepath=saved)
+    check("held reference: a save leaves it held", session.is_loaded(held_ref))
+    session.pull(["REF_BOX"], held_ref, dry_run=False)
+    pulled = os.path.join(tmp, "pulled.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=pulled)
+    for path in (exported, saved):
+        bpy.ops.wm.open_mainfile(filepath=path)
+        check(
+            f"held reference: not in {os.path.basename(path)}",
+            scene_record() == mine,
+            detail=scene_record(),
+        )
+    bpy.ops.wm.open_mainfile(filepath=pulled)
+    box = bpy.data.objects.get("REF_BOX")
+    check(
+        "held reference: what was pulled of it is saved, with its material and keys",
+        box is not None
+        and box.library is None
+        and box.name in bpy.context.scene.objects
+        and [slot.material.name for slot in box.material_slots] == ["REF_BOX_MAT"]
+        and box.animation_data.action is not None
+        and not bpy.data.libraries,
+        detail=scene_record(),
+    )
+
+    # Bug: a release removed a library the scene had linked itself, with what a person
+    # made of it, and the held data they had taken into use. Fixed: 2026-12-24
+    def held_block(kind, name):
+        return next(b for b in getattr(bpy.data, kind) if b.name == name and b.library)
+
+    def wear_it(session, path, worn):
+        """Put the material that *path*'s REF_BOX has on *worn*."""
+        session.load_reference(path)
+        worn.data.materials[0] = held_block("materials", "REF_BOX_MAT")
+
+    for what, instance in (("instance", True), ("link", False)):
+        reset()
+        dressed("MINE")
+        btk.EnvUtils.link_blend_file(held_ref, link=True, instance=instance)
+        before = (scene_record(), names(bpy.context.scene.objects))
+        session = HierarchySyncSession()
+        for _ in range(2):  # a second one finds the library still there
+            session.load_reference(held_ref)
+            session.release_reference()
+            now = (scene_record(), names(bpy.context.scene.objects))
+            check(
+                f"release: a library the scene has a {what} of stays",
+                now == before,
+                detail=f"{before} {now}",
+            )
+
+    reset()
+    worn = dressed("MINE")
+    session = HierarchySyncSession()
+    wear_it(session, held_ref, worn)
+    session.release_reference()
+    check(
+        "release: a held material in use stays, and nothing else of the reference",
+        worn.data.materials[0] is not None
+        and scene_record()["objects"] == ["MINE"]
+        and "REF_BOX_MAT" in scene_record()["materials"]
+        and not [a for a in bpy.data.actions if a.library]
+        and not bpy.data.collections.get("__hierarchy_sync_reference__"),
+        detail=scene_record(),
+    )
+
+    # A converted reference has no file of its own to link: what is in use comes local.
+    converted = os.path.join(tmp, "worn_ref.fbx")
+    reset()
+    made = cube("REF_BOX")
+    made.data.materials.append(bpy.data.materials.new("REF_BOX_MAT"))
+    bpy.ops.export_scene.fbx(filepath=converted)
+    for released in (True, False):
+        reset()
+        worn = dressed("MINE")
+        session = HierarchySyncSession()
+        wear_it(session, converted, worn)
+        if released:
+            session.release_reference()
+            check(
+                "release: what is in use of a converted reference comes local",
+                worn.data.materials[0] is not None
+                and worn.data.materials[0].library is None
+                and not bpy.data.libraries,
+                detail=scene_record(),
+            )
+        else:
+            check("a converted reference stays held in a save", session.is_loaded(converted))
+        worn_file = os.path.join(tmp, "worn.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=worn_file)
+        check("a save leaves it held", released or session.is_loaded(converted))
+        session.release_reference()
+        bpy.ops.wm.open_mainfile(filepath=worn_file)
+        slot = bpy.data.objects["MINE"].data.materials[0]
+        check(
+            f"a saved file has the material of a converted reference (released: {released})",
+            slot is not None
+            and slot.name == "REF_BOX_MAT"
+            and slot.library is None
+            and not bpy.data.libraries,
+            detail=f"{slot} {scene_record()}",
+        )
+
+    # Bug: objects pulled one by one lost each other: a skin its armature, a constraint its
+    # target; a child pulled first left an empty in its parent's place. Fixed: 2026-12-24
+    def rigged():
+        root = empty("ROOT", loc=(1.0, 0.0, 0.0))
+        rig = bpy.data.objects.new("ARM", bpy.data.armatures.new("ARM"))
+        SCOLL().objects.link(rig)
+        rig.parent, rig.location = root, (0.0, 2.0, 0.0)
+        skin = cube("SKIN", parent=rig)
+        skin.location = (0.0, 0.0, 3.0)
+        skin.modifiers.new("Armature", "ARMATURE").object = rig
+        aim = empty("AIM", parent=root)
+        aim.constraints.new("COPY_LOCATION").target = rig
+
+    reset()
+    rigged()
+    rig_ref = os.path.join(tmp, "rig_ref.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=rig_ref, copy=True)
+    parts = ["ROOT|AIM", "ROOT|ARM|SKIN", "ROOT|ARM"]
+    for mode in ("Add to Scene", "Merge Hierarchies"):
+        for there in (False, True):
+            reset()
+            if there:
+                empty("ARM", parent=empty("ROOT"))
+            session = HierarchySyncSession()
+            pulled_ok = session.pull(parts, rig_ref, dry_run=False, pull_mode=mode)
+            bpy.context.view_layer.update()
+            own = {o.name.split(".")[0]: o for o in bpy.context.scene.objects if not o.library}
+            rig, skin, aim = (own.get(name) for name in ("ARM", "SKIN", "AIM"))
+            rigs = [o.name for o in bpy.data.objects if o.name.startswith("ARM") and not o.library]
+            doubled = there and mode == "Add to Scene"
+            if doubled:  # beside the scene's own
+                rig = bpy.data.objects.get("ARM.001")
+            check(
+                f"pull: a skin and a constraint keep their rig, pulled one by one ({mode}, {there})",
+                pulled_ok
+                and rigs == (["ARM", "ARM.001"] if doubled else ["ARM"])
+                and rig.type == "ARMATURE"
+                and skin.modifiers[0].object == rig
+                and skin.parent == rig
+                and aim.constraints[0].target == rig
+                and [round(v, 3) for v in skin.matrix_world.translation] == [1.0, 2.0, 3.0],
+                detail=f"{pulled_ok} {rigs} {scene_record()['objects']}",
+            )
+            session.release_reference()
+
+    # Bug: a merge refused a group with anything in it. What the reference has not stays,
+    # as in Maya, in its place in the world. Changed: 2026-12-24
+    reset()
+    ref_group = empty("GROUP")
+    empty("PART", parent=ref_group)
+    empty("NEW", parent=ref_group)
+    group_ref = os.path.join(tmp, "group_ref.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=group_ref, copy=True)
+
+    def said(call):
+        """*call*'s answer, and all it had logged."""
+        told = io.StringIO()
+        handler = logging.StreamHandler(told)
+        level = ObjectSwapper.logger.level
+        ObjectSwapper.logger.addHandler(handler)
+        ObjectSwapper.logger.setLevel(logging.DEBUG)
+        try:
+            return call(), told.getvalue()
+        finally:
+            ObjectSwapper.logger.setLevel(level)
+            ObjectSwapper.logger.removeHandler(handler)
+
+    for children in (False, True):
+        for animated in (False, True):
+            reset()
+            folder = bpy.data.collections.new("FOLDER")
+            SCOLL().children.link(folder)
+            group = empty("GROUP", loc=(3.0, 0.0, 0.0))
+            folder.objects.link(group)
+            SCOLL().objects.unlink(group)
+            part = empty("PART", parent=group)
+            deep = empty("DEEP", parent=part, loc=(0.0, 2.0, 0.0))
+            empty("MINE", parent=group, loc=(0.0, 0.0, 1.0))
+            empty("FOLLOWS").constraints.new("COPY_LOCATION").target = part
+            if animated:
+                key_loc(deep)
+            bpy.context.view_layer.update()
+            place = lambda name: [
+                round(v, 3) for v in bpy.data.objects[name].matrix_world.translation
+            ]
+            before = (scene_record(), place("MINE"), place("DEEP"))
+            olds = (group.session_uid, part.session_uid)
+            session = HierarchySyncSession()
+            merge = lambda dry_run: said(
+                lambda: session.pull(
+                    ["GROUP"],
+                    group_ref,
+                    dry_run=dry_run,
+                    pull_children=children,
+                    pull_mode="Merge Hierarchies",
+                )
+            )
+            would, plan = merge(True)
+            did, told = merge(False)
+            session.release_reference()
+            bpy.context.view_layer.update()
+            label = f"(children: {children}, animated: {animated})"
+            if animated:
+                check(
+                    f"merge: refused over animation, and the dry run says so {label}",
+                    not would
+                    and not did
+                    and would.left == did.left
+                    and list(did.left) == ["GROUP"]
+                    and "animat" in did.left["GROUP"]
+                    and (scene_record(), place("MINE"), place("DEEP")) == before,
+                    detail=f"{would} {did} {plan} {scene_record()}",
+                )
+                continue
+            new = [bpy.data.objects.get(name) for name in ("GROUP", "PART", "MINE", "DEEP")]
+            check(
+                f"merge: what the reference has not stays in place {label}",
+                would
+                and did
+                and new[2].parent == new[0]
+                and new[3].parent == new[1]
+                and new[1].parent == new[0]
+                and (place("MINE"), place("DEEP")) == before[1:]
+                and new[0].session_uid != olds[0]
+                and (new[1].session_uid != olds[1]) == children
+                and names(bpy.data.objects)
+                == sorted(["GROUP", "PART", "MINE", "DEEP", "FOLLOWS"] + ["NEW"] * children),
+                detail=f"{would} {did} {names(bpy.data.objects)} {place('MINE')} {place('DEEP')}",
+            )
+            check(
+                f"merge: it says what came {label}",
+                (would.pulled, would.left) == (did.pulled, did.left) == (["GROUP"], {}),
+                detail=f"{would} {did}",
+            )
+            check(
+                f"merge: the dry run names what stays {label}",
+                "MINE" in plan and ("DEEP" in plan) == children,
+                detail=plan,
+            )
+            check(
+                f"merge: the new one is used where the old one was {label}",
+                did
+                and bpy.data.objects["FOLLOWS"].constraints[0].target == new[1]
+                and [c.name for c in new[0].users_collection] == ["FOLDER"],
+                detail=[c.name for c in new[0].users_collection],
+            )
+
+    # Bug: a pull that brought one of four was a plain yes, and the panel said "Pulled 4".
+    # Fixed: 2026-12-24
+    for dry_run in (True, False):
+        reset()
+        key_loc(empty("PART", parent=empty("GROUP")))
+        session = HierarchySyncSession()
+        report = session.pull(
+            ["GROUP", "GROUP|PART", "GROUP|NEW", "GROUP|NOPE"],
+            group_ref,
+            dry_run=dry_run,
+            pull_mode="Merge Hierarchies",
+        )
+        session.release_reference()
+        check(
+            f"pull: it says what came and why the rest did not (dry run: {dry_run})",
+            report
+            and report.pulled == ["GROUP|NEW"]
+            and sorted(report.left) == ["GROUP", "GROUP|NOPE", "GROUP|PART"]
+            and "animat" in report.left["GROUP|PART"]
+            and report.left["GROUP|NOPE"] == "not in the reference",
+            detail=report,
+        )
+    reset()
+    session = HierarchySyncSession()
+    report = session.pull(["GROUP|PART", "GROUP"], group_ref, dry_run=False, pull_children=True)
+    session.release_reference()
+    check(
+        "pull: what goes with its parent is not named",
+        (report.pulled, report.left) == (["GROUP"], {}),
+        detail=report,
+    )
+
+    # Bug: a child asked for beside a parent that was refused was named nowhere, and a
+    # target given twice both as pulled and as left out. Fixed: 2026-12-24
+    for dry_run in (True, False):
+        reset()
+        key_loc(empty("PART", parent=empty("GROUP")))
+        session = HierarchySyncSession()
+        merge = dict(dry_run=dry_run, pull_mode="Merge Hierarchies")
+        report = session.pull(
+            ["GROUP", "GROUP|NEW"], group_ref, pull_children=True, **merge
+        )
+        check(
+            f"pull: a child asked for with a parent that is refused (dry run: {dry_run})",
+            not report.pulled
+            and sorted(report.left) == ["GROUP", "GROUP|NEW"]
+            and "animat" in report.left["GROUP|NEW"],
+            detail=report,
+        )
+        report = session.pull(["GROUP|NEW"] * 2, group_ref, **merge)
+        session.release_reference()
+        check(
+            f"pull: a target given twice is pulled once (dry run: {dry_run})",
+            (report.pulled, report.left) == (["GROUP|NEW"], {}),
+            detail=report,
+        )
+
+    # Bug: a merge deleted what the scene's own object had and the reference's has not, and
+    # did not say so. Fixed: 2026-12-24
+    reset()
+    ref_part = cube("PART", parent=empty("GROUP"))
+    ref_part["size"] = 9.0
+    ref_part.modifiers.new("Bevel", "BEVEL")
+    part_ref = os.path.join(tmp, "part_ref.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=part_ref, copy=True)
+    for target, children in (("GROUP|PART", False), ("GROUP", True)):
+        for modifier in (None, "BEVEL", "SUBSURF"):
+            reset()
+            part = cube("PART", parent=empty("GROUP"))
+            part["size"], part["note"], part["grade"] = 2.0, "mine", 3
+            part.id_properties_ui("grade").update(min=1, max=5, description="how good")
+            part.data["tag"] = "mine too"
+            HierarchySync._finalize_stub_node(part)
+            if modifier:
+                part.modifiers.new("Mine", modifier)
+            session = HierarchySyncSession()
+            merge = dict(pull_children=children, pull_mode="Merge Hierarchies")
+            would = session.pull([target], part_ref, dry_run=True, **merge)
+            did = session.pull([target], part_ref, dry_run=False, **merge)
+            session.release_reference()
+            label = f"({target}, modifier: {modifier})"
+            now = bpy.data.objects["PART"]
+            if modifier == "SUBSURF":
+                check(
+                    f"merge: refused over a modifier the reference has not {label}",
+                    would.left == did.left
+                    and not did.pulled
+                    and "Mine" in did.left.get(target, "")
+                    and now == part
+                    and [m.name for m in now.modifiers] == ["Mine"],
+                    detail=f"{would} {did}",
+                )
+                continue
+            held = now.id_properties_ui("grade").as_dict() if "grade" in now else {}
+            check(
+                f"merge: the new one has the properties of the old one {label}",
+                (would.pulled, would.left) == (did.pulled, did.left) == ([target], {})
+                and [m.name for m in now.modifiers] == ["Bevel"]
+                and {k: now.get(k) for k in ("size", "note", "grade")}
+                == {"size": 9.0, "note": "mine", "grade": 3}
+                and (held.get("min"), held.get("max")) == (1, 5)
+                and now.data.get("tag") == "mine too",
+                detail=f"{did} {dict(now.items())} {dict(now.data.items())} {held}",
+            )
+            check(
+                f"merge: a stub's mark is not one of them {label}",
+                did and HierarchySync.STUB_ATTR not in now and "notes" not in now,
+                detail=dict(now.items()),
+            )
 
 except Exception as e:
     traceback.print_exc()

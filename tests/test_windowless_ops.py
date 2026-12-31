@@ -8,7 +8,7 @@ those ops bare; the fix routes them through ``window_context_override()`` via th
 guard. ``bpy.context.temp_override(window=None)`` reproduces the failing state headlessly (same
 technique as test_core_utils.py). Also covers the audit's companion fixes: ``apply_subdivision``
 (new), ``set_shading``/``flip_normals`` ``selected_only`` (Maya component-scope parity),
-``select_by_material`` (view-layer-safe), ``Selection.loop_multi_select`` (4.x/5.x portable),
+``select_by_material`` (view-layer-safe), ``Selection.loop_multi_select``,
 and Edit-Mode entry safety for ``@_object_mode`` helpers.
 
 Run: blender --background --factory-startup --python blendertk/tests/test_windowless_ops.py
@@ -132,8 +132,8 @@ try:
           c.data.edges[0].use_edge_sharp and not any(e.use_edge_sharp for e in c.data.edges[1:]),
           f"sharp={[e.use_edge_sharp for e in c.data.edges]}")
     # fallback: nothing component-selected -> whole object (Maya acts on the selection)
-    for e in c.data.edges:
-        e.select = False
+    for part in (*c.data.vertices, *c.data.edges):  # a selected vertex stands for its edges
+        part.select = False
     btk.set_shading(c, smooth=True, selected_only=True)
     check("set_shading selected_only with no component selection falls back to whole object",
           all(p.use_smooth for p in c.data.polygons))
@@ -168,7 +168,7 @@ try:
     check("select_by_material selected the selectable user",
           c.select_get() and bpy.context.view_layer.objects.active == c)
 
-    # --- 8. Selection.loop_multi_select (version-portable edge loop) ------------------------
+    # --- 8. Selection.loop_multi_select (edge loop) -----------------------------------------
     reset()
     bpy.ops.mesh.primitive_grid_add(x_subdivisions=6, y_subdivisions=6)
     g = bpy.context.view_layer.objects.active
@@ -194,6 +194,14 @@ try:
     check("@_object_mode helper from Edit Mode (window=None): triangulated + mode restored",
           c.mode == "EDIT" and len(c.data.polygons) == 12,
           f"mode={c.mode} faces={len(c.data.polygons)}")
+
+    # --- 10. the chord menu's mode-aware nodes: with no window, Blender says OBJECT ---------
+    from blendertk.ui_utils.blender_native_menus import BlenderNativeMenus
+
+    with bpy.context.temp_override(window=None):
+        menu = BlenderNativeMenus.resolve("select")
+    check("the Select menu is Edit Mode's in Edit Mode (window=None)",
+          menu == "VIEW3D_MT_select_edit_mesh", str(menu))
     bpy.ops.object.mode_set(mode="OBJECT")
 
 except Exception as e:

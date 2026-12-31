@@ -8,6 +8,6 @@ Mirror of mayatk's ``anim_utils.shots.shot_sequencer`` at the public-method leve
 supplies the Blender key-mover injected into ``apply``, the two scene measures
 the planner can't do (pivot key move, content-range trim), and the Shot
 Sequencer panel's host half: :class:`SequencerHost` (every scene call the panel
-makes), ``SegmentCollector`` and ``GraphSync`` (the graph view).  The panel is
-tentacle's (``slots/tools/shot_sequencer.py``), one for both hosts.
+makes) and ``SegmentCollector``.  The panel is tentacle's
+(``slots/tools/shot_sequencer.py``), one for both hosts.
 """

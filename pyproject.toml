@@ -46,6 +46,10 @@ blendertk = "blendertk.operations"
 [project.entry-points."pythontk.operation_hosts"]
 blender = "blendertk:BlenderSceneFiles.operation_host"
 
+# What this toolkit adds to a file converter: .ma to .blend.
+[project.entry-points."pythontk.file_conversions"]
+blendertk = "blendertk:MayaSceneImport.file_conversions"
+
 [tool.setuptools.dynamic]
 version = {attr = "blendertk.__version__"}
 readme = {file = "docs/README.md", content-type = "text/markdown"}
@@ -84,16 +88,25 @@ ignore = ["E402"]  # house pattern: try-guarded DCC imports precede the other im
 # part or any part below it; "a | b" makes peers of one rank. Checked by
 # m3trik/scripts/check_layers.py against a frozen baseline of today's exceptions.
 order = [
-    # Hosting a uitk marking menu in Blender: the host adapter wires the keymap
-    # bridge, the Script Output console (env_utils) and the ordered-selection
-    # tracker (edit_utils) into a menu's launch -- above every domain it reads,
-    # imported by none.
+    # What proves the rest right while it is developed: no product code imports it.
+    "testing",
+    # By role, top first (CODE_STANDARD section 0: a folder is a domain, a rank
+    # a role). The composition root wires every part into the UI: above all.
     "ui_utils/marking_menu_host",
-    # Texture Combine composes TextureTransfer, the lightmap re-pack and the
-    # UV diagnostics: a tool above every domain it reads, imported by none.
+    "ui_utils/blender_ui_handler",
+    # Tools: each composes the domains it reads, imported by none.
     "uv_utils/texture_combine",
     "core_utils/diagnostics",
     "core_utils/auto_instancer",
+    "env_utils/scene_exporter",
+    # Reference: what opens and syncs scenes, over the bridges.
+    "env_utils/hierarchy_sync | env_utils/reference_manager",
+    # Bridges: each hands a scene to another app, composing what it sends
+    # from the libraries below (mayatk's twins).
+    "env_utils/maya_bridge | env_utils/unity_bridge | env_utils/webxr_preview | mat_utils/marmoset_bridge | mat_utils/substance_bridge | uv_utils/rizom_bridge",
+    # The hand-off export every bridge writes through.
+    "env_utils/handoff_export",
+    # Libraries: the domains.
     "nurbs_utils",
     "env_utils",
     "display_utils",
@@ -109,6 +122,8 @@ order = [
     "render_utils",
     "mat_utils",
     "node_utils",
+    # What a light says, in UsdLux's words: a table a rig reads too, below the light tools.
+    "light_utils/light_statements",
     "xform_utils",
     "ui_utils",
     "cam_utils",

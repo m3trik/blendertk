@@ -107,8 +107,7 @@ class TaskManager(
     def objects(self, value):
         """Drop the cache derived from the export set.
 
-        Nothing else: tasks assign this mid-run (a filter, the carrier
-        fold-in), and the per-run markers are
+        Nothing else: tasks assign this mid-run (a filter), and the per-run markers are
         :meth:`begin_run`'s to reset.
         """
         self._objects = value
@@ -119,29 +118,6 @@ class TaskManager(
     # (mirror of mayatk's; the exporter sets ``objects`` to the shipped set
     # first, so every read here describes what actually shipped)
     # ------------------------------------------------------------------
-
-    def _data_export_snapshot(self) -> dict:
-        """Decoded copy of every ``data_export`` channel, as shipped in the FBX.
-
-        Empty dict when the carrier is absent, empty, or not part of the
-        export set -- the carrier is an Empty no selection holds, so it only
-        ships when the ``export_data_node`` task folded it into the export set -- or
-        the run leaves it out of the file (``ExportRun.plain``): the
-        record must only claim what actually shipped. Never raises -- the
-        record must not break the export it records.
-        """
-        try:
-            from blendertk.node_utils.data_nodes import DataNodes
-
-            carrier = DataNodes.get_export_node(create=False)
-            if carrier is None or carrier not in self._shipped_objects():
-                return {}
-            # The deliverable carrier alone: ``dump`` also decodes every
-            # private record, only for this to drop them.
-            return DataNodes.dump_export_nodes().get(carrier.name_full) or {}
-        except Exception:
-            self.logger.debug("data_export snapshot skipped.", exc_info=True)
-            return {}
 
     def write_scene_data_sidecar(self, glb_path: Optional[str] = None) -> None:
         """Write the sidecar JSON recording what shipped in the export.
@@ -223,7 +199,7 @@ class TaskManager(
     def _glb_options(self) -> Dict[str, Any]:
         """What Blender hands the GLB build (``SceneTasksBase.create_glb``)."""
         from blendertk.audio_utils._audio_utils import AudioUtils
-        from blendertk.light_utils.lightmap_baker.web_export import LightmapWebExport
+        from blendertk.env_utils.web_export import LightmapWebExport
 
         return {
             # Where the maps are NOW: the manifest's recorded authoring folder
@@ -240,13 +216,11 @@ class TaskManager(
 
     def _lightmap_search_dirs(self) -> List[str]:
         """Folders the GLB applier joins the manifest's basenames against
-        (:meth:`LightmapRecords.search_dirs`, scoped to the export set; mirror of
+        (:meth:`FbxUtils.dependency_dirs`, scoped to the export set; mirror of
         mayatk's ``TaskManager._lightmap_search_dirs``)."""
-        from blendertk.light_utils.lightmap_baker.lightmap_records import (
-            LightmapRecords,
-        )
+        from blendertk.env_utils.fbx_utils import FbxUtils
 
-        return LightmapRecords.search_dirs(self._live_objects() or None)
+        return FbxUtils.dependency_dirs(self._live_objects() or None)
 
 # -----------------------------------------------------------------------------
 

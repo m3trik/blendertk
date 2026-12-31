@@ -148,6 +148,19 @@ try:
                                           "save_post", "undo_post", "redo_post")))
     ScriptJobManager.reset()
 
+    # 10b. a save that fails says so: what its SceneBeforeSave did is undone on it.
+    #      Added: 2026-12-24
+    mgr = ScriptJobManager.instance()
+    saves = []
+    for event in ("SceneBeforeSave", "SceneSaved", "SceneSaveFailed"):
+        mgr.subscribe(event, lambda event=event: saves.append(event), owner="S")
+    try:
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(__file__, "no", "such.blend"))
+    except RuntimeError:
+        pass
+    check("a save that fails dispatches SceneSaveFailed, not SceneSaved",
+          saves == ["SceneBeforeSave", "SceneSaveFailed"], f"{saves}")
+
     # 11. unit events: dispatched from depsgraph updates only when the state changed
     ScriptJobManager.reset()
     mgr = ScriptJobManager.instance()
@@ -183,6 +196,51 @@ try:
         ScriptJobManager.WORKSPACE_EVENTS == ("SceneOpened", "SceneSaved")
         and all(e in _sjm_module._HANDLER_EVENTS for e in ScriptJobManager.WORKSPACE_EVENTS),
     )
+
+    # Every way of changing what the 3D view shows fires a VIEW_EVENTS event.
+    import bpy
+    from blendertk.core_utils._core_utils import CoreUtils
+
+    bpy.ops.mesh.primitive_cube_add()
+    cube = bpy.context.active_object
+    group = bpy.data.collections.new("view_events")
+    bpy.context.scene.collection.children.link(group)
+    group.objects.link(cube)
+    layer_group = bpy.context.view_layer.layer_collection.children["view_events"]
+    view = CoreUtils.get_view3d_context()
+    view = {k: view[k] for k in ("window", "area", "region")}
+
+    def local_view():
+        cube.select_set(True)  # a hide deselects, and it shows the selection
+        bpy.context.view_layer.update()
+        seen.clear()
+        with bpy.context.temp_override(**view):
+            if bpy.ops.view3d.localview() != {"FINISHED"}:
+                raise RuntimeError("Local View did not switch")
+
+    bpy.context.view_layer.update()
+    seen, viewer = [], object()
+    mgr = ScriptJobManager.instance()
+    for event in ScriptJobManager.VIEW_EVENTS:
+        mgr.subscribe(event, lambda: seen.append(1), owner=viewer)
+    quiet = []
+    for what, change in (
+        ("hide", lambda: cube.hide_set(True)),
+        ("show", lambda: cube.hide_set(False)),
+        ("Local View", local_view),
+        ("Local View off", local_view),
+        ("a hidden collection", lambda: setattr(layer_group, "hide_viewport", True)),
+        ("a disabled collection", lambda: setattr(group, "hide_viewport", True)),
+        ("an excluded collection", lambda: setattr(layer_group, "exclude", True)),
+    ):
+        seen.clear()
+        change()
+        bpy.context.view_layer.update()
+        if not seen:
+            quiet.append(what)
+    check("VIEW_EVENTS: fire on every change of what the view shows", not quiet, f"{quiet}")
+    mgr.unsubscribe_all(viewer)
+    ScriptJobManager.reset()
 
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")

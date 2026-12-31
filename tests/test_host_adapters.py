@@ -39,8 +39,41 @@ ADAPTERS = (
         _adapter("blendertk.anim_utils.key_stash._key_stash", "BlenderKeyStashHost"),
     ),
     (
+        "BlendshapeHost",
+        _adapter(
+            "blendertk.anim_utils.blendshape_animator.blendshape_host",
+            "BlenderBlendshapeHost",
+        ),
+    ),
+    (
         "SidecarHost",
         _adapter("blendertk.env_utils.hierarchy_sync.scene_data_sidecar", "BlenderSidecarHost"),
+    ),
+    (
+        "HierarchySyncHost",
+        _adapter(
+            "blendertk.env_utils.hierarchy_sync.hierarchy_sync_session",
+            "BlenderHierarchySyncHost",
+        ),
+    ),
+    (
+        "AutoInstancerHost",
+        _adapter(
+            "blendertk.core_utils.auto_instancer._auto_instancer", "BlenderAutoInstancerHost"
+        ),
+    ),
+    (
+        "AssemblyReconstructorHost",
+        _adapter(
+            "blendertk.core_utils.auto_instancer.assembly_reconstructor",
+            "BlenderAssemblyReconstructorHost",
+        ),
+    ),
+    (
+        "GeometryMatcherHost",
+        _adapter(
+            "blendertk.core_utils.auto_instancer.geometry_matcher", "BlenderGeometryMatcherHost"
+        ),
     ),
     (
         "WorkspaceMapHost",
@@ -49,6 +82,14 @@ ADAPTERS = (
     (
         "LightRigHost",
         _adapter("blendertk.light_utils.light_rig", "BlenderLightRigHost"),
+    ),
+    (
+        "ShadowRigHost",
+        _adapter("blendertk.rig_utils.shadow_rig._shadow_rig", "BlenderShadowRigHost"),
+    ),
+    (
+        "LightmapHost",
+        _adapter("blendertk.light_utils.lightmap_baker._lightmap_host", "BlenderLightmapHost"),
     ),
     (
         "ProbeHost",
@@ -71,6 +112,10 @@ ADAPTERS = (
         _adapter("blendertk.mat_utils.texture_path_editor", "TexturePathEditor"),
     ),
     (
+        "MapBakeHost",
+        _adapter("blendertk.mat_utils.marmoset_bridge.marmoset_bake", "BlenderMapBakeHost"),
+    ),
+    (
         "ForeignSceneHost",  # MayaSceneImport.SCENE_HOST
         _adapter("blendertk.env_utils.maya_bridge._scene_import", "_SceneHost"),
     ),
@@ -79,6 +124,22 @@ ADAPTERS = (
         _adapter(
             "blendertk.uv_utils.texture_combine._transfer_host", "BlenderTransferHost"
         ),
+    ),
+    (
+        "TextureCombineHost",
+        _adapter("blendertk.uv_utils.texture_combine._combine_host", "BlenderCombineHost"),
+    ),
+    (
+        "MeshPairingHost",
+        _adapter("blendertk.uv_utils.texture_transfer", "_PairingHost"),
+    ),
+    (
+        "CensusHost",
+        _adapter("blendertk.env_utils.scene_census", "_BlenderCensusHost"),
+    ),
+    (
+        "TrialHost",
+        _adapter("blendertk.testing.trial_host", "BlenderTrialHost"),
     ),
     (
         "OperationHost",  # the ``blender`` runner blendertk registers
@@ -100,6 +161,14 @@ class TestHostAdapters(unittest.TestCase):
                     self.skipTest(f"this pythontk exports no {protocol}")
                 self.assertIsInstance(build(), seam)
 
+    def test_the_lightmap_baker_has_what_its_rules_use(self):
+        """Its host half is a subclass, so no Protocol lists what that half brings."""
+        import pythontk as ptk
+
+        baker = importlib.import_module("blendertk.light_utils.lightmap_baker.lightmap_baker").LightmapBaker()
+        used = ptk.LightmapBakerBase.HOST_MEMBERS
+        self.assertEqual([name for name in used if not hasattr(baker, name)], [])
+
     def test_every_seam_pythontk_exports_has_a_row(self):
         import pythontk as ptk
 
@@ -114,13 +183,7 @@ class TestHostAdapters(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(
-        unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
-    )
-    # The harness's (ok/attempted) sentinel (run_tests.py records a suite
-    # without it as FAILED); skips leave the ratio.
-    _attempted = result.testsRun - len(result.skipped)
-    _ok = _attempted - len(result.failures) - len(result.errors)
-    _tally = f"{_ok}/{_attempted}" if _attempted else "skipped"
-    print(f"===RESULT: {'PASS' if result.wasSuccessful() else 'FAIL'}=== ({_tally})")
+    sys.path.insert(0, HERE)
+    from run_tests import report_suite
+
+    report_suite(__name__)

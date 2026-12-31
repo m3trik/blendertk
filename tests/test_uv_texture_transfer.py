@@ -10,6 +10,7 @@ Principled constants, per face), output naming, normal re-encode, assign-on-fini
 import os
 import sys
 import traceback
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -136,6 +137,42 @@ try:
     got = load(path)
     err = float(np.abs(got - np.rot90(checker().astype(np.float32), 1)).max())
     check("rotated map matches np.rot90 of source", err < 2.0, f"max err {err:.2f}")
+
+    # --- A source past the tile is read as its image node goes on --------
+    whole = checker().astype(np.float32)
+    for extension, past in (
+        ("REPEAT", whole[:, :32]),
+        ("MIRROR", whole[:, :31:-1]),
+        ("EXTEND", np.repeat(whole[:, -1:], 32, axis=1)),
+    ):
+        reset()
+        o = plane("wrapPlane")
+        mat = material("wrapMat", texture=checker_path)
+        next(n for n in mat.node_tree.nodes if n.type == "TEX_IMAGE").extension = (
+            extension
+        )
+        o.data.materials.append(mat)
+        rotate_uv_copy(o, "map2", 0)
+        layer = o.data.uv_layers["UVMap"]
+        for loop in layer.uv:
+            loop.vector[0] += 0.5
+        res = TextureTransfer().transfer(
+            o,
+            source_uv_set="UVMap",
+            target_uv_set="map2",
+            size=64,
+            supersample=1,
+            padding=0,
+            output_dir=os.path.join(out_dir, extension),
+        )
+        got = load(res["wrapMat"]["baseColor"])
+        expected = np.concatenate([whole[:, 32:], past], axis=1)
+        err = float(np.abs(got - expected).max())
+        check(
+            f"a source past the tile is read as its node goes on: {extension}",
+            err < 2.0,
+            f"max err {err:.2f}",
+        )
 
     # --- Auto: read the bound (render) map, write the other --------------
     reset()
@@ -639,6 +676,8 @@ try:
     # where a target stands never enters a material transfer.
     import logging
 
+    import bmesh
+
     def twin(src, name):
         """*src*'s object + mesh data copied, its materials cleared."""
         o = src.copy()
@@ -652,6 +691,37 @@ try:
         """Names of the materials *o*'s faces actually wear."""
         mats, per_face = TextureTransfer.face_materials(o)
         return {mats[i].name for i in set(per_face.tolist()) if i >= 0}
+
+    # What each face wears is read as the attribute that holds it (a panel asks at
+    # every selection); a mesh of one slot has none, and Edit Mode gives none.
+    grid = plane("slots")
+    bm = bmesh.new()
+    bmesh.ops.create_grid(bm, x_segments=4, y_segments=4, size=1.0)
+    bm.to_mesh(grid.data)
+    bm.free()
+    for slot in ("slotA", "slotB", "slotC"):
+        grid.data.materials.append(material(slot))
+    read = {}
+
+    def read_slots(when):
+        by_face = [p.material_index for p in grid.data.polygons]
+        read[when] = (TextureTransfer._face_slots(grid.data).tolist(), by_face)
+
+    read_slots("one slot")
+    faces = len(grid.data.polygons)
+    grid.data.polygons.foreach_set("material_index", ([0, 2] * faces)[:faces])
+    read_slots("several")
+    with btk.CoreUtils.window_context_override():
+        bpy.context.view_layer.objects.active = grid
+        bpy.ops.object.mode_set(mode="EDIT")
+        read_slots("Edit Mode")
+        bpy.ops.object.mode_set(mode="OBJECT")
+    check(
+        "the slot of each face is read alike with its attribute and without",
+        all(held == by_face for held, by_face in read.values())
+        and set(read["several"][0]) == set(read["Edit Mode"][0]) == {0, 2},
+        read,
+    )
 
     class _Warnings(logging.Handler):
         def __init__(self):
@@ -1210,7 +1280,7 @@ try:
         o.data.uv_layers.new(name="Lightmap", do_init=True)  # copies the active
         o.data.uv_layers.active = active
         path = os.path.join(tmp, f"{name}_Lightmap.exr").replace("\\", "/")
-        LM._write_lightmap(path, hdr if image is None else image)
+        LM.HOST.write_map(path, hdr if image is None else image)
         LM.commit(
             {o.name: path},
             {o.name: rect} if rect else None,
@@ -1263,7 +1333,7 @@ try:
         tgt, src, output_dir=lm_out, output_name="hero", supersample=1
     )
     got_path = (out.get(tgt.name) or {}).get("path", "")
-    got = LM._read_lightmap(got_path) if got_path else None
+    got = LM.HOST.read_map(got_path) if got_path else None
     check(
         "a different lightmap layout is resampled into <name>_Lightmap.exr",
         (out.get(tgt.name) or {}).get("how") == "resampled"
@@ -1292,7 +1362,7 @@ try:
     src, _path = lightmapped("lmSrcC", image=atlas, rect=[0.5, 1.0, 0.0, 0.0])
     tgt = lm_copy(src, "lmTgtC", rotate=90)
     out = LM.transfer_lightmaps(tgt, src, output_dir=lm_out)
-    got = LM._read_lightmap(out[tgt.name]["path"])
+    got = LM.HOST.read_map(out[tgt.name]["path"])
     check(
         "a resample reads only the source's atlas cell",
         bool(np.allclose(got, 2.0, atol=0.01)),
@@ -1384,45 +1454,98 @@ try:
         raised = True
     check("transfer_lightmaps without a source raises", raised)
 
-    # ------------------------------------------------- source_materials
-    # Mirror of mayatk: the material each face is READ through, named instead
-    # of the one it wears -- what a texture combine's re-read passes once its
-    # faces wear the combined result. A material gone from the file reads as
-    # none.
-    reset()
-    o = plane("givenPlane")
-    o.data.materials.append(material("wornMat", color=(0.1, 0.1, 0.1)))
-    painted = material("paintedMat", texture=checker_path)
-    rotate_uv_copy(o, "map2", 90)
-    res = TextureTransfer().transfer(
-        o,
-        source_uv_set="UVMap",
-        target_uv_set="map2",
-        size=64,
-        supersample=1,
-        padding=0,
-        output_dir=out_dir,
-        output_name="given",
-        source_materials={o.name: (["paintedMat"], [0])},
-    )
-    got = load(next(iter(res.values()))["baseColor"])
-    err = float(np.abs(got - np.rot90(checker().astype(np.float32), 1)).max())
+    # ------------------------------------------------ a caller's own jobs
+    # Mirror of mayatk: `run` takes the jobs a caller holds (a texture combine's),
+    # not read off a mesh.
+    def run_jobs(name="runPlane"):
+        """``(object, its material, the job of writing its first UVs' look for map2)``."""
+        reset()
+        o = plane(name)
+        mat = material(f"{name}Mat", texture=checker_path)
+        o.data.materials.append(mat)
+        rotate_uv_copy(o, "map2", 90)
+        tool = TextureTransfer()
+        with mock.patch.object(tool, "run", return_value={}) as ran:
+            tool.transfer(o, source_uv_set="UVMap", target_uv_set="map2")
+        (job,) = ran.call_args.args[0].values()
+        return o, mat, job
+
+    def run(job, **options):
+        defaults = {"size": 64, "supersample": 1, "padding": 0, "assign": True}
+        out = TextureTransfer().run(
+            {"any": job},
+            output_dir=run_dir,
+            **{**defaults, "output_name": "run", **options},
+        )
+        return out["any"]
+
+    def made(result):
+        found = result["material"]
+        return found if isinstance(found, str) else found.name
+
+    def number(name):
+        return bpy.data.materials[name].get(TextureTransfer.LAYOUT_STAMP)
+
+    run_dir = os.path.join(tmp, "run").replace("\\", "/")
+    o, mat, job = run_jobs()
+    members = job.pop("members")
+    job["owners"] = [o]
+    out = run({**job, "number": "L1"})
     check(
-        "source_materials reads a face through the material named, not the one worn",
-        err < 2.0,
-        f"max err {err:.2f}",
+        "a run for owners makes the material, numbered, and gives it to no face",
+        made(out) == "run"
+        and same(base_color_path(bpy.data.materials["run"]), out["maps"]["baseColor"])
+        and number("run") == "L1"
+        and worn(o) == [mat.name],
+        f"{out} {number('run')} {worn(o)}",
     )
-    mats, per_face = TextureTransfer._given_materials(
-        {o: (["noSuchMat", "paintedMat"], [1, 0, -1])}, o
-    )
+    out = run(job)
     check(
-        "a given material gone from the file reads as none (keyed by the object)",
-        mats == [painted] and per_face.tolist() == [0, -1, -1],
-        f"{[m.name for m in mats]} {per_face.tolist()}",
+        "a run that gives no number takes the old one off",
+        made(out) == "run" and number("run") is None,
+        f"{out} {number('run')}",
     )
+
+    job["members"] = members
+    out = run(job, keep=["run"])
     check(
-        "a target source_materials does not name reads what it wears",
-        TextureTransfer._given_materials({"other": (["paintedMat"], [0])}, o) is None,
+        "a run replaces no material it is told to keep",
+        made(out) == "run_1"
+        and bpy.data.materials.get("run") is not None
+        and os.path.basename(out["maps"]["baseColor"]) == "run_1_BaseColor.png",
+        out,
+    )
+
+    run_dir = os.path.join(tmp, "run_theirs").replace("\\", "/")
+    o, mat, job = run_jobs()
+    os.makedirs(run_dir, exist_ok=True)
+    theirs = os.path.join(run_dir, "run_BaseColor.png")
+    Image.fromarray(np.full((4, 4, 3), 9, np.uint8)).save(theirs)
+    asked = []
+    out = run(job, writable=lambda p: bool(asked.append(p)))
+    check(
+        "a run writes beside a file that is not writable, asked only of one that is there",
+        bool(asked)
+        and all(same(p, theirs) for p in asked)
+        and os.path.basename(out["maps"]["baseColor"]) == "run_1_BaseColor.png"
+        and load(theirs).max() == 9,
+        f"{asked} {out}",
+    )
+
+    tga = target_map()
+    o, mat, job = run_jobs()
+    material("runTgtMat", texture=tga)
+    job.update(in_place=["runTgtMat"], paths={"baseColor": [tga]}, number="L2")
+    out = run(job, assign_from="in_place")
+    err = float(np.abs(load(tga) - np.rot90(checker().astype(np.float32), 1)).max())
+    check(
+        "a run paints the materials and files it is given in place",
+        made(out) == "runTgtMat"
+        and same(out["maps"]["baseColor"], tga)
+        and same(base_color_path(bpy.data.materials["runTgtMat"]), tga)
+        and number("runTgtMat") == "L2"
+        and err < 2.0,
+        f"{out} err {err:.2f}",
     )
 
     # ---------------------------------------------------- output dir rules

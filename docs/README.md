@@ -1,7 +1,7 @@
 [![License: GPL v3+](https://img.shields.io/badge/License-GPL%20v3%2B-blue.svg)](https://github.com/m3trik/blendertk/blob/main/COPYING)
 [![PyPI](https://img.shields.io/pypi/v/blendertk.svg)](https://pypi.org/project/blendertk/)
 [![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Blender](https://img.shields.io/badge/Blender-4.x+-orange.svg)](https://www.blender.org/)
+[![Blender](https://img.shields.io/badge/Blender-5.1+-orange.svg)](https://www.blender.org/)
 [![Tests](https://img.shields.io/badge/Tests-9139%20passed-brightgreen.svg)](../tests/)
 ![Platform](https://img.shields.io/badge/Platform-Windows%2C%20Linux-lightgrey.svg)
 
@@ -17,7 +17,7 @@ Its [lightmaps](https://github.com/m3trik/tentacle/blob/main/docs/tools/lightmap
 
 Under all of it, Qt runs inside Blender: panels docked as Blender areas on Windows, Blender's own menus as live Qt menus, a marking menu on a key. Each linked guide covers both hosts. Every [tentacle](https://github.com/m3trik/tentacle) tool is built from these parts, so a script can do whatever a panel does, and a tool of your own starts from the same place.
 
-It mirrors [mayatk](https://github.com/m3trik/mayatk)'s API by name and behavior, and a [gate](https://github.com/m3trik/tentacle/blob/main/docs/PARITY_SURFACE.md) checks that every call the shared panels make resolves in both. Built on `bpy` and `bmesh`; Blender 4.x and later.
+It mirrors [mayatk](https://github.com/m3trik/mayatk)'s API by name and behavior, and a [gate](https://github.com/m3trik/tentacle/blob/main/docs/PARITY_SURFACE.md) checks that every call the shared panels make resolves in both. Built on `bpy` and `bmesh`; Blender 5.1 and later.
 
 ## What's in it
 
@@ -31,13 +31,14 @@ It mirrors [mayatk](https://github.com/m3trik/mayatk)'s API by name and behavior
 | `core_utils` | Undo steps, units, edit mode, `AutoInstancer`, live preview, script jobs over Blender's handlers, diagnostics |
 | `display_utils` | [Color ID](https://github.com/m3trik/tentacle/blob/main/docs/tools/color_id.md), [exploded view](https://github.com/m3trik/tentacle/blob/main/docs/tools/exploded_view.md), Outliner colors |
 | `edit_utils` | `EditUtils`, [naming](https://github.com/m3trik/tentacle/blob/main/docs/tools/naming.md), [snap](https://github.com/m3trik/tentacle/blob/main/docs/tools/snap.md), [bevel](https://github.com/m3trik/tentacle/blob/main/docs/tools/bevel.md), [bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/bridge.md), [mirror](https://github.com/m3trik/tentacle/blob/main/docs/tools/mirror.md), [cut on axis](https://github.com/m3trik/tentacle/blob/main/docs/tools/cut_on_axis.md), [duplicate linear](https://github.com/m3trik/tentacle/blob/main/docs/tools/duplicate_linear.md), [duplicate radial](https://github.com/m3trik/tentacle/blob/main/docs/tools/duplicate_radial.md), [duplicate grid](https://github.com/m3trik/tentacle/blob/main/docs/tools/duplicate_grid.md), [dynamic pipe](https://github.com/m3trik/tentacle/blob/main/docs/tools/dynamic_pipe.md), [curtain](https://github.com/m3trik/tentacle/blob/main/docs/tools/curtain.md), target weld |
-| `env_utils` | [Scene Exporter](https://github.com/m3trik/tentacle/blob/main/docs/tools/scene_exporter.md), FBX and USD, `BlenderConnection`, scene files, [workspaces](https://github.com/m3trik/tentacle/blob/main/docs/tools/workspaces.md) (shared with Maya), [reference manager](https://github.com/m3trik/tentacle/blob/main/docs/tools/reference_manager.md), [hierarchy sync](https://github.com/m3trik/tentacle/blob/main/docs/tools/hierarchy_sync.md), the [DCC Bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/dcc_bridge.md) to Maya, the Unity bridge, the [live WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/reference/webxr_preview.md), a docked script console |
+| `env_utils` | [Scene Exporter](https://github.com/m3trik/tentacle/blob/main/docs/tools/scene_exporter.md), FBX and USD, scene files, [workspaces](https://github.com/m3trik/tentacle/blob/main/docs/tools/workspaces.md) (shared with Maya), [reference manager](https://github.com/m3trik/tentacle/blob/main/docs/tools/reference_manager.md), [hierarchy sync](https://github.com/m3trik/tentacle/blob/main/docs/tools/hierarchy_sync.md), the [DCC Bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/dcc_bridge.md) to Maya, the Unity bridge, the [live WebXR preview](https://github.com/m3trik/pythontk/blob/main/docs/reference/webxr_preview.md), a docked script console |
 | `light_utils` | [Lightmap Baker](https://github.com/m3trik/tentacle/blob/main/docs/tools/lightmap_baker.md) and its web export, [light rigs](https://github.com/m3trik/tentacle/blob/main/docs/tools/light_rig.md), [HDR manager](https://github.com/m3trik/tentacle/blob/main/docs/tools/hdr_manager.md), lights from geometry |
 | `mat_utils` | [Game Shader](https://github.com/m3trik/tentacle/blob/main/docs/tools/game_shader.md), [material converter](https://github.com/m3trik/tentacle/blob/main/docs/tools/mat_converter.md), [texture path editor](https://github.com/m3trik/tentacle/blob/main/docs/tools/texture_path_editor.md), [shader templates](https://github.com/m3trik/tentacle/blob/main/docs/tools/shader_templates.md), [render effects](https://github.com/m3trik/tentacle/blob/main/docs/tools/render_effects.md), [image to plane](https://github.com/m3trik/tentacle/blob/main/docs/tools/image_to_plane.md), [emissive groups](https://github.com/m3trik/tentacle/blob/main/docs/tools/emissive_groups.md), the [Marmoset Bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/marmoset_bridge.md) and the [Substance Bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/substance_bridge.md) |
 | `node_utils` | Nodes, [channels](https://github.com/m3trik/tentacle/blob/main/docs/tools/channels.md), [scene data nodes](https://github.com/m3trik/blendertk/blob/main/docs/reference/data_nodes.md) |
 | `nurbs_utils` | Curves, [image tracer](https://github.com/m3trik/tentacle/blob/main/docs/tools/image_tracer.md), [curve to tube](https://github.com/m3trik/tentacle/blob/main/docs/tools/curve_to_tube.md) |
 | `render_utils` | Render engines, render settings and presets, render cameras |
 | `rig_utils` | Constraints, drivers, armatures; the [Tube Rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/tube_rig.md), [Wheel Rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/wheel_rig.md), [Telescope Rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/telescope_rig.md), [Shadow Rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/shadow_rig.md) and [Articulated Rig](https://github.com/m3trik/tentacle/blob/main/docs/tools/articulated_rig.md) |
+| `testing` | What proves a Blender tool right while it is developed; no product code imports it |
 | `ui_utils` | `BlenderUiHandler`, the marking-menu host, Qt in Blender, the dock, native menus as Qt menus, UI state, style setter |
 | `uv_utils` | UV tools, [Shell Xform](https://github.com/m3trik/tentacle/blob/main/docs/tools/shell_xform.md), [Texture Combine](https://github.com/m3trik/tentacle/blob/main/docs/tools/texture_combine.md) (atlas combine, UV and texture transfer), the [RizomUV bridge](https://github.com/m3trik/tentacle/blob/main/docs/tools/rizom_bridge.md) |
 | `xform_utils` | Transforms and matrices |
@@ -55,7 +56,7 @@ target = bpy.utils.user_resource("SCRIPTS", path="addons/modules", create=True)
 subprocess.check_call([sys.executable, "-m", "pip", "install", "--target", target, "blendertk"])
 ```
 
-Then restart Blender. That per-user folder is one Blender already reads, so nothing is written into Blender's own install. Blender 4.x and later; reading an FBX needs 4.5 or later.
+Then restart Blender. That per-user folder is one Blender already reads, so nothing is written into Blender's own install. Blender 5.1 or later.
 <!-- /embed -->
 
 ## For scripts and agents
