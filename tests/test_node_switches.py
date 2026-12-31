@@ -26,6 +26,7 @@ try:
     import bpy
 
     from blendertk.anim_utils._anim_utils import AnimUtils
+    from blendertk.core_utils._core_utils import CoreUtils
     from blendertk.env_utils.fbx_utils import _FbxUtilsInternal
     from blendertk.mat_utils.render_opacity.render_effects import RenderEffects
     from blendertk.rig_utils._node_switches import NodeSwitches
@@ -92,6 +93,15 @@ try:
 
     RenderEffects.remove([mid])
     check("removing the fade takes its switch and shows the object", NodeSwitches.keys(mid) == [] and mid["visibility"] == 1.0, NodeSwitches.keys(mid))
+
+    driven = cube("driven")
+    at, _path, _holder = NodeSwitches.place(driven, "", drawn=True)
+    at["dial"] = 0.0
+    at.driver_add('["dial"]').driver.expression = "2.0"
+    NodeSwitches.key((driven, ""), [(1, True), (5, False)], CoreUtils.bag_of(at), drawn=True)
+    NodeSwitches._onto_flags((driven, ""))
+    check("what a shape draws goes onto the flags", NodeSwitches.plays(driven, "hide_render") is not None and seen(driven).startswith("11110"), seen(driven))
+    check("and a driver beside it stays", at.animation_data is not None and len(at.animation_data.drivers) == 1)
 except Exception as e:  # noqa: BLE001 - the suite reports it
     lines.append(f"FAIL setup: {e!r}")
     lines.append(traceback.format_exc())

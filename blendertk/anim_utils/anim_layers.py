@@ -223,20 +223,12 @@ class AnimLayers(_AnimLayersInternal):
         :meth:`stack` takes them. ``None`` where nothing is layered, or a track plays otherwise
         than a layer: more than one strip, a strip moved, stretched, repeated or faded, one
         that plays within its ends alone, a track played alone, one of clips (``NodeUtils.COMPOSITION_PROP``)."""
-        ad = getattr(data, "animation_data", None)
-        aside = cls.aside(data)
-        tracks = [track for track in ad.nla_tracks if len(track.strips) and track not in aside] if ad is not None and ad.use_nla else []
-        if not tracks or ad.use_tweak_mode or cls._composed(data) or not all(map(cls._is_layer, tracks)):
+        laid = cls._laid(data)
+        if laid is None:
             return None
-        rows = [(cls._told(track), cls._curves(data, track.strips[0].action, track.strips[0].action_slot)) for track in tracks]
-        action, slot = CoreUtils._animating(ad)
-        if action is not None:  # what plays over them all
-            blend, how = ad.action_blend_type, {said: how for how, said in cls.BLENDS.items()}
-            if blend not in how or ad.action_extrapolation != "HOLD":
-                return None
-            rows.append((ptk.AnimationLayer(NodeUtils.maya_name(action, action.name) or action.name, how[blend], ad.action_influence, own=dict(action.items())), cls._curves(data, action, slot)))
-        first, alone = rows[0][0], cls.alone(data)
-        rested = first.how == first.REPLACE and first.weight == 1.0 and not first.mute
+        rows, alone = [(layer, cls._curves(data, action, slot)) for layer, action, slot in laid], cls.alone(data)
+        first = rows[0][0]
+        rested = cls._rests(first)
         out: Dict[Channel, List[Tuple[Optional[ptk.AnimationLayer], Given]]] = {}
         for layer, curves in rows:
             turns = {(path, index): None for path, _index in curves if cls.turns(path) for index in range(4)}  # a strip plays one whole
@@ -253,6 +245,44 @@ class AnimLayers(_AnimLayersInternal):
             if not isinstance(parts[0][1], ptk.KeyCurve) and all(layer.mute for layer, _given in parts[1:]):
                 parts[0] = (None, cls._held(data, path, index))
         return [layer for layer, _curves in rows if not (layer is first and rested)], out
+
+    @staticmethod
+    def _rests(layer: ptk.AnimationLayer) -> bool:
+        """Whether *layer* takes the place of all beneath it."""
+        return layer.how == layer.REPLACE and layer.weight == 1.0 and not layer.mute
+
+    @classmethod
+    def muted(cls, data: Any) -> Tuple[Dict[Channel, Any], List[Any]]:
+        """The muted curves of the layers of *data*, which :meth:`read` leaves out: ``{channel: its curve}``
+        of each on a channel nothing plays, in a layer that takes the place of all beneath it, which one
+        action of all the layers holds as it is; and every other."""
+        kept, others, laid = {}, [], cls._laid(data) or ()
+        plays = {at for _layer, action, slot in laid for at in cls._curves(data, action, slot)}
+        plays |= {(path, index) for path, _index in plays if cls.turns(path) for index in range(4)}
+        for layer, action, slot in laid:
+            for at, curve in cls._curves(data, action, slot, mute=True).items():
+                if at in plays or at in kept or not cls._rests(layer):
+                    others.append(curve)
+                else:
+                    kept[at] = curve
+        return kept, others
+
+    @classmethod
+    def _laid(cls, data: Any) -> Optional[List[Tuple[ptk.AnimationLayer, Any, Any]]]:
+        """``[(a layer of *data*, its action, the slot of that)]`` from the lowest up; ``None`` as :meth:`read`."""
+        ad = getattr(data, "animation_data", None)
+        aside = cls.aside(data)
+        tracks = [track for track in ad.nla_tracks if len(track.strips) and track not in aside] if ad is not None and ad.use_nla else []
+        if not tracks or ad.use_tweak_mode or cls._composed(data) or not all(map(cls._is_layer, tracks)):
+            return None
+        laid = [(cls._told(track), track.strips[0].action, track.strips[0].action_slot) for track in tracks]
+        action, slot = CoreUtils._animating(ad)
+        if action is not None:  # what plays over them all
+            blend, how = ad.action_blend_type, {said: how for how, said in cls.BLENDS.items()}
+            if blend not in how or ad.action_extrapolation != "HOLD":
+                return None
+            laid.append((ptk.AnimationLayer(NodeUtils.maya_name(action, action.name) or action.name, how[blend], ad.action_influence, own=dict(action.items())), action, slot))
+        return laid
 
     @classmethod
     def alone(cls, data: Any) -> Dict[Channel, Any]:
@@ -373,7 +403,8 @@ class AnimLayers(_AnimLayersInternal):
     def together_now(cls, blocks: Iterable[Any], every: bool = False) -> Iterator[Dict[Any, Any]]:
         """While the block runs, each of the data-blocks *blocks* that layers play is played by
         one action of its own: what is under them, and on each channel they play, what they
-        play together, a curve that plays one alone (:meth:`alone`) as it is. What reads a scene's keys then reads them all, and what writes a clip
+        play together, a curve that plays one alone (:meth:`alone`) as it is, and a muted one of a
+        channel nothing plays (:meth:`muted`). What reads a scene's keys then reads them all, and what writes a clip
         for each strip that plays writes that one. Gives what each played (:meth:`read`);
         the tracks are as they were after. With *every*, one whose tracks play otherwise
         (:meth:`unsaid`) is played so too, by a key a frame over the scene's range, but each property
@@ -391,6 +422,7 @@ class AnimLayers(_AnimLayersInternal):
                 alone[data] = {at: curve for at, curve in alone[data].items() if at[0] not in mixed}
             plays = {data: {**cls.together({at: parts for at, parts in rows.items() if at not in alone[data]}), **alone[data]} for data, (_layers, rows) in held.items()}
             plays.update({data: {**channels, **alone[data]} for data, channels in sampled.items()})
+            muted = {data: cls.muted(data)[0] for data in held}  # read before any is played otherwise
             for data, channels in plays.items():
                 ad, action = data.animation_data, bpy.data.actions.new(data.name)
                 back.callback(bpy.data.actions.remove, action)
@@ -404,6 +436,8 @@ class AnimLayers(_AnimLayersInternal):
                         Fcurves.copy_fcurve(given, bag)
                     else:
                         cls._land(bag.fcurves.new(path, index=index), given, bpy.context.scene.frame_start)
+                for curve in muted.get(data, {}).values():
+                    Fcurves.copy_fcurve(curve, bag)
                 ad.use_nla = False
                 for strip in strips:
                     back.callback(setattr, strip, "mute", False)
@@ -440,9 +474,10 @@ class AnimLayers(_AnimLayersInternal):
         return {data: {channel: keys(values) if max(values) - min(values) > 1e-9 else values[0] for channel, values in channels.items()} for data, channels in found.items()}
 
     @classmethod
-    def _curves(cls, data: Any, action: Any, slot: Any) -> Dict[Channel, Any]:
-        """The curves *action* plays *data* by: one of a property that has not, as where two share an action, plays nothing."""
-        held = (curve for curve in CoreUtils._slot_fcurves(action, slot) if not curve.mute and len(curve.keyframe_points))
+    def _curves(cls, data: Any, action: Any, slot: Any, mute: bool = False) -> Dict[Channel, Any]:
+        """The curves *action* plays *data* by, or those it has *mute*: one of a property that has not, as where
+        two share an action, plays nothing."""
+        held = (curve for curve in CoreUtils._slot_fcurves(action, slot) if curve.mute == mute and len(curve.keyframe_points))
         return {(curve.data_path, curve.array_index): curve for curve in held if CoreUtils._get_path_value(data, curve.data_path, curve.array_index) is not None}
 
     @classmethod

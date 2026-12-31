@@ -1,6 +1,19 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-31 -- Fixed: thinning keys no longer stops at a rotation of four numbers that come to nothing (`anim_utils/_anim_utils.py`).** The curves of a bone that is gone, a quaternion keyed through zero, an axis of no length or a curve with no key raised in `optimize_keys`, `simplify_curve`, `get_redundant_flat_keys` and `reduce_to_extremes`, and left the rest of the scene as it was. Test (red first): `test_anim_utils.py`.
+- **2026-12-31 -- Fixed: the muted keys of an object that animation layers play go to Maya and back (`anim_utils/anim_layers.py`, `env_utils/ma_file/_left_out.py`).** They were left out, unsaid. Those on a channel another layer plays, or in a layer that adds, is weighed or is muted, stay behind, and the log names them.
+  - Added: `AnimLayers.muted`. Tests (red first): `test_mute_trip.py`.
+- **2026-12-31 -- Fixed: what a person set and did not key stays when a scene is counted, an in-between is made at a frame, or a manifest's helpers are placed (`env_utils/scene_census.py`, `anim_utils/blendshape_animator/`, `anim_utils/shots/shot_manifest/`).** Each set the frame, which played the keys over it. Tests (red first): `test_scene_census.py`, `test_blendshape_animator.py`, `test_shot_manifest.py`.
+- **2026-12-31 -- Fixed: a node group whose links go round is read (`node_utils/_node_groups.py`).** Reading one never ended. Test (red first): `test_node_inputs.py`.
+- **2026-12-31 -- Fixed: what hangs under a light of a Maya scene, and is keyed because its rig could not be built, stands as in Maya (`env_utils/_node_landing.py`).** It was placed as if it hung under nothing. Test (red first): `test_standing_rig.py`.
+- **2026-12-31 -- Fixed: committing a preview no longer takes data away from what else reads it (`core_utils/preview.py`).** A driver on a shape key lost its target and a material its image, when the object they read was previewed: the commit kept a copy and deleted the original. It now runs the tool once on the originals.
+  - Fixed: an object renamed or added by hand while a preview is on stays. The next refresh deleted it, with no undo.
+  - Tests (red first): `test_preview.py`.
+- **2026-12-31 -- Fixed: a tube rig's end control follows its anchor wherever the armature stands (`rig_utils/tube_rig/`).** On an armature that is turned it went off to the side. Test (red first): `test_tube_rig.py`.
+- **2026-12-31 -- Fixed: `RigUtils.bind_armature` says which mesh it cannot bind.** With a mesh out of a library it gave nothing back, and the rig moved nothing. Test (red first): `test_rig_utils.py`.
+- **2026-12-31 -- Fixed: a shape's visibility keys go onto its hide flags without the drivers and NLA tracks beside them (`rig_utils/_node_switches.py`).** Test: `test_node_switches.py`.
+- **2026-12-31 -- Changed: `ShotSequencer.open_curves` and `curve_label` are public.** Needs the pythontk of the same day.
 - **2026-12-31 -- Fixed: what holds an offset from a control in a rig sized to nothing as the scene begins comes home to Maya with it (`env_utils/ma_file/ma_stating.py`).** A character that shows later, and the prop constrained to its hand: the offset went home as nothing, or the constraint and the IK beside it as keys.
 - **2026-12-31 -- Fixed: an IK or a spline IK with a group between two of its joints arrives live, and goes home whole (`rig_utils/`).** It is solved on a hidden twin chain of its joints, for Blender's solver takes the group's bone for one. One whose joints an unevenly sized group parts is refused by name.
   - Added: `NodeUtils.joint_over`. Tests (red first): `test_maya_scene_trip.py` (`ma_grouped_leg`, new), `test_rig_graph_build.py`.

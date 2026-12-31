@@ -1072,7 +1072,7 @@ class SequencerHost:
         )
 
         deleted = 0
-        for fc in ShotSequencer._open_curves(cls._content_curves(ob, attrs)):
+        for fc in ShotSequencer.open_curves(cls._content_curves(ob, attrs)):
             kt = AnimUtils.key_times(fc)
             i0, i1 = AnimUtils.window_indices(kt, start - 1e-3, end + 1e-3)
             for i in reversed(range(i0, i1)):
@@ -1243,7 +1243,7 @@ class SequencerHost:
             _ShotSequencerInternal,
         )
 
-        curves = ShotSequencer._open_curves(cls.curves_for_attr(obj_name, attr_name))
+        curves = ShotSequencer.open_curves(cls.curves_for_attr(obj_name, attr_name))
         if not curves or abs(old_end - old_start) < 1e-6:
             return False
         lo, hi = old_start - 1e-3, old_end + 1e-3
@@ -1317,7 +1317,7 @@ class SequencerHost:
         )
 
         cut = 0
-        curves = ShotSequencer._open_curves(curves)
+        curves = ShotSequencer.open_curves(curves)
         for t in times:
             cut_any = False
             for fc in curves:
@@ -1579,7 +1579,7 @@ class SequencerHost:
         n = 0
         with CoreUtils.undo_chunk("Key Tangents"):
             for obj, attr, times, _sid in targets:
-                for fc in ShotSequencer._open_curves(cls.curves_for_attr(obj, attr)):
+                for fc in ShotSequencer.open_curves(cls.curves_for_attr(obj, attr)):
                     kt = AnimUtils.key_times(fc)
                     touched = False
                     for t in times:
@@ -1595,7 +1595,7 @@ class SequencerHost:
     @classmethod
     def target_curves(cls, targets: list) -> list:
         """The fcurves behind *targets*' (object, attribute) pairs that take an
-        edit (``ShotSequencer._open_curves``).
+        edit (``ShotSequencer.open_curves``).
 
         The attribute-level scope: an edit handed these reaches only the
         channels the user selected.  Each curve once: two segments of one
@@ -1614,7 +1614,7 @@ class SequencerHost:
         for obj, attrs in by_obj.items():
             for fc in cls.curves_for_attrs(obj, attrs):
                 curves.setdefault(fc.as_pointer(), fc)
-        return ShotSequencer._open_curves(curves.values())
+        return ShotSequencer.open_curves(curves.values())
 
     @classmethod
     def simplify_keys(

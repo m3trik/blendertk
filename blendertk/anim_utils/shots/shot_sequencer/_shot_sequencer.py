@@ -298,7 +298,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         return [(self._fc_key(obj, fc), fc) for fc in curves]
 
     @staticmethod
-    def _curve_label(key: str, fc) -> str:
+    def curve_label(key: str, fc) -> str:
         """``<action>.<data path>``: the ledger's key names a slot by number."""
         return f"{getattr(fc.id_data, 'name', '?')}.{fc.data_path}"
 
@@ -371,7 +371,7 @@ class ShotSequencer(_ShotSequencerInternal, _ShotSequencerCore):
         return [float(fc.evaluate(t)) for t in frames]
 
     @staticmethod
-    def _open_curves(curves) -> list:
+    def open_curves(curves) -> list:
         """Not one whose action is linked from another file: Blender moves no
         key of it, and the next load takes back whatever else was written there."""
         return [fc for fc in curves if fc.id_data.is_editable]

@@ -148,6 +148,14 @@ try:
         if undo:
             undo()
 
+    # Bug: counting set the frame, which played the keys over what was set by hand.
+    here = bpy.context.scene
+    here.frame_set(3, subframe=0.5)
+    cube.rotation_euler = (1.0, 2.0, 3.0)
+    SceneCensus.of_scene()
+    left = (here.frame_current, here.frame_subframe, tuple(cube.rotation_euler))
+    check("counting leaves the frame, and what a person set and did not key", left == (3, 0.5, (1.0, 2.0, 3.0)), left)
+
     # a trip through the file the send writes, and through Maya where it is installed
     scene()
     was = SceneCensus.of_scene()

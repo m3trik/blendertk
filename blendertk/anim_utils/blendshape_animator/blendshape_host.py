@@ -9,7 +9,7 @@ pythontk's (``math_utils/blendshape_animator.py``), over :class:`BlenderBlendsha
 
 import functools
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Callable, Collection, Dict, List, Optional, Sequence, Tuple
 
 import pythontk as ptk
@@ -618,7 +618,7 @@ class BlenderBlendshapeHost(ptk.LoggingMixin):
         self, setup: ShapeKeySetup, weight: float, frame: Optional[int]
     ) -> Any:
         """The points of the base with this morph alone at *weight*, and at *frame* if one is
-        given; the keys' values and the frame are put back.
+        given; the keys' values and the frame are put back, and all a person set and did not key.
 
         Raises:
             RuntimeError: The base is in Edit Mode.
@@ -628,7 +628,8 @@ class BlenderBlendshapeHost(ptk.LoggingMixin):
         base, scene = setup.base, bpy.context.scene
         self._out_of_edit_mode(base)
         now, subframe = scene.frame_current, scene.frame_subframe
-        with setup.keeping_values(), self._alone(setup), self._suppressed_modifiers(base):
+        kept = nullcontext() if frame is None else CoreUtils.preserved_unkeyed()
+        with kept, setup.keeping_values(), self._alone(setup), self._suppressed_modifiers(base):
             # asked for, it evaluates: keys set since the last time are read in that, and
             # not over the value set below
             depsgraph = CoreUtils._evaluated_depsgraph()

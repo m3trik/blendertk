@@ -9,6 +9,7 @@ context manager restores OBJECT mode + the prior active object.
 """
 
 import sys
+import tempfile
 import os
 import traceback
 
@@ -164,6 +165,20 @@ try:
         f"{len(box.vertex_groups)} groups",
     )
     check("auto-weights parents the mesh to the armature", box.parent is arm)
+    apart = cube("Apart")
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "held.blend")
+        bpy.data.libraries.write(path, {apart})
+        bpy.data.objects.remove(apart)
+        with bpy.data.libraries.load(path, link=True) as (_held, taken):
+            taken.objects = ["Apart"]
+    apart = bpy.data.objects["Apart"]
+    bpy.context.scene.collection.objects.link(apart)
+    try:
+        said = RigUtils.bind_armature(apart, arm, auto_weights=True)
+    except ValueError as error:
+        said = str(error)
+    check("auto-weights says which mesh it cannot reach", "Apart" in str(said) and not apart.modifiers, said)
 
     # ============================ create_group (non-origin, lazy-matrix guard) ============================
     reset()

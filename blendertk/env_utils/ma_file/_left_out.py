@@ -10,9 +10,9 @@ import math
 from typing import Any, Dict, Iterable, Iterator, List, Set, Tuple
 
 import pythontk as ptk
-from mathutils import Quaternion
 
 from blendertk.anim_utils._anim_utils import AnimUtils
+from blendertk.anim_utils.anim_layers import AnimLayers
 from blendertk.core_utils._core_utils import CoreUtils
 from blendertk.env_utils.ma_file._colors import Colors
 from blendertk.env_utils.ma_file._markers import Markers
@@ -195,6 +195,8 @@ class LeftOut:
     def _deltas(self) -> Iterator[Tuple[str, str]]:
         """Each whose deltas hold a turn, or a size, that is neither what stands a root of a
         Maya file up nor an orient of Maya's own."""
+        from mathutils import Quaternion
+
         for obj in self.objects:
             turn = obj.delta_rotation_quaternion if obj.rotation_mode == "QUATERNION" else obj.delta_rotation_euler.to_quaternion()
             stood = RigRoot.above(obj) is None and turn.rotation_difference(Quaternion((1.0, 0.0, 0.0), math.pi / 2)).angle < 1e-5
@@ -285,12 +287,15 @@ class LeftOut:
                 yield obj.name, "Rest Position"
 
     def _muted(self) -> Iterator[Tuple[str, str]]:
-        """Of what an object draws or wears: its own are muted there too (``Parked.muted``)."""
+        """Of what an object draws or wears: its own are muted there too (``Parked.muted``), but those
+        its layers do not hold as one action does (``AnimLayers.muted``)."""
         for name, data in self._played():
-            if data.action is not None and data.id_data not in self.objects:
-                for curve in AnimUtils._slot_fcurves(data.action, data.action_slot):
-                    if curve.mute and len(curve.keyframe_points):
-                        yield f"{name}.{curve.data_path}[{curve.array_index}]", f"{len(curve.keyframe_points)} keys"
+            kept, held = AnimLayers.muted(data.id_data)
+            if data.id_data not in self.objects:
+                own = AnimUtils._slot_fcurves(data.action, data.action_slot) if data.action is not None else ()
+                held = [*kept.values(), *held, *(curve for curve in own if curve.mute and len(curve.keyframe_points))]
+            for curve in held:
+                yield f"{name}.{curve.data_path}[{curve.array_index}]", f"{len(curve.keyframe_points)} keys"
 
     def _idle(self) -> Iterator[Tuple[str, str]]:
         """What an object's action keys and nothing plays: a turn by another rotation mode than

@@ -286,15 +286,20 @@ class _AnimUtilsInternal(Fcurves):
     #: Rotations of four numbers, by the end of their path: which of them set the scale
     #: the others are read at (the axis of an angle, all four of a quaternion).
     _FOUR_NUMBERS = {"rotation_quaternion": (0, 1, 2, 3), "rotation_axis_angle": (1, 2, 3)}
+    #: The least scale they are read at: numbers that pass through nothing have none there.
+    _LEAST_NORM = 1e-3
 
     @staticmethod
     def _least_norm(channels, scale, still):
         """The least the numbers *scale* names of a rotation of four come to on any frame,
-        1 at most: Blender scales them to 1 as it plays them, and what is off in one of
-        them with it. *channels* are its fcurves, *still* what a number with none holds."""
+        1 at most and :attr:`_LEAST_NORM` at least: Blender scales them to 1 as it plays them,
+        and what is off in one of them with it. *channels* are its fcurves, *still* what a
+        number with none holds."""
         import numpy as np
 
         keyed = {fc.array_index: fc for fc in channels if len(fc.keyframe_points)}
+        if not keyed:
+            return 1.0
         ends = [fc.keyframe_points[i].co.x for fc in keyed.values() for i in (0, -1)]
         frames = np.arange(math.floor(min(ends)), math.ceil(max(ends)) + 1)
         total = np.zeros(len(frames))
@@ -308,7 +313,7 @@ class _AnimUtilsInternal(Fcurves):
                 total += np.square([fc.evaluate(f) for f in frames.tolist()])
             else:
                 total += np.interp(frames, times, values) ** 2
-        return min(1.0, math.sqrt(total.min()))
+        return min(1.0, max(math.sqrt(total.min()), _AnimUtilsInternal._LEAST_NORM))
 
     @staticmethod
     def _thinnable(curves, owner=None, asked=()):
@@ -376,7 +381,8 @@ class _AnimUtilsInternal(Fcurves):
             if scale:
                 turn = id(beside), path
                 if turn not in scales:  # of all four, before a pass touches any
-                    still = owners[0].path_resolve(path) if owners else (0.0,) * 4
+                    # None of a bone that is gone, whose curves an action still holds.
+                    still = owners and CoreUtils._get_path_value(owners[0], path, -1) or (0.0,) * 4
                     scales[turn] = _AnimUtilsInternal._least_norm(beside[path], scale, still)
                 # Four numbers a hair off together turn it by 4.5 hairs at most.
                 yield fc, near(fc, math.degrees(4.5) / scales[turn]), scales[turn]

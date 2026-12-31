@@ -250,8 +250,8 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
 
     @contextlib.contextmanager
     def _placing(self):
-        """The frame as it was, once the helpers are placed (they are made through
-        ``bpy.data``: the selection is never touched)."""
+        """The frame as it was, and all a person set and did not key, once the helpers are
+        placed (they are made through ``bpy.data``: the selection is never touched)."""
         try:
             import bpy  # noqa: F401 -- outside Blender there is no frame to keep
         except ImportError:
@@ -259,8 +259,11 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
             return
         from blendertk.core_utils._core_utils import CoreUtils
 
-        with CoreUtils.preserved_frame():
+        self._posed = {}  # each helper :meth:`_pose_helper` moves, where it puts it
+        with CoreUtils.preserved_unkeyed(), CoreUtils.preserved_frame():
             yield
+        for helper, basis in self._posed.items():  # one that plays was put back with the rest
+            helper.matrix_basis = basis
 
     @staticmethod
     def _shown_bounds(obj) -> Optional[Tuple[Tuple[float, ...], Tuple[float, ...]]]:
@@ -390,6 +393,7 @@ class BlenderShotManifest(ShotManifest, _ShotManifestInternal):
         if obj is None:
             return False
         obj.matrix_world = self._world(plan)
+        self._posed[obj] = obj.matrix_basis.copy()
         return True
 
     def _helper_pose(self, name: str) -> Optional[List[float]]:

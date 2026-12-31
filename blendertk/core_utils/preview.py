@@ -12,17 +12,17 @@ On enable the session captures the current selection and notes how each object a
 write stands: the captured ones, their linked duplicates and what is parented to either.
 Each pass then runs ``operation.perform_operation(objects)`` on copies that stand in for the
 objects' data and actions, so the originals are never written. ``refresh()`` puts everything
-back and re-runs (wire it to every parameter widget). Commit keeps the current result, the
-copies under the names of the originals, as a **single undo step**; un-checking puts
-everything back.
+back and re-runs (wire it to every parameter widget). Commit puts everything back too and runs
+the operation once on the originals, so whatever else reads their data still does, as a
+**single undo step**; un-checking puts everything back.
 
 The preview is **optional**: the commit button is live from the start and a click with the
 preview off runs the operation once on the current selection. Panels that must not commit
 blind pass ``require_preview=True`` (button dead until the preview is on).
 
 Constraints on ``perform_operation(objects)`` authors:
-  - It may create objects/collections/datablocks freely — rollback removes anything whose
-    name wasn't present at enable time.
+  - It may create objects/collections/datablocks freely — rollback removes what a pass made,
+    and nothing a person made or renamed meanwhile.
   - It may write the captured objects: their data, keys, transform, parent and custom
     properties are restored, and a deleted one is made again with those, in its
     collections. Their modifiers, constraints and drivers are not.
@@ -51,8 +51,9 @@ class BlenderPreviewSession:
     A pass runs on the captured objects, their data and actions copies that stand in for the
     originals; a rollback removes what it created and puts each object it may have written
     back as it stood at the enable. One a tool deletes (``CoreUtils._delete_object``) is set aside
-    until the commit; one that went otherwise is made again, without its modifiers and constraints.
-    A commit keeps the result: the controller's undo step pushes it.
+    until a rollback; one that went otherwise is made again, without its modifiers and constraints.
+    A commit runs the operation on the originals: the controller's undo step pushes it. Objects and
+    collections are held by their ``session_uid``, which a rename keeps.
 
     Parameters:
         operation: The operation, ``perform_operation(objects)``. One that writes the data of what is
@@ -64,19 +65,20 @@ class BlenderPreviewSession:
 
     def __init__(self, operation):
         self.operation = operation
-        self._captured = []  # captured selection (object names)
+        self._captured = []  # captured selection
         self._active = None
         self._states = []  # each object a pass may write, as it stood
         self._written = []  # the data and actions of those, the originals
         self._stands = {}  # original: (what stands in for it, its name, its fake user)
         self._aside = []  # what a pass deleted: (object, its name)
         self._frame = None
-        self._prior = {}  # the names each collection of ``bpy.data`` held
+        self._made = set()  # what the passes since the last rollback created
+        self._renamed = []  # what they renamed: (what, its name before, the one it got)
 
     @property
     def captured_objects(self):
         """The names of the objects the preview captured."""
-        return list(self._captured)
+        return [obj.name for obj in self._objects()]
 
     # ------------------------------------------------------ PreviewSession
     def selection(self):
@@ -93,23 +95,16 @@ class BlenderPreviewSession:
         return CoreUtils.selected_objects()
 
     def begin(self, objects):
-        """Note how what a pass may write stands, and which datablocks there are.
-
-        Anything new since is purged on rollback, which is why the controller runs
-        the operation's ``prepare_operation`` (a fork of linked data) BEFORE this.
-        """
+        """Note how what a pass may write stands. The controller runs the operation's
+        ``prepare_operation`` (a fork of linked data) BEFORE this, so a rollback keeps that."""
         import bpy
 
         from blendertk.core_utils._core_utils import CoreUtils
 
-        self._captured = [o.name for o in objects]
+        self._captured = [o.session_uid for o in objects]
         active = CoreUtils.active_object()  # the window's layer, not the default
-        self._active = active.name if active else None
+        self._active = active.session_uid if active else None
         self._frame = bpy.context.scene.frame_current_final
-        self._prior = {
-            kind: {held.name for held in getattr(bpy.data, kind)}
-            for kind in ("objects", "collections", *self._MADE)
-        }
         under = {child for o in objects for child in o.children_recursive}
         given = {*objects, *(under if getattr(self.operation, "MUTATES_CHILDREN", False) else ())}
         shared = {o.data for o in given if o.data}
@@ -132,6 +127,7 @@ class BlenderPreviewSession:
 
         self._restore_selection()
         self._stand_in()
+        before = self._names()
         _CoreUtilsInternal._set_aside = self._aside
         try:
             with CoreUtils.undo_chunk(may_cancel=True) as step:
@@ -139,6 +135,9 @@ class BlenderPreviewSession:
                 self.operation.perform_operation(self._objects())
         finally:
             _CoreUtilsInternal._set_aside = None
+            after = self._names()
+            self._made |= after.keys() - before.keys()
+            self._renamed += [(uid, before[uid], name) for uid, name in after.items() if before.get(uid, name) != name]
         bpy.context.view_layer.update()
 
     def rollback(self):
@@ -148,43 +147,46 @@ class BlenderPreviewSession:
         import bpy
 
         self._ensure_object_mode()
-        for obj, name in self._aside:  # first: what was made may have its name
-            made = bpy.data.objects.get(name)
-            if made is not None:
-                bpy.data.objects.remove(made, do_unlink=True)
-            obj.name = name
-        for kind in ("objects", "collections"):
+        for kind in ("objects", "collections"):  # first: what was made may have the name of what goes back
             held = getattr(bpy.data, kind)
-            for made in [m for m in held if m.name not in self._prior[kind]]:
+            for made in [m for m in held if m.session_uid in self._made]:
                 held.remove(made, do_unlink=True)
+        for obj, name in self._aside:
+            obj.name = name
+        standing = self._by_uid(bpy.data.objects, bpy.data.collections)
+        for uid, name, given in reversed(self._renamed):
+            if uid in standing and standing[uid].name == given:  # else a person has named it since
+                standing[uid].name = name
         self._stand_down()
         for state in self._states:  # all of them first: one may be another's parent
-            obj = bpy.data.objects.get(state["name"])
+            obj = standing.get(state["uid"])
             aside = any(obj == held for held, _name in self._aside)
             if obj is None:
                 obj = bpy.data.objects.new(state["name"], state["data"])
+                self._remade(state["uid"], obj.session_uid)
             elif not aside:
                 continue
-            for name in state["collections"]:
-                home = bpy.data.collections.get(name)
-                (home or bpy.context.scene.collection).objects.link(obj)
+            for home in state["collections"]:
+                (standing.get(home) or bpy.context.scene.collection).objects.link(obj)
         self._aside.clear()
+        standing = self._by_uid(bpy.data.objects)
         for state in self._states:
-            self._put_back(bpy.data.objects[state["name"]], state)
+            self._put_back(standing[state["uid"]], state, standing)
         orphans = [  # what the passes made and nothing holds now: it would leak per refresh
             made
             for kind in self._MADE
             for made in getattr(bpy.data, kind)
-            if made.users == 0 and made.name not in self._prior[kind]
+            if made.users == 0 and made.session_uid in self._made
         ]
         if orphans:
             bpy.data.batch_remove(orphans)
+        self._made, self._renamed = set(), []
         scene = bpy.context.scene
         if scene.frame_current_final != self._frame:  # each stands as at that other frame
             self._frame = scene.frame_current_final
             scene.frame_set(scene.frame_current, subframe=scene.frame_subframe)
             self._states = [
-                self._state(bpy.data.objects[state["name"]]) for state in self._states
+                self._state(standing[state["uid"]]) for state in self._states
             ]
         bpy.context.view_layer.update()
 
@@ -195,17 +197,11 @@ class BlenderPreviewSession:
         self._forget()
 
     def commit(self):
-        """Keep the result: what stood in for the originals takes their place, and what a pass
-        deleted goes."""
-        import bpy
-
-        from blendertk.core_utils._core_utils import CoreUtils
-
-        originals = [held for held in self._stands if CoreUtils._is_there(held)]
-        if originals:
-            bpy.data.batch_remove(originals)
-        for obj, _name in self._aside:
-            CoreUtils._delete_object(obj)
+        """Run the operation once on the originals, put back first. The copies are not kept: a driver,
+        a material or a property that reads an original would lose it."""
+        self.rollback()
+        self._restore_selection()
+        self.apply(self._objects())
         self._forget()
 
     def apply(self, objects):
@@ -253,10 +249,33 @@ class BlenderPreviewSession:
                 bpy.ops.object.mode_set(mode="OBJECT")
 
     def _objects(self):
-        """Re-resolve the captured selection by name — rollback may have recreated them."""
+        """The captured selection as it stands: a rollback may have made one again."""
         import bpy
 
-        return [bpy.data.objects[n] for n in self._captured if n in bpy.data.objects]
+        standing = self._by_uid(bpy.data.objects)
+        return [standing[uid] for uid in self._captured if uid in standing]
+
+    @staticmethod
+    def _by_uid(*collections):
+        """``{session_uid: datablock}`` of what *collections* of ``bpy.data`` hold."""
+        return {held.session_uid: held for collection in collections for held in collection}
+
+    @classmethod
+    def _names(cls):
+        """``{session_uid: name}`` of each datablock a pass can make."""
+        import bpy
+
+        kinds = (getattr(bpy.data, kind) for kind in ("objects", "collections", *cls._MADE))
+        return {uid: held.name for uid, held in cls._by_uid(*kinds).items()}
+
+    def _remade(self, was, now):
+        """Know the object *was*, which a pass removed, as *now*, made in its place."""
+        self._captured = [now if uid == was else uid for uid in self._captured]
+        self._active = now if self._active == was else self._active
+        for state in self._states:
+            state["uid"] = now if state["uid"] == was else state["uid"]
+            above, *how = state["parent"]
+            state["parent"] = (now if above == was else above, *how)
 
     def _restore_selection(self):
         """Select the captured objects, the captured active one active (none
@@ -267,11 +286,12 @@ class BlenderPreviewSession:
 
         from blendertk.core_utils._core_utils import CoreUtils
 
-        CoreUtils.select(bpy.data.objects.get(n) for n in self._captured)
-        if self._active and self._active in bpy.data.objects:
+        CoreUtils.select(self._objects())
+        active = self._by_uid(bpy.data.objects).get(self._active)
+        if active is not None:
             view_layer = CoreUtils.active_view_layer()
             try:
-                view_layer.objects.active = bpy.data.objects[self._active]
+                view_layer.objects.active = active
             except RuntimeError:  # not in the window's layer
                 pass
 
@@ -327,7 +347,7 @@ class BlenderPreviewSession:
                 elif not isinstance(value, (str, bytes)) and hasattr(value, "__len__"):
                     held[name] = tuple(value)
         return {
-            "parent": (obj.parent and obj.parent.name, obj.parent_type, obj.parent_bone, tuple(obj.parent_vertices)),
+            "parent": (obj.parent and obj.parent.session_uid, obj.parent_type, obj.parent_bone, tuple(obj.parent_vertices)),
             "inverse": obj.matrix_parent_inverse.copy(),
             "values": values,
             "notes": notes,
@@ -339,19 +359,19 @@ class BlenderPreviewSession:
         motion = obj.animation_data
         slot = motion and motion.action_slot
         return {
+            "uid": obj.session_uid,
             "name": obj.name,
             "data": obj.data,
-            "collections": [home.name for home in obj.users_collection],
+            "collections": [home.session_uid for home in obj.users_collection],
             "action": motion and motion.action,
             "slot": slot and slot.identifier,
             **cls._values(obj),
         }
 
     @classmethod
-    def _put_back(cls, obj, state):
-        """Have *obj* stand as *state* says, what is as it was left alone."""
-        import bpy
-
+    def _put_back(cls, obj, state, standing):
+        """Have *obj* stand as *state* says, among the objects *standing* (by ``session_uid``), what
+        is as it was left alone."""
         if obj.data != state["data"]:
             obj.data = state["data"]
         motion = obj.animation_data
@@ -362,8 +382,8 @@ class BlenderPreviewSession:
                 motion.action_slot = motion.action.slots[state["slot"]]
         now = cls._values(obj)
         if now["parent"] != state["parent"]:
-            name, kind, bone, vertices = state["parent"]
-            obj.parent = bpy.data.objects.get(name) if name else None
+            above, kind, bone, vertices = state["parent"]
+            obj.parent = standing.get(above)
             obj.parent_type, obj.parent_bone, obj.parent_vertices = kind, bone, vertices
         if obj.matrix_parent_inverse != state["inverse"]:
             obj.matrix_parent_inverse = state["inverse"]
@@ -378,7 +398,8 @@ class BlenderPreviewSession:
 
     def _forget(self):
         self._states, self._written, self._stands, self._aside = [], [], {}, []
-        self._captured, self._active, self._frame, self._prior = [], None, None, {}
+        self._captured, self._active, self._frame = [], None, None
+        self._made, self._renamed = set(), []
 
 
 class Preview(uitk.PreviewController):

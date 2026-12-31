@@ -122,6 +122,53 @@ try:
         MayaSceneImport().import_scene(path)
         now = keyed()
         check(f"Blender's, lap {lap}: home as it left", {key: row for key, row in now.items() if row[0]} == {key: row for key, row in was.items() if row[0]}, (now, was))
+
+    # ---- under animation layers --------------------------------------------------------------
+    # Bug: what layers play is written as one action, whose muted keys were left out and not named.
+    from bpy_extras import anim_utils
+
+    from blendertk.env_utils.ma_file.ma_stating import MaStating
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end = 1, 20
+    box = bpy.data.objects.new("box", None)
+    scene.collection.objects.link(box)
+
+    def layer(name, blend, channels):
+        """A layer of the box's that keys *channels*, ``{(path, index): (whether it is muted, the value it ends at)}``."""
+        action = bpy.data.actions.new(name)
+        slot = action.slots.new("OBJECT", "box")
+        bag = anim_utils.action_ensure_channelbag_for_slot(action, slot)
+        for (path, index), (mute, value) in channels.items():
+            curve = bag.fcurves.new(path, index=index)
+            for frame, by in ((1, 0.0), (10, 0.5), (20, 1.0)):
+                curve.keyframe_points.insert(frame, value * by)
+            curve.mute = mute
+        track = box.animation_data_create().nla_tracks.new()
+        track.name = name
+        strip = track.strips.new(name, 1, action)
+        strip.action_slot, strip.blend_type, strip.extrapolation = slot, blend, "HOLD"
+
+    X, Y, Z = (("location", index) for index in range(3))
+    layer("Under", "REPLACE", {X: (False, 2.0), Y: (True, 7.0), Z: (True, 5.0)})
+    layer("Over", "COMBINE", {X: (False, 1.0), Z: (False, 3.0), ("rotation_euler", 0): (True, 1.0)})
+    box.location.y = 0.5
+    for lap in (1, 2):
+        path = os.path.join(tmp, f"layered{lap}.ma")
+        told = [line for line in MaStating.save(path).notices if "without its muted keys" in line or "without their muted keys" in line]
+        held, _plays = mutes(path)
+        check(f"layers, lap {lap}: a channel no layer plays is muted, over its keys, held where it stood", held == {"box.translateZ": (-50.0, 3, True)}, held)
+        if lap == 1:
+            check("layers: the muted keys that stay behind are named", len(told) == 1 and "box.location[2]" in told[0] and "box.rotation_euler[0]" in told[0] and "location[1]" not in told[0], told)
+        else:
+            check("layers, lap 2: none is left behind", not told, told)
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        MayaSceneImport().import_scene(path)
+        box = bpy.data.objects["box"]
+        curves = [(track.name, curve) for track in box.animation_data.nla_tracks for strip in track.strips for bag in strip.action.layers[0].strips[0].channelbags for curve in bag.fcurves]
+        muted = [(name, curve.data_path, curve.array_index, [round(key.co.y, 4) for key in curve.keyframe_points]) for name, curve in curves if curve.mute]
+        check(f"layers, lap {lap}: home in the layer it was in, and stands", muted == [("Under", "location", 1, [0.0, 3.5, 7.0])] and abs(box.location.y - 0.5) < 1e-6, (muted, tuple(box.location)))
 except Exception:
     lines.append("FAIL raised -- " + traceback.format_exc().replace("\n", " | "))
 finally:

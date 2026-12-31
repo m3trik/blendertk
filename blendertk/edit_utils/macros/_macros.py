@@ -23,7 +23,7 @@ requires Blender (no module-level ``bpy`` use; the operator class is built insid
 
 import os
 from contextlib import nullcontext
-from typing import Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Optional
 
 try:
     import bpy
@@ -777,10 +777,12 @@ class BlenderMacroHost:
         key: Optional[str],
         cat: Optional[str] = None,
         ann: Optional[str] = None,
+        **options: Any,
     ) -> None:
         """Bind the macro *name* to *key* in each of :attr:`KEYMAP_TARGETS`, in place of
         any key it is on, so that a rebind leaves nothing behind. An unknown macro, or no
-        key, binds nothing; *ann* has no place in a keymap item."""
+        key, binds nothing; *ann*, and the *options* of another application, have no place
+        in a keymap item."""
         if not key or not hasattr(Macros, name):
             return
         # An item whose operator is not registered exists but does NOTHING on keypress.

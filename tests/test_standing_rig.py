@@ -155,6 +155,15 @@ connectAttr "sized.ox" "wide.sz";
 connectAttr "stem.s" "tip.is";
 """
 
+#: A node under the light, held by the control.
+WICK = """createNode transform -n "wick" -p "lamp";
+createNode pointConstraint -n "wick_held" -p "wick";
+connectAttr "ctrl.t" "wick_held.tg[0].tt";
+connectAttr "ctrl.pm" "wick_held.tg[0].tpm";
+connectAttr "wick.pim" "wick_held.cpim";
+connectAttr "wick_held.ct" "wick.t";
+"""
+
 tmp = tempfile.mkdtemp(prefix="btk_standing_rig_")
 try:
     import bpy
@@ -173,16 +182,16 @@ try:
     source = os.path.join(tmp, "scene.ma")
     reading = None
 
-    def write(stood, more=""):
-        """The scene, with *more* in it, saved at the frame *stood*, and where each node stands on each
-        frame."""
+    def write(stood, more="", names=NODES):
+        """The scene, with *more* in it, saved at the frame *stood*, and where each node of *names* stands on
+        each frame."""
         with open(source, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(SCENE + more + f'select -ne :time1;\n    setAttr ".o" {stood};\n')
         scene = ptk.MaReading(source).scene
         truth = {}
         for frame in range(1, 25):
             scene.go(float(frame))
-            truth[frame] = {name: [v * 0.01 for v in scene.world(scene.named(name)[0])[12:15]] for name in NODES}
+            truth[frame] = {name: [v * 0.01 for v in scene.world(scene.named(name)[0])[12:15]] for name in names}
             dial = scene.named("dial")[0]
             truth[frame]["lens"] = float(scene.values.number(scene.named("eyeShape")[0], "focalLength"))
             truth[frame]["fk"], truth[frame]["shown"] = float(scene.values.number(dial, "fk")), bool(scene.values.number(dial, "visibility"))
@@ -371,6 +380,12 @@ try:
             arrived = [name for name in NODES if owner(name) is not None]  # a bake leaves the apparatus out
             far = apart(truth, arrived)
             check(f"{saved}: {mode}: every node plays as Maya's by its keys", far == {} and {"a", "b", "c", "apart", "leaf"} <= set(arrived) and not any(map(live, HELD)), (far, arrived))
+    # ---- what hangs under a light, which is built on the empty its node landed as
+    # Bug: worked out after, it was placed as if it hung under nothing.
+    truth = write(1, WICK, (*NODES, "wick"))
+    land(failing("_build_blend", of("wick")))
+    far = apart(truth, (*NODES, "wick"))
+    check("a node under a light, unbuilt, plays as Maya's", far == {} and "wick" in keyed() and bpy.data.objects["lamp"].type == "LIGHT", (far, keyed()))
     # ---- stopped as the scene lands, which looks at the sizes a rig gives a skeleton
     # Bug: it left an empty step in the history. Fixed: 2026-12-28
     write(1, SKELETON)

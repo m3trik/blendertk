@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "blendertk"
-__version__ = "0.33.0"
+__version__ = "0.34.0"
 
 """blendertk — the Blender host library: each tool's API half (its operations and record
 rows), as mayatk is Maya's. tentacle holds the panels and their Slots, shared by both
@@ -482,6 +482,10 @@ DEFAULT_INCLUDE = {
 #: read raises MovedNameError naming the new home. ``{name: (new home, version)}``;
 #: a move adds its names here in the same change set.
 MOVED_NAMES = {
+    # The FBX stage runs through the operation host, and a converter names its own sources (2026-12-29).
+    "env_utils.maya_bridge.BAKE_SOURCE_EXTENSIONS": ("blendertk.MayaSceneImport.SCENE_EXTENSIONS and DIRECT_EXTENSIONS", "0.34.0"),
+    "env_utils.hierarchy_sync.WARNING_PREFIX": ("blendertk.HierarchySync.stage_reference_blend (it relays the warnings itself)", "0.34.0"),
+    "env_utils.hierarchy_sync.main": ("blendertk.HierarchySync.stage_reference_blend", "0.34.0"),
     # What an object draws undeformed is asked where it is written (2026-12-26).
     "ScenePlaces.mesh": ("removed: a save reads each mesh as it writes it (blendertk.MaStating)", "0.34.0"),
     "ScenePlaces.shaped": ("removed: a save reads each mesh as it writes it (blendertk.MaStating)", "0.34.0"),

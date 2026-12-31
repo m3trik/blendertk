@@ -666,7 +666,8 @@ class NodeSwitches:
                 cls._key(CoreUtils.bag_of(block), flag, keys)
             bag = cls.playing(at)
             bag.fcurves.remove(curve)
-            if not len(bag.fcurves):
+            motion = at.animation_data
+            if not len(bag.fcurves) and not len(motion.drivers) and not len(motion.nla_tracks):
                 at.animation_data_clear()
         if cls.named(path) in holder.keys():
             del holder[cls.named(path)]

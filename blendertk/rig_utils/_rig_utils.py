@@ -2755,14 +2755,20 @@ class RigUtils:
         """Bind *mesh* to *armature* (Maya ``skinCluster`` analog), which a library may hold: it is only
         read. ``auto_weights`` uses Blender's automatic-weights parenting (creates the Armature modifier +
         bone vertex groups); otherwise only the Armature modifier is added (caller supplies weights).
-        Returns the Armature modifier. One undo step."""
+        Returns the Armature modifier. One undo step.
+
+        Raises:
+            ValueError: With ``auto_weights``, one of the two is out of the operator's reach: *mesh* is a
+                library's, or either is hidden from the view layer.
+        """
         import bpy
 
         if auto_weights:
             with CoreUtils.preserved_selection():
                 with CoreUtils._operating_on([armature, mesh], "bind_armature", read=[armature]) as taken:
-                    if len(taken) == 2:
-                        bpy.ops.object.parent_set(type="ARMATURE_AUTO")
+                    if len(taken) != 2:
+                        raise ValueError(f"{mesh.name} cannot be bound to {armature.name}: one of them is linked from a library or not in the view layer")
+                    bpy.ops.object.parent_set(type="ARMATURE_AUTO")
             return next((m for m in mesh.modifiers if m.type == "ARMATURE"), None)
         mod = mesh.modifiers.new("Armature", "ARMATURE")
         mod.object = armature

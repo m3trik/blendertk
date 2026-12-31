@@ -6,8 +6,10 @@ typed ones of its own, their data paths with them.
 Run: blender -b --factory-startup --python blendertk/tests/test_node_inputs.py
 """
 
+import ctypes
 import os
 import sys
+import threading
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -127,6 +129,44 @@ try:
     # Bug, fixed 2026-12-30: a group a person keyed a value of was ours on the frames that is as it was made.
     next(node for node in modifier.node_group.nodes if node.bl_idname == "GeometryNodeSetPosition").inputs["Selection"].keyframe_insert("default_value", frame=1)
     check("one that plays is a person's, whatever the frame", not MOVED.worn(modifier))
+
+    # Bug: what a group computes was asked of each node that feeds another without end where links go round.
+    def looped(kind):
+        """A group whose links go round: through two nodes, from one to itself, by a zone's own pair."""
+        tree = bpy.data.node_groups.new(kind, "GeometryNodeTree")
+        tree.interface.new_socket("out", in_out="OUTPUT", socket_type="NodeSocketFloat" if kind != "zone" else "NodeSocketGeometry")
+        out = tree.nodes.new("NodeGroupOutput")
+        if kind == "zone":
+            first, last, one = (tree.nodes.new(f"GeometryNode{word}") for word in ("SimulationInput", "SimulationOutput", "SetPosition"))
+            first.pair_with_output(last)
+            pairs = [(last.outputs["Geometry"], one.inputs[0]), (one.outputs[0], first.inputs["Geometry"])]
+        else:
+            one = tree.nodes.new("ShaderNodeMath")
+            other_ = tree.nodes.new("ShaderNodeMath") if kind == "two" else one
+            pairs = [(one.outputs[0], other_.inputs[0]), (other_.outputs[0], one.inputs[0])][: 2 if kind == "two" else 1]
+        for feed, to in (*pairs, (one.outputs[0], out.inputs[0])):
+            tree.links.new(feed, to)
+        return tree
+
+    class Endless(Exception):
+        """What stops a reading that is not done in a while."""
+
+    def stop(thread=threading.get_ident()):
+        ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread), ctypes.py_object(Endless))
+
+    unread = []
+    for kind in ("two", "itself", "zone"):
+        tree, told, late = looped(kind), None, threading.Timer(5.0, stop)
+        late.start()
+        try:
+            told = NodeGroup.said(tree)
+        except Endless:
+            unread.append(kind)
+        finally:
+            late.cancel()
+        if told is not None and told != NodeGroup.said(tree.copy()):
+            unread.append(f"{kind}: a copy is another")
+    check("a group whose links go round is read, a copy as it is", not unread, unread)
 except Exception:
     lines.append("FAIL raised -- " + traceback.format_exc().replace("\n", " | "))
 

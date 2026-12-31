@@ -158,8 +158,10 @@ class _BlenderCensusHost:
             held.update(root.children_recursive)
         return held
 
+    @CoreUtils.preserved_unkeyed()
+    @CoreUtils.preserved_frame()
     def count(self, scope: Optional[Sequence[Any]] = None) -> Mapping[str, Any]:
-        """The open scene's census (``ptk.SceneCensus.to_dict``'s shape)."""
+        """The open scene's census (``ptk.SceneCensus.to_dict``'s shape). The scene is as it was after."""
         from blendertk.rig_utils._rig_utils import RigUtils
 
         scene = bpy.context.scene

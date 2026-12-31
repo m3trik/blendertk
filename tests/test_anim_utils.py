@@ -793,6 +793,60 @@ try:
     check("a rotation of four numbers is held to its tolerance as a turn", not wrong, "; ".join(wrong))
     bpy.ops.wm.read_factory_settings(use_empty=True)
 
+    # Four numbers with no size to go by: of a bone that is gone, through nothing between two
+    # keys, all nothing, or with no key at all. Each raised, and left the rest of the scene.
+    def boned():
+        rig = bpy.data.objects.new("rig", bpy.data.armatures.new("rig"))
+        bpy.context.scene.collection.objects.link(rig)
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        rig.data.edit_bones.new("gone").tail = (0, 0, 1)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        for at in range(5):
+            rig.pose.bones["gone"].keyframe_insert("rotation_quaternion", frame=at)
+        bpy.ops.object.mode_set(mode="EDIT")
+        rig.data.edit_bones.remove(rig.data.edit_bones["gone"])
+        bpy.ops.object.mode_set(mode="OBJECT")
+        return rig
+
+    def axisless():
+        obj = turned([Quaternion()] * 5, path="rotation_axis_angle")
+        for curve in AnimUtils.get_fcurves([obj]):
+            for key in curve.keyframe_points:
+                key.co.y = 0.0
+            curve.update()
+        return obj
+
+    def keyless():
+        obj = turned([Quaternion()])
+        for curve in AnimUtils.get_fcurves([obj]):
+            curve.keyframe_points.clear()
+            curve.modifiers.new("NOISE")
+        return obj
+
+    ABOUT = [Quaternion((1, 0, 0), a) for a in (0.0, 0.5, 1.0)]
+    wrong = []
+    for name, make, end in (
+        ("of a bone that is gone", boned, 4),
+        ("through nothing", lambda: turned([ABOUT[0], -ABOUT[0], -ABOUT[1], ABOUT[1], ABOUT[2]], 2), 8),
+        ("of no axis", axisless, 4),
+        ("of no key", keyless, 4),
+    ):
+        for call, thin in passes.items():
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            obj = make()
+            was = turns_of(obj, end)
+            try:
+                thin(obj)
+            except (ValueError, ZeroDivisionError) as error:
+                wrong.append(f"{name}, {call}: {error!r}")
+                continue
+            off = max(math.degrees(a.rotation_difference(b).angle) for a, b in zip(was, turns_of(obj, end)))
+            if off > 0.01:
+                wrong.append(f"{name}, {call}: turned {off:.3f} degrees")
+    check("a rotation of four numbers that come to nothing is thinned, and plays as it did", not wrong, "; ".join(wrong))
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
     # ---- a tolerance of an angle is in degrees, as the panel and mayatk mean it.
     # An fcurve holds an angle in radians and every pass took its tolerance in the
     # curve's numbers: at 0.1 a turn of 5 degrees was a static curve, and went.

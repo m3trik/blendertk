@@ -853,6 +853,71 @@ try:
     check("a preview follows the playhead", (shown, committed) == (alone_shown, alone),
           f"{shown} {alone_shown} {unlike(alone, committed)}")
 
+    # ---- what else reads the previewed data keeps it: a driver on a shape key, a material's image,
+    # and an object renamed while the preview is on
+    def read_elsewhere():
+        reset()
+        bpy.data.batch_remove([*bpy.data.materials, *bpy.data.images])
+        src = cube("Src")
+        src.shape_key_add(name="Basis")
+        src.shape_key_add(name="Smile")
+        reader = bpy.data.objects.new("Reader", None)
+        bpy.context.collection.objects.link(reader)
+        variable = reader.driver_add("location", 0).driver.variables.new()
+        variable.targets[0].id_type = "KEY"
+        variable.targets[0].id = src.data.shape_keys
+        variable.targets[0].data_path = 'key_blocks["Smile"].value'
+        plate = bpy.data.objects.new("Plate", None)
+        plate.empty_display_type = "IMAGE"
+        plate.data = bpy.data.images.new("plate", 4, 4)
+        bpy.context.collection.objects.link(plate)
+        painted = bpy.data.materials.new("Painted")
+        btk.MatUtils.get_node_tree(painted, create=True).nodes.new("ShaderNodeTexImage").image = plate.data
+        btk.CoreUtils.select([src, plate])
+        chk, btn = FakeCheck(), FakeButton()
+        pv = btk.Preview(Runs(btk.DuplicateLinear.duplicate_linear, dict(num_copies=2, translate=(3, 0, 0))), chk, btn,
+                         message_func=msgs.append)
+        chk.setChecked(True)
+        return pv, chk, btn
+
+    def still_read():
+        src, plate = bpy.data.objects["Src"], bpy.data.objects["Plate"]
+        target = bpy.data.objects["Reader"].animation_data.drivers[0].driver.variables[0].targets[0].id
+        image = next(n.image for n in bpy.data.materials["Painted"].node_tree.nodes if n.type == "TEX_IMAGE")
+        return target == src.data.shape_keys and image is not None and image == plate.data, (target, image)
+
+    for ending in ("commit", "cancel"):
+        pv, chk, btn = read_elsewhere()
+        pv.refresh()
+        btn.click() if ending == "commit" else chk.setChecked(False)
+        check(f"{ending}: a driver and a material keep reading the previewed data", *still_read())
+        copies = len([o for o in bpy.data.objects if o.name.startswith("Src")])
+        check(f"{ending}: and the copies are {'kept' if ending == 'commit' else 'gone'}", (copies > 1) == (ending == "commit"), copies)
+
+    pv, chk, btn = read_elsewhere()
+    bpy.data.objects["Reader"].name = "Told"
+    bpy.data.objects["Src"].name = "Head"
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new("Added", None))
+    pv.refresh()
+    chk.setChecked(False)
+    names = sorted(o.name for o in bpy.data.objects)
+    check("what is renamed or added during a preview stays", names == ["Added", "Head", "Plate", "Told"], names)
+
+    class RenamerOp:
+        def perform_operation(self, objects):
+            objects[0].name = "Given"
+            cube("Src")
+
+    reset()
+    btk.CoreUtils.select([cube("Src")])
+    chk, btn = FakeCheck(), FakeButton()
+    pv = btk.Preview(RenamerOp(), chk, btn, message_func=msgs.append)
+    chk.setChecked(True)
+    pv.refresh()
+    chk.setChecked(False)
+    names = sorted(o.name for o in bpy.data.objects)
+    check("what a pass renamed has its name back", names == ["Src"], names)
+
 
 except Exception:
     traceback.print_exc()

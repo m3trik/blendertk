@@ -1794,10 +1794,10 @@ try:
             rough = sent.manifest.get("PIN_SRC", {}).get("roughness", "")
             check(
                 f"{label}: a packed map is sent as its parts, from the run's scratch",
-                rough.endswith("/scene_staging/PinSrc_Roughness.png")
+                rough.endswith("/scene_staging/0/PinSrc_Roughness.png")
                 and list(sent.manifest) == ["PIN_SRC"]
                 and sent.staged
-                == {"scene_staging": ["PinSrc_AO.png", "PinSrc_Metallic.png", "PinSrc_Roughness.png"]},
+                == {"0": ["PinSrc_AO.png", "PinSrc_Metallic.png", "PinSrc_Roughness.png"]},
                 f"{sent.manifest} {sent.staged}",
             )
             said = before + [line.format(template=template) for line in _PN_BACK]

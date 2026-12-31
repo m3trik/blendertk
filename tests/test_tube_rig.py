@@ -557,6 +557,8 @@ try:
         [getattr(f, "name", None) for f in found] == ["maya_start_CTRL", "maya_end_CTRL"],
         f"{[getattr(f, 'name', None) for f in found]}",
     )
+    # What a Maya file's top objects hold: its up axis, so the armature's space is not the world's.
+    arm_m.matrix_world = Matrix.Rotation(math.pi / 2, 4, "Z") @ arm_m.matrix_world
     a_far = empty("A_far", (0.0, 0.0, hi.z))
     bpy.context.view_layer.update()
     stood = (arm_m.matrix_world @ arm_m.pose.bones["maya_end_CTRL"].matrix).translation.copy()

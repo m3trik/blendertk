@@ -818,6 +818,17 @@ try:
         bpy.context.scene.frame_current == 1 and abs(skeys["smorph"].value - 0.25) < 1e-6,
         f"{bpy.context.scene.frame_current} {skeys['smorph'].value}",
     )
+    beside = make_cube("SBeside")
+    for frame, x in ((1, 0.0), (31, 10.0)):
+        beside.location.x = x
+        beside.keyframe_insert("location", frame=frame)
+    beside.location.x = 123.0
+    shared.edit_frame_based([41])
+    check(
+        "shared rules: a tween at a frame leaves what a person set elsewhere and did not key",
+        beside.location.x == 123.0,
+        str(beside.location.x),
+    )
 
     other_target = make_cube("SOther", z_offset=-4.0)
     other = BlendshapeAnimator()

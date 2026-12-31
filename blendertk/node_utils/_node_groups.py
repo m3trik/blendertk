@@ -310,8 +310,8 @@ class NodeGroup:
     def said(cls, tree: Any) -> str:
         """What *tree* computes, in one word: each node that leads to what it gives, by its
         kind, its settings, the numbers of its open inputs and what feeds the others, and whether
-        any of it plays. Where a node lies, its name, its color and its place among the others are
-        no part of it."""
+        any of it plays; where links go round, that they do. Where a node lies, its name, its color
+        and its place among the others are no part of it."""
         with cls.unchanged():
             read = NodeGroup._READ
             if tree.session_uid not in read:
@@ -338,7 +338,7 @@ class NodeGroup:
             return [told(part) for part in value] if hasattr(value, "__len__") and not isinstance(value, str) else getattr(value, "name", value)
 
         def word(node: Any, takes: Sequence[Tuple[Any, List[Tuple]]]) -> str:
-            fed = [(socket.name, [(known[name], *rest) for name, *rest in given] or told(getattr(socket, "default_value", None))) for socket, given in takes]
+            fed = [(socket.name, [(known.get(name, "round"), *rest) for name, *rest in given] or told(getattr(socket, "default_value", None))) for socket, given in takes]
             settings = [(name, told(getattr(node, name))) for name in cls._settings_of(node)]
             return hashlib.sha1(repr((node.bl_idname, settings, fed, known.get(ends.get(node.name, "")))).encode("utf-8")).hexdigest()
 
@@ -346,13 +346,14 @@ class NodeGroup:
         plays = ["plays"] if played is not None and (played.action or played.drivers or played.nla_tracks) else []
         known: Dict[str, str] = {node.name: "given" for node in tree.nodes if node.bl_idname == "NodeGroupInput"}
         leaves = [node.name for node in tree.nodes if node.bl_idname == "NodeGroupOutput"]
-        waiting = list(leaves)
+        waiting, begun = list(leaves), set()
         while waiting:  # each after all that feed it
             node = tree.nodes[waiting[-1]]
+            begun.add(node.name)
             takes = [(socket, links.get((node.name, socket.identifier), [])) for socket in node.inputs if socket.enabled and socket.type != "CUSTOM"]
-            left = {name for _socket, given in takes for name, *_rest in given if name not in known}
-            left |= {name for name in (ends.get(node.name),) if name and name not in known}
-            if not left:
+            feeds = [*(name for _socket, given in takes for name, *_rest in given), *filter(None, (ends.get(node.name),))]
+            left = [name for name in dict.fromkeys(feeds) if name not in known and name not in begun]
+            if not left:  # one begun and not known waits for this one: the links go round
                 known[node.name] = word(node, takes)
                 waiting.pop()
             waiting += left

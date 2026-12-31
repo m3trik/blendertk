@@ -886,7 +886,7 @@ class TubeRig(ptk.LoggingMixin, _TubeRigInternal):
         if control is not None:
             # named off the bone so the replace sweep can find it
             RigUtils.child_of(
-                control, anchor, name=f"{bone_name}_child_of"
+                control, anchor, name=f"{bone_name}_child_of", owner_space="WORLD"
             )  # coherent end-assembly follow (curve hook + bones)
         RigUtils.apply_falloff_weights(
             mesh, anchor_bone, rest_pos, falloff, profile=profile

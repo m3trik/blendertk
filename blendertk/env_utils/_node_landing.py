@@ -460,9 +460,10 @@ class _NodeLanding:
         self._bound: Dict[Any, Any] = {}
         self._skins: Set[int] = set()  # the skinned meshes, stood where bound: their joints alone move them
         self._held = dict(held or {})
-        self._key_of = {obj: uid for uid, obj in self.objects.items()}
+        self._key_of: Dict[Any, int] = {}
         #: The node whose frame each object is, or holds what hangs under it in.
-        self._id_of = {obj: self._held.get(uid, uid) for obj, uid in self._key_of.items()}
+        self._id_of: Dict[Any, int] = {}
+        self._know(self.objects)
         #: Each lock of the file that no lock here holds (:meth:`_lock`): ``node.family``.
         self.unlocked: List[str] = []
         #: ``{(a node, whether its target is a bone): {a family: its axes}}`` whose limits no channel of the
@@ -2302,7 +2303,12 @@ class _NodeLanding:
             held.clear()
             held.update(played)
         self.objects.update(built)
-        self._key_of.update((obj, uid) for uid, obj in built.items())
+        self._know(built)
+
+    def _know(self, objects: Mapping[int, Any]) -> None:
+        """Tell each of *objects*, by its node, as that node's (:attr:`_key_of`, :attr:`_id_of`)."""
+        self._key_of.update((obj, uid) for uid, obj in objects.items())
+        self._id_of.update((obj, self._held.get(uid, uid)) for uid, obj in objects.items())
 
     def _bag(self, held: Any, take: Optional[str] = None) -> Any:
         """The curves of the action that plays the data-block *held*, what this landing's own *take*
