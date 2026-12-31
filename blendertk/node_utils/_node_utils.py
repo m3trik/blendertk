@@ -723,8 +723,8 @@ class NodeUtils(_NodeUtilsInternal):
 
     @ptk.ClassProperty
     def LOCATOR_SHOWN(cls) -> str:  # worked out when asked: the names it is of load the file's reader
-        """The switch of the locator an Empty, or a bone, is drawn as, on that itself: neither
-        has data of its own to hold it (``NodeSwitches``)."""
+        """The switch of the locator an Empty, or a bone, is drawn as, or of the mesh a node
+        draws, on the node itself: no data holds it (``NodeSwitches``)."""
         return f"{ptk.RigNode.DRAWN}.{ptk.MaNodes.SHOWN}"
 
     @staticmethod

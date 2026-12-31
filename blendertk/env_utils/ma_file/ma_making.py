@@ -1956,19 +1956,20 @@ class MaMaking:
         for uid, node in self.nodes.nodes.items() if uids is None else ((uid, self.nodes.nodes[uid]) for uid in uids):
             shape = self._shapes.get(uid) or self.objects.get(uid)
             data = getattr(shape, "data", None)
-            if node.locator is not None and self.properties and self.nodes.blinks(uid):
-                rules[uid, "shown"] = [node.locator], lambda node=node: self.nodes.values.number(node.locator, ptk.MaNodes.SHOWN, 1.0)
-                waits[uid, "shown"] = self.nodes.parts_rigged(node.locator, [ptk.MaNodes.SHOWN])
+            unheld = node.locator or (node.drawn if getattr(data, "id_type", "") == "MESH" else None)  # whose switch no data holds
+            if unheld is not None and self.properties and self.nodes.blinks(uid):
+                rules[uid, "shown"] = [unheld], lambda unheld=unheld: self.nodes.values.number(unheld, ptk.MaNodes.SHOWN, 1.0)
+                waits[uid, "shown"] = self.nodes.parts_rigged(unheld, [ptk.MaNodes.SHOWN])
             if data is None or node.drawn is None or getattr(shape, "type", "") == "ARMATURE":
                 continue
             if node.kind == "Camera":
                 rules[uid, "lens"] = [node.shape], lambda node=node: ptk.MaCameras.lens(self.values, node.shape)
                 says[uid, "lens"] = data, lambda said, data=data: self._set_lens(data, said)
                 waits[uid, "lens"] = self.nodes.parts_rigged(node.shape, node.shape.sources)
-            crossing = [plug for plug in node.drawn.sources if self.nodes.crosses(node.drawn, plug)] if self.properties else []
+            crossing = [plug for plug in node.drawn.sources if self.nodes.crosses(node.drawn, plug) and not (unheld is node.drawn and plug == ptk.MaNodes.SHOWN)] if self.properties else []
             if crossing:
                 waits[uid, "own"] = self.nodes.parts_rigged(node.drawn, crossing)
-                rules[uid, "own"] = [node.drawn], lambda uid=uid: self.nodes.notes(uid, drawn=True)
+                rules[uid, "own"] = [node.drawn], lambda uid=uid, data=data: self._drawn_notes(data, uid)
                 says[uid, "own"] = data, lambda said, data=data: [data.__setitem__(name, value) for name, value in ((Properties.named(data, attr), value) for attr, value in said.items()) if name]
 
         for name, (layer, plugs) in self.nodes.layer_plays().items() if self.properties and uids is None else ():  # a collection has no keys
@@ -1977,7 +1978,7 @@ class MaMaking:
 
         def play(asked: Iterable[Any]) -> None:
             for what, replay in self.nodes.replays({what: rules[what] for what in asked}).items():
-                if what not in says:  # no data holds a locator's switch
+                if what not in says:  # a switch no data holds
                     at = self.bones.get(what[0]) or (self.objects[what[0]], "")
                     NodeSwitches.key(at, [(frame, abs(on) >= 0.5) for frame, on in zip(replay.frames, replay.said)], CoreUtils.bag_of(at[0]), drawn=True)
                     continue
@@ -2026,13 +2027,18 @@ class MaMaking:
         (:meth:`_show_smooth`), one of a light's, which a writer added, its statement's (``LightStatements``): Maya's
         own of such a name (an area light's ``normalize``, which only Maya's renderers read) is a note.
         What the locator holds that it is drawn as rides it too (``NodeUtils.locator_says``)."""
-        notes = self.nodes.notes(uid, drawn)
+        notes = self._drawn_notes(held, uid) if drawn else self.nodes.notes(uid)
         light = self.nodes.nodes[uid].light
         taken = (LightStatements.settings(held) & set(light.added) if light is not None else Smooths.takes(notes)) if drawn else ()
         self._give(held, {name: value for name, value in notes.items() if name not in taken}, self.nodes.abouts(uid, drawn))
         locator = None if drawn else self.nodes.nodes[uid].locator
         for name, value in self.nodes.noted(locator, self.values.given(locator), but=self.nodes.MARKS).items() if locator is not None else ():
             Properties.give(held, f"{ptk.RigNode.DRAWN}.{name}", value, self.nodes.said_about(locator, name) if name in locator.added else None)
+
+    def _drawn_notes(self, data: Any, uid: int) -> Dict[str, Any]:
+        """What the shape node *uid* draws holds of its own (``ptk.MaNodes.notes``) that *data* has
+        a place for: a mesh, none for its switch (``NodeSwitches.place``)."""
+        return {name: value for name, value in self.nodes.notes(uid, drawn=True).items() if name != ptk.MaNodes.SHOWN or data.id_type != "MESH"}
 
     @staticmethod
     def _give(held: Any, notes: Mapping[str, Any], abouts: Mapping[str, Mapping[str, Any]] = MappingProxyType({})) -> None:

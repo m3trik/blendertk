@@ -80,6 +80,9 @@ try:
             # A bake leaves a rig's own parts behind: its control, the joints that deform nothing.
             left = {"ctl", "hip"} if mode == "bake" else set()
             gone = {name for name in truth[1] if shows(name) is None}
+            # Blender 5.1 reads freed memory, and may close, where a hidden object's mesh is animated itself.
+            moved = {mesh.name for mesh in bpy.data.meshes if mesh.animation_data is not None}
+            check(f"{mode}, {home}, {trip}: no mesh is animated itself, which an object it hides must not be", not moved, moved)
             check(f"{mode}, {home}, {trip}: every node is there, but those", gone == left - {"ctl"}, gone)
             for frame, said in truth.items():
                 bpy.context.scene.frame_set(frame)

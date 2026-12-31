@@ -1,6 +1,7 @@
 # blendertk — Changelog
 
 ## 2026
+- **2026-12-31 -- Fixed: Blender no longer closes on a scene from Maya in which a mesh shape's own *Visibility* plays (`rig_utils/_node_switches.py`, `env_utils/ma_file/ma_making.py`).** Blender 5.1.2 reads freed memory where an object it hides has a mesh that is animated itself, so that switch stands on the object, as `drawn.visibility`. Test (red first): `test_shown_trip.py`.
 - **2026-12-31 -- Fixed: thinning keys no longer stops at a rotation of four numbers that come to nothing (`anim_utils/_anim_utils.py`).** The curves of a bone that is gone, a quaternion keyed through zero, an axis of no length or a curve with no key raised in `optimize_keys`, `simplify_curve`, `get_redundant_flat_keys` and `reduce_to_extremes`, and left the rest of the scene as it was. Test (red first): `test_anim_utils.py`.
 - **2026-12-31 -- Fixed: the muted keys of an object that animation layers play go to Maya and back (`anim_utils/anim_layers.py`, `env_utils/ma_file/_left_out.py`).** They were left out, unsaid. Those on a channel another layer plays, or in a layer that adds, is weighed or is muted, stay behind, and the log names them.
   - Added: `AnimLayers.muted`. Tests (red first): `test_mute_trip.py`.

@@ -53,8 +53,9 @@ class NodeSwitches:
     * Where more than one thing hides a node, its flags read them all (:meth:`compose`), and
       each stands where it is said: the node's own on a property ``visibility`` of the node
       (Maya's name: 1 shows), that of what it draws on the same property of its data (a
-      locator's, which has none, on ``drawn.visibility`` of the node), and what holds the node
-      on the flags of that. Nothing is copied from a node onto what it holds.
+      locator's, which has none, and a mesh's on ``drawn.visibility`` of the node: Blender 5.1
+      reads freed memory, and may close, where an object it hides has a mesh whose own numbers
+      play), and what holds the node on the flags of that. Nothing is copied from a node onto what it holds.
     * A joint's *Draw Style* that plays (:attr:`STYLE`) hides its bone alone, read off the property
       that rides there.
     """
@@ -69,7 +70,7 @@ class NodeSwitches:
     _lifted: Set[Tuple[Any, str]] = set()
     #: The property a switch stands on, by Maya's name.
     SHOWS = f'["{ptk.MaNodes.SHOWN}"]'
-    #: The one that of a locator stands on.
+    #: The one that of a locator, or a mesh, stands on.
     DRAWS = f'["{NodeUtils.LOCATOR_SHOWN}"]'
     #: What the flags of a node read, and the variable that reads it: its own switch, that of
     #: what it draws, and what holds it.
@@ -115,10 +116,10 @@ class NodeSwitches:
         import bpy
 
         data = cls.data(obj, bone) if drawn else None
-        if data is not None:
+        if data is not None and data.id_type != "MESH":
             return data, cls.SHOWS, data
         held = obj.data.bones[bone] if bone else obj
-        if drawn and not (held.get(NodeUtils.MAYA_NODE_TYPE_PROP) == "locator" or not bone and obj.type == "EMPTY" and cls._draws((obj, ""))):
+        if drawn and data is None and not (held.get(NodeUtils.MAYA_NODE_TYPE_PROP) == "locator" or not bone and obj.type == "EMPTY" and cls._draws((obj, ""))):
             return None
         path = cls.DRAWS if drawn else cls.SHOWS
         if bone:
@@ -384,7 +385,7 @@ class NodeSwitches:
         (``ptk.MaLanding.show``): the keys of its own switch (:meth:`keys`); ``{"above":
         keys}`` of a node that hides with what holds it as well, none where it has none of its
         own; ``{"drawn": keys}`` where they hide what it draws alone (:meth:`alone`), or beside
-        its own a locator's, which no data holds. ``None`` where no keys play it."""
+        its own a locator's or a mesh's, which no data holds. ``None`` where no keys play it."""
         keys, said = cls.keys(obj, bone), {}
         if any(held.kind == cls.ABOVE for held in (cls.reads(obj, bone) or {}).values()):
             said[cls.ABOVE] = keys
