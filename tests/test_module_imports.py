@@ -46,4 +46,5 @@ except BaseException as e:  # noqa: BLE001 - the walk itself exited before it fi
 
 for line in lines:
     print(line)
-print(f"===RESULT: {'PASS' if all(line.startswith('OK') for line in lines) else 'FAIL'}===")
+passed = sum(line.startswith("OK") for line in lines)
+print(f"===RESULT: {'PASS' if passed == len(lines) else 'FAIL'}=== ({passed}/{len(lines)})")
