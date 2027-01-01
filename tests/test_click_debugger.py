@@ -96,11 +96,7 @@ class ClickDebuggerSink(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(
-        unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
-    )
-    _attempted = result.testsRun - len(result.skipped)
-    _ok = _attempted - len(result.failures) - len(result.errors)
-    _tally = f"{_ok}/{_attempted}" if _attempted else "skipped"
-    print(f"===RESULT: {'PASS' if result.wasSuccessful() else 'FAIL'}=== ({_tally})")
+    sys.path.insert(0, HERE)
+    from run_tests import report_suite
+
+    report_suite(__name__)

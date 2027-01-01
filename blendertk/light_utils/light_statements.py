@@ -27,10 +27,10 @@ temperature, ``normalize``) each as its own key, never one folded from them.
 - What only Blender states rides ``attrs["blender"]``: a spot's blend (a soft
   cone edge is pending the proof, and said), a square spot, an area light's
   spread, a light without soft falloff.
-- What UsdLux has no term for is reported by name and not stated: an ellipse
-  area light, and a light whose factor the table refuses or has pending with
-  none yet (a point or spot with ``normalize`` off at radius 0, which Cycles
-  draws and UsdLux does not).
+- What UsdLux has no term for is stated as what it is nearest to, and said by name:
+  an ellipse as the rectangle it fits in, and a point, a spot or a sun of
+  no size with ``normalize`` off as the normalized one Cycles draws it as.
+  What each was rides ``attrs["blender"]``, so a build makes it again.
 
 **Build** (:meth:`LightStatements.build`) makes the node the statement's light,
 whatever the importer made of it: an importer's light of another type or value
@@ -45,7 +45,7 @@ nor a light are reported by name; nothing is built on them.
 
 import logging
 import math
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import pythontk as ptk
 
@@ -58,7 +58,7 @@ class _LightStatementsInternal(object):
     #: The factor table's name for Blender.
     HOST = "blender"
     #: An area light's shape -> the statement type it states.
-    _AREA_TYPES = {"SQUARE": "RectLight", "RECTANGLE": "RectLight", "DISK": "DiskLight"}
+    _AREA_TYPES = {"SQUARE": "RectLight", "RECTANGLE": "RectLight", "DISK": "DiskLight", "ELLIPSE": "RectLight"}
     #: What only Blender states, per light type, and what a statement that does
     #: not say it means: read into ``attrs["blender"]`` where it differs, set
     #: back to it on a build whose statement does not say it. A spot's blend
@@ -70,6 +70,15 @@ class _LightStatementsInternal(object):
         "AREA": {"spread": math.pi},
         "SUN": {},
     }
+    #: The shapes of an area light that have a height of their own (``size_y``).
+    HIGH = ("RECTANGLE", "ELLIPSE")
+    #: What a statement's own keys hold of a light, and what is no setting of one: any
+    #: other number or choice of Blender's is read into ``attrs["blender"]`` where it is off
+    #: Blender's default (its volume share, its shadow's filter).
+    _STATED = frozenset(
+        "type color energy exposure normalize use_temperature temperature diffuse_factor specular_factor use_shadow "
+        "shadow_soft_size spot_size shape size size_y angle use_nodes".split()
+    )
     #: Linear Rec.709 by the name pythontk's color matrices know it.
     _REC709 = "scene-linear Rec.709-sRGB"
     #: The transform channels an empty hands its light, the mode first.
@@ -85,7 +94,7 @@ class _LightStatementsInternal(object):
         "delta_rotation_quaternion",
         "delta_scale",
     )
-    _VISIBILITY = ("hide_viewport", "hide_render", "hide_select")
+    _VISIBILITY = ("hide_viewport", "hide_render", "hide_select", "color", "show_name", "show_axis", "show_in_front", "pass_index")
 
     # ------------------------------------------------------------- the scene
     @staticmethod
@@ -128,11 +137,11 @@ class _LightStatementsInternal(object):
         return "(" + ", ".join(f"{c:.4g}" for c in color) + ")"
 
     @staticmethod
-    def _names(obj) -> List[str]:
-        """*obj*'s object names, root to node."""
+    def _names(obj, name=lambda o: o.name) -> List[str]:
+        """*obj*'s object names, root to node, each as *name* gives it."""
         names = []
         while obj is not None:
-            names.append(obj.name)
+            names.append(name(obj))
             obj = obj.parent
         return names[::-1]
 
@@ -144,14 +153,14 @@ class _LightStatementsInternal(object):
 
     @classmethod
     def _file_entries(
-        cls, objects=None
+        cls, objects=None, name=lambda o: o.name
     ) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]]]:
         """The entries a pass over a file Blender's FBX or glTF writer wrote
         joins its lights by (``ptk.MeshConvert.state_fbx_lights``,
         ``state_written_glb_lights``): each light of *objects* (default: the
-        scene's) :meth:`read` states, keyed by its object names root to node
-        (the names both writers give its node), none hidden (a file states
-        every light it holds).
+        scene's) :meth:`read` states, keyed by its object names root to node, as
+        *name* gives them (the file's: ``DataNodes.written_name``), none hidden (a
+        file states every light it holds).
 
         Returns:
             tuple: ``(entries, refused)``: the entries, and ``{name: the
@@ -166,7 +175,7 @@ class _LightStatementsInternal(object):
                 continue
             pairs, notices = cls.read([obj])
             if pairs:
-                entries.append(ptk.LightTransfer.entry(cls._names(obj), pairs[0][1]))
+                entries.append(ptk.LightTransfer.entry(cls._names(obj, name), pairs[0][1]))
             else:
                 refused[obj.name] = notices
         return entries, refused
@@ -196,45 +205,69 @@ class _LightStatementsInternal(object):
         return names
 
     # ------------------------------------------------------------- read
+    @staticmethod
+    def _emission(data: Any) -> Tuple[Sequence[float], float, str]:
+        """``(the color, the strength, "")`` the node tree of the light *data* multiplies its own
+        by (Cycles), or white, 1 and why where the tree is more than an Emission's two numbers."""
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        none = (1.0, 1.0, 1.0), 1.0
+        tree = CoreUtils.node_tree_of(data)
+        if tree is None:
+            return (*none, "")
+        out = next((node for node in tree.nodes if node.bl_idname == "ShaderNodeOutputLight" and node.is_active_output), None)
+        links = out.inputs["Surface"].links if out is not None else ()
+        node = links[0].from_node if links else None
+        if node is None or node.bl_idname != "ShaderNodeEmission":
+            return (*none, "no Emission feeds its output" if node is None else f"a {node.bl_label} feeds its output")
+        fed = [name for name in ("Color", "Strength") if node.inputs[name].is_linked]
+        if fed:
+            return (*none, f"nodes feed the {' and the '.join(fed)} of its Emission")
+        return tuple(node.inputs["Color"].default_value)[:3], float(node.inputs["Strength"].default_value), ""
+
     @classmethod
-    def _state(cls, obj) -> Tuple[Optional[Dict[str, Any]], List[str]]:
-        """One light object's statement and its notices."""
+    def _state(cls, obj, energy: Optional[float] = None, own: bool = False) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+        """One light object's statement and its notices, at *energy* (its own by default); with
+        *own*, its plate in its object's own space, a unit of it a centimeter."""
         data, name = obj.data, obj.name
         kind = data.type
+        emits, strength, lost = cls._emission(data)
         s = Units.metres_per("internal")
-        statement_type = None
-        if kind == "AREA":
-            statement_type = cls._AREA_TYPES.get(data.shape)
-            if statement_type is None:
-                return None, [
-                    f"The light {name} is an {data.shape.lower()} area light, which "
-                    "UsdLux has no shape for; it was not stated."
-                ]
+        statement_type = cls._AREA_TYPES[data.shape] if kind == "AREA" else None
         kelvin = float(data.temperature) if data.use_temperature else None
         radius = float(data.shadow_soft_size) * s if kind in ("POINT", "SPOT") else None
+        width = float(data.angle) if kind == "SUN" else radius
+        bare = width == 0.0 and not data.normalize
+        times = ptk.LightFactors.bare_scale(cls.HOST, kind) if bare else 1.0
         try:
             conversion = ptk.LightFactors.to_statement(
                 cls.HOST,
                 kind,
-                float(data.energy),
-                normalize=bool(data.normalize),
+                (float(data.energy) if energy is None else energy) * times * strength,
+                normalize=bare or bool(data.normalize),
                 kelvin=kelvin,
                 meters_per_unit=s,
                 statement_type=statement_type,
-                radius=radius,
+                radius=width,
             )
         except ValueError as error:
             return None, [f"The light {name} was not stated: {error}"]
-        notices = []
+        notices = [f"The light {name} is stated without its node tree: {lost}."] if lost else []
+        if bare:
+            notices.append(
+                f"The light {name} has no size and normalize off, which UsdLux gives no light; it was stated "
+                f"as the normalized one Cycles draws it as, {times:g} times as strong."
+            )
         if conversion.pending:
             notices.append(
                 f"The light {name} is stated through factors pending the proof "
                 f"({', '.join(conversion.pending)})."
             )
         space = cls._working_space()
-        color = cls._convert(tuple(data.color), space, cls._REC709)
+        painted = tuple(a * b for a, b in zip(data.color, emits))
+        color = cls._convert(painted, space, cls._REC709)
         if color is None:
-            color = [float(c) for c in data.color]
+            color = [float(c) for c in painted]
             notices.append(
                 f"The light {name}'s color is in {space}, a working space with no "
                 "known matrix to Rec.709; it was stated as it is."
@@ -267,8 +300,13 @@ class _LightStatementsInternal(object):
                         "attrs['blender']: a soft cone edge is pending the proof (cone edge)."
                     )
         elif kind == "AREA":
-            sx, sy = cls._plate_scale(obj)
-            size_y = data.size_y if data.shape == "RECTANGLE" else data.size
+            sx, sy = (0.01 / s,) * 2 if own else cls._plate_scale(obj)
+            size_y = data.size_y if data.shape in cls.HIGH else data.size
+            if data.shape == "ELLIPSE":
+                notices.append(
+                    f"The light {name} is an ellipse, which UsdLux has no shape for; it was "
+                    "stated as the rectangle it fits in."
+                )
             if statement_type == "RectLight":
                 out["width"] = float(data.size) * sx * s
                 out["height"] = float(size_y) * sy * s
@@ -281,28 +319,71 @@ class _LightStatementsInternal(object):
                     )
         elif kind == "SUN":
             out["angle"] = math.degrees(float(data.angle))
-        own = {}
-        for attr, unsaid in cls._OWN.get(kind, {}).items():
+        own, played = {}, cls._played(data)
+        if bare:
+            own["normalize"] = False
+        if kind == "AREA" and data.shape == "ELLIPSE":
+            own["shape"] = data.shape
+        for attr, unsaid in cls._unsaid(data).items():
             value = getattr(data, attr)
-            if isinstance(unsaid, float):
-                if abs(float(value) - unsaid) > 1e-6:
-                    own[attr] = float(value)
-            elif value != unsaid:
+            apart = abs(value - unsaid) > 1e-6 if isinstance(unsaid, float) else value != unsaid
+            if apart or attr in played:
                 own[attr] = value
         if own:
             out["attrs"] = {cls.HOST: own}
+        spelled = cls._spelled_there(data, out, played)
+        if spelled:
+            out.setdefault("attrs", {})[ptk.MaLightTable.HOST] = spelled
         return out, notices
 
-    # ------------------------------------------------------------- build
     @staticmethod
-    def _blender_type(statement: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    def _spelled_there(data: Any, statement: Mapping[str, Any], played: Collection[str]) -> Dict[str, Any]:
+        """``attrs["maya"]`` of *statement*: how Maya had what it says, where it has more than one
+        way: the type of the light, of the several one statement may be, and the switch that took a
+        share of its light, while that is still none and nothing plays it."""
+        table, driven = ptk.MaLightTable, {fc.data_path for fc in (data.animation_data.drivers if data.animation_data else ())}
+        node_type = data.get(table.NODE_TYPE)
+        spelled: Dict[str, Any] = {table.NODE_TYPE: node_type} if isinstance(node_type, str) else {}
+        for share, switch in table.SWITCHES.items():
+            key = table.CONTROLS[share][0]
+            if switch in data.keys() and not data[switch] and not statement[key] and f"{key}_factor" not in {*played, *driven}:
+                spelled.update({name: data[name] for name in (switch, share) if name in data.keys()})
+        return spelled
+
+    @classmethod
+    def _unsaid(cls, data) -> Dict[str, Any]:
+        """What each setting of *data* that no key of a statement holds is where a statement
+        does not say it: Blender's default, but for :attr:`_OWN`'s."""
+        base = data.bl_rna.base.base.properties  # those of every light, and none of every ID's
+        plain = {
+            prop.identifier: prop.default
+            for prop in data.bl_rna.properties
+            if prop.identifier not in cls._STATED
+            and prop.identifier not in base
+            and not prop.is_readonly
+            and prop.type in ("BOOLEAN", "INT", "FLOAT", "ENUM")
+            and not getattr(prop, "is_array", False)
+        }
+        return {**plain, **cls._OWN.get(data.type, {})}
+
+    @staticmethod
+    def _played(data) -> set:
+        """The settings of *data* its own keys play."""
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        return {curve.data_path for curve in CoreUtils.animating_fcurves(data)}
+
+    # ------------------------------------------------------------- build
+    @classmethod
+    def _blender_type(cls, statement: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
         """``(Blender light type, area shape)`` the statement builds; ``(None, None)``
         for a type Blender has no light for."""
         light_type = statement["type"]
         if light_type == "SphereLight":
             return ("SPOT" if "shaping:cone:angle" in statement else "POINT"), None
         if light_type == "RectLight":
-            return "AREA", "RECTANGLE"
+            own = (statement.get("attrs") or {}).get(cls.HOST) or {}
+            return "AREA", "ELLIPSE" if own.get("shape") == "ELLIPSE" else "RECTANGLE"
         if light_type == "DiskLight":
             return "AREA", "DISK"
         if light_type == "DistantLight":
@@ -312,7 +393,7 @@ class _LightStatementsInternal(object):
     @classmethod
     def _replace(cls, old, kind: str):
         """A light object of *kind* in the empty *old*'s place: its name,
-        transform, parent, children, collections, visibility, custom
+        transform, constraints, parent, children, collections, visibility, custom
         properties and animation. Every other reference to *old* (a
         constraint's target, a driver) is remapped to it; *old* is removed."""
         import bpy
@@ -329,13 +410,16 @@ class _LightStatementsInternal(object):
         for key in list(old.keys()):
             value = old[key]
             new[key] = value.to_dict() if hasattr(value, "to_dict") else value
+        for con in old.constraints:  # its limits, and what it turns about
+            new.constraints.copy(con)
         anim = old.animation_data
         if anim is not None and anim.action is not None:
             new.animation_data_create()
             new.animation_data.action = anim.action
-            slot = getattr(anim, "action_slot", None)
-            if slot is not None:
-                new.animation_data.action_slot = slot
+            if anim.action_slot is not None:
+                new.animation_data.action_slot = anim.action_slot
+        for curve in anim.drivers if anim is not None else ():
+            new.animation_data_create().drivers.from_existing(src_driver=curve)
         # Collections, the children's parent, constraint targets, drivers: each
         # usage of the empty becomes the light's. A child keeps its parent
         # inverse, so it stays where it was under a light where the empty stood.
@@ -385,43 +469,40 @@ class _LightStatementsInternal(object):
             return
         size, size_y = statement["width"] / (s * sx), statement["height"] / (s * sy)
         square = abs(size - size_y) <= 1e-9 * max(size, size_y, 1e-12)
-        data.shape = "SQUARE" if square else "RECTANGLE"
+        data.shape = "SQUARE" if square and shape != "ELLIPSE" else shape
         data.size = size
-        if not square:
+        if data.shape != "SQUARE":
             data.size_y = size_y
 
     @classmethod
     def _attrs(cls, data, statement: Dict[str, Any], name: str, notices: List[str]) -> None:
-        """Blender's own settings from ``attrs["blender"]``, else Blender's
-        default; another host's reported by name."""
+        """Blender's own settings from ``attrs["blender"]``, else what each is unsaid
+        (:meth:`_unsaid`); what is none of a light's, and another host's, as the light's
+        custom properties by their own names."""
         attrs = statement.get("attrs") or {}
-        own = dict(attrs.get(cls.HOST) or {})
-        for attr, unsaid in cls._OWN.get(data.type, {}).items():
-            setattr(data, attr, own.pop(attr, unsaid))
-        for attr, value in own.items():
-            prop = data.bl_rna.properties.get(attr)
-            if prop is None or prop.is_readonly:
-                notices.append(
-                    f"The light {name}'s Blender setting {attr} is not one a "
-                    f"{data.type.lower()} light has; it was left out."
-                )
-                continue
+        own = {name: value for name, value in (attrs.get(cls.HOST) or {}).items() if name not in ("shape", "normalize")}
+        for attr, unsaid in cls._unsaid(data).items():
             try:
-                setattr(data, attr, value)
+                setattr(data, attr, own.pop(attr, unsaid))
             except (TypeError, ValueError) as error:
                 notices.append(f"The light {name}'s Blender setting {attr}: {error}")
         for host, values in attrs.items():
             if host == cls.HOST:
                 continue
-            try:
-                label = ptk.LightFactors.label(host)
-            except ValueError:
-                label = str(host)
-            names = ", ".join(sorted(values or {}))
-            notices.append(
-                f"The light {name}'s {label} settings ({names}) have no Blender "
-                "twin; they were left out."
-            )
+            own.update(values or {})
+            table = ptk.MaLightTable
+            felt = sorted(set(values or {}) - {*table.WRITTEN, *table.SWITCHES, *table.SWITCHES.values()})  # but what no renderer reads, or the shares say
+            if felt:
+                try:
+                    label = ptk.LightFactors.label(host)
+                except ValueError:
+                    label = str(host)
+                notices.append(
+                    f"The light {name}'s {label} settings ({', '.join(felt)}) have no Blender "
+                    "twin; they ride it as custom properties."
+                )
+        for attr, value in own.items():
+            data[attr] = value
 
 
 class LightStatements(_LightStatementsInternal, ptk.HelpMixin):
@@ -434,11 +515,13 @@ class LightStatements(_LightStatementsInternal, ptk.HelpMixin):
     """
 
     @classmethod
-    def read(cls, objects: Optional[Iterable[Any]] = None) -> Tuple[List[Tuple[Any, Dict[str, Any]]], List[str]]:
+    def read(cls, objects: Optional[Iterable[Any]] = None, own: bool = False) -> Tuple[List[Tuple[Any, Dict[str, Any]]], List[str]]:
         """State each light object of *objects* (default: every light of the scene).
 
         Parameters:
             objects: Objects to read; any that is not a light object is passed over.
+            own: State an area light's plate in its object's own space, a unit of it a centimeter,
+                for a file that holds the object's scale beside it (``ptk.MaLanding.land``'s *own*).
 
         Returns:
             tuple: ``(pairs, notices)``: ``[(object, statement)]`` for each light
@@ -455,7 +538,7 @@ class LightStatements(_LightStatementsInternal, ptk.HelpMixin):
         for obj in objects:
             if getattr(obj, "type", None) != "LIGHT":
                 continue
-            statement, said = cls._state(obj)
+            statement, said = cls._state(obj, own=own)
             notices += said
             if statement is None:
                 continue
@@ -469,26 +552,54 @@ class LightStatements(_LightStatementsInternal, ptk.HelpMixin):
         return pairs, notices
 
     @classmethod
+    def settings(cls, data: Any) -> Set[str]:
+        """The properties of the light *data* that are Blender's own settings, which a statement
+        sets by their names (``attrs["blender"]``): no custom property of it."""
+        return {*cls._unsaid(data), "shape", "normalize"}
+
+    @classmethod
+    def stated(cls, obj: Any) -> Dict[str, Tuple[str, float]]:
+        """``{a property of the light data of *obj*: (the key of its statement it is, what its
+        number is times there)}`` of each that is that key's alone: what a rig graph calls it
+        (``ptk.RigNode.STATED``), so that what drives it drives another app's. A part of its
+        color is no such number (each app keeps a color in a space of its own), nor is its
+        plate's size, which its node's scale has a part in, or the size of one with
+        *normalize* off, which lights by it."""
+        statement, data = cls._state(obj, 1.0)[0], obj.data
+        if statement is None:
+            return {}
+        held = {"energy": ("intensity", statement["intensity"]), "exposure": ("exposure", 1.0)}
+        held.update(diffuse_factor=("diffuse", 1.0), specular_factor=("specular", 1.0))
+        if data.type == "SPOT":
+            held["spot_size"] = "shaping:cone:angle", math.degrees(0.5)
+        if data.type in ("POINT", "SPOT") and data.normalize:
+            held["shadow_soft_size"] = "radius", Units.metres_per("internal")
+        elif data.type == "SUN" and data.normalize:
+            held["angle"] = "angle", math.degrees(1.0)
+        return held
+
+    @classmethod
     def entries(
         cls,
         objects: Optional[Iterable[Any]] = None,
+        own: bool = False,
     ) -> Tuple[List[Dict[str, Any]], List[str]]:
         """The bridge sidecar's ``lights`` entries for *objects*' lights
         (``ptk.LightTransfer``): what a Blender sender writes.
 
         Each light stated (:meth:`read`) is keyed to its node's path by the
         object names, and marked ``hidden`` when it contributes nothing (off in
-        renders, or at energy 0).
+        renders, or at energy 0 with nothing that plays it).
 
         Parameters:
-            objects: As :meth:`read` (default: every light of the scene).
+            objects, own: As :meth:`read` (default: every light of the scene).
 
         Returns:
             tuple: ``(entries, notices)``: the section's entries, and :meth:`read`'s notices.
         """
-        pairs, notices = cls.read(objects)
+        pairs, notices = cls.read(objects, own)
         entry = ptk.LightTransfer.entry
-        return [entry(list(cls._names(obj)), said, hidden=bool(obj.hide_render or not obj.data.energy)) for obj, said in pairs], notices
+        return [entry(list(cls._names(obj)), said, hidden=bool(obj.hide_render or not (obj.data.energy or cls._animated(obj)))) for obj, said in pairs], notices
 
     @classmethod
     def build(cls, obj: Any, statement: Dict[str, Any]) -> Tuple[Any, List[str]]:
@@ -529,17 +640,21 @@ class LightStatements(_LightStatementsInternal, ptk.HelpMixin):
         st = ptk.LightStatement.resolved(statement)
         s = Units.metres_per("internal")
         kelvin = st["colorTemperature"] if st["enableColorTemperature"] else None
-        radius = None  # the radius Cycles draws (_size): a point's is 0
+        radius = float(st["angle"]) if kind == "SUN" else None  # the size Cycles draws (_size): a point's is 0
         if kind in ("POINT", "SPOT"):
             radius = 0.0 if st["treatAsPoint"] else float(st["radius"])
+        notices: List[str] = []
+        level = float(st["intensity"])
+        if radius == 0.0 and not st["normalize"]:  # a light UsdLux and Arnold give no light
+            notices.append(f"The light {name} has no size and normalize off, which lights nothing; it was built at no power.")
+            level, st["normalize"] = 0.0, True
         try:
             conversion = ptk.LightFactors.from_statement(
-                cls.HOST, kind, float(st["intensity"]), bool(st["normalize"]),
+                cls.HOST, kind, level, bool(st["normalize"]),
                 kelvin=kelvin, meters_per_unit=s, radius=radius,
             )
         except ValueError as error:
             return obj, [f"The light {name} was not built: {error}"]
-        notices: List[str] = []
         if conversion.pending:
             notices.append(
                 f"The light {name} is built through factors pending the proof "
@@ -571,6 +686,9 @@ class LightStatements(_LightStatementsInternal, ptk.HelpMixin):
                 )
         elif kind == "SUN":
             data.angle = math.radians(float(st["angle"]))
+        if radius == 0.0 and not ((statement.get("attrs") or {}).get(cls.HOST) or {}).get("normalize", True):
+            data.normalize = False  # stated as the light it is drawn as (:meth:`_state`)
+            data.energy /= ptk.LightFactors.bare_scale(cls.HOST, kind)
         cls._size(obj, st, shape, s, notices)
         cls._attrs(data, statement, name, notices)
         return obj, notices

@@ -5,7 +5,7 @@
 The neutral importer. Each format has ONE reader, which holds every correction of how
 Blender reads it (``FbxUtils.import_fbx``, ``UsdUtils.import_scene``,
 :meth:`SceneImport.import_gltf`); :class:`SceneImport` picks the reader by the file's
-extension and adds what every import shares: the scene's clock, thinner baked keys,
+extension and adds what every import shares: the scene's clock, baked keys thinned when asked,
 progress and one undo step. It names no other application and reads no hand-off document.
 Another application's scene is the bridge's (``maya_bridge.MayaSceneImport``), which
 stands on this for the files it does not convert.
@@ -13,7 +13,8 @@ stands on this for the files it does not convert.
 from __future__ import annotations
 
 import os
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from contextlib import ExitStack
+from typing import Any, Callable, ContextManager, Dict, List, Optional, Tuple, Union
 
 import pythontk as ptk
 
@@ -52,7 +53,7 @@ class SceneImport(ptk.LoggingMixin):
 
     #: How imported, per-frame animation is thinned before it is a person's to edit, and
     #: how far a thinned curve may stand from the one it replaces.
-    REDUCE_KEYS_DEFAULT: str = ptk.ForeignSceneImport.REDUCE_KEYS_DEFAULT
+    REDUCE_KEYS_DEFAULT: Optional[str] = ptk.ForeignSceneImport.REDUCE_KEYS_DEFAULT
     KEY_REDUCTION_MAX_ERROR: float = ptk.ForeignSceneImport.KEY_REDUCTION_MAX_ERROR
 
     def __init__(self, log_level: Union[str, int] = "INFO"):
@@ -145,10 +146,17 @@ class SceneImport(ptk.LoggingMixin):
 
     @staticmethod
     def land_as_one_step(
-        landing: "ptk.SceneLanding", name: str, progress: Optional[Callable[[int, int, str], bool]] = None
+        landing: "ptk.SceneLanding",
+        name: str,
+        progress: Optional[Callable[[int, int, str], bool]] = None,
+        within: Optional[ContextManager[Any]] = None,
     ) -> List[Any]:
         """Run *landing* as one undo step called *name*; return what it made. Every
         importer here lands through it.
+
+        *within* is held from the first change to the last, inside that step: what it does
+        of the scene as it is left (``RigRoot.home`` names a collection then) is undone and
+        redone with what landed.
 
         A stop before the scene lands changed nothing, so it leaves no empty step in
         the history (Blender pushes one for a chunk whatever it held).
@@ -156,7 +164,16 @@ class SceneImport(ptk.LoggingMixin):
         Raises:
             pythontk.OperationCancelled: *progress* asked to stop before the scene landed.
         """
-        with CoreUtils.undo_chunk(name) as undo:
+        lands = landing.parts[landing.SCENE]
+        with ptk.CoreUtils.deep_calls(), CoreUtils.undo_chunk(name, may_cancel=True) as undo, ExitStack() as held:  # a hierarchy is as deep as it is
+
+            def land(landing: "ptk.SceneLanding") -> Any:
+                undo.begin()
+                if within is not None:
+                    held.enter_context(within)
+                return lands(landing)
+
+            landing.parts[landing.SCENE] = land
             try:
                 return landing.run(progress)
             except ptk.OperationCancelled:
@@ -167,8 +184,11 @@ class SceneImport(ptk.LoggingMixin):
     @classmethod
     def stated_settings(cls, path: str) -> Dict[str, Any]:
         """The time setup the file at *path* states (``EnvUtils.scene_settings``' keys),
-        ``{}`` for one that states none."""
+        ``{}`` for one that states none. A ``.ma``'s is read of the file with no Maya
+        (``ptk.MaFile.clock``), as mayatk's twin reads it."""
         ext = os.path.splitext(str(path))[1].lower()
+        if ext == ".ma":
+            return dict(ptk.MaFile.clock(path))
         if ext in cls.FBX_EXTENSIONS:
             from blendertk.env_utils.fbx_utils import FbxUtils
 
@@ -227,9 +247,12 @@ class SceneImport(ptk.LoggingMixin):
 
         A ``.glb`` whose textures need ``KHR_texture_basisu`` imports from a copy with
         them decoded to PNG (:meth:`pythontk.MeshConvert.decode_glb_textures`): Blender's
-        importer refuses such a file whole.
+        importer refuses such a file whole (5.1.2). One that reads it (5.3.1) is given the
+        copy too, so a scene's images are the same on every version.
         """
         import bpy
+
+        from blendertk.node_utils.data_nodes import DataNodes
 
         if not os.path.isfile(src):
             raise FileNotFoundError(f"glTF file not found: {src}")
@@ -247,7 +270,9 @@ class SceneImport(ptk.LoggingMixin):
             before = set(bpy.data.objects)
             with CoreUtils.window_context_override():
                 bpy.ops.import_scene.gltf(filepath=path)
-            return [o for o in bpy.data.objects if o not in before]
+            created = [o for o in bpy.data.objects if o not in before]
+            DataNodes.note_nodes(brought=created)
+            return created
         finally:
             tmp.cleanup()
 

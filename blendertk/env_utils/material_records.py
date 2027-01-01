@@ -111,10 +111,31 @@ class MaterialRecords(ptk.HelpMixin):
             notes: Where a sentence about what the record cannot state goes.
         """
         from blendertk.mat_utils._mat_utils import MatUtils
+
+        return cls._statements(MatUtils.get_mats(list(objects)), notes)
+
+    @classmethod
+    def alike(cls, material: Any, other: Any) -> bool:
+        """Whether *material* and *other* are stated alike but for their names, by maps
+        that hold the same: a delivery may ship one for both. Never of one the record
+        cannot state (:meth:`entries`), which nothing tells from another."""
+        stated = cls._statements([material]) + cls._statements([other])
+        if len(stated) != 2:
+            return False
+        maps = [entry.pop("sources", {}) for entry in stated]
+        return (
+            {**stated[0], "name": ""} == {**stated[1], "name": ""}
+            and maps[0].keys() == maps[1].keys()
+            and all(ptk.FileDependencies.same_content(path, maps[1][name]) for name, path in maps[0].items())
+        )
+
+    @classmethod
+    def _statements(
+        cls, materials: List[Any], notes: Optional[List[str]] = None
+    ) -> List[Dict[str, Any]]:
+        """:meth:`entries` of the *materials* themselves."""
         from blendertk.mat_utils.mat_manifest import MatManifest
 
-        objects = list(objects)
-        materials = MatUtils.get_mats(objects)
         # What the file shades unlit whatever it wears -- an Emission surface
         # and every projected shadow's plane (:meth:`_unlit_materials`).
         unlit = cls._unlit_materials(materials)
@@ -240,6 +261,7 @@ class MaterialRecords(ptk.HelpMixin):
             "roughness": constant("Roughness"),
             "emission_color": cls._emission_color(node),
             "emission_weight": cls._emission_strength(node),
+            "emission_driven": cls._emission_is_switched(material),
             "opacity": 1.0 if factor is None else factor,
             "opacity_driven": bool(alpha is not None and alpha.is_linked)
             or cls._surface_mixes_transparency(material),
@@ -251,6 +273,15 @@ class MaterialRecords(ptk.HelpMixin):
             if node.inputs.get("Transmission Weight") is not None
             else constant("Transmission"),
         }
+
+    @staticmethod
+    def _emission_is_switched(material: Any) -> bool:
+        """Is *material* an Emissive Groups copy, whose states light it later: its map is
+        stated though its strength is 0 now."""
+        from blendertk.mat_utils.emissive_groups import BlenderEmissiveGroups
+
+        tree = getattr(material, "node_tree", None)
+        return tree is not None and BlenderEmissiveGroups.TAG_GROUP in tree
 
     @classmethod
     def _emission_values(cls, material: Any) -> Dict[str, Any]:
@@ -378,31 +409,17 @@ class MaterialRecords(ptk.HelpMixin):
     def _alpha_mode_of(cls, material: Any) -> Optional[Dict[str, Any]]:
         """One material's glTF ``alphaMode``, or None to leave it OPAQUE.
 
-        MASK is read from the GRAPH, not from ``blend_method``. On 4.2+ that
-        property is a compatibility shim over ``surface_render_method`` and
-        EEVEE Next kept only two methods: probed on 5.1.2, assigning ``CLIP``
-        (or ``OPAQUE``) silently leaves ``HASHED``/``DITHERED``, and only
-        ``BLEND`` survives the round trip. A cutout therefore cannot be stated
-        at material level any more, which is why ``MatUtils`` thresholds the
+        MASK is read from the GRAPH: a material's ``surface_render_method`` is
+        only ``DITHERED`` (every new one's) or ``BLENDED``, so a cutout cannot
+        be stated at material level, which is why ``MatUtils`` thresholds the
         alpha in the node graph instead -- and that node is the durable signal.
-        The property is still read first for a file authored on 4.1 or earlier,
-        where ``CLIP`` does stick.
+        ``blend_method`` says no more: it is the old spelling of the same two,
+        the ``CLIP`` of an old file included (read as ``HASHED``).
         """
         entry = cls._mask_entry(material)
         if entry:
             return entry
-        if getattr(material, "blend_method", None) == "CLIP":
-            entry = {"mode": "MASK"}
-            cutoff = getattr(material, "alpha_threshold", None)
-            if isinstance(cutoff, (int, float)):
-                entry["cutoff"] = float(cutoff)
-            return entry
-        if (
-            getattr(material, "blend_method", None) == "BLEND"
-            or getattr(material, "surface_render_method", None) == "BLENDED"
-        ):
-            return {"mode": "BLEND"}
-        if cls._surface_mixes_transparency(material):
+        if material.surface_render_method == "BLENDED" or cls._surface_mixes_transparency(material):
             return {"mode": "BLEND"}
         node = cls._principled(material)
         if node is not None:
@@ -486,7 +503,7 @@ class MaterialRecords(ptk.HelpMixin):
         A socket driven by a texture has a meaningless ``default_value``, so a
         linked socket yields nothing here -- the map is carried separately.
         """
-        socket = node.inputs.get("Emission Color") or node.inputs.get("Emission")
+        socket = node.inputs.get("Emission Color")
         if socket is None or socket.is_linked:
             return None
         return list(socket.default_value)[:3]
@@ -586,9 +603,24 @@ class MaterialRecords(ptk.HelpMixin):
         return worn
 
     @staticmethod
-    def _export_objects(scope: Optional[Iterable[str]]) -> List[Any]:
-        """*scope*'s objects (names, each with its descendants), else every
-        object in the file."""
+    def shown_with(objects: Iterable[Any]) -> List[Any]:
+        """*objects*, then what each instance of a collection among them shows, one
+        within another too: a written file holds both."""
+        shown = dict.fromkeys(objects)
+        left = list(shown)
+        for obj in left:
+            if obj.instance_type != "COLLECTION" or obj.instance_collection is None:
+                continue
+            for inner in obj.instance_collection.all_objects:
+                if inner not in shown:
+                    shown[inner] = None
+                    left.append(inner)
+        return left
+
+    @classmethod
+    def _export_objects(cls, scope: Optional[Iterable[str]]) -> List[Any]:
+        """*scope*'s objects (names, each with its descendants) and what they show
+        (:meth:`shown_with`), else every object in the file."""
         import bpy
 
         if scope is None:
@@ -600,4 +632,4 @@ class MaterialRecords(ptk.HelpMixin):
                 continue
             for obj in (root, *root.children_recursive):
                 found.setdefault(obj.name, obj)
-        return list(found.values())
+        return cls.shown_with(found.values())

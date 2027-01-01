@@ -267,6 +267,24 @@ try:
         tw.TargetWeld._op_modal(op, bpy.context, ev("ESC")) == {"CANCELLED"},
     )
 
+    # ---- a completed weld is one undo step ---------------------------------------------------
+    from blendertk.core_utils._core_utils import _CoreUtilsInternal
+
+    reset()
+    obj, bm = edit_cube()
+    obj.name = "Welded"
+    bpy.ops.ed.undo_push(message="as it was")
+    op, cache = op_stub(), tw.TargetWeld._cache_for(op_stub(), obj)
+    picks = [{"obj": "Welded", "index": i, "co": tuple(cache["coords"][i])} for i in (0, 1)]
+    steps = _CoreUtilsInternal._undo_pushed
+    welded = tw.TargetWeld._do_weld(op, bpy.context, *picks)
+    pushed = _CoreUtilsInternal._undo_pushed - steps
+    counts = [len(bmesh.from_edit_mesh(bpy.data.objects["Welded"].data).verts)]
+    for step in ("undo", "redo"):
+        getattr(bpy.ops.ed, step)()
+        counts.append(len(bmesh.from_edit_mesh(bpy.data.objects["Welded"].data).verts))
+    check("weld: one step, undone and redone", welded and pushed == 1 and counts == [7, 8, 7], f"{welded} {pushed} {counts}")
+
     # ---- operator registration (lazy + idempotent) -----------------------------------------
     tw.TargetWeld._ensure_operator()
     check("operator registers", hasattr(bpy.types, "BTK_OT_target_weld"))

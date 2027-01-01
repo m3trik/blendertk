@@ -47,8 +47,7 @@ PARAMS: "dict[str, AttributeSpec]" = {
     # Which Maya shader the rebuild targets. The values are mayatk.GameShader's own
     # (Maya's vocabulary, so it lives with the bridge that targets Maya, not in
     # uitk); the Maya-side pull takes the same choice as an ``import_scene``
-    # keyword. Auto leads: Stingray binds whole images alone, so for a packed map it
-    # would name files this scene's material does not.
+    # keyword. Auto leads: the shader the payload states, over this scene's own files.
     "SHADER_TYPE": AttributeSpec(
         key="SHADER_TYPE",
         label="Rebuild Shader",
@@ -61,9 +60,9 @@ PARAMS: "dict[str, AttributeSpec]" = {
             ("OpenPBR Surface", "open_pbr"),
         ],
         tooltip=(
-            "Which Maya shader the materials are rebuilt as:\n"
-            "\u2022 Auto \u2014 Stingray PBS where its slots take each image as it is, else\n"
-            "  Standard Surface, which reads a packed map. Every material keeps its own files.\n"
+            "Which Maya shader the materials become:\n"
+            "\u2022 Auto \u2014 a material made in Blender is a Standard Surface, which reads a\n"
+            "  packed map as it is. One that came from Maya is the shader it was there.\n"
             "\u2022 Stingray PBS \u2014 the game shader, for all. A packed map is written out as\n"
             "  separate images. Needs the shaderFX plugin.\n"
             "\u2022 Standard Surface \u2014 renders anywhere, no plugin needed.\n"
@@ -115,10 +114,8 @@ PARAMS: "dict[str, AttributeSpec]" = {
         default=DEFAULTS["INCLUDE_LIGHTS"],
         tooltip=(
             "Send the selected lights.\n\n"
-            "Each also travels as data in the file's header (type, power, color, size and\n"
-            "cone, in USD's light terms), and Maya builds the light from it rather than\n"
-            "from the file's own conversion. A light with no such statement (an\n"
-            "ellipse area light) is named in the log.\n\n"
+            "Each is written into the Maya file as Maya's light, its size, softness and color\n"
+            "temperature as Arnold's settings, and what only Blender has as attributes.\n\n"
             "Off: a pure asset hand-off; Maya does its own lighting."
         ),
     ),
@@ -135,8 +132,8 @@ PARAMS: "dict[str, AttributeSpec]" = {
         kind="bool",
         default=DEFAULTS["CLEAR_SCENE"],
         tooltip=(
-            "Open a new (empty) Maya scene before importing (clean-slate hand-off). Off imports\n"
-            "additively into the current scene."
+            "Start from a new, empty scene, which takes the sent scene's frame rate and range.\n"
+            "Off, what was sent lands in whatever scene Maya starts with."
         ),
     ),
     "FRAME_VIEW": AttributeSpec(

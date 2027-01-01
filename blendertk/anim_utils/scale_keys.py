@@ -80,9 +80,10 @@ class _ScaleKeysInternal(object):
         scene = bpy.context.scene
         positions = []
         rotations = []
-        with CoreUtils.preserved_frame(scene):
+        with CoreUtils.preserved_unkeyed(), CoreUtils.preserved_frame(scene):
+            go = CoreUtils.frame_player(scene)
             for t in times:
-                scene.frame_set(int(t), subframe=t - int(t))
+                go(int(t), t - int(t))
                 positions.append(obj.matrix_world.translation.copy())
                 if include_rotation:
                     e = obj.matrix_world.to_euler()

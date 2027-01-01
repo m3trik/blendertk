@@ -21,6 +21,7 @@ panel) the listings answer empty.
 """
 
 import os
+from functools import partial
 
 import pythontk as ptk
 
@@ -28,7 +29,7 @@ import blendertk as btk
 from blendertk.core_utils._core_utils import CoreUtils
 
 
-class TexturePathEditor(ptk.LoggingMixin):
+class TexturePathEditor(ptk.LightmapRowsMixin, ptk.LoggingMixin):
     """The Texture Path Editor's scene half: images, their paths, and the commands
     that relocate, respell, find and rename them (mirror of mayatk's).
 
@@ -473,13 +474,6 @@ class TexturePathEditor(ptk.LoggingMixin):
             img.name for img in self._images(file_nodes) if not self._path_resolves(img)
         ]
 
-    @staticmethod
-    def _find_copy_answers(answers):
-        """``(source_dir, dest_dir, mode)`` of a Find & Copy answer dict, the mode
-        normalized (mirror of mayatk's)."""
-        mode = "move" if str(answers.get("mode", "")).lower() == "move" else "copy"
-        return answers.get("source_dir") or "", answers.get("dest_dir") or "", mode
-
     def plan_find_and_copy(
         self, file_nodes, answers, lightmaps=(), choices=None, progress=None
     ):
@@ -507,7 +501,6 @@ class TexturePathEditor(ptk.LoggingMixin):
         Returns:
             list[dict]: ``ptk.FileCollect.plan`` rows, each with its ``kind``.
         """
-        source_dir, dest_dir, mode = self._find_copy_answers(answers)
         images = self._images(file_nodes)
         # A linked image's path is its library's: it is never repathed here, so
         # it is never collected -- and its file is kept by a move
@@ -516,15 +509,14 @@ class TexturePathEditor(ptk.LoggingMixin):
         if linked:
             self._log(f"Linked, their library's path: {', '.join(linked)}.", "warning")
         local = [i.name for i in images if getattr(i, "library", None) is None]
-        with self._progress(progress, f"Searching {source_dir or 'the paths'}…"):
-            return ptk.FileCollect(self).plan_nodes(
-                local,
-                dest_dir,
-                search_dir=source_dir,
-                choices=choices,
-                kind="texture",
-                extra=self._lightmap_entries(lightmaps, source_dir, dest_dir, mode),
-            )
+        return ptk.FileCollect(self).plan_answers(
+            local,
+            answers,
+            choices=choices,
+            kind="texture",
+            extra=partial(self._lightmap_entries, lightmaps),
+            progress=progress,
+        )
 
     def find_and_copy_textures(
         self, file_nodes, answers, lightmaps=(), dry_run=False, progress=None, plan=None
@@ -547,18 +539,11 @@ class TexturePathEditor(ptk.LoggingMixin):
         Returns:
             bool: whether there was anything to do.
         """
-        source_dir, dest_dir, mode = self._find_copy_answers(answers)
-        rows = list(plan) if plan is not None else self.plan_find_and_copy(
+        rows = plan if plan is not None else self.plan_find_and_copy(
             file_nodes, answers, lightmaps=lightmaps, progress=progress
         )
-        return ptk.FileCollect(self, report=self._log).run(
-            rows,
-            dest_dir,
-            mode=mode,
-            dry_run=dry_run,
-            search_dir=source_dir,
-            copy=self._copy_into,
-            progress=progress,
+        return ptk.FileCollect(self, report=self._log).run_answers(
+            rows, answers, dry_run=dry_run, copy=self._copy_into, progress=progress
         )
 
     def read_elsewhere(self, nodes):
@@ -590,22 +575,13 @@ class TexturePathEditor(ptk.LoggingMixin):
         mayatk's."""
         maps = [r for r in rows if r.get("kind") == "lightmap"]
         textures = [r for r in rows if r.get("kind") != "lightmap"]
-        with CoreUtils.undo_chunk("Remap Found Textures") as step:
+        with CoreUtils.undo_chunk("Remap Found Textures", may_cancel=True) as step:
+            if maps:
+                step.begin()  # the markers change from here
             count = self._repath_nodes(textures) + self._repoint_lightmaps(maps)
             if not count:
                 step.cancel()  # nothing changed: no empty undo step
         return count
-
-    def _repoint_lightmaps(self, rows) -> int:
-        """Repoint the markers of the landed lightmap rows, each map at the
-        folder it landed in (``LightmapRecords.landed_dirs``)."""
-        if not rows:
-            return 0
-        records = self._lightmap_records()
-        dirs = records.landed_dirs(r["destination"] for r in rows)
-        markers = records.repath_lightmaps(dirs)
-        self._log(f"{markers} bake marker(s) repointed.", "success")
-        return markers
 
     def _repath_nodes(self, rows) -> int:
         """Repath each texture row's image to its destination (inside
@@ -621,7 +597,8 @@ class TexturePathEditor(ptk.LoggingMixin):
             if final == current:
                 unchanged += 1
                 continue
-            img.filepath = final
+            with CoreUtils.undo_chunk():  # the caller's step changes the scene from here
+                img.filepath = final
             try:
                 img.reload()
             except RuntimeError:
@@ -634,15 +611,6 @@ class TexturePathEditor(ptk.LoggingMixin):
         return count
 
     @staticmethod
-    def _progress(progress, text):
-        """``progress(text)``, or a context yielding no callback when there is none."""
-        if progress is not None:
-            return progress(text)
-        import contextlib
-
-        return contextlib.nullcontext(None)
-
-    @staticmethod
     def _copy_into(sources, dest_dir, mode, progress=None):
         """The Collect's copier: the editor's own collision policy
         (``_MatUtilsInternal._copy_files``: identical bytes reused, a different
@@ -650,20 +618,6 @@ class TexturePathEditor(ptk.LoggingMixin):
         from blendertk.mat_utils._mat_utils import _MatUtilsInternal
 
         return _MatUtilsInternal._copy_files(sources, dest_dir, mode, progress)
-
-    def _lightmap_entries(self, lightmaps, source_dir, dest_dir, mode):
-        """The lightmap rows to plan beside the textures: the records' own dry
-        Collect (``LightmapRecords.relocate_lightmaps``). Mirror of mayatk's."""
-        if not lightmaps:
-            return []
-        planned = self._lightmap_records().relocate_lightmaps(
-            dest_dir,
-            source_dir=source_dir,
-            mode=mode,
-            maps=self._lightmap_maps(lightmaps),
-            dry_run=True,
-        )
-        return [dict(row, kind="lightmap") for row in planned["plan"]]
 
     # ------------------------------------------------------------------
     # Repath one image / a typed path
@@ -745,9 +699,10 @@ class TexturePathEditor(ptk.LoggingMixin):
                     pass
             return reread
         was = {}
-        with CoreUtils.undo_chunk("Use Texture") as step:
+        with CoreUtils.undo_chunk("Use Texture", may_cancel=True) as step:
             try:
                 for node in reading:
+                    step.begin()
                     was[node] = self.stored_path(node)
                     self.set_texture_path(node, new, relative=True)
             except Exception:
@@ -1144,55 +1099,6 @@ class TexturePathEditor(ptk.LoggingMixin):
             label += f" (+{len(mats) - 2})"
         return label, os.path.splitext(dep["map"])[0]
 
-    @staticmethod
-    def _lightmap_objects(lightmaps):
-        """The object names the records name -- the records' scope argument."""
-        return list(
-            dict.fromkeys(o for dep in lightmaps for o in (dep.get("objects") or []))
-        )
-
-    @staticmethod
-    def _lightmap_maps(lightmaps):
-        """The file names the records carry -- a relocation's scope (a row IS its
-        file; the reflection probe's row names no object)."""
-        return list(dict.fromkeys(dep["map"] for dep in lightmaps))
-
-    def normalize_lightmaps(self, lightmaps, relative: bool) -> int:
-        """Re-spell the scoped lightmap markers' folders: ``//``-relative inside the
-        project (*relative*) or absolute. Files never move."""
-        if not lightmaps:
-            return 0
-        try:
-            count = self._lightmap_records().normalize_lightmap_paths(
-                self._lightmap_objects(lightmaps), relative=relative
-            )
-        except Exception as e:  # noqa: BLE001 -- the texture half already ran
-            self._log(f"Lightmap folders not rewritten: {e}", "warning")
-            return 0
-        if count:
-            self._log(
-                f"{count} lightmap marker(s) now record their folder "
-                f"{'relative to the project' if relative else 'as an absolute path'}."
-            )
-        return count
-
-    def repath_lightmap(self, dep, folder: str) -> bool:
-        """Point every marker naming *dep*'s map at *folder* (files untouched; the
-        FBX manifest republished)."""
-        folder = str(folder or "").replace("\\", "/").rstrip("/")
-        if not folder:
-            self._log("A lightmap path needs a folder.", "warning")
-            return False
-        try:
-            count = self._lightmap_records().repath_lightmaps(
-                {dep["map"].lower(): folder}, dep.get("objects")
-            )
-        except Exception as e:  # noqa: BLE001
-            self._log(f"Failed to repath lightmap {dep['map']}: {e}", "warning")
-            return False
-        self._log(f"{dep['map']}: lightmap folder -> {folder} ({count} marker(s)).")
-        return True
-
     def rename_lightmap(self, dep, new_name: str) -> None:
         """Rename a lightmap's file and re-stamp the markers that bind it by name.
         A map a LINKED object binds is its library's and is refused.
@@ -1214,7 +1120,7 @@ class TexturePathEditor(ptk.LoggingMixin):
                 f"{dep['map']} is bound by linked object(s) {', '.join(linked)}; "
                 "rename it in their library."
             )
-        with CoreUtils.undo_chunk("Rename Lightmap") as step:
+        with CoreUtils.undo_chunk("Rename Lightmap", may_cancel=True) as step:
             try:
                 btk.MatUtils.rename_texture_file(dep["path"], new_name)
             except Exception:
@@ -1222,25 +1128,6 @@ class TexturePathEditor(ptk.LoggingMixin):
                 raise
             self._lightmap_records().rename_lightmap(dep["map"], new_name)
         self._log(f"Renamed lightmap {dep['map']} -> {new_name}.")
-
-    def lightmap_revert_scope(self, deps):
-        """``(objects, kept)``: the objects reverting *deps* would clear, and the
-        LINKED ones it leaves (their markers are their library's)."""
-        import bpy
-
-        owners = self._lightmap_objects([d for d in deps if d.get("objects")])
-        kept = [
-            name
-            for name in owners
-            if getattr(bpy.data.objects.get(name), "library", None) is not None
-        ]
-        return [name for name in owners if name not in kept], kept
-
-    def revert_lightmaps(self, objects):
-        """The Lightmap Baker's Revert Selected on *objects* (markers cleared, the
-        manifest republished, the map left on disk). One undo step. Returns the
-        objects cleared."""
-        return self._lightmap_records().revert(list(objects))
 
     # ------------------------------------------------------------------
     # Reporting

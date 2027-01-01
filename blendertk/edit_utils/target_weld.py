@@ -215,11 +215,11 @@ class _TargetWeldInternal(object):
         if (v_src.co - Vector(source["co"])).length > 1e-6:
             op._caches.pop(obj.name, None)
             return False
-        TargetWeld.weld_pair(bm, v_src, v_tgt, op.merge_to_center)
-        bmesh.update_edit_mesh(obj.data, loop_triangles=True, destructive=True)
+        with CoreUtils.undo_chunk("Target Weld"):
+            TargetWeld.weld_pair(bm, v_src, v_tgt, op.merge_to_center)
+            bmesh.update_edit_mesh(obj.data, loop_triangles=True, destructive=True)
         op._caches.pop(obj.name, None)  # indices shifted — force a rebuild
         op._welds += 1
-        CoreUtils.undo_push("Target Weld")
         return True
 
     @staticmethod

@@ -10,10 +10,10 @@ no bitwise test and no integer texel fetch, so the map cannot be read in a
 node graph at all. Here the preview is a ``gpu`` **overlay**: a
 ``SpaceView3D`` draw handler that draws the plane's quad in world space with a
 shader built through ``gpu.shader.create_from_info`` -- the only route to a
-custom shader in Blender 4.2+, where ``GPUShader`` can no longer be
-instantiated. The real plane is hidden while the overlay stands in for it
-(viewport visibility only; nothing in its material or data changes), and the
-effect does not appear in renders.
+custom shader in Blender, where ``GPUShader`` cannot be instantiated. The
+real plane is hidden while the overlay stands in for it (viewport visibility
+only; nothing in its material or data changes), and the effect does not appear
+in renders.
 
 The evaluation is not written here. It is ``pythontk/geo_utils/shadow_horizon.glsl``
 -- the one text every engine and both DCCs run -- assembled at run time
@@ -30,10 +30,13 @@ toward local Y, up along local Z. The preview feeds those through the contact
 empty's world matrix. Using the record's frame here would produce a
 plausible, mirrored shadow.
 
-**Nothing of it is exported.** The overlay touches no material, no image and
-no custom prop the record reads, so the export record is the same with it on
-or off; only the plane's viewport visibility is borrowed, and the
-``"shadow_preview"`` export stager hands it back before an FBX is written.
+**No file holds it.** The overlay touches no material, no image and no custom
+prop the record reads, so the export record is the same with it on or off;
+only the plane's viewport visibility is borrowed, which the plane itself says
+(:attr:`ShadowPreview.HIDDEN_PROP`). The ``"shadow_preview"`` export stager
+hands it back for a write, and :meth:`ShadowPreview.install` for a save: a
+Blender with no blendertk draws no preview, so a plane left hidden is gone from
+its view, and from an export that takes what is visible.
 
 **Never headless.** ``--background`` has no GPU backend
 (``SystemError: GPU functions for drawing are not available``), so the
@@ -167,8 +170,12 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
     #: overlay borrowed it (``hide_get``), so disable hands back what it took.
     HIDDEN_PROP = "horizonPreviewWasHidden"
 
+    #: The owner of the file events :meth:`install` listens to.
+    _OWNER = "shadow_preview"
     _handle = None
     _shader = None
+    #: The names of the planes this session draws. That a preview stands on one
+    #: is the plane's to say (:meth:`is_attached`).
     _planes: List[str] = []
     #: One uniform buffer per attached plane, updated in place each draw
     #: rather than allocated per frame.
@@ -212,24 +219,18 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
     # ------------------------------------------------------------------- state
     @classmethod
     def is_attached(cls, plane) -> bool:
-        """Whether *plane* stands behind the overlay: registered, its
-        visibility borrowed. Independent of the draw handler on purpose --
-        ``attached_planes`` and ``detach`` read the same registry, and a
-        delete or rebuild that asked here while the handler was down (a
-        stood-down overlay, a headless session) left the plane hidden and
-        registered for an object that no longer existed."""
-        return plane.name in cls._planes
+        """Whether a preview stands on *plane*: its visibility borrowed, which
+        the plane itself says, as mayatk's names its preview's shader. Not
+        what this session draws, on purpose: the answer is the same with the
+        overlay stood down, in a headless session, after an undo, and in a
+        file saved with the plane hidden, whose preview no session draws."""
+        return cls.HIDDEN_PROP in plane
 
     @classmethod
     def attached_planes(cls) -> List:
         import bpy
 
-        return [
-            o
-            for name in list(cls._planes)
-            for o in (bpy.data.objects.get(name),)
-            if o is not None
-        ]
+        return [o for o in bpy.data.objects if cls.is_attached(o)]
 
     # ------------------------------------------------------------ attach/detach
     @classmethod
@@ -244,27 +245,18 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
 
         if ShadowRig.plane_type(plane) != "horizon":
             raise ValueError(f"{plane.name}: not a horizon rig plane.")
-        if cls._horizon_image(plane) is None:
+        path = ShadowRig._plane_horizon_path(plane)
+        if not path or ShadowRig._loaded_image(path) is None:
             raise ValueError(f"{plane.name}: its horizon map image is missing.")
         refusal = cls.refusal()
         if refusal:
             raise ValueError(refusal)
         if not cls._enable():
             raise ValueError(f"The horizon preview could not start: {cls._state}")
+        cls._borrow(plane)
         if plane.name not in cls._planes:
-            # Borrow the visibility only once it can actually be taken: a
-            # plane outside the active view layer raises here, and must not
-            # be left stamped as borrowed. The eye is per view layer: the
-            # window's, the one on screen (windowless, the bare calls address
-            # the scene's default layer).
-            from blendertk.core_utils._core_utils import CoreUtils
-
-            vl = CoreUtils._active_view_layer()
-            was_hidden = bool(plane.hide_get(view_layer=vl))
-            plane.hide_set(True, view_layer=vl)
-            plane[cls.HIDDEN_PROP] = was_hidden
             cls._planes.append(plane.name)
-        cls._register_export_preparer()
+        cls.install()
         cls._tag_views()
         cls.logger.info(f"{plane.name}: horizon preview on.")
 
@@ -272,26 +264,47 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
     def detach(cls, plane) -> bool:
         """Give the plane its visibility back; drop the overlay with the last
         plane. Returns whether anything was attached."""
-        attached = plane.name in cls._planes
-        if attached:
+        attached = cls.is_attached(plane)
+        if plane.name in cls._planes:
             cls._planes.remove(plane.name)
-        if cls.HIDDEN_PROP in plane:
-            from blendertk.core_utils._core_utils import CoreUtils
-
-            try:
-                plane.hide_set(
-                    bool(plane[cls.HIDDEN_PROP]),
-                    view_layer=CoreUtils._active_view_layer(),  # as attach borrowed it
-                )
-            except RuntimeError:  # not in this view layer
-                pass
-            del plane[cls.HIDDEN_PROP]
+        if attached:
+            cls._give_back(plane)
         if not cls._planes:
             cls._disable()
         cls._tag_views()
         if attached:
             cls.logger.info(f"{plane.name}: horizon preview off.")
         return attached
+
+    @classmethod
+    def _borrow(cls, plane) -> None:
+        """Hide *plane* behind its preview, stamped with the visibility it had.
+        One stamped already keeps its stamp: a preview hid it, not the person,
+        in a file saved so. Stamped only once hidden: a plane outside the
+        active view layer raises. The eye is per view layer: the window's, the
+        one on screen (windowless, the bare calls address the scene's default
+        layer)."""
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        vl = CoreUtils._active_view_layer()
+        had = plane.get(cls.HIDDEN_PROP)
+        if had is None:
+            had = plane.hide_get(view_layer=vl)
+        plane.hide_set(True, view_layer=vl)
+        plane[cls.HIDDEN_PROP] = bool(had)
+
+    @classmethod
+    def _give_back(cls, plane) -> None:
+        """The visibility :meth:`_borrow` took from *plane*, and the stamp gone."""
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        try:
+            plane.hide_set(
+                bool(plane[cls.HIDDEN_PROP]), view_layer=CoreUtils._active_view_layer()
+            )
+        except RuntimeError:  # not in this view layer
+            pass
+        del plane[cls.HIDDEN_PROP]
 
     @classmethod
     def toggle(cls, planes: Sequence, on: bool) -> Tuple[List, List[str]]:
@@ -319,6 +332,90 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
         cls._disable()
         return planes
 
+    # ------------------------------------------------------------------ files
+    @classmethod
+    def install(cls) -> bool:
+        """Keep the previews of this session out of its files.
+
+        A save, a copy included, writes each plane with its own visibility, and
+        the open file has its previews back after it, a save that failed too. A
+        file opened with a plane still hidden behind a preview no session draws
+        (saved before 2026-12-24, or an autosave or a crash file, which run no
+        save handler) shows it, and so does the one open now. The UI handler
+        installs it at startup, and :meth:`attach` where none did. Idempotent.
+        """
+        from blendertk.core_utils.script_job_manager import ScriptJobManager
+
+        mgr = ScriptJobManager.instance()
+        mgr.unsubscribe_all(cls._OWNER)
+        for event, callback in (
+            ("SceneOpened", cls._after_open),
+            ("SceneBeforeSave", cls._before_save),
+            ("SceneSaved", cls._after_save),
+            ("SceneSaveFailed", cls._after_save),
+        ):
+            mgr.subscribe(event, callback, owner=cls._OWNER)
+        cls._show_undrawn()
+        return True
+
+    @classmethod
+    def _show_undrawn(cls) -> None:
+        """Give back the visibility of every plane hidden behind a preview this
+        session does not draw."""
+        for plane in cls.attached_planes():
+            if plane.name not in cls._planes:
+                cls._give_back(plane)
+
+    @classmethod
+    def _after_open(cls) -> None:
+        """The planes drawn were the last file's."""
+        cls._planes.clear()
+        cls._held, cls._held_for_save = [], []
+        cls._disable()
+        cls._show_undrawn()
+
+    @classmethod
+    def _before_save(cls) -> None:
+        cls._hold(cls._held_for_save)
+
+    @classmethod
+    def _after_save(cls) -> None:
+        cls._put_back(cls._held_for_save)
+
+    #: The planes a save took out from behind their previews, apart from
+    #: :attr:`_held`: a save inside an export leaves the planes to the export.
+    _held_for_save: List[str] = []
+
+    @classmethod
+    def _hold(cls, held: List[str]) -> None:
+        """Give every plane behind a preview its visibility back, the overlay
+        left standing. The names of those it draws join *held*, each before
+        its plane changes: a cancel halfway leaves it to :meth:`_put_back`."""
+        for plane in cls.attached_planes():
+            if plane.name in cls._planes and plane.name not in held:
+                held.append(plane.name)
+            cls._give_back(plane)
+        cls._tag_views()
+
+    @classmethod
+    def _put_back(cls, held: List[str]) -> None:
+        """Hide the planes *held* names behind their previews again, each name
+        gone from it once its plane is back, so a run a cancel stopped goes on
+        where it was. One that is gone since is skipped, and one that cannot be
+        hidden only warns: a preview is display state, and the file is
+        written."""
+        import bpy
+
+        while held:
+            plane = bpy.data.objects.get(held[0])
+            try:
+                if plane is not None:
+                    cls._borrow(plane)
+            except Exception as error:  # noqa: BLE001 -- one plane never blocks the rest
+                cls.logger.warning(f"Preview not restored: {held[0]}: {error}")
+            held.pop(0)
+        cls._tag_views()
+
     # ----------------------------------------------------------------- export
     @classmethod
     def prepare_for_export(cls) -> None:
@@ -327,57 +424,32 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
         the file, and the metadata republished after it.
 
         A convenience for a hand-driven write.  What an export actually runs
-        is the pair :meth:`_register_export_preparer` installs: the
-        ``"shadow_preview"`` stager (every preview detached before any
-        producer, re-attached after the write) plus the
+        is the ``"shadow_preview"`` stager (:meth:`hold_previews` before any
+        producer, :meth:`release_previews` after the write) and the
         ``ptk.SceneRecords.SHADOWS`` producer (``ShadowRig.export_record``), so
-        the record is always produced with the previews detached.
+        the record is always produced with the previews down.
         """
         from blendertk.rig_utils.shadow_rig._shadow_rig import ShadowRig
 
         cls.detach_all()
         ShadowRig.refresh_export_metadata()
 
-    #: Names of the planes an export detached; :meth:`_reattach_after_export`
-    #: re-attaches them once the write is done.
-    _detached_for_export: List[str] = []
+    #: Names of the planes an export took out from behind their previews.
+    _held: List[str] = []
 
     @classmethod
-    def _detach_for_export(cls) -> None:
-        """The ``"shadow_preview"`` stager's prepare: detach every preview so
-        each plane is visible to the exporter, remembering the planes.
-        Idempotent: a second stage finds none attached."""
-        names = [plane.name for plane in cls.detach_all()]
-        cls._detached_for_export = list(dict.fromkeys(cls._detached_for_export + names))
+    def hold_previews(cls) -> None:
+        """The ``"shadow_preview"`` stager's prepare: every plane visible to the
+        exporter, whichever session hid it (``FbxUtils.STAGERS``). Idempotent:
+        a second stage finds none behind a preview."""
+        cls._hold(cls._held)
 
     @classmethod
-    def _reattach_after_export(cls) -> None:
-        """The stager's finish: re-attach what :meth:`_detach_for_export` took off.
-
-        The preview is display state and the export has landed: a plane that
-        is gone is skipped, and one that cannot take it back (a session that
-        cannot draw) only warns.
-        """
-        import bpy
-
-        names, cls._detached_for_export = cls._detached_for_export, []
-        planes = [p for p in map(bpy.data.objects.get, names) if p is not None]
-        _, failed = cls.toggle(planes, True)
-        for failure in failed:
-            cls.logger.warning(f"Preview not restored after the export: {failure}")
-
-    @classmethod
-    def _register_export_preparer(cls) -> None:
-        """Wire the export: stand the previews down for the write (and back up
-        after it), produce the record fresh."""
-        from blendertk.env_utils.fbx_utils import FbxUtils
-
-        FbxUtils.register_export_stager(
-            "shadow_preview",
-            prepare=cls._detach_for_export,
-            finish=cls._reattach_after_export,
-        )
-        FbxUtils.enable_export_producer(ptk.SceneRecords.SHADOWS)
+    def release_previews(cls) -> None:
+        """The stager's finish: each plane this session draws a preview for goes
+        behind it again. One hidden by a session before it stays in view: no
+        preview stands in its place."""
+        cls._put_back(cls._held)
 
     # ---------------------------------------------------------------- overlay
     @classmethod
@@ -500,8 +572,8 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
             shader.uniform_float("ModelViewProjectionMatrix", mvp)
             for name in list(cls._planes):
                 plane = bpy.data.objects.get(name)
-                if plane is None:
-                    continue
+                if plane is None or not cls.is_attached(plane):
+                    continue  # gone, or in view itself (a write, an undo)
                 params, image = cls._plane_params(plane)
                 if params is None:
                     continue
@@ -544,16 +616,12 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
 
     @classmethod
     def _horizon_image(cls, plane):
-        """The plane's horizon map datablock (``<base>_horizon``), or None."""
-        import bpy
-        import os
-
+        """The datablock of the plane's horizon map, or None: found by its
+        path, since a linked plane's map may be called as a local one's is."""
         from blendertk.rig_utils.shadow_rig._shadow_rig import ShadowRig
 
-        name = ShadowRig._plane_prop(plane, ShadowRig._HORIZON_TEX_PROP, "")
-        if not name:
-            return None
-        return bpy.data.images.get(os.path.splitext(str(name))[0])
+        path = ShadowRig._plane_horizon_path(plane)
+        return ShadowRig._image_at(path) if path else None
 
     @classmethod
     def _plane_params(cls, plane):
@@ -569,7 +637,7 @@ class ShadowPreview(_ShadowPreviewInternal, ptk.LoggingMixin):
         # This runs on every viewport redraw: the horizon block and a few
         # props, never the full export record (which also resolves texture
         # paths and rig links the shader has no use for).
-        prop = ShadowRig._plane_prop
+        prop = ShadowRig.HOST.read
         horizon = ShadowRig._horizon_params(plane)
         origin, a, b, up, ground = cls.frame_params(
             contact.matrix_world,

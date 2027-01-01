@@ -23,8 +23,8 @@ from blendertk.core_utils._core_utils import CoreUtils
 class RenderUtils:
     """Render-engine enumeration / selection, render settings and a rendered frame."""
 
-    #: Blender's own Workbench engine, never add-on registered.
-    _WORKBENCH = ("BLENDER_WORKBENCH", "Workbench")
+    #: Blender's own engines, never add-on registered: ``(identifier, label)``.
+    _BUILT_IN = (("BLENDER_EEVEE", "EEVEE"), ("BLENDER_WORKBENCH", "Workbench"))
 
     #: The key render settings, ``{key: RenderSettings property}``: mayatk's
     #: resolution keys (its Arnold sampling keys are Maya's), so a field, a
@@ -38,20 +38,6 @@ class RenderUtils:
 
         with CoreUtils.window_context_override():
             return bpy.context.scene
-
-    @staticmethod
-    def _eevee_id() -> str:
-        """EEVEE's engine identifier in this Blender: 4.2-4.4 register it as
-        ``BLENDER_EEVEE_NEXT``, 4.5+ (and pre-4.2) as ``BLENDER_EEVEE``, and
-        assigning the wrong one raises TypeError."""
-        import bpy
-
-        items = bpy.types.RenderSettings.bl_rna.properties["engine"].enum_items
-        idents = {item.identifier for item in items}
-        return next(
-            (i for i in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT") if i in idents),
-            "BLENDER_EEVEE",
-        )
 
     # ----------------------------------------------------------- enumeration
     @classmethod
@@ -71,7 +57,7 @@ class RenderUtils:
         import bpy
 
         out, seen = [], set()
-        for ident, label in ((cls._eevee_id(), "EEVEE"), cls._WORKBENCH):
+        for ident, label in cls._BUILT_IN:
             seen.add(ident)
             out.append({"name": ident, "label": label, "loaded": True})
         for engine in bpy.types.RenderEngine.__subclasses__():

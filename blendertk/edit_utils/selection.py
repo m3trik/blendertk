@@ -37,18 +37,14 @@ class Selection:
 
     @staticmethod
     def loop_multi_select(ring=False):
-        """Extend the current edge selection to full loops (rings with ``ring``) — version-portable.
+        """Extend the current edge selection to full loops (rings with ``ring``).
 
-        Blender 5.0 split ``mesh.loop_multi_select(ring=…)`` into ``select_edge_loop_multi`` /
-        ``select_edge_ring_multi``; 4.x ships only the combined op. Callers must be in mesh Edit
-        Mode with an edge selection (same contract as the ops themselves)."""
+        Callers must be in mesh Edit Mode with an edge selection (same contract as the
+        ops themselves)."""
         import bpy
 
-        name = "select_edge_ring_multi" if ring else "select_edge_loop_multi"
-        try:
-            getattr(bpy.ops.mesh, name)()
-        except AttributeError:  # pre-5.0: the split ops don't exist
-            bpy.ops.mesh.loop_multi_select(ring=ring)
+        extend = bpy.ops.mesh.select_edge_ring_multi if ring else bpy.ops.mesh.select_edge_loop_multi
+        extend()
 
     # Geometry-bearing object types -- excludes Empty/Armature/Light/Camera/Speaker/LightProbe,
     # which are helper/scene objects with no render geometry of their own.
@@ -772,7 +768,7 @@ class Selection:
     def objects_in_scope(scope="all"):
         """The objects a selection filter draws from -- mirror of mayatk's:
         ``"all"`` (every object in the scene), ``"selected"`` or ``"visible"``
-        (visible in the window's view layer).
+        (what the 3D view shows, :meth:`CoreUtils.shown_in_view`).
 
         Raises:
             ValueError: An unknown *scope*.
@@ -788,8 +784,8 @@ class Selection:
         with CoreUtils.window_context_override():  # the window's scene and layer
             if scope == "all":
                 return list(bpy.context.scene.objects)
-            layer = bpy.context.view_layer
-            return [o for o in layer.objects if o.visible_get(view_layer=layer)]
+            shown = CoreUtils.shown_in_view()
+            return [o for o in bpy.context.view_layer.objects if shown(o)]
 
     @staticmethod
     def reorder_selection(objects=None, method="name", reverse=False):
@@ -990,14 +986,10 @@ class Selection:
     @staticmethod
     def _uv_island_select_mode():
         """True with the UV editor in Island select mode, the analog of Maya's
-        UV-shell selection type: Blender 5's ``use_uv_select_island`` toggle,
-        4.x's ``uv_select_mode`` ``ISLAND`` value."""
+        UV-shell selection type."""
         import bpy
 
-        ts = bpy.context.scene.tool_settings
-        return bool(getattr(ts, "use_uv_select_island", False)) or (
-            getattr(ts, "uv_select_mode", "") == "ISLAND"
-        )
+        return bpy.context.scene.tool_settings.use_uv_select_island
 
     @classmethod
     def select_similar(cls, objects=None, tolerance=0.0, include_original=False, **metrics):

@@ -1,8 +1,8 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Blendshape Animator — Blender port of mayatk's ``anim_utils.blendshape_animator``.
+"""Morph animation on shape keys, with driven in-between shapes (:class:`BlendshapeAnimator`).
 
-Authoring tool for keying a shape-key morph over time and sculpting non-linear "in-between"
-variations along the curve. See ``_blendshape_animator.BlendshapeAnimator`` for the engine; the
-panel is tentacle's ``slots/tools/blendshape_animator.py`` (one Slots class for both hosts).
+- ``_blendshape_animator``: pythontk's animator bound to Blender.
+- ``blendshape_host``: what that animator asks of Blender: the shape key, its value's keys, the tween meshes.
+- ``correctives``: the driven keys that stand in for a blendShape's in-between targets.
 """

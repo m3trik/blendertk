@@ -236,20 +236,16 @@ try:
           TextureBaker._denoise_device(False, 10 * big) == "CPU")
     check("denoise device: gpu=None leaves the scene's setting alone",
           TextureBaker._denoise_device(None, 10 * big) is None)
-    attr = TextureBaker._DENOISE_DEVICE_ATTR
-    if hasattr(bpy.context.scene.render, attr):
-        setattr(bpy.context.scene.render, attr, "CPU")
-        done = TextureBaker.denoise_images(paths, gpu=True)
-        check("denoise_images(gpu=True) still denoises every map",
-              set(done) == set(paths), f"{done}")
-        check("denoise_images restores the scene's denoise device",
-              getattr(bpy.context.scene.render, attr) == "CPU",
-              getattr(bpy.context.scene.render, attr))
-        done = TextureBaker.denoise_images(paths, gpu=False)
-        check("denoise_images(gpu=False) denoises on the CPU", set(done) == set(paths))
-    else:
-        check("denoise device pin is skipped where the setting does not exist",
-              set(TextureBaker.denoise_images(paths, gpu=True)) == set(paths))
+    render = bpy.context.scene.render
+    render.compositor_denoise_device = "CPU"
+    done = TextureBaker.denoise_images(paths, gpu=True)
+    check("denoise_images(gpu=True) still denoises every map",
+          set(done) == set(paths), f"{done}")
+    check("denoise_images restores the scene's denoise device",
+          render.compositor_denoise_device == "CPU",
+          render.compositor_denoise_device)
+    done = TextureBaker.denoise_images(paths, gpu=False)
+    check("denoise_images(gpu=False) denoises on the CPU", set(done) == set(paths))
 
     # ---- AUTO device policy --------------------------------------------------
     auto = TextureBaker(resolution=32, samples=1, denoise=False, device="AUTO")
@@ -535,31 +531,28 @@ try:
     with open(held, "rb") as fh:
         check("...and the held file is untouched", fh.read() == b"held")
 
-    # A scene saved with Video (or Multi-Layer EXR) output: Blender 5.x offers
+    # A scene saved with Video (or Multi-Layer EXR) output: Blender offers
     # only the file formats its media type allows, so OPEN_EXR was refused and
     # the probe lost -- the trap the bake's own EXR writers already pin around.
     _fmt = scene.render.image_settings
-    if hasattr(_fmt, "media_type"):
-        _fmt_prior = (_fmt.media_type, _fmt.file_format)
-        _fmt.media_type, _fmt.file_format = "VIDEO", "FFMPEG"
-        try:
-            _video_out, _video_img = render_pano("video_output.exr")
-            _video_error = None
-        except Exception as e:  # noqa: BLE001 -- the failure is the finding
-            _video_out, _video_img, _video_error = None, None, e
-        check(
-            "a scene saved with Video output still renders its panorama",
-            _video_img is not None and _video_img.shape[:2] == (32, 64),
-            _video_error or _video_out,
-        )
-        check(
-            "...and its output format is handed back",
-            (_fmt.media_type, _fmt.file_format) == ("VIDEO", "FFMPEG"),
-            (_fmt.media_type, _fmt.file_format),
-        )
-        _fmt.media_type, _fmt.file_format = _fmt_prior
-    else:
-        lines.append("OK   (skipped) video output scene: no media_type before 5.0")
+    _fmt_prior = (_fmt.media_type, _fmt.file_format)
+    _fmt.media_type, _fmt.file_format = "VIDEO", "FFMPEG"
+    try:
+        _video_out, _video_img = render_pano("video_output.exr")
+        _video_error = None
+    except Exception as e:  # noqa: BLE001 -- the failure is the finding
+        _video_out, _video_img, _video_error = None, None, e
+    check(
+        "a scene saved with Video output still renders its panorama",
+        _video_img is not None and _video_img.shape[:2] == (32, 64),
+        _video_error or _video_out,
+    )
+    check(
+        "...and its output format is handed back",
+        (_fmt.media_type, _fmt.file_format) == ("VIDEO", "FFMPEG"),
+        (_fmt.media_type, _fmt.file_format),
+    )
+    _fmt.media_type, _fmt.file_format = _fmt_prior
     reset()
 
     # ---- a UV layer the mesh lacks is said, the bake reading the active one

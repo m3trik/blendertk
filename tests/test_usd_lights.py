@@ -257,7 +257,8 @@ try:
                               merge_parent_xform=True, root_prim_path="")
     stage = Usd.Stage.Open(raw)
     version = tuple(bpy.app.version[:2])
-    check("[writer] Blender 5.1 (else: check what it writes for a light, then the pass's keying)", version == (5, 1), version)
+    check("[writer] a Blender this was read on (else: check what it writes for a light, then the pass's keying)",
+          version in ((5, 1), (5, 2), (5, 3)), version)
 
     def raw_value(path, name, stage=stage):  # bound now: the stage is released below
         return stage.GetPrimAtPath(path).GetAttribute(name).Get()

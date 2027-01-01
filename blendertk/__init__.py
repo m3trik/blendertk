@@ -4,7 +4,7 @@ from pythontk.core_utils.module_resolver import bootstrap_package
 
 
 __package__ = "blendertk"
-__version__ = "0.33.0"
+__version__ = "0.34.0"
 
 """blendertk — the Blender host library: each tool's API half (its operations and record
 rows), as mayatk is Maya's. tentacle holds the panels and their Slots, shared by both
@@ -29,6 +29,8 @@ graphs) the name mirror is relaxed in favor of Blender-idiomatic names. Prefer a
 # underscore — the default predicate ignores ``_``-prefixed names — never by omission.
 DEFAULT_INCLUDE = {
     "core_utils._core_utils": "*",
+    # An action's fcurves: the base of AnimUtils, so a wildcard keeps its flat names (btk.get_fcurves).
+    "core_utils.fcurves": "*",
     "core_utils.preview": ["Preview"],
     # Auto-instancer — mirror of mayatk's ``core_utils.auto_instancer``
     # (``btk.AutoInstancer`` ↔ ``mtk.AutoInstancer``; one-shot via ``.run_once``);
@@ -69,6 +71,8 @@ DEFAULT_INCLUDE = {
     "node_utils.attributes.channels._channels": ["Channels"],
     # DataNodes lives in its own module (mirror of mayatk's ``node_utils.data_nodes``).
     "node_utils.data_nodes": "*",
+    "node_utils.held_blocks": ["HeldBlocks"],
+    "node_utils.properties": ["Properties"],
     "cam_utils._cam_utils": "*",
     # Per-camera visibility sets — rolled engine for Maya's camera-sets isolate commands
     # (SetExclusiveToCamera family); class-only, use btk.CameraVisibility.<fn>.
@@ -76,10 +80,13 @@ DEFAULT_INCLUDE = {
         "CameraVisibility",
     ],
     "uv_utils._uv_utils": "*",
+    # A tool tried over awkward scenes (development only): btk.Trial(tool).run().
+    "testing.trial": ["Trial"],
+    "testing.trial_host": ["BlenderTrialHost"],
     # UV-to-UV texture transfer adapter -- mirror of mayatk.uv_utils.texture_transfer
     "uv_utils.texture_transfer": ["TextureTransfer"],
     # Texture Combine engine -- mirror of mayatk's (its panel is tentacle's shared tool).
-    "uv_utils.texture_combine.texture_combine": ["TextureCombine", "CombineInputs"],
+    "uv_utils.texture_combine.texture_combine": ["TextureCombine"],
     # RizomUV bridge engine — mirror of mayatk's ``uv_utils.rizom_bridge._rizom_bridge.RizomUVBridge``
     # (its panel is tentacle's shared RizomUV Bridge tool).
     "uv_utils.rizom_bridge._rizom_bridge": [
@@ -110,13 +117,8 @@ DEFAULT_INCLUDE = {
     # ``.import_usd``. The zero-dep sniffing/packaging floor is shared in ``pythontk.file_utils.usd``.
     "env_utils.usd": "UsdUtils",
     "env_utils.scene_import": "SceneImport",
-    # Headless test/launch harness — mirror of mayatk's ``env_utils.maya_connection.MayaConnection``.
-    # Launches a FRESH ``blender --background`` per run (session-safe by construction); no bpy.
-    "env_utils.blender_connection": [
-        "BlenderConnection",
-    ],
     # The ``blender`` operation host — mirror of mayatk's ``env_utils.maya_scene_files``.
-    "env_utils.blender_scene_files": "BlenderSceneFiles",
+    "env_utils.blender_scene_files": ["BlenderSceneFiles", "BlenderWindowSceneFiles"],
     # Script Output console — mirror of mayatk's ``env_utils.script_output``. Docks a native
     # Info Log area into the main window (the anchor) and shadows it with a frameless
     # ``uitk.ScriptOutput`` skin (Route 2+); capture (stdout/stderr/logging) runs from startup
@@ -128,8 +130,11 @@ DEFAULT_INCLUDE = {
     # Maya bridge engine — one-way send of the selection to a fresh Maya (its panel is
     # tentacle's DCC Bridge, the Maya Bridge in Blender). Counterpart of mayatk's
     # ``BlenderBridge``.
+    # The converter's writer: ``MaStating.save`` makes a Maya scene of this one, with no Maya.
+    "env_utils.ma_file.ma_stating": "MaStating",
     "env_utils.maya_bridge._maya_bridge": [
         "MayaBridge",
+        "ForeignSceneBridge",
     ],
     # Pull direction — import a Maya scene (.ma/.mb) via a headless-Maya FBX
     # round-trip. btk-only by design (Maya opens its own scenes natively);
@@ -167,6 +172,8 @@ DEFAULT_INCLUDE = {
     ],
     "env_utils.hierarchy_sync.hierarchy_sync_session": ["HierarchySyncSession"],
     "env_utils.hierarchy_sync.scene_data_sidecar": "SceneDataSidecar",
+    # The open scene's census in pythontk's shape, held against itself after a trip.
+    "env_utils.scene_census": "SceneCensus",
     "light_utils._light_utils": "*",
     "render_utils._render_utils": "RenderUtils",
     # Lightmap Baker — the engine (its panel is tentacle's shared Lightmap Baker tool) and
@@ -178,11 +185,11 @@ DEFAULT_INCLUDE = {
     "light_utils.lightmap_baker.lightmap_records": [
         "LightmapRecords",
     ],
-    # The WebXR delivery half of the same tool — everything between a Cycles
-    # lightmap EXR and a browser-ready GLB. Registered like its sibling above
-    # because it is cross-package public surface: mayatk's ``bake_lightmaps``
-    # bridge template is its consumer, and its public surface (api.search) shows it.
-    "light_utils.lightmap_baker.web_export": [
+    # The WebXR delivery half of the same tool: everything between a Cycles
+    # lightmap EXR and a browser-ready GLB, over ``FbxUtils``'s export bracket.
+    # Cross-package public surface: mayatk's ``bake_lightmaps`` bridge template
+    # is its consumer.
+    "env_utils.web_export": [
         "LightmapWebExport",
     ],
     "ui_utils._ui_utils": "*",
@@ -304,6 +311,7 @@ DEFAULT_INCLUDE = {
         "SubstanceBridge",
     ],
     "anim_utils._anim_utils": "*",
+    "anim_utils.anim_layers": "AnimLayers",
     "anim_utils.deformation": "Deformation",
     "anim_utils.playblast_exporter": ["PlayblastExporter"],
     # Per-concern key-timing modules — mirror of mayatk's ``anim_utils.scale_keys`` /
@@ -474,6 +482,81 @@ DEFAULT_INCLUDE = {
 #: read raises MovedNameError naming the new home. ``{name: (new home, version)}``;
 #: a move adds its names here in the same change set.
 MOVED_NAMES = {
+    # The FBX stage runs through the operation host, and a converter names its own sources (2026-12-29).
+    "env_utils.maya_bridge.BAKE_SOURCE_EXTENSIONS": ("blendertk.MayaSceneImport.SCENE_EXTENSIONS and DIRECT_EXTENSIONS", "0.34.0"),
+    "env_utils.hierarchy_sync.WARNING_PREFIX": ("blendertk.HierarchySync.stage_reference_blend (it relays the warnings itself)", "0.34.0"),
+    "env_utils.hierarchy_sync.main": ("blendertk.HierarchySync.stage_reference_blend", "0.34.0"),
+    # What an object draws undeformed is asked where it is written (2026-12-26).
+    "ScenePlaces.mesh": ("removed: a save reads each mesh as it writes it (blendertk.MaStating)", "0.34.0"),
+    "ScenePlaces.shaped": ("removed: a save reads each mesh as it writes it (blendertk.MaStating)", "0.34.0"),
+    "MaStating.mesh": ("removed: a save reads each mesh as it writes it (blendertk.MaStating)", "0.34.0"),
+    # A Blender is found and started one way, the operation host's (2026-12-26).
+    "BlenderConnection": (
+        "blendertk.BlenderSceneFiles (find_blender, operation_host), its code run by pythontk.PythonConsole.run_in",
+        "0.34.0",
+    ),
+    "RESULT_PASS": ("removed: a run answers for itself (blendertk.BlenderSceneFiles.operation_host)", "0.34.0"),
+    # Baked maps for the web are part of a web export, as the rest of it is.
+    "light_utils.lightmap_baker.LightmapWebExport": ("blendertk.LightmapWebExport (blendertk.env_utils.web_export)", "0.34.0"),
+    # The engine keys through the host's `Behaviors` (2026-12-26).
+    "BlenderShotManifest.apply_behaviors": ("blendertk.BlenderShotManifest.apply_behaviors (inherited)", "0.34.0"),
+    # The Graph view is one class for both hosts, over what `SequencerHost` answers (2026-12-26).
+    "anim_utils.shots.shot_sequencer.GraphSync": ("tentacle.slots.tools._shot_sequencer.graph_sync.GraphSync", "0.34.0"),
+    "SequencerHost.graph_sync_cls": ("tentacle.slots.tools._shot_sequencer.graph_sync.GraphSync", "0.34.0"),
+    # Which keys a panel row draws is decided in pythontk (2026-12-25).
+    "KEY_PROXIMITY_EPS": ("removed: a detail of pythontk.core_utils.engines.shots.segment_collector.SegmentCollector", "0.34.0"),
+    # The session is pythontk's, over the host's scene calls; the linked library's
+    # collection is the host's own (2026-12-23).
+    "HierarchySyncSession.REFERENCE_SANDBOX_COLLECTION": (
+        "blendertk.env_utils.hierarchy_sync.hierarchy_sync_session.BlenderHierarchySyncHost.REFERENCE_SANDBOX_COLLECTION",
+        "0.34.0",
+    ),
+    # One scene report: the audit in diagnostics, as in mayatk (2026-12-24).
+    "CoreUtils.get_scene_info": ("blendertk.SceneAnalyzer.format_audit_html", "0.34.0"),
+    "CoreUtils.format_scene_info_html": ("blendertk.SceneAnalyzer.format_audit_html", "0.34.0"),
+    "CoreUtils.analyze_scene": ("blendertk.SceneAnalyzer.format_audit_html", "0.34.0"),
+    # Asked of the scene alone, by parts below the animation module too (2026-12-25).
+    "AnimUtils.scene_reads_time": ("blendertk.CoreUtils.scene_reads_time", "0.34.0"),
+    # A combine's inputs are pythontk's, shared by both hosts (2026-12-23).
+    "CombineInputs": ("pythontk.CombineInputs", "0.34.0"),
+    "TextureCombine.SOURCE_UV_SET": ("removed: the combined picture knows its sources, no mesh keeps a set", "0.34.0"),
+    "TextureCombine.PACKAGES": ("blendertk.TextureCombine.HOST.PACKAGES", "0.34.0"),
+    "TextureCombine.WELD_EPSILON": ("blendertk.TextureCombine.HOST.WELD_EPSILON", "0.34.0"),
+    # The Marmoset bake is a tool its script names, not the bridge's own code (2026-12-24).
+    "MarmosetBridge.source_material_name": ("blendertk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.source_material_name", "0.34.0"),
+    "MarmosetBridge.baked_material_name": ("blendertk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.baked_material_name", "0.34.0"),
+    "MarmosetBridge.texture_set_aliases": ("blendertk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.texture_set_aliases", "0.34.0"),
+    "MarmosetBridge.BAKED_SUFFIX": ("blendertk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.BAKED_SUFFIX", "0.34.0"),
+    "MarmosetBridge.COINCIDENT_FRACTION": ("blendertk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.COINCIDENT_FRACTION", "0.34.0"),
+    "MarmosetBridge.build_bake_pairs_manifest": ("blendertk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.pairs (over HOST.meshes)", "0.34.0"),
+    "MarmosetBridge.baked_texture_dir": ("blendertk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.HOST.texture_dir", "0.34.0"),
+    "MarmosetBridge.BAKED_TEXTURE_SUBDIR": ("blendertk.mat_utils.marmoset_bridge.marmoset_bake.MarmosetBake.HOST.TEXTURE_SUBDIR", "0.34.0"),
+    "MarmosetBridge.source_model_path_for": ("blendertk.mat_utils.bake_sets.BakeSourceSet.companion_path", "0.34.0"),
+    # The Blendshape Animator is one model over a host adapter, shared with mayatk (2026-12-23).
+    "anim_utils.blendshape_animator.Creator": ("pythontk.BlendshapeAnimatorBase (edit_weight_based, edit_frame_based)", "0.34.0"),
+    "anim_utils.blendshape_animator.Applicator": ("pythontk.BlendshapeAnimatorBase.apply_tweens", "0.34.0"),
+    "anim_utils.blendshape_animator.ApplyStatus": ("pythontk.TweenStatus", "0.34.0"),
+    "anim_utils.blendshape_animator.Target": ("pythontk.BlendshapeTween", "0.34.0"),
+    "anim_utils.blendshape_animator.Targets": ("pythontk.BlendshapeAnimatorBase.tween_topology (a setup's own tweens)", "0.34.0"),
+    "anim_utils.blendshape_animator.Validator": ("pythontk.BlendshapeAnimatorBase (has_setup, diagnose_topology_issues)", "0.34.0"),
+    "anim_utils.blendshape_animator.Keyframes": ("blendertk.anim_utils.blendshape_animator.blendshape_host.ShapeKeySetup (and BlenderBlendshapeHost.keys, set_keys, try_weight)", "0.34.0"),
+    "anim_utils.blendshape_animator.TWEEN_GROUP_NAME": ("blendertk.BlendshapeAnimator.TWEEN_GROUP", "0.34.0"),
+    # The embedding is one pass of the ones a written FBX takes; nothing ran it alone (2026-12-23).
+    "FbxUtils.embed_dependencies": ("blendertk.FbxUtils.finish_deliverable (or pythontk.FbxMedia.embed_dependencies)", "0.34.0"),
+    # The bridge to the other app is the toolkit's own name, ranked with the bridges;
+    # EnvUtils, a library below them, no longer names it (2026-12-18; mirror of mayatk's).
+    "EnvUtils.foreign_scene_bridge": ("blendertk.ForeignSceneBridge (the class itself)", "0.34.0"),
+    "EnvUtils.foreign_scene_import": ("blendertk.ForeignSceneBridge.importer()", "0.34.0"),
+    # What a scene says is read for its file by the converter, not by a bridge (2026-12-23).
+    "MayaBridge.key_curves": ("blendertk.MaStating.save (what a scene's keys say is read as it writes)", "0.34.0"),
+    "MayaBridge.KEYED_PATHS": ("blendertk.MaStating.save (as above)", "0.34.0"),
+    "MayaBridge.MAYA_UNREADABLE_FORMATS": ("blendertk.MaStating.save (an image Maya cannot read is written as one it can)", "0.34.0"),
+    # Read as before (2026-12-22): what tells a helper is a node switch's too, so a part both use holds it.
+    "RigGraphBuilder.is_helper": ("blendertk.RigGraphBuilder.is_helper (inherited)", "0.34.0"),
+    "ScenePlaces.stand_up": ("pythontk.SceneCrossing (the scene's axes and unit in the target's, one declaration)", "0.34.0"),
+    # One rule in both apps says whether a UV set can hold a lightmap: no overlap wider than a texel.
+    "LIGHTMAP_OVERLAP_TOLERANCE": ("pythontk.UvLimits.lightmap (an overlap's width, for a map's size)", "0.34.0"),
+    "UvDiagnostics.OVERLAP_TOLERANCE": ("pythontk.UvLimits.lightmap (as above)", "0.34.0"),
     # render_effects is version 3 (2026-12-06; mirror of mayatk's rows): the
     # record states each curve per take (RenderEffects.export_record), so an
     # export stages no curve proxy and a still hand-off states the take it plays.
@@ -1121,14 +1204,30 @@ MOVED_NAMES = {
     "LightmapWebExport.wire_lightmaps": ("blendertk.LightmapWebExport.wired_for_export", "0.24.0"),
     "LightmapWebExport.unwire_lightmaps": ("blendertk.LightmapWebExport.wired_for_export", "0.24.0"),
     "LightmapWebExport.embed_probe": ("blendertk.LightmapWebExport.embed_media", "0.24.0"),
-    # Retired aliases whose window closed (2026-11-26). The flat names
-    # (``btk.scene_source``, ``btk.convert_materials``) reach the owners still.
+    # Retired aliases whose window closed (2026-11-26). The flat name
+    # ``btk.convert_materials`` reaches the owner still.
     "EnvUtils.set_scene_source": ("blendertk.DataNodes.set_scene_source", "0.27.0"),
     "EnvUtils.twin_save_target": ("blendertk.DataNodes.twin_save_target", "0.27.0"),
     "EnvUtils.scene_source": ("blendertk.DataNodes.scene_source", "0.27.0"),
     "EnvUtils.scene_project_root": ("blendertk.DataNodes.scene_project_root", "0.27.0"),
     "EnvUtils.scene_workspace": ("blendertk.DataNodes.scene_workspace", "0.27.0"),
     "EnvUtils.scene_source_images_dir": ("blendertk.DataNodes.scene_source_images_dir", "0.27.0"),
+    # An export takes an old shadow rig as it stands (2026-12-24).
+    "ShadowRig.stage_v2_fade": ("removed: an old rig's fade keys ship beside the shadows record (blendertk.ShadowRig.unbake_planes clears them)", "0.34.0"),
+    "ShadowRig.stage_preview_fade": ("removed: an old rig ships as it stands (blendertk.ShadowRig.rebuild moves its fade onto its material)", "0.34.0"),
+    "ShadowRig.retire_v2_fade": ("blendertk.ShadowRig.unbake_planes", "0.34.0"),
+    "ShadowRig.retire_preview_fade": ("blendertk.ShadowRig.rebuild", "0.34.0"),
+    "FbxUtils.write_context": ("removed: no stager reads the write's context any more", "0.34.0"),
+    # What an auto-instancing run finds is pythontk's, one for both hosts (2026-12-24).
+    "core_utils.auto_instancer.InstanceCandidate": ("pythontk.core_utils.engines.instancing.auto_instancer.InstanceCandidate (obj is node)", "0.34.0"),
+    "core_utils.auto_instancer.InstanceGroup": ("pythontk.core_utils.engines.instancing.auto_instancer.InstanceGroup", "0.34.0"),
+    # The scene's source and project are its store's, inherited (2026-12-23).
+    "set_scene_source": ("blendertk.DataNodes.set_scene_source", "0.34.0"),
+    "twin_save_target": ("blendertk.DataNodes.twin_save_target", "0.34.0"),
+    "scene_source": ("blendertk.DataNodes.scene_source", "0.34.0"),
+    "scene_project_root": ("blendertk.DataNodes.scene_project_root", "0.34.0"),
+    "scene_workspace": ("blendertk.DataNodes.scene_workspace", "0.34.0"),
+    "scene_source_images_dir": ("blendertk.DataNodes.scene_source_images_dir", "0.34.0"),
     "MatUtils.update_materials": ("blendertk.MatConverter.convert_materials", "0.27.0"),
     # A record's key and version are its declaration's.
     "DataNodes.SHOT_METADATA": ("pythontk.SceneRecords.SHOTS.key", "0.27.0"),
@@ -1181,6 +1280,8 @@ MOVED_NAMES = {
         "blendertk.FbxUtils.import_fbx (Blender's compiled reader, its gaps filled from the file)",
         "0.33.0",
     ),
+    "LightmapRecords.withheld": ("removed: a producer refuses its own record (pythontk.ExportContext.withhold)", "0.34.0"),
+    "DataNodes.discard_if_empty": ("removed: a write makes no carrier in the scene", "0.34.0"),
 }
 
 bootstrap_package(

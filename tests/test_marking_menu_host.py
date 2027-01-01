@@ -35,6 +35,7 @@ def _fake_bpy():
     an import hook reading ``__name__`` would raise on a mock)."""
     module = types.ModuleType("bpy")
     module.app = mock.MagicMock()
+    module.app.version = (5, 1, 2)
     module.context = mock.MagicMock()
     return module
 
@@ -60,6 +61,14 @@ class _HostCase(unittest.TestCase):
         """Defer *fn* and hand back the timer callback Blender would call."""
         self.assertIsNone(self.host.defer(fn))
         return self.bpy.app.timers.register.call_args.args[0]
+
+
+class TestTheOldestBlender(_HostCase):
+    def test_what_blenders_own_defects_are_dated_by_says_the_same(self):
+        from blendertk.env_utils.upstream_patches import BLENDER
+
+        self.assertEqual(BLENDER["oldest"], ".".join(map(str, self.host._MIN_BLENDER)))
+        self.assertEqual(BLENDER["version"](), "5.1.2")
 
 
 class TestTheProtocol(_HostCase):
@@ -221,6 +230,23 @@ class TestTheLauncherHalf(_HostCase):
             self.host.start(app="tentacle")
         self.assertEqual(HostedApp.name, "tentacle")
 
+    def test_an_older_blender_is_told_which_it_needs_before_any_qt(self):
+        """An installer from before the minimum moved still updates the packages there, and
+        the menu then failed on whatever that Blender lacks first."""
+        from blendertk.ui_utils.qt_runtime import HostedApp, QtBootstrap
+
+        self.addCleanup(setattr, HostedApp, "name", HostedApp.name)
+        self.bpy.app.version = (4, 5, 3)
+        with mock.patch.object(QtBootstrap, "ensure_qt") as ensure_qt:
+            self._deferred(lambda: self.host.start(app="tentacle"))()  # must not raise
+        ensure_qt.assert_not_called()
+        draw = self.bpy.context.window_manager.popup_menu.call_args.args[0]
+        menu = mock.MagicMock()
+        draw(menu, None)
+        shown = " ".join(kw["text"] for _, kw in menu.layout.label.call_args_list)
+        self.assertIn("Tentacle needs Blender 5.1 or later", shown)
+        self.assertIn("4.5.3", shown)
+
     def test_teardown_lets_go_of_the_bridge_and_the_console(self):
         from blendertk.ui_utils.marking_menu_host.keymap_bridge import KeymapBridge
 
@@ -363,11 +389,7 @@ if __name__ == "__main__":
         print("===RESULT: PASS=== (skipped)")
         raise SystemExit(0)
 
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(
-        unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
-    )
-    _attempted = result.testsRun - len(result.skipped)
-    _ok = _attempted - len(result.failures) - len(result.errors)
-    _tally = f"{_ok}/{_attempted}" if _attempted else "skipped"
-    print(f"===RESULT: {'PASS' if result.wasSuccessful() else 'FAIL'}=== ({_tally})")
+    sys.path.insert(0, HERE)
+    from run_tests import report_suite
+
+    report_suite(__name__)

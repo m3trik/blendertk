@@ -42,6 +42,7 @@ class DuplicateGrid:
         return float(sx), float(sy), float(sz)
 
     @staticmethod
+    @CoreUtils.undoable
     @CoreUtils._object_mode
     def duplicate_grid(objects, dimensions=(2, 2, 1), spacing=0.0, mode="instance"):
         """Duplicate object(s) into a 3D grid — mirror of mayatk's ``DuplicateGrid.duplicate_grid``.

@@ -2392,6 +2392,89 @@ try:
         and tool.rig is None,
     )
 
+    # In Sculpt Mode a step of Blender's holds the sculpted mesh alone: every edit of the
+    # rig takes one more, from before it, once what may refuse it is past.
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    from scene_states import undone_in_sculpt_mode
+
+    from blendertk.core_utils._core_utils import _CoreUtilsInternal
+
+    def posed(rig):
+        move_end(rig, B((-6.0, 7.0, 5.0)))
+
+    def moved_handle(rig):
+        handle = rig.begin_adjust()["LEG_2"]
+        handle.location = handle.location + Vector((2.0, 1.0, 0.0))
+        update()
+
+    in_front = Vector(ring_point) + Vector(B((0.0, 0.0, 200.0)))
+    away, aside = B((0.0, 0.0, -1.0)), Vector(B((-5.0, 5.0, 0.0)))
+
+    def grabbed():
+        tool = ArticulatedRigGrab()
+        tool.press(in_front, away)
+        tool.drag(in_front + aside, away)
+        tool.release()
+
+    for said, before, edit in (
+        ("Remove", None, lambda rig: rig.teardown()),
+        ("Rebuild", lambda rig: rig.set_weight("LEG_2", 2.0), lambda rig: rig.rebuild(dict(rig.spec, name="other"))),
+        ("Remove Joint", None, lambda rig: rig.remove_joint("LEG_3")),
+        ("Edit Joint", None, lambda rig: rig.edit_joint("LEG_2", type="ball")),
+        ("End Control, off", None, lambda rig: rig.set_end_control(False)),
+        ("End Control, moved", None, lambda rig: rig.set_end_control(True, part="LEG_3")),
+        ("Set Limits", None, lambda rig: rig.set_limits("LEG_2", "rz", -10.0, 10.0)),
+        ("Set Weight", None, lambda rig: rig.set_weight("LEG_2", 2.0)),
+        ("Adjust Pivots", None, lambda rig: rig.begin_adjust()),
+        ("Apply Pivots", moved_handle, lambda rig: rig.end_adjust()),
+        ("Match End Control", lambda rig: rig.set_state([5.0] * len(rig.state()), key=False), lambda rig: rig.match_end_control(key=True)),
+        ("Switch IK/FK", posed, lambda rig: rig.switch_ik(key=False)),
+        ("Rest Pose", posed, lambda rig: rig.reset_pose(key=False)),
+        ("Pose To", None, lambda rig: rig.pose_to("HEAD", _w(_add(BALL, (-5, 6, 3))), point=_w(BALL), key=False)),
+        ("Grab", None, lambda rig: grabbed()),
+    ):
+        arm, rest = setup()
+        rig = build(arm)
+        if before:
+            before(rig)
+        fault = undone_in_sculpt_mode(lambda: edit(rig))
+        check(f"undo: in Sculpt Mode, one undo takes {said} back", not fault, fault)
+    arm, rest = setup()
+    fault = undone_in_sculpt_mode(lambda: build(arm))
+    check("undo: in Sculpt Mode, one undo takes Build back", not fault, fault)
+    arm, rest = setup()
+    rig = build(arm, links=[["BASE"], ["LEG_1"], ["LEG_2"], ["LEG_3", "LEG_4"], ["HEAD"]])
+    fault = undone_in_sculpt_mode(lambda: rig.insert_joint(["LEG_4"]))
+    check("undo: in Sculpt Mode, one undo takes Insert Joint back", not fault, fault)
+
+    arm, rest = setup()
+    rig = build(arm)
+    bpy.ops.mesh.primitive_plane_add()
+    bpy.ops.object.mode_set(mode="SCULPT")
+    steps, refused = _CoreUtilsInternal._undo_pushed, 0
+    for refusal in (
+        lambda: rig.remove_joint("none"),
+        lambda: rig.edit_joint("LEG_2", type="wheel"),
+        lambda: rig.edit_joint("LEG_2", normal=(0.0, 0.0, 0.0)),
+        lambda: rig.insert_joint(["none"]),
+        lambda: rig.set_end_control(True, part="none"),
+        lambda: rig.set_limits("none", "rz", None, None),
+        lambda: rig.set_weight("LEG_1", -1.0),
+        lambda: rig.pose_to("none", (0.0, 0.0, 0.0)),
+        lambda: ArticulatedRig.create([["none"]]),
+    ):
+        try:
+            refusal()
+        except (ValueError, KeyError):
+            refused += 1
+    check(
+        "undo: in Sculpt Mode, a refused edit takes no step",
+        refused == 9 and _CoreUtilsInternal._undo_pushed == steps,
+        (refused, _CoreUtilsInternal._undo_pushed - steps),
+    )
+    bpy.ops.object.mode_set(mode="OBJECT")
+
     # The operator's event routing, on stand-in events (a modal needs a user's mouse):
     # mid-drag a key press is held back -- Ctrl+Z would free the bones the drag
     # holds, X / G would act on the rig under it -- while view navigation still
@@ -2897,15 +2980,13 @@ def pose():
 
 
 def curves(action):
-    if getattr(action, "layers", None):
-        return [
-            fc
-            for layer in action.layers
-            for strip in layer.strips
-            for bag in strip.channelbags
-            for fc in bag.fcurves
-        ]
-    return list(getattr(action, "fcurves", []))
+    return [
+        fc
+        for layer in action.layers
+        for strip in layer.strips
+        for bag in strip.channelbags
+        for fc in bag.fcurves
+    ]
 
 
 handlers = bpy.app.handlers
@@ -2932,10 +3013,14 @@ out["nudged"] = pose()
 print("AR_RESULT=" + json.dumps(out))
 """
     env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
-    completed = btk.BlenderConnection(bpy.app.binary_path).run_code(
-        child_code,
-        blend_file=ik_saved,
-        script_args=[json.dumps(params)],
+    # A bare Blender: the operation host's would have blendertk on its path.
+    child_script = os.path.join(out_dir, "bare_blender.py")
+    with open(child_script, "w", encoding="utf-8") as fh:
+        fh.write(child_code)
+    completed = ptk.AppLauncher.run(
+        bpy.app.binary_path,
+        args=[ik_saved, "--background", "--factory-startup", "--python", child_script, "--", json.dumps(params)],
+        cwd=out_dir,
         env=env,
         timeout=300,
     )

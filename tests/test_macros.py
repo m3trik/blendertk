@@ -11,7 +11,8 @@ import sys, os, shutil, tempfile, traceback, inspect
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MONO = os.path.dirname(REPO)
-for p in (REPO, os.path.join(MONO, "pythontk")):
+# uitk: the manager is its MacroManagerBase bound to blendertk's adapter (Qt-free).
+for p in (REPO, os.path.join(MONO, "pythontk"), os.path.join(MONO, "uitk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -60,15 +61,18 @@ try:
     check("preset store user tier is sandboxed (not the live %LOCALAPPDATA%/uitk store)",
           _user_dir.startswith(_PRESETS_ROOT), _user_dir)
 
+    from uitk.managers.macro_manager import MacroHost
+    check("the adapter meets the shared protocol", isinstance(M.HOST, MacroHost))
+
     # 2. Key-spec translation (pure logic).
-    check("digit key -> ONE", M._blender_key("1") == "ONE")
-    check("letter key -> F", M._blender_key("f") == "F")
-    check("function key F12", M._blender_key("F12") == "F12")
-    check("special return -> RET", M._blender_key("return") == "RET")
+    check("digit key -> ONE", M.HOST.key_type("1") == "ONE")
+    check("letter key -> F", M.HOST.key_type("f") == "F")
+    check("function key F12", M.HOST.key_type("F12") == "F12")
+    check("special return -> RET", M.HOST.key_type("return") == "RET")
 
     # 3. Dispatcher operator registers (idempotent).
-    M._ensure_operator()
-    M._ensure_operator()
+    M.HOST.ensure_operator()
+    M.HOST.ensure_operator()
     check("dispatcher operator registered", hasattr(bpy.types, "BTK_OT_macro"))
 
     # 3b. The dispatcher operator is the actual hotkey-invocation path (a keymap item's
@@ -87,23 +91,23 @@ try:
 
     # 4. set_macros registers keymap items when an addon keyconfig exists (else skips cleanly).
     kc = bpy.context.window_manager.keyconfigs.addon
-    ntargets = len(M._KEYMAP_TARGETS)
+    ntargets = len(M.HOST.KEYMAP_TARGETS)
     M.set_macros("m_frame, key=f, cat=Display", "m_invert_selection, key=ctl+sht+i, cat=Edit")
     if kc is not None:
-        types = {kmi.type for _km, kmi in M._KEYMAPS}
+        types = {kmi.type for _km, kmi in M.HOST.items}
         check("keymap item for 'f'", "F" in types, str(types))
         # each macro is bound into every target keymap so it overrides mode defaults
         check("macro bound into all target keymaps",
-              len([1 for _k, kmi in M._KEYMAPS if kmi.type == "F"]) == ntargets,
+              len([1 for _k, kmi in M.HOST.items if kmi.type == "F"]) == ntargets,
               f"{ntargets} targets")
-        km_names = {km.name for km, _kmi in M._KEYMAPS}
+        km_names = {km.name for km, _kmi in M.HOST.items}
         check("includes Object Mode + Mesh overrides", {"Object Mode", "Mesh", "3D View"} <= km_names, str(km_names))
-        inv = next((kmi for _km, kmi in M._KEYMAPS if kmi.properties.macro == "m_invert_selection"), None)
+        inv = next((kmi for _km, kmi in M.HOST.items if kmi.properties.macro == "m_invert_selection"), None)
         check("ctl+sht modifiers parsed", inv is not None and inv.ctrl and inv.shift and not inv.alt)
         M.set_macros("m_frame, key=f, cat=Display")  # idempotent re-run
-        check("re-run does not duplicate", len([1 for _k, kmi in M._KEYMAPS if kmi.type == "F"]) == ntargets)
+        check("re-run does not duplicate", len([1 for _k, kmi in M.HOST.items if kmi.type == "F"]) == ntargets)
         M.remove_macros()
-        check("remove_macros clears", M._KEYMAPS == [])
+        check("remove_macros clears", M.HOST.items == [])
     else:
         check("addon keyconfig unavailable (headless) -> skipped", True, "no kc")
 
@@ -541,6 +545,9 @@ try:
     # these, but exercised here alongside the rest of the engine.
     available = M.list_available_macros()
     check("list_available_macros finds every m_* macro", set(expected) <= set(available), str(sorted(available)))
+    # The editor shows a docstring's first line alone: no sentence runs past it.
+    _cut = [n for n, doc in available.items() if not doc.endswith(".")]
+    check("every macro's description is a whole sentence", not _cut, str(_cut))
     check("macro_label humanizes + preserves acronyms",
           M.macro_label("m_back_face_culling") == "Back Face Culling"
           and M.macro_label("m_toggle_UV_select_type") == "Toggle UV Select Type")
@@ -615,13 +622,46 @@ try:
             M.delete_preset("_test_roundtrip")
             check("delete_preset cleans up the test preset", not M._preset_store().exists("_test_roundtrip"))
 
+        # A preset file as blendertk 0.33 wrote it, byte for byte, in its place: it loads and
+        # applies, and the same bindings are written the same way.
+        released = (
+            '{\n    "_meta": {\n        "version": 1\n    },\n'
+            '    "m_frame": {\n        "key": "ctl+f",\n        "cat": "Display"\n    },\n'
+            '    "m_group": {\n        "key": "",\n        "cat": "Mine"\n    }\n}'
+        )
+        folder = os.path.join(_PRESETS_ROOT, "blendertk", "macro_manager")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "released.json"), "w", encoding="utf-8") as fh:
+            fh.write(released)
+        try:
+            loaded = M.load_preset("released")
+            check("a preset the released version saved loads",
+                  loaded == {"m_frame": {"key": "ctl+f", "cat": "Display"},
+                             "m_group": {"key": "", "cat": "Mine"}}, str(loaded))
+            M.apply_saved_macros("released")
+            check("...and applies", M.get_current_bindings()["m_frame"]["key"] == "ctl+f")
+            again = M.save_preset("again", loaded)
+            with open(again, encoding="utf-8") as fh:
+                check("...and is written the same way",
+                      fh.read() == released and os.path.dirname(again) == folder, again)
+        finally:
+            M.remove_macros()
+            M.delete_preset("released")
+            M.delete_preset("again")
+
+        # The keys Blender registers alike are one key: a second spelling is a conflict.
+        check("find_conflicts folds the spellings of one Blender key",
+              M.find_conflicts({"a": {"key": "f3"}, "b": {"key": "F3"},
+                                "c": {"key": "ctl+enter"}, "d": {"key": "ctl+Return"}})
+              == {"f3": ["a", "b"], "ctl+ret": ["c", "d"]})
+
         default_bindings = M.load_preset(M.DEFAULT_PRESET)
         check("shipped 'default' preset is all-unbound (no bindings)",
               default_bindings == {}, str(sorted(default_bindings)))
 
         # 12c. set_macro must self-register the dispatcher operator. The preset
         # path (apply_bindings -> set_macro) doesn't go through set_macros —
-        # the only prior _ensure_operator caller — so a fresh session applying
+        # the only prior ensure_operator caller — so a fresh session applying
         # a preset produced keymap items that did NOTHING on keypress.
         op = getattr(bpy.types, "BTK_OT_macro", None)
         if op is not None:
@@ -632,6 +672,33 @@ try:
         M.remove_macros()
     else:
         check("addon keyconfig unavailable (headless) -> management-API round trip skipped", True, "no kc")
+
+    # 13. Select inverse in Local View stays within it, called with no viewport in context
+    # too: the operator then took what the view leaves out (2026-12-22).
+    reset_scene()
+    cubes = {}
+    for i, name in enumerate(("A", "B", "C")):
+        bpy.ops.mesh.primitive_cube_add(location=(3 * i, 0, 0))
+        cubes[name] = bpy.context.active_object
+
+    def pick(*names):
+        for name, cube in cubes.items():
+            cube.select_set(name in names)
+
+    def picked():
+        return [name for name, cube in cubes.items() if cube.select_get()]
+
+    if M._view3d()[1].local_view:  # an earlier check left it on
+        M.m_isolate_selected()
+    pick("A", "B")
+    M.m_isolate_selected()
+    pick("A")
+    M.m_invert_selection()
+    check("m_invert_selection in Local View: only what it shows", picked() == ["B"], picked())
+    M.m_isolate_selected()
+    pick("A")
+    M.m_invert_selection()
+    check("m_invert_selection out of it: every other object", picked() == ["B", "C"], picked())
 
 except Exception as e:
     traceback.print_exc()

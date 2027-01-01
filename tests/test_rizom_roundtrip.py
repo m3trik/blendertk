@@ -41,8 +41,10 @@ def check(name, cond, detail=""):
 
 try:
     import bpy
+    import pythontk as ptk
     from blendertk.env_utils.fbx_utils import FbxUtils
     from blendertk.mat_utils._mat_utils import MatUtils
+    from blendertk.uv_utils._uv_utils import UvUtils
     from blendertk.uv_utils.rizom_bridge._rizom_bridge import RizomUVBridge
 
     def reset():
@@ -59,16 +61,12 @@ try:
             uv.data[i].uv = ((i % 97) / 97.0, (i * 13 % 89) / 89.0)
         mesh.update()
 
-    def uv_snapshot(obj):
-        return [tuple(d.uv) for d in obj.data.uv_layers.active.data]
+    uv_snapshot = UvUtils.get_uv_check
 
-    def max_uv_diff(a, b, offset=(0.0, 0.0)):
-        if len(a) != len(b):
-            return float("inf")
-        m = 0.0
-        for (au, av), (bu, bv) in zip(a, b):
-            m = max(m, abs(au - (bu + offset[0])), abs(av - (bv + offset[1])))
-        return m
+    def uv_faults(before, obj, tolerance=1e-4):
+        """What is no longer as *before* of obj's UVs, each face held to the one of its number."""
+        change = UvUtils.compare_uvs(obj, before, tolerance=tolerance)
+        return [i.message for i in change.issues] or ([] if change.matched == "number" else ["renumbered"])
 
     def temp_leftovers():
         return [o.name for o in bpy.data.objects if "__RZTMP" in o.name]
@@ -89,10 +87,8 @@ try:
     bridge._execute_uv_script = lambda: None  # stub RizomUV: leave the exported FBX as-is
     bridge.process_with_rizomuv([cube], preset="pack")
 
-    after = uv_snapshot(cube)
-    diff = max_uv_diff(before, after)
-    check("identity: UVs unchanged through the round-trip (loop order preserved)",
-          diff < 1e-4, f"max_uv_diff={diff:.2e}")
+    faults = uv_faults(before, cube)
+    check("identity: UVs unchanged through the round-trip (loop order preserved)", not faults, faults)
     check("identity: original mesh intact (vert count unchanged)",
           len(cube.data.vertices) == vcount_before)
     check("identity: no __RZTMP temp objects leaked", not temp_leftovers(), str(temp_leftovers()))
@@ -132,10 +128,9 @@ try:
     bridge._execute_uv_script = fake_rizom
     bridge.process_with_rizomuv([cube], preset="unwrap_hard")
 
-    after = uv_snapshot(cube)
-    diff = max_uv_diff(after, before, offset=DELTA)  # after ≈ before + DELTA
-    check("propagation: the UV delta transferred back onto the original",
-          diff < 1e-4, f"max_uv_diff_vs_shifted={diff:.2e}")
+    shifted = ptk.UvCheck(before.uvs + DELTA, before.points, before.of_face, before.vertices)
+    faults = uv_faults(shifted, cube)
+    check("propagation: the UV delta transferred back onto the original", not faults, faults)
     check("propagation: no __RZTMP temp objects leaked", not temp_leftovers(), str(temp_leftovers()))
 
     # -----------------------------------------------------------------------------
@@ -156,10 +151,9 @@ try:
     bridge._execute_uv_script = lambda: None
     bridge.process_with_rizomuv([a, b], preset="optimize")
 
-    a_diff = max_uv_diff(a_before, uv_snapshot(a))
-    b_diff = max_uv_diff(b_before, uv_snapshot(b))
-    check("multi: object A kept its own UVs (no cross-wiring)", a_diff < 1e-4, f"A diff={a_diff:.2e}")
-    check("multi: object B kept its own UVs (no cross-wiring)", b_diff < 1e-4, f"B diff={b_diff:.2e}")
+    a_faults, b_faults = uv_faults(a_before, a), uv_faults(b_before, b)
+    check("multi: object A kept its own UVs (no cross-wiring)", not a_faults, a_faults)
+    check("multi: object B kept its own UVs (no cross-wiring)", not b_faults, b_faults)
     check("multi: no __RZTMP temp objects leaked", not temp_leftovers(), str(temp_leftovers()))
 
     # -----------------------------------------------------------------------------
@@ -205,7 +199,7 @@ try:
     check("modifier: base loop count unchanged (evaluated mesh not baked in)",
           len(cube.data.loops) == loops_before, f"{len(cube.data.loops)} vs {loops_before}")
     check("modifier: base UVs transferred exactly (fast path, not spatial fallback)",
-          max_uv_diff(before, uv_snapshot(cube)) < 1e-4)
+          not uv_faults(before, cube))
 
     # -----------------------------------------------------------------------------
     # 5b) pack_into_existing: select_objects' faces carry the subset tag, the rest none.
@@ -321,12 +315,11 @@ try:
         check("group: the round-trip processes the group's meshes",
               sent == ["RZ_Kid0", "RZ_Kid1"], str(sent))
         check("group: their UVs come back onto them",
-              all(max_uv_diff(b, uv_snapshot(k)) < 1e-4 for b, k in zip(kids_before, kids)))
+              not any(uv_faults(b, k) for b, k in zip(kids_before, kids)))
     except ValueError as error:
         check("group: the round-trip processes the group's meshes", False, str(error))
     check("group: no __RZTMP temp objects leaked", not temp_leftovers(), str(temp_leftovers()))
 
-    import pythontk as ptk
 
     class _Launched:
         pid = 0
@@ -377,7 +370,6 @@ try:
     import base64
     import shutil
 
-    import pythontk as ptk
 
     paths_root = os.path.join(HERE, "temp_tests", f"rizom_paths_{os.getpid()}")
     folders = {}
@@ -465,7 +457,8 @@ try:
                     for d in cube.data.uv_layers.active.data:
                         d.uv = (d.uv[0] + 1.5, d.uv[1] + 0.25)  # out of the tile
                     try:
-                        bridge_in(folder, timeout=120).process_with_rizomuv([cube], preset="pack")
+                        # The bridge's own time limit: on a busy machine RizomUV alone took over two minutes.
+                        bridge_in(folder).process_with_rizomuv([cube], preset="pack")
                         us = [d.uv[0] for d in cube.data.uv_layers.active.data]
                         check(f"non-ASCII payloads: a real round-trip lands ({ascii(name)})",
                               max(us) <= 1.0, f"u max {max(us):.3f}")
@@ -607,11 +600,11 @@ try:
         br._release_temp_payloads()
     check("Esc during a hidden run raises OperationCancelled",
           isinstance(raised, ptk.OperationCancelled), repr(raised))
-    check("...the bridge says it was cancelled",
-          any("cancelled" in m for m in warned.messages), warned.messages)
+    check("...the bridge says it was canceled",
+          any("canceled" in m for m in warned.messages), warned.messages)
     check("...and the scene keeps its UVs and no __RZTMP copy",
           not temp_leftovers() and {o.name for o in bpy.data.objects} == names_before
-          and max_uv_diff(cancel_uvs, uv_snapshot(cancel_cube)) < 1e-6,
+          and not uv_faults(cancel_uvs, cancel_cube, tolerance=1e-6),
           str(temp_leftovers()))
 
     # -----------------------------------------------------------------------------
@@ -974,8 +967,8 @@ try:
     handles = []
 
     @contextlib.contextmanager
-    def spy_chunk(name=""):
-        with real_chunk(name) as handle:
+    def spy_chunk(name="", **kwargs):
+        with real_chunk(name, **kwargs) as handle:
             handles.append(handle)
             yield handle
 

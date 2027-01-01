@@ -11,12 +11,15 @@ the package surface) never requires a running Blender — matching the ecosystem
 no-import-side-effects rule.
 """
 
+import builtins
 import inspect
+import keyword
+import math
 import os
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, suppress
 from functools import wraps
-from typing import Any, Callable, List
+from typing import Any, Callable, Iterator, List, Optional, Set, Tuple
 
 import pythontk as ptk
 
@@ -46,77 +49,519 @@ class _CoreUtilsInternal(object):
     #: Set once :meth:`CoreUtils.undo_push` has warned that a push failed (once per session).
     _undo_push_warned = False
 
+    #: The handles of the open :meth:`CoreUtils.undo_chunk` blocks: only the outermost one's push counts.
+    _undo_chunks: list = []
+    #: What :meth:`_delete_object` set aside in a preview's pass, ``(object, its name)``; None outside one.
+    _set_aside: Any = None
+    #: How many steps :meth:`CoreUtils.undo_push` has pushed.
+    _undo_pushed = 0
+
+    @staticmethod
+    def _in_sculpt_mode() -> bool:
+        """Whether Blender is in Sculpt Mode, asked of the window: with none in context, as in
+        a panel's slot, ``bpy.context.mode`` says OBJECT whatever the mode is."""
+        import bpy
+
+        with CoreUtils.window_context_override():
+            return bpy.context.mode == "SCULPT"
+
+    @staticmethod
+    def _undo_ahead(name: str) -> None:
+        """Take the step an undo of the edit *name* goes back to, for one that no
+        :meth:`CoreUtils.undo_chunk` can stand around: it lasts over several events, or
+        leaves Sculpt Mode before its chunk opens. Inside a chunk, and in any other mode, it
+        needs none."""
+        if not _CoreUtilsInternal._undo_chunks and _CoreUtilsInternal._in_sculpt_mode():
+            CoreUtils.undo_push(f"Before {name}")
+
     @staticmethod
     def _slot_fcurves(action, slot=None):
-        """The fcurves of ``action`` (slot-aware): the kernel's, so every layer
-        reads an action the one way (``AnimUtils`` builds on it).
+        """The fcurves of ``action``, all of them or the ones ``slot`` holds: the kernel's, so
+        every layer reads an action the one way (``AnimUtils`` builds on it). They live in
+        per-slot channelbags (``layers → strips → channelbag(slot)``), those of a file saved
+        before actions had slots too: Blender gives each a slot as it opens the file."""
+        return [fc for bag in _CoreUtilsInternal._channelbags(action, slot) for fc in bag.fcurves]
 
-        Blender 4.4+ actions are *slotted/layered* — 5.x drops the legacy flat ``action.fcurves``
-        entirely, so keys live in per-slot channelbags (``layers → strips → channelbag(slot)``).
-        The layers are read first: on 4.4-5.0 ``action.fcurves`` survives only as a proxy
-        for the FIRST slot, so read first it handed every slot of a multi-slot action the
-        first slot's curves. The legacy accessor serves an action with no layers (pre-4.4).
-        """
-        layers = getattr(action, "layers", None)
-        if not layers:
-            legacy = getattr(action, "fcurves", None)
-            return list(legacy) if legacy is not None else []
-        out = []
-        for layer in layers:
-            for strip in layer.strips:
-                if slot is not None:
-                    cb = strip.channelbag(slot)
-                    if cb is not None:
-                        out.extend(cb.fcurves)
-                else:
-                    out.extend(fc for cb in strip.channelbags for fc in cb.fcurves)
-        return out
+    @staticmethod
+    def _channelbags(action, slot=None):
+        """The channelbags of ``action``, or only those of ``slot``."""
+        strips = [strip for layer in action.layers for strip in layer.strips]
+        if slot is None:
+            return [bag for strip in strips for bag in strip.channelbags]
+        return [bag for bag in (strip.channelbag(slot) for strip in strips) if bag is not None]
 
     @staticmethod
     def _remove_fcurve(action, slot, fc):
-        """Remove ``fc`` from ``action`` (slot-aware — legacy flat list or per-slot
-        channelbag): the kernel's remover, beside its reader (``AnimUtils`` builds on it).
+        """Remove ``fc`` from ``action``, out of ``slot``'s channelbags or any: the kernel's
+        remover, beside its reader (``AnimUtils`` builds on it).
 
         Returns ``True`` when the curve was found and removed, ``False`` when it was
         not there: a caller reporting "did anything change" has to tell those apart,
-        and a bare ``return`` cannot. Layers first, as :meth:`_slot_fcurves` reads
-        them (4.4-5.0's ``action.fcurves`` is a first-slot proxy).
+        and a bare ``return`` cannot.
         """
-        layers = getattr(action, "layers", None)
-        if not layers:
-            legacy = getattr(action, "fcurves", None)
-            if legacy is None or fc not in list(legacy):
-                return False
-            legacy.remove(fc)
-            return True
-        for layer in layers:
-            for strip in layer.strips:
-                bags = [strip.channelbag(slot)] if slot is not None else list(strip.channelbags)
-                for cb in bags:
-                    if cb is not None and fc in list(cb.fcurves):
-                        cb.fcurves.remove(fc)
-                        return True
+        for bag in _CoreUtilsInternal._channelbags(action, slot):
+            if fc in list(bag.fcurves):
+                bag.fcurves.remove(fc)
+                return True
         return False
+
+    #: The channels of an object's own transform.
+    _TRANSFORM = ("location", "rotation_euler", "rotation_quaternion", "rotation_axis_angle", "scale")
+
+    @staticmethod
+    def new_action(held, take, plays=True):
+        """A new action of the data-block *held* for *take* (named ``<held>|<take>``), and the
+        channelbag that holds its curves.
+
+        Parameters:
+            held: An object, or any other data-block that can be animated.
+            take (str): The take's name.
+            plays (bool): Make it the action *held* plays.
+
+        Returns:
+            tuple: ``(action, channelbag)``.
+        """
+        import bpy
+        from bpy_extras import anim_utils
+
+        action = bpy.data.actions.new(f"{held.name}|{take}")
+        action.use_fake_user = True
+        slot = action.slots.new(held.id_type, "Slot")
+        if plays:
+            data = held.animation_data or held.animation_data_create()
+            data.action, data.action_slot = action, slot
+        return action, anim_utils.action_ensure_channelbag_for_slot(action, slot)
+
+    @staticmethod
+    def bag_of(held, take=""):
+        """The channelbag of the action that plays the data-block *held*, its curves: its
+        own, or that of a new action (:meth:`new_action`).
+
+        Parameters:
+            held: An object, or any other data-block that can be animated.
+            take (str): The take a new action is named for (by default, a Maya scene's own).
+        """
+        from bpy_extras import anim_utils
+
+        data = held.animation_data
+        if data is not None and data.action is not None and data.action_slot is not None:
+            return anim_utils.action_ensure_channelbag_for_slot(data.action, data.action_slot)
+        return CoreUtils.new_action(held, take or ptk.MaNodes.TAKE)[1]
 
     @staticmethod
     def _animating(ad):
         """``(action, slot)`` that animates the ID owning *ad*, or ``(None, None)``.
 
-        A slotted action (Blender 4.4+) animates an ID only through the slot
-        assigned to it. Assigning an action whose slots all belong to other
-        IDs leaves the new holder with NO slot, and Blender does not animate
-        it -- so reading "no slot" as "every channelbag" (what
-        :meth:`_slot_fcurves` does for an action-wide read) reached other
-        IDs' channels: key edits through the holder moved the owner's keys.
-        A legacy action has no slots and animates as before.
+        An action animates an ID only through the slot assigned to it. Assigning
+        an action whose slots all belong to other IDs leaves the new holder with
+        NO slot, and Blender does not animate it -- so reading "no slot" as
+        "every channelbag" (what :meth:`_slot_fcurves` does for an action-wide
+        read) reached other IDs' channels: key edits through the holder moved
+        the owner's keys.
+        An action with no slot at all, a new one, is the holder's to fill.
         """
-        action = getattr(ad, "action", None) if ad is not None else None
-        if action is None:
+        action = ad.action if ad is not None else None
+        if action is None or (ad.action_slot is None and len(action.slots)):
             return None, None
-        slot = getattr(ad, "action_slot", None)
-        if slot is None and len(getattr(action, "slots", None) or ()):
-            return None, None
-        return action, slot
+        return action, ad.action_slot
+
+    @staticmethod
+    def _resolve_prop_container(obj, data_path):
+        """``(container, prop_name)`` for an fcurve's ``data_path`` on ``obj`` — resolves nested
+        paths (``pose.bones["Bone"].location``) via ``path_resolve``, a custom property by its
+        name in its brackets (``["amount"]``). Shared by :func:`_get_path_value` /
+        :func:`_set_path_value`."""
+        if data_path.endswith('"]') and '["' in data_path:
+            container_path, _open, prop = data_path.rpartition('["')
+            return (obj.path_resolve(container_path) if container_path else obj), f'["{prop}'
+        if "." in data_path:
+            container_path, prop = data_path.rsplit(".", 1)
+            return obj.path_resolve(container_path), prop
+        return obj, data_path
+
+    @staticmethod
+    def _get_path_value(obj, data_path, array_index):
+        """Read ``obj``'s CURRENT property value at ``data_path``/``array_index`` (an fcurve's
+        addressing pair) — the read-side mirror of :func:`_set_path_value`, used by
+        ``AnimUtils.transfer_keyframes``'s relative mode to snapshot a target's own pose before it's
+        overwritten. Returns ``None`` for an exotic/unresolvable path or a property that doesn't
+        exist on ``obj`` (e.g. a custom attribute present on the source only)."""
+        try:
+            container, prop = _CoreUtilsInternal._resolve_prop_container(obj, data_path)
+            current = container.path_resolve(prop)
+            if array_index >= 0 and hasattr(current, "__len__") and not isinstance(current, str):
+                return current[array_index]
+            return current
+        except Exception:
+            return None
+
+    @staticmethod
+    def _set_path_value(obj, data_path, array_index, value):
+        """Write ``value`` to ``obj``'s property at ``data_path``/``array_index`` (an fcurve's
+        addressing pair). Resolves nested paths (``pose.bones["Bone"].location``) and array indices
+        via ``path_resolve``. Returns True on success, False for an exotic/unresolvable path."""
+        try:
+            from bpy.utils import unescape_identifier
+
+            container, prop = _CoreUtilsInternal._resolve_prop_container(obj, data_path)
+            current = container.path_resolve(prop)
+            if array_index >= 0 and hasattr(current, "__len__") and not isinstance(current, str):
+                current[array_index] = value
+            elif prop.startswith("["):
+                container[unescape_identifier(prop[2:-2])] = value
+            else:
+                setattr(container, prop, value)
+            return True
+        except (
+            Exception
+        ):  # exotic / unresolvable data path — leave the caller's fallback in place
+            return False
+
+    @staticmethod
+    def _nla_fcurves(owner) -> list:
+        """``(strip, fcurve)`` of each curve that the NLA strips of the data-block *owner* play, one that a
+        meta strip holds too, those of a muted track or strip left out."""
+        ad = getattr(owner, "animation_data", None)
+        strips = [strip for track in (ad.nla_tracks if ad is not None else ()) if not track.mute for strip in track.strips]
+        found = []
+        for strip in strips:  # what a meta strip holds joins the list as it is read
+            action, slot = _CoreUtilsInternal._animating(strip)
+            if strip.mute:
+                continue
+            strips += strip.strips
+            if action is not None:
+                found += [(strip, fc) for fc in _CoreUtilsInternal._slot_fcurves(action, slot)]
+        return found
+
+    #: A step of a data path: a name, or what stands in brackets.
+    _PATH_STEP = re.compile(r'\w+|\["(?:[^"\\]|\\.)*"\]|\[\d+\]')
+
+    @staticmethod
+    def _property_at(owner, path: str) -> tuple:
+        """``(what holds the property that the data *path* of the data-block *owner* leads to, its name there,
+        the data-blocks the path goes through)``: a part of the property (``.x``, ``[3][0]``) is the property,
+        and a custom property's name keeps its brackets. The name is empty where *path* ends at no property."""
+        import bpy
+
+        holder, name, blocks = owner, "", [owner]
+        for step in _CoreUtilsInternal._PATH_STEP.finditer(path):
+            try:
+                found = owner.path_resolve(path[: step.end()])
+            except ValueError:  # none such, or what is no step of Blender's own
+                found = None
+            if isinstance(found, bpy.types.bpy_struct):
+                holder, name = found, ""
+                blocks += [found.id_data] if found.id_data not in blocks else []
+            else:
+                name = name or step.group()
+        return holder, name, blocks
+
+    @staticmethod
+    def _is_set_alone(holder, name: str) -> bool:
+        """Whether nothing but a person, a key or a driver sets the property *name* of *holder*, so one that
+        neither plays is still. A place, a matrix, a size and a point of a shape are worked out as the scene
+        is, and of what is not known the same is said."""
+        import bpy
+
+        if name.startswith("["):  # a custom property
+            return True
+        kept = (bpy.types.ID, bpy.types.PoseBone, bpy.types.Constraint, bpy.types.Modifier, bpy.types.ShapeKey, bpy.types.Node, bpy.types.NodeSocket)
+        known = holder.bl_rna.properties.get(name) if isinstance(holder, kept) else None
+        return known is not None and known.is_animatable and not (known.is_readonly or known.is_runtime or known.type not in ("BOOLEAN", "INT", "FLOAT", "ENUM") or known.subtype == "MATRIX")
+
+    #: Whether a frame is being evaluated again until it is settled (:meth:`_settler`).
+    _settling = False
+
+    @staticmethod
+    def _number_at(owner, path: str) -> Optional[tuple]:
+        """The number that the property at *path* of the data-block *owner* holds: ``(type, least, most,
+        whether it is an array, its name where it is stored)``, the last None where it is set as any
+        property is. None of a choice or a text.
+
+        Raises:
+            ValueError: Nothing is there.
+        """
+        from bpy.utils import unescape_identifier
+
+        container, name = CoreUtils._resolve_prop_container(owner, path)
+        if name.startswith("["):  # a custom property
+            name = unescape_identifier(name[2:-2])
+            value, limits = container.get(name), {}
+            if value is None:
+                raise ValueError(path)
+            array = hasattr(value, "__len__") and not isinstance(value, str)
+            kind = type(value[0] if array and len(value) else value)
+            with suppress(AttributeError, KeyError, TypeError):
+                limits = container.id_properties_ui(name).as_dict()
+            low, high, stored = limits.get("min"), limits.get("max"), name
+        else:
+            known = container.bl_rna.properties.get(name)
+            if known is None:
+                raise ValueError(path)
+            array, kind = getattr(known, "is_array", False), {"FLOAT": float, "INT": int, "BOOLEAN": bool}.get(known.type)
+            low, high = getattr(known, "hard_min", None), getattr(known, "hard_max", None)
+            stored = name if known.is_runtime else None  # an add-on's, whose update function a plain write runs
+        if kind not in (float, int, bool):
+            return None
+        return kind, -math.inf if low is None else low, math.inf if high is None else high, array, stored
+
+    @staticmethod
+    def _set_ahead(owner, paths, at: float, every: bool) -> bool:
+        """Give each of the properties *paths* of the data-block *owner* (``{path: its number}``, as
+        :meth:`_number_at` tells it) what its key curves say at frame *at*, with *every* one that holds the
+        value already too. Whether one is left as it is: NLA strips play it, which no one curve says, or it
+        is no number (to write a rotation mode turns the rotation)."""
+        ad = owner.animation_data
+        mixed = ad is not None and ad.use_nla and any(len(track.strips) for track in ad.nla_tracks)
+        if ad is None or ad.action is None and not mixed:
+            return False
+        played = CoreUtils.animating_fcurves(owner)
+        if mixed:
+            return any(fc.data_path in paths for fc in (*played, *(fc for _strip, fc in CoreUtils._nla_fcurves(owner))))
+        said, left = {}, False
+        for fc in played:
+            if (path := fc.data_path) in paths and not fc.mute and fc.is_valid and not fc.is_empty:
+                said.setdefault(path, {})[fc.array_index] = fc.evaluate(at)
+        for path, values in said.items():  # a property whole: each write has Blender update what holds it
+            if paths[path] is None:
+                left = True
+                continue
+            kind, low, high, array, stored = paths[path]
+            try:
+                container, name = CoreUtils._resolve_prop_container(owner, path)
+                now = container.path_resolve(name)
+            except ValueError:  # gone since, a constraint say
+                continue
+            for index, value in values.items():  # as Blender reads a curve for one
+                values[index] = value >= 1.0 if kind is bool else kind(min(max(value, low), high))
+            now = list(now) if array else now
+            whole = [values.get(index, held) for index, held in enumerate(now)] if array else next(iter(values.values()))
+            if not every and whole == now:
+                continue
+            if stored is None:
+                setattr(container, name, whole)
+                continue
+            if not name.startswith("["):
+                container = container.bl_system_properties_get()
+            if container is None or stored not in container:  # never set, or an add-on's own function sets it
+                left = True
+                continue
+            container[stored] = whole
+            owner.update_tag()
+        return left
+
+    @staticmethod
+    def _evaluations(path: str) -> int:
+        """How many times a frame is evaluated until what a driver gives the property at *path* stands, where
+        another driver of its data-block writes the held values back: once where it waits for that."""
+        if path.startswith("["):
+            return CoreUtils.SETTLED_CUSTOM
+        return CoreUtils.SETTLED if path.startswith("pose.bones[") else 1
+
+    @staticmethod
+    def _settler(scene, apart: bool = False) -> Optional[Callable[..., None]]:
+        """The ``frame_change_pre`` handler under which each frame of *scene* reads as that frame
+        (:meth:`CoreUtils.frame_player` says why), or None where nothing in it is driven. *apart* as
+        :meth:`CoreUtils.frames_settled` takes it. Its ``early`` are the data-blocks it evaluates a frame again
+        for; those that are ``alone`` in a scene, its ``aside``, are settled there, and the frame evaluated once."""
+        import bpy
+
+        graphs = [layer.depsgraph for layer in scene.view_layers if layer.depsgraph is not None]
+        elsewhere = {  # another scene's keep that scene's frame, but for those this one evaluates
+            obj  # each asked: what a constraint alone brings in is not in Depsgraph.ids
+            for obj in {obj for other in bpy.data.scenes if other != scene for obj in other.objects} - {*scene.objects}
+            if not any(obj.evaluated_get(graph).is_evaluated for graph in graphs)
+        }
+        driven, early = {}, {}  # {what may be read too early: how many times it is evaluated}
+        for held in CoreUtils.all_ids():
+            for owner in (held, getattr(held, "node_tree", None)) if held not in elsewhere else ():
+                ad = getattr(owner, "animation_data", None)
+                if ad is None or not len(ad.drivers):
+                    continue
+                driven[owner] = known = {}
+                for path in {fc.data_path for fc in ad.drivers}:
+                    with suppress(ValueError):
+                        known[path] = CoreUtils._number_at(owner, path)
+                # A property of its own, or a bone's, that a driver works out, and something else that has a driver,
+                # were it of what is gone since: a constraint that was cleared leaves its driver behind.
+                times = max((CoreUtils._evaluations(fc.data_path) for fc in ad.drivers if not fc.mute and fc.data_path in known), default=1)
+                if times > 1 and any(CoreUtils._evaluations(fc.data_path) == 1 for fc in ad.drivers):
+                    early[owner] = times
+        if not driven:
+            return None
+        every = True
+
+        def settle(stepped, *_):
+            nonlocal every
+            at = stepped.frame_current_final
+            if _CoreUtilsInternal._settling or stepped != scene or at == settle.settled:
+                return
+            settle.settled, left = at, dict(early)
+            for owner, paths in driven.items():
+                try:
+                    if _CoreUtilsInternal._set_ahead(owner, paths, at, every):
+                        left.setdefault(owner, CoreUtils.SETTLED)
+                except ReferenceError:  # removed since
+                    continue
+            every = False
+            now, aside = (stepped.frame_current, stepped.frame_subframe), settle.aside
+            alone = {owner: left.pop(owner) for owner in settle.alone if owner in left}
+            _CoreUtilsInternal._settling = True
+            try:
+                for _ in range(max(alone.values(), default=0)):
+                    aside.frame_set(now[0], subframe=now[1])
+                for owner in alone:  # what is written back over the driver's is what the object held: the frame's own now
+                    with suppress(ReferenceError):  # removed since
+                        owner.update_tag(refresh={"OBJECT"})
+                if not left:
+                    return
+                stepped.frame_set(now[0], subframe=now[1])
+                for turn in range(2, max(left.values())):  # Blender evaluates it once more, after this
+                    CoreUtils._evaluate_again(stepped, [owner for owner, times in left.items() if times > turn])
+            finally:
+                _CoreUtilsInternal._settling = False
+            for owner in left if apart else ():  # the copy it evaluates starts from what is settled here
+                with suppress(ReferenceError):
+                    owner.update_tag()
+
+        settle.early, settle.aside, settle.alone = early, None, ()
+        return settle
+
+    @staticmethod
+    def _player(scene, settle, again) -> Callable[..., None]:
+        """``go(frame, subframe=0.0)``, which takes *scene* to a frame between the handlers *settle*
+        (:meth:`_settler`) and *again* (:meth:`_bent_again`)."""
+
+        def go(frame, subframe: float = 0.0) -> None:
+            with CoreUtils._round_each_frame(settle, again):
+                scene.frame_set(frame, subframe=subframe)
+
+        return go
+
+    @staticmethod
+    def _evaluate_again(scene, owners) -> None:
+        """Have Blender work out what plays of the data-blocks *owners*, and what follows them, once more at the
+        frame *scene* is at, and nothing else of it."""
+        import bpy
+
+        for owner in owners:
+            with suppress(ReferenceError):  # removed since
+                owner.update_tag(**({"refresh": {"TIME"}} if isinstance(owner, bpy.types.Object) else {}))
+        for layer in scene.view_layers:  # not by ViewLayer.update, which has a scene no window shows write to the originals
+            if layer.depsgraph is not None:
+                layer.depsgraph.update()
+
+    @staticmethod
+    def _bent_again(scene) -> Optional[Callable[..., None]]:
+        """The ``frame_change_post`` handler under which each mesh that hangs under a lattice by the parent
+        type that bends it is drawn, at each frame of *scene*, from where it stands at that frame
+        (:meth:`CoreUtils.frame_player` says why), or None where there is none."""
+        import bpy
+
+        bent = [obj for obj in bpy.data.objects if obj.parent_type == "LATTICE" and obj.parent is not None]
+
+        def again(stepped, *_):
+            for obj in bent if stepped == scene else ():
+                with suppress(ReferenceError):  # removed since
+                    obj.update_tag(refresh={"DATA"})  # Blender works out what is tagged here before the frame is read
+
+        return again if bent else None
+
+    @staticmethod
+    def _played_values() -> dict:
+        """``{(data-block, path, index): value}`` of all that keys, NLA strips and drivers play, the strips'
+        own settings and the camera a scene's markers cut to among it (``None``: a person took it away), and
+        of what stands beside it (:meth:`_beside_played`), whole (-1)."""
+        import bpy
+
+        found = {}
+        for held in CoreUtils.all_ids():
+            for owner in (held, getattr(held, "node_tree", None)):
+                ad = getattr(owner, "animation_data", None)
+                if ad is not None:
+                    played = (*CoreUtils.animating_fcurves(owner), *(fc for _strip, fc in CoreUtils._nla_fcurves(owner)), *ad.drivers)
+                    said = [(fc.data_path, fc.array_index) for fc in played]
+                    for strip in (strip for track in ad.nla_tracks for strip in track.strips if len(strip.fcurves)):
+                        said += [(f"{strip.path_from_id()}.{fc.data_path}", fc.array_index) for fc in strip.fcurves]
+                    for path, index in said:
+                        if (value := CoreUtils._get_path_value(owner, path, index)) is not None:
+                            found[owner, path, index] = value
+                    found.update({(owner, path, -1): value for path, value in CoreUtils._beside_played(owner)})
+        found.update({(scene, "camera", -1): scene.camera for scene in bpy.data.scenes if any(marker.camera for marker in scene.timeline_markers)})
+        return found
+
+    @staticmethod
+    def _beside_played(owner):
+        """``(path, value)`` of what Blender's glTF writer sets of an animated data-block besides what plays:
+        an object's own channels (it puts the place back in the world's terms, a constraint's part with it),
+        those of a skeleton's bones and each shape's value (it rests them between two actions)."""
+        import bpy
+
+        if isinstance(owner, bpy.types.Object):
+            for where, held in (("", owner), *((f"{bone.path_from_id()}.", bone) for bone in (owner.pose.bones if owner.pose else ()))):
+                yield from ((where + name, tuple(getattr(held, name))) for name in CoreUtils._TRANSFORM)
+        elif isinstance(owner, bpy.types.Key):
+            yield from ((f"{block.path_from_id()}.value", block.value) for block in owner.key_blocks)
+
+    @staticmethod
+    @contextmanager
+    def _round_each_frame(before: Optional[Callable[..., None]], after: Optional[Callable[..., None]]):
+        """Blender runs *before* and *after*, where there is one, before and after it evaluates a frame, while
+        the block runs."""
+        import bpy
+
+        if before is not None:
+            before.settled = None  # Blender asks once for each view layer of a frame
+        run = ((bpy.app.handlers.frame_change_pre, before), (bpy.app.handlers.frame_change_post, after))
+        for handlers, handler in run:
+            if handler is not None:
+                handlers.append(handler)
+        try:
+            yield
+        finally:
+            for handlers, handler in run:
+                if handler in handlers:
+                    handlers.remove(handler)
+
+    @staticmethod
+    def _silence(owner, paths) -> Callable[[], None]:
+        """Mute what sets any of the plain properties *paths* of the data-block *owner*: its keys, those of
+        its NLA strips, its drivers. What is returned has them speak again."""
+        ad = getattr(owner, "animation_data", None)
+        if ad is None:
+            return lambda: None
+        keyed = [*CoreUtils.animating_fcurves(owner), *(fc for _strip, fc in CoreUtils._nla_fcurves(owner))]
+        muted = [fc for fc in keyed if fc.data_path in paths and not fc.mute]
+        driven = [path for path in paths if (fc := ad.drivers.find(path)) is not None and not fc.mute]
+        for fc in (*muted, *map(ad.drivers.find, driven)):
+            fc.mute = True
+
+        def speak() -> None:
+            for fc in muted:
+                try:
+                    fc.mute = False
+                except ReferenceError:
+                    continue
+            for path in driven:  # found again: the work between may have removed one
+                try:
+                    fc = owner.animation_data.drivers.find(path) if owner.animation_data else None
+                except ReferenceError:
+                    return
+                if fc is not None:
+                    fc.mute = False
+
+        return speak
+
+    @staticmethod
+    def _own_action(held) -> None:
+        """Give the data-block *held* an action of its own where another plays its keys too, or a library
+        holds them: a copy, the slot kept. What writes keys over those *held* has calls it first."""
+        ad = held.animation_data
+        action, slot = _CoreUtilsInternal._animating(ad)
+        if slot is None or action.is_editable and all(user == held for user in slot.users()):
+            return
+        ad.action = action.copy()
+        ad.action_slot = ad.action.slots[slot.identifier]
 
     @staticmethod
     def _recompile_drivers(objects=None):
@@ -163,32 +608,228 @@ class _CoreUtilsInternal(object):
         from its Qt event-pump timer (``bpy.context.window`` is ``None``) — the mode switch itself
         poll-failed from Edit Mode in exactly that state. The override is a no-op when a window is
         already active, so decorated helpers stay headless-safe.
+
+        The objects given are evaluated first (:meth:`_evaluate_given`), so ``fn`` reads where they
+        stand and how large they are now. A block that is no function of its own: :meth:`_in_object_mode`.
         """
 
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            import bpy
-
-            with CoreUtils.window_context_override():
-                view_layer = bpy.context.view_layer
-                active = view_layer.objects.active
-                prior = getattr(active, "mode", "OBJECT")
-                if prior != "OBJECT":
-                    bpy.ops.object.mode_set(mode="OBJECT")
-                try:
-                    return fn(*args, **kwargs)
-                finally:
-                    if prior != "OBJECT" and active is not None:
-                        # fn may have re-activated one of its targets (the helpers select what they
-                        # operate on); mode_set acts on the ACTIVE object, so restore the caller's
-                        # active first or the wrong object ends up in edit mode.
-                        try:
-                            view_layer.objects.active = active
-                            bpy.ops.object.mode_set(mode=prior)
-                        except (RuntimeError, ReferenceError):
-                            pass  # active was deleted by fn, or the mode no longer applies
+            with _CoreUtilsInternal._in_object_mode((*args, *kwargs.values())):
+                return fn(*args, **kwargs)
 
         return wrapper
+
+    @staticmethod
+    @contextmanager
+    def _in_object_mode(given=()):
+        """Run a block as :meth:`_object_mode` runs a function, *given* its arguments."""
+        import bpy
+
+        with CoreUtils.window_context_override():
+            view_layer = bpy.context.view_layer
+            active = view_layer.objects.active
+            prior = getattr(active, "mode", "OBJECT")
+            if prior == "EDIT":
+                with _CoreUtilsInternal._edits_left():
+                    _CoreUtilsInternal._evaluate_given(given)
+                    yield
+                return
+            if prior != "OBJECT":
+                bpy.ops.object.mode_set(mode="OBJECT")
+            try:
+                _CoreUtilsInternal._evaluate_given(given)
+                yield
+            finally:
+                if prior != "OBJECT" and active is not None:
+                    # The block may have re-activated one of its targets (the helpers select what
+                    # they operate on); mode_set acts on the ACTIVE object, so restore the caller's
+                    # active first or the wrong object ends up in edit mode.
+                    try:
+                        view_layer.objects.active = active
+                        bpy.ops.object.mode_set(mode=prior)
+                    except (RuntimeError, ReferenceError):
+                        pass  # active was deleted by the block, or the mode no longer applies
+
+    @staticmethod
+    @contextmanager
+    def _edits_left():
+        """Run a block with no object of the window's view layer in Edit Mode, what was edited in
+        the data of each; each that was, and no other, is in it again after.
+
+        ``mode_set`` goes by the active object alone: it takes out what is of that one's type, and
+        takes in all that is selected beside it, whoever was in before. So each goes in by itself,
+        nothing selected, a hidden one shown meanwhile (:meth:`CoreUtils.visible_override`). What is
+        selected stays the block's; what is active too, but where it was one of those edited."""
+        import bpy
+
+        with CoreUtils.window_context_override():
+            layer = bpy.context.view_layer
+            active = layer.objects.active
+            edited = [obj for obj in _CoreUtilsInternal._layer_objects(layer) if obj.mode == "EDIT"]
+            keep = active if active in edited else None
+            for obj in edited:
+                if obj.mode == "EDIT":  # not taken out with another of its type
+                    layer.objects.active = obj
+                    bpy.ops.object.mode_set(mode="OBJECT")
+            if edited:
+                layer.objects.active = active
+            try:
+                yield
+            finally:
+                if edited:
+                    _CoreUtilsInternal._edit_again(layer, edited, keep)
+
+    @staticmethod
+    def _edit_again(layer, edited, active) -> None:
+        """Have the objects *edited* of the view *layer* in Edit Mode, and *active* the active one
+        (``None``: the one that is); one that was removed, or cannot be, is passed over."""
+        import bpy
+
+        now = layer.objects.active
+        chosen = [obj for obj in _CoreUtilsInternal._layer_objects(layer) if obj.select_get(view_layer=layer)]
+        for obj in chosen:
+            obj.select_set(False, view_layer=layer)
+        for obj in edited:
+            with suppress(ReferenceError, RuntimeError):
+                layer.objects.active = obj
+                shown = bpy.ops.object.mode_set.poll() and obj.visible_get(view_layer=layer)
+                with nullcontext() if shown else CoreUtils.visible_override(obj):
+                    bpy.ops.object.mode_set(mode="EDIT")
+        for obj in chosen:
+            obj.select_set(True, view_layer=layer)
+        with suppress(ReferenceError):
+            layer.objects.active = now
+            if active is not None:
+                layer.objects.active = active
+
+    @staticmethod
+    def _with_children(objects) -> list:
+        """*objects*, each followed by all beneath it, once each: the order of ``children_recursive``,
+        which walks the whole file a call."""
+        import bpy
+
+        beneath = {}
+        for obj in bpy.data.objects:
+            beneath.setdefault(obj.parent, []).append(obj)
+        found, left = {}, list(objects)[::-1]
+        while left:
+            obj = left.pop()
+            if obj not in found:
+                found[obj] = None
+                left += beneath.get(obj, ())[::-1]
+        return list(found)
+
+    @staticmethod
+    def _evaluate_given(arguments) -> None:
+        """Bring the objects among *arguments* (each alone or in a list) up to date.
+
+        ``matrix_world`` and the bounds of one just moved or edited are the old ones until the next
+        evaluation. And Blender evaluates nothing it shows in no view (*Disable in Viewports*, an excluded
+        collection): ``matrix_world`` and the bounds are what they last were, or nothing at all
+        after an undo or a file is opened, and a tool that reads them works on another place.
+        Shown for one evaluation, the object holds the right ones from then on.
+        """
+        import bpy
+
+        layer = _CoreUtilsInternal._active_view_layer()
+        given, unseen = False, []
+        for argument in arguments:
+            for item in argument if isinstance(argument, (list, tuple, set)) else (argument,):
+                try:
+                    if isinstance(item, bpy.types.Object):
+                        given = True
+                        if not item.visible_get(view_layer=layer):
+                            unseen.append(item)
+                except ReferenceError:  # removed
+                    continue
+        if given:
+            layer.update()
+        if unseen:  # an eye that is closed hides an object from the view alone
+            depsgraph = _CoreUtilsInternal._evaluated_depsgraph()
+            unseen = [obj for obj in unseen if not obj.evaluated_get(depsgraph).is_evaluated]
+        if unseen:
+            with CoreUtils.visible_override(unseen):
+                layer.update()
+
+    @staticmethod
+    def _delete_object(obj) -> None:
+        """Delete *obj*, and its data and its action where nothing else uses them. A tool deletes a person's object by this:
+        in a preview's pass it only leaves the scene and its name, so that a rollback has all of it back,
+        what refers to it too, and the commit ends it."""
+        import bpy
+
+        aside = _CoreUtilsInternal._set_aside
+        if aside is not None:
+            aside.append((obj, obj.name))
+            obj.name = f".previewed {obj.name}"
+            for home in list(obj.users_collection):
+                home.objects.unlink(obj)
+            return
+        held = (obj.data, obj.animation_data and obj.animation_data.action)
+        bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.batch_remove([one for one in held if one is not None and one.users == 0])
+
+    @staticmethod
+    def _is_there(held) -> bool:
+        """Whether *held*, a data-block or ``None``, is still in the file: a reference outlives what it names."""
+        try:
+            return held is not None and bool(held.name)
+        except ReferenceError:
+            return False
+
+    @staticmethod
+    def _editable(objects, tool, data=False) -> list:
+        """Those of *objects* that are this file's own, with *data* what they draw too. What a library
+        holds is read from it again at each opening and no undo restores it, so a change made here
+        would be lost: such an object is left out, and *tool* says so."""
+
+        def own(obj):
+            return obj.is_editable and not (data and obj.data and not obj.data.is_editable)
+
+        theirs = [obj.name for obj in objects if not own(obj)]
+        if theirs:
+            print(f"[{tool}] Skipped {', '.join(theirs)}: linked from a library.")
+        return [obj for obj in objects if own(obj)]
+
+    @staticmethod
+    def _is_flat(obj) -> bool:
+        """Whether a scale of *obj* is zero, which leaves no way back from the world to its own points."""
+        return min(map(abs, obj.matrix_world.to_scale())) < 1e-9
+
+    @staticmethod
+    @contextmanager
+    def _operating_on(objects, tool, data=True, read=()):
+        """Yield *objects* selected alone, the first active: what an object operator acts on.
+
+        An operator passes over an object that takes no select (hidden, in a collection that is),
+        and says nothing; one in an excluded collection raises as it is selected. Such objects are
+        shown while the block runs (:meth:`CoreUtils.visible_override`). One that takes no select
+        even then is left out, and *tool* says so; so is what a
+        library holds (:meth:`_editable`, *data* where the operator writes the objects' data), but
+        not one among *read*, which the operator only reads.
+
+        Yields:
+            list: The objects selected, in the order given; empty when there is none, the selection
+            left as it is.
+        """
+        objects = list(dict.fromkeys(o for o in objects if o is not None))
+        written = _CoreUtilsInternal._editable([o for o in objects if o not in read], tool, data)
+        objects = [o for o in objects if o in read or o in written]
+        if not objects:
+            yield []
+            return
+        with CoreUtils.window_context_override():
+            taken = CoreUtils.select(objects)
+            unseen = [o for o in objects if o not in set(taken)]
+            with CoreUtils.visible_override(unseen):
+                if unseen:
+                    _CoreUtilsInternal._active_view_layer().update()
+                    taken = CoreUtils.select(objects)
+                    left = [o.name for o in objects if o not in set(taken)]
+                    if left:
+                        print(f"[{tool}] Skipped {', '.join(left)}: cannot be selected.")
+                yield taken
 
     @staticmethod
     def _blender_python_exe():
@@ -311,13 +952,12 @@ class _CoreUtilsInternal(object):
         # plan installs this interpreter's build, whose --upgrade apply replaces the
         # package folder. Only in OUR dir: a copy elsewhere is reported, not touched.
         broken = {}
-        root = os.path.normcase(os.path.normpath(install_dir))
         for spec, imp in pkgs.items():
             where = _found_at(imp) if spec in missing else None
             if not where:
                 continue
             broken[spec] = imp
-            if not os.path.normcase(os.path.normpath(where)).startswith(root + os.sep):
+            if not ptk.FileUtils.is_under(where, install_dir):
                 log.warning(
                     f"[ensure_packages] {imp!r} is found at {where!r} but does not "
                     "import (built for another Python?); it lies outside "
@@ -492,6 +1132,26 @@ class _CoreUtilsInternal(object):
         return view_layers[0] if view_layers else None
 
     @staticmethod
+    def _world_triangles(mesh, matrix):
+        """The Mesh *mesh* moved by *matrix* (numpy, ``(4, 4)``, a row each), as numpy arrays:
+        its points ``(n, 3)``, the three vertices of each triangle ``(m, 3)`` and the polygon
+        each is of ``(m,)``. A mirrored one's are wound to face as it is drawn."""
+        import numpy as np
+
+        local = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", local)
+        points = local.reshape(-1, 3).astype(float) @ matrix[:3, :3].T + matrix[:3, 3]
+        mesh.calc_loop_triangles()
+        triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int32)
+        mesh.loop_triangles.foreach_get("vertices", triangles)
+        triangles = triangles.reshape(-1, 3)
+        if np.linalg.det(matrix[:3, :3]) < 0:  # mirrored: drawn and exported facing out, wound facing in
+            triangles = triangles[:, ::-1]
+        faces = np.empty(len(mesh.loop_triangles), dtype=np.int32)
+        mesh.loop_triangles.foreach_get("polygon_index", faces)
+        return points, triangles, faces
+
+    @staticmethod
     def _evaluated_depsgraph():
         """The evaluated depsgraph of the view layer the window shows (see
         :func:`_active_view_layer`).
@@ -548,16 +1208,28 @@ class _CoreUtilsInternal(object):
 
 
 class _UndoChunkHandle:
-    """What :meth:`CoreUtils.undo_chunk` yields: ``cancel()`` skips the step's push."""
+    """What :meth:`CoreUtils.undo_chunk` yields: ``cancel()`` skips the step's push,
+    ``begin()`` says that the scene is changed from here on, and ``begun`` whether it was
+    said."""
 
-    __slots__ = ("cancelled",)
+    __slots__ = ("cancelled", "begun", "_ahead")
 
-    def __init__(self):
-        self.cancelled = False
+    def __init__(self, ahead=None):
+        self.cancelled = self.begun = False
+        self._ahead = ahead
 
     def cancel(self) -> None:
         """Push no undo step for this chunk (its body changed nothing)."""
         self.cancelled = True
+
+    def begin(self) -> None:
+        """Take what an undo of this chunk needs from before its first change (a step of its
+        own, in Sculpt Mode, which stays should the chunk be canceled after). Once is
+        enough."""
+        self.begun = True
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None and not self.cancelled:
+            ahead()
 
 
 class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
@@ -581,14 +1253,90 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         return _DUP_SUFFIX_RE.sub("", name)
 
     @staticmethod
+    def node_tree_of(idblock, create: bool = False):
+        """The node tree the material, world or light *idblock* renders through, or ``None``
+        for no datablock, one of a kind that has none, or a light whose library file is
+        missing: for a part below ``mat_utils`` too (whose ``MatUtils.get_node_tree`` is this
+        one). Every other material, world and light has its tree, one opened or linked from
+        an old file with its nodes off included, so ``use_nodes`` (which only warns, and
+        leaves in 6.0) is never read or written, and *create*, which says the caller writes
+        to the tree, has nothing left to make."""
+        return getattr(idblock, "node_tree", None)
+
+    #: A Cycles modifier's ``mode_before`` / ``mode_after`` -> ``ptk.KeyCurve``'s infinity.
+    CURVE_CYCLES = {"REPEAT": "cycle", "REPEAT_OFFSET": "cycle_offset", "MIRROR": "oscillate"}
+
+    @staticmethod
     def animating_fcurves(owner) -> list:
         """The fcurves animating *owner* (an object, a node tree, any ID with
-        ``animation_data``): its action's, through the slot assigned to it
-        (Blender 4.4+), a legacy action's own; empty when nothing animates it.
+        ``animation_data``): its action's, through the slot assigned to it;
+        empty when nothing animates it.
         The kernel's reader, for a part below ``anim_utils`` (``AnimUtils.get_fcurves``
         reads many owners and passes fcurves through)."""
         action, slot = _CoreUtilsInternal._animating(getattr(owner, "animation_data", None))
         return _CoreUtilsInternal._slot_fcurves(action, slot) if action is not None else []
+
+    #: What a driver's expression names that no frame changes, beside its variables: Blender's own
+    #: functions, those of ``math`` and Python's.
+    _STILL_NAMES = frozenset({"clamp", "lerp", "smoothstep", *dir(math), *dir(builtins), *keyword.kwlist})
+    #: What an object has that says where it stands.
+    _STANDS = ("matrix_world", "matrix_local", "matrix_basis")
+
+    @classmethod
+    def plays(cls, owner, path: str = "", _seen=frozenset()) -> bool:
+        """Whether anything the scene plays may change the property at the data *path* of the data-block
+        *owner* (``location`` or a part of one; ``data.shape_keys...`` leads into another block, whose it
+        is), or with no path where *owner* stands. A key does, a clip's too, whatever its keys say, and a
+        driver that reads what plays (:meth:`driver_plays`); where one stands, a constraint too, and
+        anything of what it hangs from. False only of what is shown to be still: a property that is worked
+        out from others (a bone's head, a matrix, a size) plays."""
+        import bpy
+
+        if owner is None:
+            return False
+        holder, name, blocks = cls._property_at(owner, path)
+        if isinstance(holder, bpy.types.Object) and name in cls._STANDS:
+            path, name, blocks = "", "", [holder]
+        elif path and not cls._is_set_alone(holder, name):
+            return True
+        if (holder, name) in _seen:
+            return False
+        seen = _seen | {(holder, name)}
+        # Some numbers of a modifier, say, are told from others of it; none of an object's or a bone's are.
+        alone = name.startswith("[") or isinstance(holder, (bpy.types.Object, bpy.types.PoseBone))
+
+        def sets(block, fc) -> bool:
+            if fc.mute or not path:  # a custom property says nothing of where one stands but by what reads it
+                return not fc.mute and not fc.data_path.endswith("]")
+            its, said, _blocks = cls._property_at(block, fc.data_path)
+            return its == holder and (said == name or not alone and not said.startswith("["))
+
+        for block in blocks:
+            if any(sets(block, fc) for fc in (*cls.animating_fcurves(block), *(fc for _strip, fc in cls._nla_fcurves(block)))):
+                return True
+            anim = getattr(block, "animation_data", None)
+            if any(sets(block, fc) and cls.driver_plays(fc, seen) for fc in (anim.drivers if anim is not None else ())):
+                return True
+        return not path and isinstance(holder, bpy.types.Object) and cls._led(holder, seen)
+
+    @classmethod
+    def _led(cls, obj, _seen) -> bool:
+        """Whether *obj* may be moved by what is no key or driver of its own (:meth:`plays`)."""
+        bones = obj.pose.bones if obj.pose is not None else ()
+        if obj.rigid_body is not None or any(len(one.constraints) for one in (obj, *bones)) or bones and cls.plays(obj.data, "", _seen):
+            return True
+        on, by_shape = obj.parent, obj.parent_type in ("VERTEX", "VERTEX_3")  # a corner goes where its mesh is bent
+        return on is not None and (by_shape or getattr(on.data, "use_path", False) or cls.plays(on, "", _seen))
+
+    @classmethod
+    def driver_plays(cls, fc, _seen=frozenset()) -> bool:
+        """Whether the driver *fc* gives another value as the scene plays, as far as what it reads
+        does (:meth:`plays`): one that names the frame, or a function of a person's, may."""
+        driver, reads = fc.driver, fc.driver.variables
+        named = set(re.findall(r"\b[^\W\d]\w*", driver.expression)) if driver.type == "SCRIPTED" else set()
+        if driver.use_self or named - cls._STILL_NAMES - {var.name for var in reads}:
+            return True
+        return any(var.type == "CONTEXT_PROP" or any(cls.plays(end.id, end.data_path if var.type == "SINGLE_PROP" else "", _seen) for end in var.targets) for var in reads)
 
     @staticmethod
     def remove_animating_fcurve(owner, fc) -> bool:
@@ -605,8 +1353,8 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
 
     @staticmethod
     def all_ids(library=None) -> list:
-        """Every datablock in the file, across every ID collection -- or only
-        those still linked from *library* when given (``make_library_local``
+        """Every datablock in the file, each once, across every ID collection -- or
+        only those still linked from *library* when given (``make_library_local``
         empties it pass by pass; the scene-data read removes what it linked).
         """
         import bpy
@@ -626,7 +1374,7 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
                 if hasattr(db, "session_uid")
                 and (library is None or getattr(db, "library", None) == library)
             )
-        return found
+        return list(dict.fromkeys(found))  # 5.2+ lists them all again in one collection
 
     @staticmethod
     @contextmanager
@@ -639,7 +1387,7 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
 
     @staticmethod
     @contextmanager
-    def undo_chunk(name: str = ""):
+    def undo_chunk(name: str = "", may_cancel: bool = False):
         """Collapse every change made inside the block into ONE Blender undo step.
 
         Context-manager mirror of mayatk's ``CoreUtils.undo_chunk`` (name + behavior,
@@ -660,8 +1408,19 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         a body that really changed nothing; anything it did change would ride into the
         next step instead.  ``with undo_chunk():`` callers that ignore the handle are
         unaffected.
+
+        In Sculpt Mode a step is pushed before the body too: the steps Blender takes there
+        hold the sculpted mesh alone, and an undo back to one of those left all that the
+        body did (measured on 5.1; no other mode does that). One more undo then shows
+        nothing. No step can be taken back unseen, so a chunk that may be canceled says so,
+        and says when it changes the scene.
+
+        Parameters:
+            name: The step's name in Edit > Undo History.
+            may_cancel: The body may ``cancel()`` the handle: it calls ``begin()`` right
+                before its first change, or opens a plain chunk inside around that. Without
+                either, an undo in Sculpt Mode leaves what it did.
         """
-        handle = _UndoChunkHandle()
         try:
             import bpy
         except Exception:
@@ -672,12 +1431,34 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
             try:
                 prefs = bpy.context.preferences.edit
                 prior_global_undo = prefs.use_global_undo
-                prefs.use_global_undo = False
             except Exception:
                 prefs = None
+        open_chunks = _CoreUtilsInternal._undo_chunks
+        ahead = None
+        if open_chunks:
+            ahead = open_chunks[-1].begin  # up to the outermost, whose step it is
+        elif prefs is not None and _CoreUtilsInternal._in_sculpt_mode():
+
+            def ahead():
+                """The step that an undo of this one goes back to."""
+                _CoreUtilsInternal._undo_chunks = []
+                prefs.use_global_undo = prior_global_undo
+                try:
+                    CoreUtils.undo_push(f"Before {name or 'blendertk op'}")
+                finally:
+                    prefs.use_global_undo = False
+                    _CoreUtilsInternal._undo_chunks = open_chunks
+
+        handle = _UndoChunkHandle(ahead)
+        open_chunks.append(handle)
+        if prefs is not None:
+            prefs.use_global_undo = False
         try:
+            if not may_cancel:
+                handle.begin()
             yield handle
         finally:
+            open_chunks.remove(handle)
             if prefs is not None:
                 try:
                     prefs.use_global_undo = prior_global_undo
@@ -699,20 +1480,31 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         Blender 5.1). Pushing under :meth:`window_context_override` lands the step; a context
         that already has a window is left as it is.
 
+        In Edit Mode a step of Blender's holds the edited data alone, so what a tool did to an
+        object (moved its origin, froze it) stayed after an undo. A step pushed here holds both.
+
         Parameters:
             message (str): The step's name in Edit > Undo History.
 
         Returns:
-            bool: ``True`` if the step was pushed. A push that still fails (no window at all,
-            undo unavailable) warns once per session rather than passing silently.
+            bool: ``True`` if the step was pushed, ``False`` inside an :meth:`undo_chunk`, whose
+            own step holds it. A push that fails (no window at all, undo unavailable) warns once
+            per session rather than passing silently.
         """
         try:
             import bpy
         except ImportError:
             return False
+        if _CoreUtilsInternal._undo_chunks:
+            return False
         try:
             with CoreUtils.window_context_override():
+                if bpy.context.mode.startswith("EDIT"):
+                    # Blender writes the whole file ahead of an Edit Mode step only when a
+                    # datablock was made or removed since it last did.
+                    bpy.data.meshes.remove(bpy.data.meshes.new("undo"))
                 bpy.ops.ed.undo_push(message=message or "blendertk op")
+            _CoreUtilsInternal._undo_pushed += 1
             return True
         except Exception as error:  # RuntimeError: poll failed, no window at all
             if not _CoreUtilsInternal._undo_push_warned:
@@ -724,6 +1516,18 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
                     "outside a window context may not be undoable this session."
                 )
             return False
+
+    @staticmethod
+    def reveal(held) -> None:
+        """Switch the object, or the collection, *held* on in the viewport, to be evaluated at the next
+        update.
+
+        An object a key or a driver of its hide flag hid as the frame changed, whose mesh plays a
+        property of its own at that frame, is evaluated from what is no longer there once it is only
+        shown again: Blender goes down with it (5.1). Its data is told to be made anew."""
+        held.hide_viewport = False
+        if getattr(held, "data", None) is not None:
+            held.data.update_tag()
 
     @staticmethod
     @contextmanager
@@ -755,6 +1559,9 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         object is temporarily linked into the scene's master collection, which
         reveals it and nothing else, and unlinked again on the way out.
 
+        What sets a flag it clears (a key, a driver) is muted meanwhile: a driver hid the
+        object again before the operator looked, and a render works the scene out anew.
+
         Restores every flag it cleared and every link it added, and tolerates
         an object removed inside the block.
 
@@ -769,6 +1576,7 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
 
         restore = []
         linked = []
+        silenced = []
         # The eye is per VIEW LAYER, and the caller's operator may evaluate either of
         # two: windowless, ``context.view_layer`` is the scene's default layer while
         # an operator run under window_context_override evaluates the window's. So
@@ -784,10 +1592,14 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         for obj in ptk.make_iterable(objects):
             if obj is None:
                 continue
-            for flag in ("hide_viewport", "hide_render", "hide_select"):
-                if getattr(obj, flag, False):
-                    restore.append((obj, flag, None))
-                    setattr(obj, flag, False)
+            hidden = [flag for flag in ("hide_viewport", "hide_render", "hide_select") if getattr(obj, flag, False)]
+            if hidden:
+                silenced.append(CoreUtils._silence(obj, hidden))
+            for flag in hidden:
+                restore.append((obj, flag, None))
+                setattr(obj, flag, False)
+            if hidden:
+                CoreUtils.reveal(obj)
             # A visible path to the object, without touching what else its
             # collections hold. Unconditional rather than conditional on a
             # visibility probe, because no cheap probe covers every case:
@@ -828,6 +1640,45 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
                         setattr(holder, flag, True)
                 except (RuntimeError, ReferenceError, AttributeError):
                     pass
+            for speak in silenced:
+                speak()
+
+    @staticmethod
+    @contextmanager
+    def evaluable_override(objects):
+        """Yield with *objects* evaluated by the depsgraph at ANY frame: revealed
+        (:meth:`visible_override`) and the keys (an NLA strip's too) and drivers on their
+        ``hide_viewport`` / ``hide_render`` muted, then the view layer updated once.
+
+        Blender does not evaluate a hidden object, so its ``matrix_world``
+        freezes at the last frame it was seen -- and a static reveal alone is
+        undone by the next ``frame_set``, because the hide keys (or drivers)
+        write the flag back. Measured on a production pull: every rig record "diverged" by
+        exactly its own travel, on three runs, whatever the constraint was,
+        because the rig internals are hidden with keyed visibility. Wrap any
+        per-frame sampling of objects that may be hidden in this, and
+        :meth:`preserved_frame` INSIDE it: once hidden again, an object does not
+        follow the frame back.
+
+        Parameters:
+            objects: Object refs (or a single object).
+
+        Example:
+            >>> with CoreUtils.evaluable_override([driven, space]):
+            ...     CoreUtils.frame_player()(10)
+            ...     point = driven.matrix_world.translation
+        """
+        import bpy
+
+        objects = [o for o in ptk.make_iterable(objects) if o is not None]
+        silenced = [CoreUtils._silence(obj, ("hide_viewport", "hide_render")) for obj in CoreUtils.get_objects(objects)]
+        try:
+            with CoreUtils.visible_override(objects):
+                bpy.context.view_layer.update()
+                yield
+        finally:
+            for speak in silenced:
+                speak()
 
     @staticmethod
     def undoable(fn=None, *, name: str = ""):
@@ -956,110 +1807,6 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         return os.path.join(base, filename) if base else None
 
     @staticmethod
-    def get_scene_info(objects=None):
-        """Scene audit record — the Blender analog of Maya's Get Scene Info (a focused
-        object/poly/material summary, not Maya's adaptive game-ready tri-budget profiler).
-
-        ``objects`` defaults to every object in the current scene. Returns a dict with object
-        counts by type and aggregate mesh stats (verts/edges/faces/triangles/ngons), plus
-        material/image/light/camera counts. Pair with :func:`format_scene_info_html`.
-        """
-        import bpy
-
-        pool = (
-            ptk.make_iterable(objects)
-            if objects is not None
-            else list(bpy.context.scene.objects)
-        )
-        by_type = {}
-        verts = edges = faces = tris = ngons = 0
-        meshes = 0
-        no_material = 0
-        for o in pool:
-            by_type[o.type] = by_type.get(o.type, 0) + 1
-            if o.type != "MESH":
-                continue
-            meshes += 1
-            me = o.data
-            verts += len(me.vertices)
-            edges += len(me.edges)
-            faces += len(me.polygons)
-            t, g = _CoreUtilsInternal._mesh_face_counts(me)
-            tris += t
-            ngons += g
-            if not any(s.material for s in o.material_slots):
-                no_material += 1
-        return {
-            "objects": len(pool),
-            "byType": dict(sorted(by_type.items())),
-            "meshes": meshes,
-            "vertices": verts,
-            "edges": edges,
-            "faces": faces,
-            "triangles": tris,
-            "ngons": ngons,
-            "meshesWithoutMaterial": no_material,
-            "materials": len(bpy.data.materials),
-            "images": len([i for i in bpy.data.images if i.source == "FILE"]),
-            "lights": by_type.get("LIGHT", 0),
-            "cameras": by_type.get("CAMERA", 0),
-        }
-
-    @staticmethod
-    def format_scene_info_html(info):
-        """Render a :func:`get_scene_info` record as an HTML report for the text-view dialog."""
-        if not info:
-            return ""
-        rows = [
-            ("Objects", f"{info['objects']:,}"),
-            ("Meshes", f"{info['meshes']:,}"),
-            ("Vertices", f"{info['vertices']:,}"),
-            ("Edges", f"{info['edges']:,}"),
-            ("Faces", f"{info['faces']:,}"),
-            ("Triangles", f"{info['triangles']:,}"),
-            ("N-gons (5+ sides)", f"{info['ngons']:,}"),
-            ("Meshes without material", f"{info['meshesWithoutMaterial']:,}"),
-            ("Materials", f"{info['materials']:,}"),
-            ("Image textures", f"{info['images']:,}"),
-            ("Lights", f"{info['lights']:,}"),
-            ("Cameras", f"{info['cameras']:,}"),
-        ]
-        summary = "".join(
-            f"<tr><td>{label}</td><td align='right'>&nbsp;{value}</td></tr>"
-            for label, value in rows
-        )
-        by_type = "".join(
-            f"<tr><td>{t.title()}</td><td align='right'>&nbsp;{n:,}</td></tr>"
-            for t, n in info["byType"].items()
-        )
-        return (
-            "<h3>Scene Info</h3>"
-            f"<table cellspacing='6'>{summary}</table>"
-            "<h4>Objects by type</h4>"
-            f"<table cellspacing='6'>{by_type}</table>"
-        )
-
-    @staticmethod
-    def analyze_scene(objects=None, adaptive=True, sections=None):
-        """Game-readiness scene report -- the sectioned audit behind Get Scene Info.
-
-        Delegates to :class:`~blendertk.core_utils.diagnostics.scene_audit.SceneAnalyzer`
-        (the mirror of ``mtk.SceneAnalyzer``), whose sections and look match mayatk's:
-        returns ``{"_header": html, section_key: html}`` for the requested ``sections``
-        (default all, canonical order). ``adaptive`` picks the triangle-budget profile
-        (mayatk's: Adaptive scales the budget with each mesh's world-space size; Generic
-        is flat). ``objects`` defaults to the whole scene. Headless-safe (pure bpy queries).
-        """
-        from blendertk.core_utils.diagnostics.scene_audit import SceneAnalyzer
-
-        return SceneAnalyzer.format_audit_html(
-            adaptive=adaptive,
-            objects=objects,
-            sections=sections,
-            scope="all" if objects is None else None,
-        )
-
-    @staticmethod
     def purge_unused_data(recursive=True, linked=True):
         """Purge the data-blocks nothing uses -- meshes, materials, images and the
         rest -- with Blender's own ``bpy.data.orphans_purge`` (File > Clean Up >
@@ -1126,6 +1873,26 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         it agrees with the operators run under :func:`window_context_override`.
         """
         return _CoreUtilsInternal._active_view_layer()
+
+    @staticmethod
+    def layer_collections(layer=None) -> Iterator[Any]:
+        """What the view layer *layer* (default: the active one) has for each collection of its
+        scene (Blender's ``LayerCollection``: its eye, whether it is left out), the scene's own
+        first and each before those in it. A collection linked in two places has two."""
+        layer = layer if layer is not None else CoreUtils.active_view_layer()
+        going = [layer.layer_collection] if layer is not None else []
+        while going:
+            yield (held := going.pop(0))
+            going += held.children
+
+    @staticmethod
+    def layer_collection(collection, layer=None):
+        """The first of :meth:`layer_collections` that is of *collection*; ``None`` where *layer* has none.
+
+        Example:
+            >>> CoreUtils.layer_collection(bpy.data.collections["Props"]).exclude = True
+        """
+        return next((held for held in CoreUtils.layer_collections(layer) if held.collection == collection), None)
 
     @staticmethod
     def get_objects(objects) -> list:
@@ -1361,7 +2128,8 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         """Step the scene one frame and back, handing *note* the dependency graph Blender
         evaluates the step with (``frame_change_post``; ``None`` where it gives none), so it
         can read what changed with the frame alone. The step starts from the current frame
-        made current again, so a pending edit is no change of the frame's.
+        made current again, so a pending edit is no change of the frame's, and what a person set
+        and did not key is theirs again after (:meth:`preserved_unkeyed`).
 
         Returns:
             bool: Whether *note* was handed anything: a graph that cannot be asked was not.
@@ -1376,14 +2144,230 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
             called.append(True)
             note(depsgraph)
 
-        scene.frame_set(here, subframe=part)  # current before the step that is measured
-        bpy.app.handlers.frame_change_post.append(handler)
-        try:
-            scene.frame_set(here + 1, subframe=part)
-        finally:
-            bpy.app.handlers.frame_change_post.remove(handler)
-            scene.frame_set(here, subframe=part)
+        with CoreUtils.preserved_unkeyed():
+            scene.frame_set(here, subframe=part)  # current before the step that is measured
+            bpy.app.handlers.frame_change_post.append(handler)
+            try:
+                scene.frame_set(here + 1, subframe=part)
+            finally:
+                bpy.app.handlers.frame_change_post.remove(handler)
+                scene.frame_set(here, subframe=part)
         return bool(called)
+
+    @staticmethod
+    def scene_reads_time() -> bool:
+        """Whether anything in the scene changes with the frame: Blender's own answer,
+        the data-blocks its dependency graph re-evaluates when only the frame moves (a
+        keyed channel, a driver that reads the frame, a simulation, a cache, a modifier
+        that runs on time).
+
+        A constraint, a driver between two properties and an armature with no key are
+        not among them: where nothing reads time each holds one pose, and a write of
+        the scene is a still, however long its playback range (a bake of a skinned rig
+        with no key keyed every bone, 90 curves on 10 joints). It steps one frame and
+        returns (:meth:`frame_step`). A graph that cannot be asked counts as moving.
+        """
+        seen: List[int] = []
+        asked = CoreUtils.frame_step(lambda graph: seen.append(len(graph.updates) if graph is not None else 1))
+        return not asked or any(seen)
+
+    @staticmethod
+    def keyed_range() -> Optional[Tuple[int, int]]:
+        """The first and the last frame of every key and strip that plays in the file; ``None``
+        where nothing is keyed.
+
+        Example:
+            >>> CoreUtils.keyed_range()  # an object is keyed at 200 and 350
+            (200, 350)
+        """
+        import bpy
+
+        ends: List[float] = []
+        for owner in {user for users in bpy.data.user_map(subset=set(bpy.data.actions)).values() for user in users} if bpy.data.actions else ():
+            for held in (owner, getattr(owner, "node_tree", None)):
+                ad = getattr(held, "animation_data", None)
+                if ad is None:
+                    continue
+                action, slot = CoreUtils._animating(ad)
+                for curve in CoreUtils._slot_fcurves(action, slot) if action is not None else ():
+                    if len(curve.keyframe_points) and not curve.mute:
+                        ends.extend(curve.range())
+                for track in ad.nla_tracks if ad.use_nla else ():
+                    ends += [end for strip in track.strips if not (track.mute or strip.mute) for end in (strip.frame_start, strip.frame_end)]
+        return (math.floor(min(ends)), math.ceil(max(ends))) if ends else None
+
+    @staticmethod
+    def played_range(scene=None) -> Tuple[int, int]:
+        """The first and the last frame at which something in *scene* (default: the context's) may
+        change by a key: its own range, and every key and strip that plays beyond it
+        (:meth:`keyed_range`). A person narrows a range to work on a part, and what is keyed
+        outside it plays on there.
+
+        Example:
+            >>> scene.frame_start, scene.frame_end = 1, 24  # an object is keyed at 200 and 350
+            >>> CoreUtils.played_range(scene)
+            (1, 350)
+        """
+        import bpy
+
+        scene = scene if scene is not None else bpy.context.scene
+        ends = (scene.frame_start, scene.frame_end, *(CoreUtils.keyed_range() or ()))
+        return min(ends), max(ends)
+
+    @staticmethod
+    def frame_rate(scene=None) -> float:
+        """The frames a second *scene* (default: the context's) plays at. Blender keeps it as two
+        numbers, a whole ``fps`` over an ``fps_base``: 29.97 is 30 over 1.001. Where there is no
+        scene to ask (outside Blender), the 24 a new one has.
+
+        Example:
+            >>> CoreUtils.set_frame_rate(29.97)
+            >>> round(CoreUtils.frame_rate(), 3)
+            29.97
+        """
+        if scene is None:
+            try:
+                import bpy
+            except ImportError:
+                return 24.0
+            scene = bpy.context.scene
+        return float(scene.render.fps) / float(scene.render.fps_base) if scene is not None else 24.0
+
+    @staticmethod
+    def set_frame_rate(fps: float, scene=None) -> None:
+        """Have *scene* (default: the context's) play at *fps* frames a second (:meth:`frame_rate`)."""
+        import bpy
+
+        render = (scene if scene is not None else bpy.context.scene).render
+        render.fps = max(1, int(round(fps)))
+        render.fps_base = render.fps / fps
+
+    #: How often a data-block is evaluated at a frame where a driven property of it may be read too
+    #: early (:meth:`frame_player`). Measured in Blender 5.1.2 over a million reads each: once left
+    #: 1,689 of a million a frame behind, twice 6, three times none; on a busy machine, in files
+    #: Blender's exporters wrote, once left about 2 of a hundred and three times 7 of 144,000. In a rig
+    #: of 100 driven bones, in 5.3.1: once left some 23 bones behind in a hundred frames, twice 3 in
+    #: 10,000, three times none in 5,500.
+    SETTLED = 3
+    #: The same for a driven custom property, which slips more the faster the machine evaluates. In
+    #: 5.3.1 on 16 threads once left 7 reads of a hundred a frame behind, and each time more a tenth
+    #: of those: three times 222 of 320,000, four times 13 of 256,000, six times none of 192,000.
+    SETTLED_CUSTOM = 6
+
+    @staticmethod
+    def frame_player(scene=None) -> Callable[..., None]:
+        """How a sampler takes *scene* (default: the context's) to a frame: ``go(frame,
+        subframe=0.0)``. What reads evaluated values frame by frame steps by it, not by
+        ``Scene.frame_set``; what steps the frames itself runs in :meth:`frames_settled`.
+
+        Blender evaluates on several threads, and leaves two orders open
+        (``upstream_patches.KEYED_AND_DRIVEN``, ``DRIVEN_APART``, ``BENT_BEFORE_PLACED``), so a value
+        may be the frame before's:
+
+        - A property that has keys and a driver, muted or not: Blender writes the value it
+          holds back over the one the keys just gave. Each number is given its curve's value
+          before the frame is evaluated, so what is written back is the frame's own.
+        - A driven custom property, or a driven property of a bone, of an object with a driver on
+          anything else (its place, its visibility), muted or not: Blender writes the value it
+          holds back over the one the driver just gave. That data-block is evaluated again at
+          the same frame, with what follows it, :attr:`SETTLED` times in all, :attr:`SETTLED_CUSTOM`
+          where a custom property of its own is among them: each time the held value is more likely
+          the frame's own. So is one of which NLA strips, or keys of what is no number (a rotation
+          mode), play a property that has a driver, as nothing says their value ahead.
+        - A mesh that hangs under a lattice by the parent type that bends it: Blender bends it
+          from where it stood a frame before. It is bent again once the frame is evaluated.
+
+        What has a driver, and what a lattice bends so, is asked here and not at each frame: take a
+        new one after adding or unmuting drivers.
+
+        Example:
+            >>> with CoreUtils.preserved_frame():
+            ...     go = CoreUtils.frame_player()
+            ...     for frame in frames:
+            ...         go(frame)
+        """
+        import bpy
+
+        scene = scene if scene is not None else bpy.context.scene
+        return CoreUtils._player(scene, CoreUtils._settler(scene), CoreUtils._bent_again(scene))
+
+    @staticmethod
+    @contextmanager
+    def frames_played(scene=None):
+        """Yield :meth:`frame_player`'s ``go`` for a run of frames; the frame *scene* was at is back after
+        (:meth:`preserved_frame`).
+
+        An object that is evaluated until a driven property of it is settled is so in a scene that holds it
+        alone, there while the block runs (:meth:`scene_apart`), and *scene* once a frame: of 8,195 objects one
+        was such, and a frame took 1.15 seconds for 0.31. One that is hidden at any frame, which that scene would
+        show all the while, and one it would play otherwise, are settled in *scene*. To make that scene has Blender
+        order all it evaluates anew, some five frames' worth: for a frame or two take a :meth:`frame_player`.
+
+        Example:
+            >>> with CoreUtils.frames_played() as go:
+            ...     for frame in frames:
+            ...         go(frame)
+        """
+        import bpy
+
+        scene = scene if scene is not None else bpy.context.scene
+        settle, again = CoreUtils._settler(scene), CoreUtils._bent_again(scene)
+        early = [owner for owner in settle.early if isinstance(owner, bpy.types.Object) and not owner.hide_viewport and not CoreUtils.plays(owner, "hide_viewport")] if settle is not None else []
+        theirs = CoreUtils._by_their_scene(early)
+        early = [owner for owner in early if owner not in theirs]
+        with CoreUtils.preserved_frame(scene), CoreUtils.scene_apart(early, written=True) if early else nullcontext() as aside:
+            if early:
+                settle.aside, settle.alone = aside, early
+            yield CoreUtils._player(scene, settle, again)
+
+    @staticmethod
+    @contextmanager
+    def frames_settled(scene=None, apart: bool = False):
+        """While the block runs, whatever steps the frames of *scene* (default: the context's),
+        one of Blender's exporters say, reads each as a sampler does by :meth:`frame_player`. What
+        a person set and did not key is theirs again after (:meth:`preserved_unkeyed`).
+
+        Parameters:
+            scene: The scene whose frames are stepped.
+            apart: What steps them evaluates the scene apart from its windows (Blender's USD
+                writer).
+
+        Example:
+            >>> with CoreUtils.frames_settled():
+            ...     bpy.ops.export_scene.fbx(filepath=path)
+        """
+        import bpy
+
+        scene = scene if scene is not None else bpy.context.scene
+        settle, again = CoreUtils._settler(scene, apart), CoreUtils._bent_again(scene)
+        with CoreUtils.preserved_unkeyed(), CoreUtils._round_each_frame(settle, again):
+            yield
+
+    @staticmethod
+    @contextmanager
+    def preserved_unkeyed():
+        """Put back what a person set of what something plays (keys, strips, drivers) and did not
+        key, after a block that walks the timeline: a frame set gives each the value it plays, and
+        the frame set back gives that again, not theirs. With it all else of an animated object's
+        place, pose and shapes, which Blender's glTF writer sets. Around :meth:`preserved_frame`, or
+        what sets the frame back itself; where a tool that only reads or writes a file begins, as a
+        decorator too. Not around one that changes keys for good: what they played is put back.
+
+        Example:
+            >>> with CoreUtils.preserved_unkeyed(), CoreUtils.preserved_frame():
+            ...     CoreUtils.frame_player()(10)
+        """
+        import bpy
+
+        stood = CoreUtils._played_values()
+        try:
+            yield
+        finally:
+            bpy.context.view_layer.update()  # what the block left to play (an NLA switched) would undo it
+            for (owner, path, index), value in stood.items():
+                now = CoreUtils._get_path_value(owner, path, index)
+                if (tuple(now) if isinstance(value, tuple) and now is not None else now) != value:
+                    CoreUtils._set_path_value(owner, path, index, value)
 
     @staticmethod
     @contextmanager
@@ -1406,8 +2390,9 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
 
         Example:
             >>> with CoreUtils.preserved_frame():
+            ...     go = CoreUtils.frame_player()
             ...     for frame in frames:
-            ...         bpy.context.scene.frame_set(frame)
+            ...         go(frame)
         """
         import logging
 
@@ -1420,7 +2405,7 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         finally:
             with ptk.CoreUtils.teardown_guard(logging.getLogger(__name__), "frame"):
                 if (scene.frame_current, scene.frame_subframe) != (frame, subframe):
-                    scene.frame_set(frame, subframe=subframe)
+                    CoreUtils.frame_player(scene)(frame, subframe)
 
     @staticmethod
     def reorder_objects(objects=None, method="name", reverse=False):
@@ -1540,9 +2525,23 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         return len(areas)
 
     @staticmethod
+    def shown_in_view():
+        """A test of an object: whether the 3D view shows it, so in Local View
+        only what is in it. Mirror of mayatk's ``DisplayUtils.shown_in_view``.
+
+        For what a person means by "visible". One test serves one search: it
+        keeps the view layer and the view it began with.
+        """
+        layer = CoreUtils.active_view_layer()
+        view = CoreUtils.get_view3d_context()
+        seen_in = {"viewport": view["area"].spaces.active} if view else {}
+        held = set(layer.objects) if layer else set()
+        return lambda o: o in held and o.visible_get(view_layer=layer, **seen_in)
+
+    @staticmethod
     def get_view3d_context():
-        """Context-override dict targeting the first VIEW_3D area/region, or ``None`` if there is no
-        3D viewport.
+        """Context-override dict targeting the 3D viewport in use, or ``None`` if there is none: the
+        one the caller is in (``context.area``, like Maya's focused panel), else the first.
 
         Region-centric viewport work — ``view3d.*`` ops, popping a native menu over the viewport with
         ``wm.call_menu`` — needs an explicit override when invoked from the Qt marking menu, because the
@@ -1553,20 +2552,24 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         """
         import bpy
 
-        wm = bpy.context.window_manager
-        for win in getattr(wm, "windows", []) or []:
-            screen = win.screen
-            for area in screen.areas:
-                if area.type == "VIEW_3D":
-                    region = next((r for r in area.regions if r.type == "WINDOW"), None)
-                    return {
-                        "window": win,
-                        "screen": screen,
-                        "area": area,
-                        "region": region,
-                        "scene": bpy.context.scene,
-                    }
-        return None
+        context = bpy.context
+        views = [
+            (win, area)
+            for win in getattr(context.window_manager, "windows", None) or []
+            for area in win.screen.areas
+            if area.type == "VIEW_3D"
+        ]
+        if not views:
+            return None
+        here = getattr(context, "area", None)
+        win, area = next((view for view in views if view[1] == here), views[0])
+        return {
+            "window": win,
+            "screen": win.screen,
+            "area": area,
+            "region": next((r for r in area.regions if r.type == "WINDOW"), None),
+            "scene": context.scene,
+        }
 
     @staticmethod
     @contextmanager
@@ -1607,6 +2610,106 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
 
     @staticmethod
     @contextmanager
+    def scene_apart(objects, written: bool = False):
+        """Yield a scene that holds *objects* alone, at the context's scene's frame and rate, gone after. One
+        that is hidden is shown while the block runs, or Blender would work nothing of it out.
+
+        What is worked out in it (a frame gone to by :meth:`frame_player`, an Edit Mode) costs what they
+        and what they stand by do, whatever else the scene they are in holds. What plays there, and where
+        they stand, is not written to the objects: read ``evaluated_get(scene.view_layers[0].depsgraph)``.
+        It is where *written*, as the scene a window shows writes them.
+
+        A driver that reads a property of the scene it is worked out in (Blender's *Context Property*) has no
+        other: in one without that property Blender takes it for broken, till the file is opened again; one that
+        reads a scene by its name has it at the frame that scene is at. Where one of *objects* has such a driver,
+        or hangs on what has one, the scene is the context's own, all of it.
+
+        Example:
+            >>> with CoreUtils.scene_apart([obj]) as scene, CoreUtils.preserved_frame(scene):
+            ...     CoreUtils.frame_player(scene)(10)
+            ...     point = obj.evaluated_get(scene.view_layers[0].depsgraph).matrix_world.translation
+        """
+        import bpy
+
+        now, objects = bpy.context.scene, list(dict.fromkeys(objects))
+        if CoreUtils._by_their_scene(objects):
+            with CoreUtils.evaluable_override(objects), CoreUtils.preserved_frame(now):
+                yield now
+            return
+        scene, silenced, hidden = bpy.data.scenes.new("Apart"), [], [obj for obj in objects if obj.hide_viewport]
+        try:
+            silenced += [CoreUtils._silence(obj, ("hide_viewport",)) for obj in objects]
+            for obj in hidden:
+                CoreUtils.reveal(obj)
+            for name in ("fps", "fps_base", "frame_map_old", "frame_map_new"):
+                setattr(scene.render, name, getattr(now.render, name))
+            scene.frame_set(now.frame_current, subframe=now.frame_subframe)
+            for obj in objects:
+                scene.collection.objects.link(obj)
+            if written:
+                scene.view_layers[0].update()  # which has Blender write what it works out here to them from now on
+            else:
+                scene.frame_set(now.frame_current, subframe=now.frame_subframe)  # so what they stand by is known
+            yield scene
+        finally:
+            bpy.data.scenes.remove(scene)
+            for obj in hidden:
+                with suppress(ReferenceError):  # removed since
+                    obj.hide_viewport = True
+            for speak in silenced:
+                speak()
+
+    #: The data-blocks :meth:`_reading_their_scene` found, while :meth:`drivers_kept` holds.
+    _drivers_kept: Optional[Set[Any]] = None
+
+    @staticmethod
+    @contextmanager
+    def drivers_kept():
+        """While the block runs nobody gives a data-block a driver that reads the scene it is worked out in, so who
+        has one is asked once (:meth:`scene_apart`, of which a landing makes hundreds): of 16,298 drivers that took
+        87 milliseconds."""
+        was, CoreUtils._drivers_kept = CoreUtils._drivers_kept, CoreUtils._reading_their_scene()
+        try:
+            yield
+        finally:
+            CoreUtils._drivers_kept = was
+
+    @staticmethod
+    def _reading_their_scene() -> Set[Any]:
+        """The data-blocks with a driver that reads the scene, or the view layer, it is worked out in, or a scene by name."""
+        import bpy
+
+        if CoreUtils._drivers_kept is not None:
+            return CoreUtils._drivers_kept
+
+        def reads(var) -> bool:
+            return var.type == "CONTEXT_PROP" or any(isinstance(end.id, bpy.types.Scene) for end in var.targets)
+
+        owners = ((held, getattr(owner, "animation_data", None)) for held in CoreUtils.all_ids() for owner in (held, getattr(held, "node_tree", None)))
+        return {held for held, ad in owners if ad is not None and any(reads(var) for fc in ad.drivers for var in fc.driver.variables)}
+
+    @staticmethod
+    def _by_their_scene(objects) -> Set[Any]:
+        """Those of *objects* that have such a driver (:meth:`_reading_their_scene`), or hang on what has one."""
+        import bpy
+
+        found = set(CoreUtils._reading_their_scene())
+        users, left = bpy.data.user_map() if found else {}, list(found)
+        while left:
+            more = {user for user in users.get(left.pop(), ()) if not isinstance(user, bpy.types.Scene)} - found  # a scene holds each, and hangs on none
+            found |= more
+            left += more
+        return found.intersection(objects)
+
+    @staticmethod
+    def evaluate(objects) -> None:
+        """Have Blender work out where *objects* are now, with what they stand by, as ``ViewLayer.update``
+        does, hidden or not, and nothing else of the scene (:meth:`scene_apart`)."""
+        with CoreUtils.scene_apart(objects, written=True):
+            pass
+
+    @staticmethod
+    @contextmanager
     def edit_mode(objects):
         """Yield with *objects* -- and only them -- in Edit Mode; restore on exit.
 
@@ -1618,8 +2721,13 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
         per-object loop would apply it N times to each (Reverse on two curves =
         double-reverse). On exit, Object Mode is restored first, then the prior
         selection, the prior active object and ITS prior mode (when it still
-        exists: the body may have removed it). A restore failure never masks the
+        exists: the body may have removed it), and each object that was edited, no
+        other, is in Edit Mode again. A restore failure never masks the
         body's own result.
+
+        What is hidden, or in an excluded collection, is shown while the block runs
+        (:meth:`_operating_on`); what a library holds, or cannot be selected even then,
+        is left out, and said.
 
         The whole block runs under :func:`window_context_override`: ``mode_set``
         and the operators a caller runs inside poll screen context, which is dead
@@ -1633,13 +2741,13 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
             (list): The objects in Edit Mode.
 
         Raises:
-            RuntimeError: Edit Mode could not be entered (a hidden or linked
-                object); the prior state is restored before it propagates.
+            RuntimeError: None of *objects* can be edited; the prior state is
+                restored before it propagates.
         """
         import bpy
 
         objects = [o for o in objects if o is not None]
-        with CoreUtils.window_context_override():
+        with CoreUtils.window_context_override(), _CoreUtilsInternal._edits_left():
             # Captured INSIDE the override, as ``_object_mode`` does: without a
             # window the context's view layer is the scene's default, not the
             # window's the operators below act on -- so a multi-layer scene
@@ -1653,14 +2761,18 @@ class CoreUtils(ptk.CoreUtils, _CoreUtilsInternal):
             try:
                 if prior_mode != "OBJECT":
                     bpy.ops.object.mode_set(mode="OBJECT")
-                CoreUtils.select(objects)
-                if objects:
-                    bpy.ops.object.mode_set(mode="EDIT")
-                yield objects
+                with _CoreUtilsInternal._operating_on(objects, "edit_mode") as taken:
+                    if taken:
+                        bpy.ops.object.mode_set(mode="EDIT")
+                    elif objects:
+                        raise RuntimeError(f"None of these can be edited: {', '.join(o.name for o in objects)}.")
+                    try:
+                        yield taken
+                    finally:  # before what was hidden is hidden again
+                        if getattr(view_layer.objects.active, "mode", "OBJECT") != "OBJECT":
+                            bpy.ops.object.mode_set(mode="OBJECT")
             finally:
                 try:
-                    if getattr(view_layer.objects.active, "mode", "OBJECT") != "OBJECT":
-                        bpy.ops.object.mode_set(mode="OBJECT")
                     alive = set(_CoreUtilsInternal._layer_objects(view_layer))
                     CoreUtils.select(o for o in prior_selection if o in alive)
                     if prior_active is not None and prior_active in alive:

@@ -15,6 +15,8 @@ Run blendertk's suites in a Blender of the tooling's own, and write a new one.
 | `tests/test_*.py` | one suite per production module | `run_tests.py`, found by glob |
 | `tests/blender_smoke_test.py` | the bootstrap and public-surface smoke test | with the suites |
 | `tests/*_gui_check.py`, `tests/*_live_e2e.py` | GUI and end-to-end scripts | by hand only, never found |
+| `tests/trials.py` | the scene tools held to `btk.Trial`, one line each | by `test_trial.py` |
+| `tests/scene_states.py` | an object put in an awkward state: linked, put away, hidden for good, played by something | imported by suites |
 | `tests/temp_tests/` | scratch: repro scripts, saved `.blend`s, renders | ad hoc |
 
 ## Steps
@@ -26,7 +28,7 @@ python run_tests.py                       # every suite (updates the README badg
 python run_tests.py bevel xform_utils     # named suites (the test_ prefix optional; no badge)
 python run_tests.py --list                # the suites it finds
 python run_tests.py --reuse               # in a kept background Blender (faster; a fresh run is the reference)
-python run_tests.py --suite-timeout 900   # the per-suite kill timer (600 s by default)
+python run_tests.py --suite-timeout 900   # the per-suite kill timer (600 s by default; a suite that runs longer names its own in SUITE_TIMEOUTS)
 python run_tests.py --no-badge            # no README badge update
 ```
 
@@ -59,7 +61,8 @@ print(f"===RESULT: {'PASS' if ok else 'FAIL'}=== "
 
 A new `test_*.py` is found with no registration. Name it as mayatk's suite for the same module, so parity stays
 mechanical. A suite cleans up what it writes under `tests/temp_tests/`; repro and debug scripts live there, never in
-a suite. A unittest-based suite (`test_cancel_provider.py`) turns its `TestResult` into the same lines and sentinel.
+a suite. A `unittest` suite (`test_click_debugger.py`) ends on `report_suite(__name__)` of `run_tests.py`, which runs
+its tests and prints the sentinel.
 
 ## Check it worked
 

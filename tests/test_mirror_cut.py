@@ -6,7 +6,7 @@ import sys, os, traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MONO = os.path.dirname(REPO)
-for p in (REPO, os.path.join(MONO, "pythontk")):
+for p in (HERE, REPO, os.path.join(MONO, "pythontk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -17,6 +17,7 @@ def check(name, cond, detail=""):
 try:
     import bpy
     import blendertk as btk
+    from scene_states import PLAYS_ABOUT_ITS_ORIGIN, PLAYS_OTHERWISE, linked, tried
 
     def reset():
         bpy.ops.object.select_all(action="DESELECT")
@@ -55,12 +56,13 @@ try:
     outward = all(p.normal.dot(p.center - center) > 0 for p in m.data.polygons)
     check("mirror -1 winding fixed (normals outward)", outward)
 
-    # ---- mirror -1 delete_original removes the source
+    # ---- mirror -1 delete_original: the copy takes the source's place, and its name
     reset()
     o = cube_at(x=2.0)
     name = o.name
-    btk.mirror(o, axis="x", pivot="world", mergeMode=-1, delete_original=True)
-    check("mirror -1 delete_original removes source", name not in bpy.data.objects)
+    m = btk.mirror(o, axis="x", pivot="world", mergeMode=-1, delete_original=True)[0]
+    check("mirror -1 delete_original replaces the source", [m] == list(bpy.data.objects) and m.name == name
+          and max(world_xs(m)) <= -0.99)
 
     # ---- mirror mergeMode=0 (same mesh, unwelded): face/vert counts double
     reset()
@@ -363,14 +365,14 @@ try:
     ox = o.matrix_world.translation.x
     check("merge center_pivot=False keeps origin (x~2)", abs(ox - 2.0) < 1e-4, f"origin x {ox:.3f}")
 
-    # separate: the NEW half centers on ITSELF; the SOURCE origin is left untouched
+    # separate: the NEW half's origin is the image of its source's (test_mirrored_copies); the SOURCE's stays
     reset()
     o = cube_at(x=2.0)  # origin at x=2
     src_x = o.matrix_world.translation.x
     created = btk.mirror(o, axis="x", pivot="world", mergeMode=-1)  # new spans -3..-1
     m = created[0]
     mx = m.matrix_world.translation.x
-    check("separate centers new half on itself (x~-2)", abs(mx + 2.0) < 1e-4, f"new origin x {mx:.3f}")
+    check("separate mirrors the origin (x~-2)", abs(mx + 2.0) < 1e-4, f"new origin x {mx:.3f}")
     check("separate leaves source origin untouched (x~2)",
           abs(o.matrix_world.translation.x - src_x) < 1e-4, f"src origin x {o.matrix_world.translation.x:.3f}")
 
@@ -399,6 +401,252 @@ try:
     btk.cut_along_axis(o, axis="x", pivot="center", amount=1, delete=True)  # trims a half
     check("plain cut leaves origin untouched (x~0)", abs(o.matrix_world.translation.x) < 1e-4,
           f"origin x {o.matrix_world.translation.x:.3f}")
+
+
+    # ---- an instance keeps both its halves when its twin is made symmetric
+    reset()
+    o = cube_at()
+    twin = bpy.data.objects.new("twin", o.data)
+    bpy.context.scene.collection.objects.link(twin)
+    twin.location.x = 9
+    for v in o.data.vertices:
+        v.co.x += 3.0 if v.co.x > 0 else 0.0  # -1..4: the kept half is -1..1.5
+    bpy.context.view_layer.update()
+    btk.cut_along_axis(o, axis="x", pivot="object", amount=1, delete=True, mirror=True)
+    xs = [v.co.x for v in twin.data.vertices]
+    check("symmetrize: the instance beside it stays whole", len(xs) == 8 and abs(max(xs) - 4.0) < 1e-4, xs)
+
+    # ---- mirrored where no view shows it: Blender does not evaluate it, so where it stands is worked out
+    def excluded_cube():
+        reset()
+        o = cube_at(x=3.0)
+        bpy.context.view_layer.update()
+        o.location.x = 5.0  # moved since it was last evaluated
+        away = bpy.data.collections.new("away")
+        bpy.context.scene.collection.children.link(away)
+        for home in list(o.users_collection):
+            home.objects.unlink(o)
+        away.objects.link(o)
+        bpy.context.view_layer.layer_collection.children[away.name].exclude = True
+        return o, away
+
+    for label, tool in (
+        ("mirror", lambda o: btk.mirror(o, axis="x", pivot="world")),
+        ("mirror_instance", lambda o: btk.EditUtils.mirror_instance(o, axis="x", pivot="world")),
+    ):
+        o, away = excluded_cube()
+        try:
+            new = tool([o])[0]
+            xs = [(new.matrix_basis @ v.co).x for v in new.data.vertices]
+            got = (round(min(xs), 3), round(max(xs), 3), [c.name for c in new.users_collection])
+        except Exception as e:
+            got = f"raised {type(e).__name__}: {e}"
+        check(f"{label}: an object in an excluded collection", got == (-6.0, -4.0, [away.name]), got)
+
+    # ---- a cut and a symmetrize give as many vertices however large the units are: a scene in
+    # centimeters holds numbers a hundred times as large, and their rounding with them
+    from mathutils import Euler, Matrix
+
+    def halved(size, **options):
+        """The vertices left of a turned, off-pivot box of 3 x 3 x 3 faces a side, *size* units to a meter."""
+        reset()
+        o = cube_at()
+        btk.EditUtils.subdivide_mesh([o], cuts=2)
+        o.data.transform(Matrix.Diagonal((size, size / 2, 1.5 * size, 1)))
+        o.data.transform(Matrix.Translation((-3.1 * size, 0.7 * size, 2.3 * size)))
+        o.matrix_world = Euler((0.17, 0.35, 0.5)).to_matrix().to_4x4() @ Matrix.Diagonal((2, 1, 1, 1))
+        bpy.context.view_layer.update()
+        btk.cut_along_axis(o, delete=True, **options)
+        return len(o.data.vertices)
+
+    for options in ({}, {"mirror": True}, {"axis": "-z", "mirror": True}):
+        got = [halved(size, **options) for size in (1, 100)]
+        check(f"cut and delete {options}: the same in centimeters", got[0] == got[1], got)
+
+    # ---- each shape of a mesh is mirrored as the mesh is
+    def shaped(x):
+        """A 2 m cube around *x* with a shape 1 m wider on its +X side."""
+        o = cube_at(x=x)
+        o.shape_key_add(name="Basis")
+        widen = o.shape_key_add(name="widen", from_mix=False)
+        for point in widen.data:
+            point.co.x += point.co.x > 0
+        widen.value, o.active_shape_key_index = 0.0, 1
+        return o
+
+    def spans(o, name):
+        return sorted({round((o.matrix_world @ p.co).x, 3) for p in o.data.shape_keys.key_blocks[name].data})
+
+    for label, tool, basis, widen in (
+        ("mirror, separate", lambda o: btk.mirror(o, axis="x", pivot="world")[0], [-4, -2], [-5, -2]),
+        ("mirror, merged", lambda o: btk.mirror(o, axis="x", pivot="world", mergeMode=0)[0], [-4, -2, 2, 4], [-5, -2, 2, 5]),
+        ("symmetrize", lambda o: btk.cut_along_axis(o, axis="-x", pivot="center", delete=True, mirror=True) or o, [2, 3, 4], [1, 3, 5]),
+    ):
+        reset()
+        o = shaped(3.0)
+        try:
+            made = tool(o)
+            bpy.context.view_layer.update()
+            got = [spans(made, name) for name in ("Basis", "widen")]
+        except Exception as e:
+            got = f"raised {type(e).__name__}: {e}"
+        check(f"{label}: a shape is mirrored with the mesh", got == [basis, widen], got)
+
+    # ---- the custom normals of a mesh are mirrored with it, and stay as they are on the half that was
+    import numpy as np
+
+    def normals_off(place, tool):
+        """How far, in degrees, the worst normal of what *tool* made of a sphere in *place* points from
+        where it did, or from its mirror image where the mesh is."""
+        reset()
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=12, ring_count=8)
+        o = bpy.context.active_object
+        o.matrix_world = place
+        bpy.context.view_layer.update()
+
+        def pointing(at):
+            """The normals the sphere is given, none its faces', at world points *at* of it."""
+            local = (at - np.array(place)[:3, 3]) @ np.linalg.inv(np.array(place)[:3, :3]).T
+            normals = (local * (1, 1, 3)) @ np.linalg.inv(np.array(place)[:3, :3])
+            return normals / np.linalg.norm(normals, axis=1, keepdims=True)
+
+        def corners(obj, name):
+            values = np.empty(len(obj.data.loops) * 3, dtype=np.float32)
+            if name == "normal":
+                obj.data.corner_normals.foreach_get("vector", values)
+                normals = values.reshape(-1, 3) @ np.linalg.inv(np.array(obj.matrix_world)[:3, :3])
+                return normals / np.linalg.norm(normals, axis=1, keepdims=True)
+            at = [obj.matrix_world @ obj.data.vertices[loop.vertex_index].co for loop in obj.data.loops]
+            return np.array(at, dtype=float)
+
+        local = pointing(corners(o, "at")) @ np.array(place)[:3, :3]
+        o.data.normals_split_custom_set((local / np.linalg.norm(local, axis=1, keepdims=True)).tolist())
+        made = tool(o)
+        bpy.context.view_layer.update()
+        at, now = corners(made, "at"), corners(made, "normal")
+        flip = np.where((at[:, :1] < 0) & (np.array(place)[0, 3] > 3), -1, 1) * [[1, 0, 0]] + [[0, 1, 1]]
+        dots = (now * pointing(at * flip) * flip).sum(axis=1).clip(-1, 1)
+        return round(float(np.degrees(np.arccos(dots.min()))), 2)
+
+    turned = Matrix.Translation((1, 2, 3)) @ Euler((0.3, 0.2, 0.7)).to_matrix().to_4x4() @ Matrix.Diagonal((2, 1, 1.5, 1))
+    away = Matrix.Translation((4, 0, 0)) @ Euler((0.3, 0.2, 0.7)).to_matrix().to_4x4()
+    for label, place, tool in (
+        ("symmetrize", turned, lambda o: btk.cut_along_axis(o, axis="x", axis_frame="object", delete=True, mirror=True) or o),
+        ("mirror, merged", away, lambda o: btk.mirror(o, axis="x", pivot="world", mergeMode=0)[0]),
+        ("mirror, welded", away, lambda o: btk.mirror(o, axis="x", pivot="world", mergeMode=1)[0]),
+        ("mirror, separate", away, lambda o: btk.mirror(o, axis="x", pivot="world")[0]),
+        ("mirror_instance", away, lambda o: btk.mirror_instance(o, axis="x", pivot="world")[0]),
+    ):
+        off = normals_off(place, tool)
+        check(f"{label}: custom normals are mirrored with the mesh", off < 0.1, f"{off} degrees off")
+
+    # ---- a mirrored copy has no animation: its source's would put it back on its source
+    reset()
+    o = cube_at(x=2.0)
+    for frame, x in ((1, 2.0), (10, 4.0)):
+        o.location.x = x
+        o.keyframe_insert("location", frame=frame)
+    holder = bpy.data.objects.new("holder", None)
+    holder.location.x = 3.0
+    bpy.context.scene.collection.objects.link(holder)
+    held = cube_at(x=7.0, y=10)
+    held.constraints.new("COPY_LOCATION").target = holder
+    bpy.context.scene.frame_set(1)
+    for label, tool in (("mirror_instance", btk.mirror_instance), ("mirror, separate", btk.mirror)):
+        copies = tool([o, held], axis="x", pivot="world")
+        for frame in (5, 1):
+            bpy.context.scene.frame_set(frame)
+        got = [round(sum((c.matrix_world @ v.co).x for v in c.data.vertices) / 8, 3) for c in copies]
+        check(f"{label}: the copies stay mirrored as time goes on", got == [-2, -3], got)
+        check(f"{label}: and have no animation of their own", not any(c.animation_data and c.animation_data.action for c in copies))
+
+    # ---- the origin of a result is centered, but where something plays about it: the result would move
+    for label, tool in (
+        ("mirror, merged", lambda o: btk.mirror(o, axis="x", pivot="world", mergeMode=0)),
+        ("symmetrize", lambda o: btk.cut_along_axis(o, axis="x", delete=True, mirror=True)),
+    ):
+        for playing, hold in {**PLAYS_ABOUT_ITS_ORIGIN, **PLAYS_OTHERWISE}.items():
+            reset()
+            o = cube_at(x=2.0)
+            o.data.transform(Matrix.Translation((0.5, 0, 0)))
+            hold(o)
+            bpy.context.scene.frame_set(1)
+            was = tuple(o.location)
+            tool(o)
+            left = tuple(o.location) == was
+            check(f"{label}: the origin of one with {playing} stays: {playing in PLAYS_ABOUT_ITS_ORIGIN}",
+                  left == (playing in PLAYS_ABOUT_ITS_ORIGIN), tuple(o.location))
+
+    # ---- a full copy plays none of its source's shape keys, and shares no action with it
+    reset()
+    o = cube_at(x=2.0)
+    o.shape_key_add(name="Basis")
+    raised = o.shape_key_add(name="raised")
+    raised.value = 0.5
+    raised.keyframe_insert("value", frame=1)
+    copy = btk.mirror(o, axis="x", pivot="world")[0]
+    check("mirror -1: the copy has the shape keys, without their animation",
+          copy.data.shape_keys.animation_data is None and copy.data.shape_keys.key_blocks["raised"].value == 0.5)
+    check("mirror -1: the source keeps its own", o.data.shape_keys.animation_data.action is not None)
+
+    # ---- an object flattened to nothing has no way back to its own points: it is left out, and named
+    for label, tool in (
+        ("mirror", lambda pair: btk.mirror(pair, axis="x", pivot="world")),
+        ("mirror, merged", lambda pair: btk.mirror(pair, axis="x", pivot="world", mergeMode=1)),
+        ("cut_along_axis", lambda pair: btk.cut_along_axis(pair, axis="x")),
+        ("symmetrize", lambda pair: btk.cut_along_axis(pair, axis="x", delete=True, mirror=True)),
+    ):
+        reset()
+        flat, rest = cube_at(x=0), cube_at(x=6)
+        flat.name, flat.scale.z = "flat", 0
+        twin = flat.copy()
+        bpy.context.scene.collection.objects.link(twin)
+        bpy.context.view_layer.update()
+        said = tried(tool, [flat, rest])
+        check(f"{label}: a flattened object is left out, its link kept, and named",
+              flat.data == twin.data and len(flat.data.vertices) == 8 and "flat" in said and "raised" not in said, said)
+        check(f"{label}: the rest is done", len(rest.data.vertices) > 8 or len(bpy.data.objects) == 4)
+
+    # ---- what a library holds is no result of a merge, and keeps its mesh
+    reset()
+    theirs, ours = cube_at(x=2.0), cube_at(x=6.0)
+    theirs.name = "theirs"
+    theirs = linked(theirs)
+    got = []
+    said = tried(lambda: got.extend(btk.mirror([theirs, ours], axis="x", pivot="world", mergeMode=1)))
+    check("mirror, merged: a linked object is left out of what comes back, and named",
+          got == [ours] and "theirs" in said and "raised" not in said, (got, said))
+
+    # ---- nor is the origin of a mesh centered where a linked duplicate would move
+    reset()
+    o = cube_at(x=2.0)
+    twin = o.copy()
+    bpy.context.scene.collection.objects.link(twin)
+    PLAYS_ABOUT_ITS_ORIGIN["a Copy Location"](twin)
+    from blendertk.xform_utils._xform_utils import XformUtils
+    o.data.transform(Matrix.Translation((0.5, 0, 0)))
+    bpy.context.view_layer.update()
+    was = tuple(o.location), world_xs(twin)
+    XformUtils._center_if_still([o])
+    check("centered: not the mesh a held linked duplicate draws too", (tuple(o.location), world_xs(twin)) == was)
+
+    # ---- each is one undo step, as its mayatk twin is
+    from blendertk.core_utils._core_utils import CoreUtils, _CoreUtilsInternal
+
+    steps, real_push = [], CoreUtils.__dict__["undo_push"]
+    # What is pushed inside an open chunk is no step: the real one's rule.
+    CoreUtils.undo_push = staticmethod(lambda message="": _CoreUtilsInternal._undo_chunks or steps.append(message))
+    for label, tool in (
+        ("mirror", lambda o: btk.mirror(o, axis="x", pivot="world")),
+        ("mirror_instance", lambda o: btk.mirror_instance(o, axis="x", pivot="world")),
+        ("cut_along_axis", lambda o: btk.cut_along_axis(o, axis="x", delete=True, mirror=True)),
+    ):
+        reset()
+        o = cube_at(x=3.0)
+        del steps[:]
+        tool(o)
+        check(f"{label}: is one undo step", steps == [label], steps)
+    CoreUtils.undo_push = real_push
 
 except Exception:
     traceback.print_exc()

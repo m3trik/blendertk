@@ -67,7 +67,7 @@ try:
 
     import blendertk as btk
     from blendertk.light_utils._light_utils import LightUtils
-    from blendertk.light_utils.lightmap_baker.web_export import LightmapWebExport
+    from blendertk.env_utils.web_export import LightmapWebExport
 
     # --- fixture lights from geometry -------------------------------------
     bpy.ops.object.select_all(action="SELECT")
@@ -498,9 +498,8 @@ try:
             str(manifest_token)[:120],
         )
         check(
-            "...and stamps the record on the scene for the export, as JSON text",
-            isinstance(bpy.context.scene.get(KEY), str)
-            and json.loads(bpy.context.scene[KEY]) == manifest_token,
+            "...and leaves the scene as it is",
+            KEY not in bpy.context.scene,
         )
         web.export_glb(
             glb_path, objects=[floor], manifest=manifest_token, texture_max_size=None
@@ -522,27 +521,30 @@ try:
     # The file is stated as every deliverable states itself (finish_glb): the
     # record the native exporter wrote into the first scene's extras, as JSON
     # text, rides the ROOT's as an object -- the FBX route's record, entry for
-    # entry, its lengths in the native writer's unit.
-    manifest = (gltf.get("extras") or {}).get(KEY)
+    # entry, its lengths in the native writer's unit (without the ids, which are
+    # new in every file).
+    by_name = ptk.SceneRecords.LIGHTMAPS.without_ids
+    manifest = by_name((gltf.get("extras") or {}).get(KEY))
     check(
         "the record rides in the file's ROOT extras, as an object",
         isinstance(manifest, dict)
         and manifest.get("version") == ptk.SceneRecords.LIGHTMAPS.version,
         manifest,
     )
+    check("...with no path of the scene's", ptk.RecordSpec.PATH + '"' not in json.dumps(gltf))
     check(
         "...not in the scene's, where the native exporter wrote it",
         KEY not in ((gltf.get("scenes") or [{}])[0].get("extras") or {}),
     )
     from blendertk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
 
-    fbx_route = LightmapRecords._record().payload
+    fbx_route = by_name(LightmapRecords._record().payload)
     check(
         "...as it stands: the FBX route's record, entry for entry, labelled in the "
         "native writer's unit",
         isinstance(manifest, dict)
         and manifest.get("objects") == fbx_route.get("objects")
-        and manifest == manifest_token
+        and manifest == by_name(manifest_token)
         and ptk.SceneRecords.problems(ptk.SceneRecords.LIGHTMAPS, manifest) == [],
         (manifest, fbx_route),
     )
@@ -800,9 +802,8 @@ try:
         node_copies(gltf),
     )
     check(
-        "...and no note: the carrier did not ship, so the file claims no "
-        "approved scene",
-        ptk.HandoffRecord.glb_note(gltf) is None,
+        "...and the note its records imply, at its head",
+        (ptk.HandoffRecord.glb_note(gltf) or {}).get("version") == ptk.SceneRecords.HANDOFF.version,
         ptk.HandoffRecord.glb_note(gltf),
     )
     check(
@@ -820,7 +821,7 @@ try:
             filepath=direct_glb, export_format="GLB", export_extras=True
         )
     dgltf = glb_json(direct_glb)
-    dblock = (dgltf.get("extras") or {}).get(KEY)
+    dblock = by_name((dgltf.get("extras") or {}).get(KEY))
     dentry, dview = floor_map(dgltf)
     check(
         "a direct export inside wired_for_export(glb_path=) states it once too: "
@@ -857,6 +858,8 @@ try:
         dhandoff and [(r.get("part"), r.get("data")) for r in dhandoff.get("assembly", [])],
     )
     draw = ptk.MeshConvert.GlbEdit.read(direct_glb, records=False).gltf
+    # Records are text there: a key of theirs is quoted with a backslash before it.
+    check("...with no path of the scene's", not re.search(r'_path\\*"', json.dumps(draw)))
     dcarriers = [n for n in draw.get("nodes", []) if n.get("name") == "data_export"]
     check(
         "...and its records ride one data_export node, each its JSON text, as "
@@ -869,7 +872,7 @@ try:
     check(
         "...and the record it carries is the native one (the writer's unit), not "
         "the carrier's",
-        isinstance(dblock, dict) and dblock == web.native_record(),
+        isinstance(dblock, dict) and dblock == by_name(web.native_record()),
         (dblock, web.native_record()),
     )
     check("...and the scene is left as found", not scene_left_as_found())
@@ -1596,8 +1599,9 @@ try:
         not node_copies(ub),
         node_copies(ub),
     )
-    # A caller whose export raised gets nothing finished: the file stays as the
-    # exporter left it, as in the baked branch.
+    # A caller whose export raised gets no file: as Blender's writer left it, it
+    # holds what is private to the scene (2026-12-25). The one that was there stays,
+    # whichever step failed (2026-12-26).
     ub_raised = os.path.join(tmp_dir, "unbaked_raised.glb")
     try:
         with LightmapWebExport().wired_for_export(glb_path=ub_raised):
@@ -1607,13 +1611,219 @@ try:
             raise RuntimeError("the export failed after writing")
     except RuntimeError:
         pass
-    ub_r = glb_json(ub_raised)
-    check(
-        "...but an export that raised finishes nothing",
-        "handoff" not in (ub_r.get("extras") or {})
-        and any(n.get("name") == DataNodes.EXPORT for n in ub_r.get("nodes", [])),
-        sorted(ub_r.get("extras") or {}),
+    check("...but an export that raised leaves no file", not os.path.exists(ub_raised))
+    ub_kept = []
+    for ub_step in ("before the write", "in the last step"):
+        shutil.copyfile(ub_glb, ub_raised)
+        try:
+            if ub_step == "before the write":
+                with LightmapWebExport().wired_for_export(glb_path=ub_raised):
+                    raise RuntimeError("the export failed before writing")
+            with mock.patch.object(ptk.MeshConvert, "finish_glb", side_effect=ValueError("not finished")):
+                LightmapWebExport().export_glb(ub_raised)
+        except (RuntimeError, ValueError):
+            ub_kept.append(os.path.exists(ub_raised))
+    check("...and leaves the one that was there", ub_kept == [True, True], ub_kept)
+
+    # --- no private record in any GLB (2026-12-25) -------------------------
+    # Every record SceneRecords declares private, where a file can hold them:
+    # the scene's group, the older top-level keys and Empty, a second scene. The
+    # native exporter writes them all into the extras, machine folders included.
+    pv_folder = "C:/a/private/folder"
+    pv_keys = [spec.key for spec in ptk.SceneRecords.private()]
+    pv_held = {key: pv_folder for key in pv_keys}
+    pv_scene = bpy.context.scene
+    pv_scene[DataNodes.INTERNAL] = pv_held
+    for pv_key in DataNodes._LEGACY_SCENE_KEYS:
+        pv_scene[pv_key] = pv_folder
+    pv_scene["theirs"] = "kept"
+    pv_empty = bpy.data.objects.new(f"{DataNodes.INTERNAL}.001", None)
+    pv_scene.collection.objects.link(pv_empty)
+    for pv_key in pv_keys:
+        pv_empty[pv_key] = pv_folder
+    pv_other = bpy.data.scenes.new("Other")
+    pv_other[DataNodes.INTERNAL] = pv_held
+
+    def pv_state():
+        return (
+            [
+                (
+                    s.name,
+                    {
+                        k: v.to_dict() if hasattr(v, "to_dict") else v
+                        for k, v in s.items()
+                        if k not in DataNodes._LEGACY_SCENE_KEYS  # any write folds them into the group
+                    },
+                )
+                for s in bpy.data.scenes
+            ],
+            sorted((o.name, sorted(o.keys())) for o in bpy.data.objects),
+        )
+
+    def pv_wired(path):
+        with LightmapWebExport().wired_for_export(glb_path=path):
+            bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", export_extras=True)
+
+    pv_before = pv_state()
+    for pv_name, pv_write in (
+        ("Export Scene", lambda p: btk.EnvUtils.export_scene(p, "glb")),
+        ("the web export", lambda p: LightmapWebExport().export_glb(p)),
+        ("a caller's own export", pv_wired),
+    ):
+        pv_path = os.path.join(tmp_dir, "private.glb")
+        pv_write(pv_path)
+        pv_raw = json.dumps(ptk.MeshConvert.GlbEdit.read(pv_path, records=False).gltf)
+        pv_found = [key for key in pv_keys if f'"{key}"' in pv_raw]
+        check(
+            f"{pv_name}: its GLB holds no private record",
+            not pv_found and pv_folder not in pv_raw and DataNodes.INTERNAL not in pv_raw,
+            pv_found,
+        )
+        pv_gltf = glb_json(pv_path)
+        check(
+            f"{pv_name}: a person's own scene property and the records that ship are there",
+            any((s.get("extras") or {}).get("theirs") == "kept" for s in pv_gltf["scenes"])
+            and "audio" in (pv_gltf.get("extras") or {}),
+            [pv_gltf["scenes"], sorted(pv_gltf.get("extras") or {})],
+        )
+    check("...and the scene is as it was", pv_state() == pv_before, (pv_before, pv_state()))
+
+    # --- the images a shadow rig's record names ride the native GLB (2026-12-25) ---
+    # Bug: only the FBX route embedded them, so a reader of a GLB Blender wrote
+    # had the record and no image to draw. The rig's images lie in another
+    # project; other images of those names in this one are not its own.
+    from blendertk.rig_utils.shadow_rig import ShadowRig
+
+    sg_first, sg_second = (f"{tmp_dir}/{n}".replace("\\", "/") for n in ("First", "Second"))
+    for sg_root in (sg_first, sg_second):
+        os.makedirs(f"{sg_root}/scenes")
+        ptk.Workspace.create(sg_root)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.wm.save_as_mainfile(filepath=f"{sg_first}/scenes/source.blend")
+    bpy.ops.mesh.primitive_cube_add(location=(0, 0, 1))
+    bpy.context.object.name = "Box"
+    bpy.context.view_layer.update()
+    ShadowRig.create(
+        [bpy.data.objects["Box"]], texture_res=32, rig_type="horizon", horizon_size=16, horizon_spans=2
     )
+    sg_images = os.path.dirname(ShadowRig.HOST.bound_map(ShadowRig.find_shadow_planes()[0]))
+    bpy.ops.wm.save_as_mainfile(filepath=f"{sg_first}/scenes/source.blend")
+    sg_maps = {}
+    for sg_name in ("Box_shadow.png", "Box_horizon.png"):
+        with open(f"{sg_images}/{sg_name}", "rb") as fh:
+            sg_maps[sg_name] = fh.read()
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.wm.save_as_mainfile(filepath=f"{sg_second}/scenes/shot.blend")
+    with bpy.data.libraries.load(f"{sg_first}/scenes/source.blend", link=True) as (sg_from, sg_to):
+        sg_to.objects = list(sg_from.objects)
+    for sg_obj in sg_to.objects:
+        bpy.context.scene.collection.objects.link(sg_obj)
+    bpy.context.view_layer.update()
+    sg_here = ShadowRig.HOST.texture_dir()
+    os.makedirs(sg_here, exist_ok=True)
+    for sg_name in sg_maps:
+        sg_image = bpy.data.images.new("sg_other", 8, 8)
+        sg_image.filepath_raw, sg_image.file_format = f"{sg_here}/{sg_name}", "PNG"
+        sg_image.save()
+        bpy.data.images.remove(sg_image)
+    for sg_label, sg_write in (
+        ("Export Scene", lambda p: btk.EnvUtils.export_scene(p, "glb")),
+        ("the web export", lambda p: LightmapWebExport().export_glb(p)),
+        ("a caller's own export", pv_wired),
+    ):
+        sg_path = os.path.join(tmp_dir, "shadow.glb")
+        sg_write(sg_path)
+        with open(sg_path, "rb") as fh:
+            sg_data = fh.read()
+        sg_lost = [name for name, held in sg_maps.items() if held not in sg_data]
+        check(f"{sg_label}: its GLB holds the images its shadow rig reads", not sg_lost, sg_lost)
+
+    # --- a native GLB states what the scene says now, as every write does (2026-12-25) ---
+    # Bug: it shipped the carrier as last stored, and the lightmaps of marked objects
+    # alone: one of a delivery opened again, which holds no markers, named maps it did
+    # not hold.
+    from blendertk.light_utils.lightmap_baker.lightmap_records import LightmapRecords
+
+    now_root = os.path.join(tmp_dir, "Now")
+    os.makedirs(now_root)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(now_root, "now.blend"))
+    now_scene = bpy.context.scene
+    now_map = os.path.join(LightmapRecords.search_dirs()[0], "now_lm.png")
+    os.makedirs(os.path.dirname(now_map), exist_ok=True)
+    now_image = bpy.data.images.new("now_lm", 8, 8)
+    now_image.filepath_raw, now_image.file_format = now_map, "PNG"
+    now_image.save()
+    bpy.data.images.remove(now_image)
+    for now_i, now_name in enumerate(("Wall", "Floor")):
+        bpy.ops.mesh.primitive_cube_add(size=1, location=(3 * now_i, 0, 0))
+        now_cube = bpy.context.active_object
+        now_cube.name = now_name
+        now_cube.data.uv_layers.new(name="lightmap")
+        now_cube[ptk.LightmapRecord.MARKER] = json.dumps(
+            {"map": "now_lm.png", "scaleOffset": [0.5, 0.5, 0.5 * now_i, 0], "uv_set": "lightmap", "uv": 1}
+        )
+    now_scene.render.fps = 24
+    LightmapRecords.refresh_export_metadata()
+    with btk.FbxUtils.export_prepared(btk.FbxUtils.export_context()):
+        pass
+    for now_name in ("Wall", "Floor"):  # as a delivery opened again: its records, no marker
+        del bpy.data.objects[now_name][ptk.LightmapRecord.MARKER]
+    now_scene.render.fps = 30
+    now_scene.frame_start, now_scene.frame_end = 1, 10
+    bpy.data.objects["Wall"].keyframe_insert("location", frame=1)
+    bpy.data.objects["Wall"].location.z = 1.0
+    bpy.data.objects["Wall"].keyframe_insert("location", frame=10)
+    now_stored = DataNodes.values(ptk.Scope.DELIVERABLE)
+    for now_label, now_write, now_lit in (
+        ("Export Scene", lambda p: btk.EnvUtils.export_scene(p, "glb"), ["Floor", "Wall"]),
+        ("the web export", lambda p: LightmapWebExport().export_glb(p), ["Floor", "Wall"]),
+        ("a caller's own export", pv_wired, ["Floor", "Wall"]),
+        (
+            "the web export of some objects",
+            lambda p: LightmapWebExport().export_glb(
+                p, objects=["Floor", DataNodes.EXPORT], manifest=LightmapWebExport.native_record(["Floor"])
+            ),
+            ["Floor"],
+        ),
+    ):
+        now_path = os.path.join(tmp_dir, "now.glb")
+        now_write(now_path)
+        now_extras = glb_json(now_path).get("extras") or {}
+        check(
+            f"{now_label}: its GLB holds the lightmaps the scene stores, their map inside",
+            sorted(e["name"] for e in (now_extras.get(KEY) or {}).get("objects", [])) == now_lit
+            and media_bytes(now_path, "now_lm.png").startswith(b"\x89PNG"),
+            now_extras.get(KEY),
+        )
+        check(
+            f"{now_label}: ...and each record as the scene is now, no FBX one",
+            (now_extras.get("animation") or {}).get("fps") == 30 and "materials" not in now_extras,
+            {k: v for k, v in now_extras.items() if k != "handoff"},
+        )
+
+    # ---- the transfer's own marks: what a landing noted on an object, or on what it holds, is
+    # no reader's. Bug/Fixed 2026-12-29: each shipped as an extra beside the person's own --------
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.mesh.primitive_cube_add()
+    mk_cube = bpy.context.active_object
+    mk_cube.data.materials.append(bpy.data.materials.new("oak.001"))
+    for mk_held in (mk_cube, mk_cube.data, mk_cube.data.materials[0]):
+        btk.NodeUtils.keep_name(mk_held, "oak")
+        mk_held["part_number"] = "A-12"
+    for mk_label, mk_write in (
+        ("Export Scene", lambda p: btk.EnvUtils.export_scene(p, "glb")),
+        ("the web export", lambda p: LightmapWebExport().export_glb(p)),
+    ):
+        mk_path = os.path.join(tmp_dir, "marked.glb")
+        mk_write(mk_path)
+        mk_text = json.dumps(glb_json(mk_path))
+        check(
+            f"{mk_label}: the transfer's marks stay out of the GLB, a person's properties ride it",
+            (mk_text.count("maya_name"), mk_text.count("part_number")) == (0, 3),
+            (mk_text.count("maya_name"), mk_text.count("part_number")),
+        )
+    check("...and the scene keeps them", mk_cube.data.materials[0].get("maya_name") == "oak")
 
 except Exception:
     traceback.print_exc()

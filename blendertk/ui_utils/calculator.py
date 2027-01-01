@@ -32,15 +32,10 @@ class CalculatorController:
 
     @staticmethod
     def get_fps_value():
-        """Scene frame rate (falls back to 24.0)."""
-        import bpy
+        """The scene's frame rate (``CoreUtils.frame_rate``)."""
+        from blendertk.core_utils._core_utils import CoreUtils
 
-        try:
-            scene = bpy.context.scene
-            # fps_base accounts for fractional rates (e.g. 29.97 = 30 / 1.001).
-            return float(scene.render.fps) / float(scene.render.fps_base)
-        except Exception:
-            return 24.0
+        return CoreUtils.frame_rate()
 
     @staticmethod
     def get_current_time():

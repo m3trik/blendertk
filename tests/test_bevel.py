@@ -12,7 +12,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MONO = os.path.dirname(REPO)
 # uitk: the Preview is its PreviewController bound to blendertk's session (Qt-free).
-for p in (REPO, os.path.join(MONO, "pythontk"), os.path.join(MONO, "uitk")):
+for p in (HERE, REPO, os.path.join(MONO, "pythontk"), os.path.join(MONO, "uitk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -58,6 +58,7 @@ class _Button:
 
 try:
     import bpy
+    from scene_states import put_away
     import bmesh
     from blendertk.edit_utils.bevel import Bevel
     from blendertk.core_utils.preview import Preview
@@ -184,6 +185,17 @@ try:
     obj = bpy.data.objects.get(obj.name) or obj
     check("disable rolls back to the original 8 verts",
           len(obj.data.vertices) == 8, f"verts={len(obj.data.vertices)}")
+
+    # ---- a mesh in an excluded collection is beveled as the rest is
+    reset()
+    obj = cube_with_one_edge_selected()
+    put_away(obj)
+    try:
+        Bevel.bevel([obj], width=0.1, segments=1)
+        got = len(obj.data.vertices)
+    except Exception as e:
+        got = f"raised {type(e).__name__}: {e}"
+    check("bevel: a mesh in an excluded collection", got == 10, got)
 
 except Exception:
     traceback.print_exc()

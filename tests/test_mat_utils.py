@@ -96,6 +96,94 @@ try:
               sorted(MatUtils.get_mat_names()) == ["CrateA", "Wood"])
         check("get_mat_names: given objects", MatUtils.get_mat_names([geos["Wood"]]) == ["Wood"])
 
+        # ---- the scopes a material list can be limited to (2026-12-22) -------------------
+        check("get_scene_mat_names(scope='selected'): the selection's, sorted",
+              MatUtils.get_scene_mat_names(scope="selected") == ["CrateA", "Wood"],
+              MatUtils.get_scene_mat_names(scope="selected"))
+        check("get_scene_mat_names(scope='scene') is the default",
+              MatUtils.get_scene_mat_names(scope="scene") == names)
+        geos["CrateB"].hide_set(True)
+        hidden = bpy.data.collections.new("HiddenCol")
+        bpy.context.scene.collection.children.link(hidden)
+        boxed = add_cube("Boxed_geo", (20, 0, 0))
+        MatUtils.assign_mat(boxed, MatUtils.create_mat("standard", name="Boxed"))
+        for col in list(boxed.users_collection):
+            col.objects.unlink(boxed)
+        hidden.objects.link(boxed)
+        curve = bpy.data.objects.new("Pipe_geo", bpy.data.curves.new("Pipe", "CURVE"))
+        bpy.context.scene.collection.objects.link(curve)
+        MatUtils.assign_mat(curve, MatUtils.create_mat("standard", name="Pipe"))
+        CoreUtils.select([geos["CrateA"], geos["Wood"]])  # a new cube takes it
+        shown = MatUtils.get_scene_mat_names(scope="visible")
+        check("scope='visible': what shows, a curve's too; not a hidden object's, nor an unused one",
+              {"CrateA", "Wood", "Boxed", "Pipe"} <= set(shown)
+              and not {"CrateB", "Old"} & set(shown), shown)
+        hidden.hide_viewport = True
+        bpy.context.view_layer.update()
+        check("scope='visible': a hidden collection's objects do not show",
+              "Boxed" not in MatUtils.get_scene_mat_names(scope="visible"))
+        check("get_mats_by_scope: the names in each scope",
+              set(MatUtils.get_mats_by_scope("selected")) == {"CrateA", "Wood"}
+              and set(MatUtils.get_mats_by_scope("visible")) == set(shown) - {"Boxed"}
+              and set(MatUtils.get_mats_by_scope("scene")) == set(MatUtils.get_scene_mat_names()))
+        # What a scope leaves out is not selected, whatever wears the material: a select
+        # reached hidden objects from a list of visible ones (2026-12-22).
+        def picked():
+            return sorted(o.name for o in CoreUtils.selected_objects())
+
+        MatUtils.assign_mat(geos["CrateB"], bpy.data.materials["Wood"])  # hidden
+        MatUtils.select_by_mat("Wood", shell=True, scope="visible")
+        check("select_by_mat(scope='visible'): a hidden user is left out",
+              picked() == ["Wood_geo"], picked())
+        geos["CrateB"].hide_set(False)
+        # Local View hides nothing on the object: one left out read visible (2026-12-22).
+        view = CoreUtils.get_view3d_context()
+        CoreUtils.select([geos["CrateA"], geos["Wood"]])
+        with bpy.context.temp_override(**{k: view[k] for k in ("window", "area", "region")}):
+            bpy.ops.view3d.localview()
+            check("scope='visible': in Local View, only what is in it",
+                  set(MatUtils.get_mats_by_scope("visible")) == {"CrateA", "Wood"},
+                  MatUtils.get_mats_by_scope("visible"))
+            MatUtils.select_by_mat("Wood", shell=True, scope="visible")
+            check("select_by_mat(scope='visible'): what Local View leaves out stays unselected",
+                  picked() == ["Wood_geo"], picked())
+            bpy.ops.view3d.localview()
+        MatUtils.select_by_mat("Wood", shell=True, scope="visible")
+        check("select_by_mat(scope='visible'): out of Local View, both users again",
+              picked() == ["CrateB_geo", "Wood_geo"], picked())
+        CoreUtils.select([geos["CrateA"], geos["CrateB"]])
+        MatUtils.select_by_mat("Wood", shell=True, scope="selected")
+        check("select_by_mat(scope='selected'): only what was selected",
+              picked() == ["CrateB_geo"], picked())
+        check("select_by_mat: a scope and objects hold together",
+              MatUtils.select_by_mat("Wood", [geos["Wood"]], shell=True, scope="selected") == []
+              and picked() == ["CrateB_geo"], picked())
+        MatUtils.select_by_mat("Wood", shell=True)
+        check("select_by_mat: the whole file by default",
+              picked() == ["CrateB_geo", "Wood_geo"], picked())
+        MatUtils.assign_mat(geos["CrateB"], bpy.data.materials["CrateB"])
+        bares = [add_cube(f"Bare{n}_geo", (25 + n, 0, 0)) for n in range(2)]
+        bares[1].hide_set(True)
+        CoreUtils.select([])
+        check("select_unassigned(scope='selected'): nothing selected finds nothing",
+              MatUtils.select_unassigned(scope="selected") == [])
+        MatUtils.select_unassigned(scope="visible")
+        check("select_unassigned(scope='visible'): a hidden one is left out",
+              picked() == ["Bare0_geo"], picked())
+        for bare in bares:
+            bpy.data.objects.remove(bare)
+        check("a scope unknown is refused by every reader",
+              all(raises(ValueError, read, scope="everything") for read in (
+                  MatUtils.get_mats_by_scope, MatUtils.get_scene_mat_names,
+                  MatUtils.select_unassigned))
+              and raises(ValueError, MatUtils.select_by_mat, "Wood", scope="everything"))
+        for obj in (boxed, curve):
+            bpy.data.objects.remove(obj)
+        for name in ("Boxed", "Pipe"):
+            bpy.data.materials.remove(bpy.data.materials[name])
+        bpy.data.collections.remove(hidden)
+        geos["CrateB"].hide_set(False)
+
         facts = MatUtils.get_mat_facts(["CrateA", "CrateB", "Wood", "Old", "Kept", "Nope"])
         check("get_mat_facts: a name gone is left out", "Nope" not in facts, list(facts))
         check("get_mat_facts: a verified duplicate names its original",

@@ -29,24 +29,14 @@ Divergence from mayatk (by design, not a gap to fill in later):
 import logging
 import os
 import traceback
+from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import pythontk as ptk
 
-from blendertk.core_utils._core_utils import CoreUtils
 from blendertk.display_utils.color_id import ColorId
-from blendertk.env_utils.hierarchy_sync._fbx_stage_worker import (
-    WARNING_PREFIX as _FBX_STAGE_WARNING,  # the line prefix the caller relays
-)
 from blendertk.node_utils._node_utils import NodeUtils
-
-
-#: Worker run in a fresh headless Blender to convert an FBX reference into a standalone ``.blend``
-#: (see :func:`stage_reference_blend`). Committed beside this module and run **by path** as a
-#: subprocess (imported only for its warning prefix: it is import-safe, as slot discovery,
-#: which walks the package, requires).
-_FBX_STAGE_WORKER = os.path.join(os.path.dirname(__file__), "_fbx_stage_worker.py")
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +68,8 @@ class HierarchySync(ptk.LoggingMixin):
         "Placeholder created by Hierarchy Sync. This empty object preserves the "
         "reference hierarchy structure."
     )
+    #: What marks a stub.
+    _STUB_MARKS = {STUB_ATTR: True, "notes": STUB_NOTE}
     #: Viewport Object Color for stub Empties (muted teal — matches mayatk's outliner color).
     STUB_COLOR = (0.42, 0.55, 0.62)
 
@@ -164,40 +156,20 @@ class HierarchySync(ptk.LoggingMixin):
                 title="PATH COMPARISON",
             )
 
-            remaining_missing = list(self.missing_objects)
-            remaining_extra = list(self.extra_objects)
-
-            reparented, remaining_missing, remaining_extra = self._detect_reparented(
-                remaining_missing, remaining_extra
+            # What moved or was renamed pairs off (mayatk also vetoes a move by
+            # shape type); what is left is truly missing or truly extra.
+            self.differences = ptk.HierarchyAnalyzer.pair_differences(
+                self.missing_objects, self.extra_objects, fuzzy=self.fuzzy_matching
             )
-            fuzzy_matches, remaining_missing, remaining_extra = (
-                self._detect_fuzzy_renames(remaining_missing, remaining_extra)
-            )
-            suffix_matches, remaining_missing, remaining_extra = (
-                self._detect_suffix_flattening(remaining_missing, remaining_extra)
-            )
-            fuzzy_matches.extend(suffix_matches)
-
-            self.missing_objects = remaining_missing
-            self.extra_objects = remaining_extra
-
-            self.differences = {
-                "missing": self.missing_objects,
-                "extra": self.extra_objects,
-                "reparented": reparented,
-                "fuzzy_matches": fuzzy_matches,
-                "total_missing": len(self.missing_objects),
-                "total_extra": len(self.extra_objects),
-                "total_reparented": len(reparented),
-                "total_fuzzy": len(fuzzy_matches),
-            }
+            self.missing_objects = self.differences["missing"]
+            self.extra_objects = self.differences["extra"]
 
             self.log_table(
                 data=[
                     ["Truly missing", str(len(self.missing_objects))],
                     ["Truly extra", str(len(self.extra_objects))],
-                    ["Reparented", str(len(reparented))],
-                    ["Fuzzy renamed", str(len(fuzzy_matches))],
+                    ["Reparented", str(self.differences["total_reparented"])],
+                    ["Fuzzy renamed", str(self.differences["total_fuzzy"])],
                 ],
                 headers=["Category", "Count"],
                 title="DIFF CATEGORIES",
@@ -208,99 +180,6 @@ class HierarchySync(ptk.LoggingMixin):
         except Exception as e:
             self.logger.error(f"Failed to analyze hierarchies: {e}")
             return {}
-
-    # ------------------------------------------------------------------ #
-    # Detection passes (called by analyze_hierarchies) — pure path-string logic,
-    # shared with mayatk through ptk.HierarchyAnalyzer's pairing passes.
-    # ------------------------------------------------------------------ #
-
-    def _detect_reparented(
-        self, remaining_missing: List[str], remaining_extra: List[str]
-    ) -> Tuple[List[Dict], List[str], List[str]]:
-        """Detect items that exist in both pools under different parents.
-
-        The pass is ``ptk.HierarchyAnalyzer.detect_reparented``, shared with
-        mayatk (which also vetoes a pairing by shape type).
-
-        Returns ``(reparented, remaining_missing, remaining_extra)`` with
-        matched items removed from the remaining pools.
-        """
-        reparented: List[Dict] = []
-        try:
-            reparented, remaining_missing, remaining_extra = (
-                ptk.HierarchyAnalyzer.detect_reparented(
-                    remaining_missing, remaining_extra
-                )
-            )
-            if reparented:
-                self.logger.debug(
-                    f"Detected {len(reparented)} reparented items "
-                    f"(e.g. {reparented[0]['leaf']}: "
-                    f"{reparented[0]['reference_path']} → {reparented[0]['current_path']})"
-                )
-        except Exception as e:
-            self.logger.debug(f"Reparented detection failed: {e}")
-
-        return reparented, remaining_missing, remaining_extra
-
-    def _detect_fuzzy_renames(
-        self, remaining_missing: List[str], remaining_extra: List[str]
-    ) -> Tuple[List[Dict], List[str], List[str]]:
-        """Detect items that were renamed (fuzzy leaf-name matching).
-
-        The pass is ``ptk.HierarchyAnalyzer.detect_fuzzy_renames``, shared
-        with the other DCC; off while :attr:`fuzzy_matching` is.
-
-        Returns ``(fuzzy_matches, remaining_missing, remaining_extra)``.
-        """
-        fuzzy_matches: List[Dict] = []
-        try:
-            if not self.fuzzy_matching:
-                return fuzzy_matches, remaining_missing, remaining_extra
-            fuzzy_matches, remaining_missing, remaining_extra = (
-                ptk.HierarchyAnalyzer.detect_fuzzy_renames(
-                    remaining_missing, remaining_extra
-                )
-            )
-            if fuzzy_matches:
-                self.logger.debug(
-                    f"Detected {len(fuzzy_matches)} fuzzy renamed matches "
-                    f"(e.g. {fuzzy_matches[0]['target_name']} ↔ "
-                    f"{fuzzy_matches[0]['current_name']} "
-                    f"score={fuzzy_matches[0]['score']:.2f})"
-                )
-        except Exception as e:
-            self.logger.debug(f"Fuzzy renamed detection failed: {e}")
-
-        return fuzzy_matches, remaining_missing, remaining_extra
-
-    def _detect_suffix_flattening(
-        self, remaining_missing: List[str], remaining_extra: List[str]
-    ) -> Tuple[List[Dict], List[str], List[str]]:
-        """Detect FBX name-flattening where parent names are prepended to children.
-
-        e.g. ``BOOSTER_OFF_6_SWITCH`` → ``OVERHEAD_CONSOLE_BOOSTERS_BOOSTER_OFF_6_SWITCH``;
-        the pass is ``ptk.HierarchyAnalyzer.detect_suffix_flattening``, shared
-        with the other DCC.
-
-        Returns ``(suffix_matches, remaining_missing, remaining_extra)``.
-        """
-        suffix_matches: List[Dict] = []
-        try:
-            suffix_matches, remaining_missing, remaining_extra = (
-                ptk.HierarchyAnalyzer.detect_suffix_flattening(
-                    remaining_missing, remaining_extra
-                )
-            )
-            if suffix_matches:
-                self.logger.debug(
-                    f"Detected {len(suffix_matches)} FBX name-flattening matches "
-                    "(suffix matching)"
-                )
-        except Exception as e:
-            self.logger.debug(f"Suffix matching failed: {e}")
-
-        return suffix_matches, remaining_missing, remaining_extra
 
     # ------------------------------------------------------------------ #
     # Repair (operate on results from analyze_hierarchies)
@@ -506,8 +385,6 @@ class HierarchySync(ptk.LoggingMixin):
         if ad is None:
             return False
 
-        # Reuse anim_utils' slot-aware fcurve reader — Blender 5.1 dropped the flat
-        # ``Action.fcurves`` list (keys now live in per-slot channelbags).
         from blendertk.anim_utils._anim_utils import AnimUtils
 
         paths = HierarchySync._TRANSFORM_DATA_PATHS
@@ -525,9 +402,8 @@ class HierarchySync(ptk.LoggingMixin):
             return True
         for track in getattr(ad, "nla_tracks", []):  # NLA-stacked actions
             for strip in track.strips:
-                action = getattr(strip, "action", None)
-                if action and _hits(
-                    AnimUtils._slot_fcurves(action, getattr(strip, "action_slot", None))
+                if strip.action and _hits(
+                    AnimUtils._slot_fcurves(strip.action, strip.action_slot)
                 ):
                     return True
         return False
@@ -685,15 +561,16 @@ class HierarchySync(ptk.LoggingMixin):
         return moved
 
     def fix_fuzzy_renames(
-        self, items: Optional[List[Dict[str, str]]] = None
+        self,
+        items: Optional[List[Dict[str, str]]] = None,
+        skip_animated: bool = True,
     ) -> List[str]:
         """Rename nodes identified as fuzzy matches to their reference names.
 
         Each item is a dict with ``current_name`` (current path) and ``target_name`` (reference
-        path), as produced by :meth:`analyze_hierarchies`. Unlike mayatk (where a Maya expression
-        embeds the literal node name as text, so renaming a connected node breaks it), Blender
-        drivers reference objects by ID pointer, not by name string — renaming never breaks a
-        driver, so there is no animated-node rename guard to mirror here.
+        path), as produced by :meth:`analyze_hierarchies`. ``skip_animated`` is kept for the mirror
+        and guards nothing: a Maya expression embeds the node's name as text, so a rename breaks
+        it, while a Blender driver references its object by ID pointer.
         """
         targets = (
             items if items is not None else self.differences.get("fuzzy_matches", [])
@@ -848,8 +725,7 @@ class HierarchySync(ptk.LoggingMixin):
 
     @classmethod
     def get_supported_formats(cls) -> List[str]:
-        """Extensions (``.blend``, ``.fbx``, ``.ma``, ``.mb``) a reference may have (mirror of mayatk's
-        ``NamespaceSandbox.get_supported_formats``).
+        """Extensions (``.blend``, ``.fbx``, ``.ma``, ``.mb``) a reference may have.
 
         The one place the panel asks before offering a file: the reference
         browser builds its dialog filter from this list, and
@@ -865,12 +741,10 @@ class HierarchySync(ptk.LoggingMixin):
         """Return a ``.blend`` path to link as the reference, converting other scene formats.
 
         A ``.blend`` reference is staged directly. Any other supported format is converted to a
-        throwaway temp ``.blend`` **in a fresh headless Blender** (an ``.fbx``:
-        :data:`_FBX_STAGE_WORKER` via :class:`~blendertk.env_utils.blender_connection.BlenderConnection`;
+        throwaway temp ``.blend`` **in a fresh headless Blender** (an ``.fbx``: :meth:`_stage_fbx`;
         a Maya scene: ``MayaSceneImport.convert_file``, as the Reference Manager converts one)
         so the whole linked-library Diff/Pull pipeline stays format-agnostic (an FBX reference becomes
-        indistinguishable from a ``.blend`` one). mayatk imports FBX straight into an isolating Maya
-        namespace; Blender object names are global to a ``.blend``, so importing the FBX into the
+        indistinguishable from a ``.blend`` one). Object names are global to a ``.blend``, so importing the FBX into the
         user's live scene would suffix every colliding object ``.001`` (the normal case for a Hierarchy
         Sync reference, which shares names with the current scene) and bake that suffix into the staged
         file — breaking the diff. Converting in a brand-new empty Blender guarantees clean names and
@@ -902,7 +776,7 @@ class HierarchySync(ptk.LoggingMixin):
             return None, None
 
         import bpy
-        from blendertk.env_utils.blender_connection import BlenderConnection
+        from blendertk.env_utils.blender_scene_files import BlenderSceneFiles
         from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
 
         _log(
@@ -933,37 +807,53 @@ class HierarchySync(ptk.LoggingMixin):
                 return _fail(f"Could not convert {os.path.basename(reference_path)}: {e}")
             return temp_blend, temp_blend
 
-        # Blender ignores PYTHONPATH: the worker imports through FbxUtils.import_fbx
-        # (every take's animation), so hand it the roots that make the toolkit importable.
-        roots = (
-            ptk.HandoffBridge.import_roots("blendertk", "pythontk")
-            + ptk.HandoffBridge.child_sys_path()
+        outcome = ptk.PythonConsole.run_in(
+            BlenderSceneFiles.operation_host(bpy.app.binary_path, timeout=300),
+            f"from {__name__} import HierarchySync\n"
+            f"HierarchySync._stage_fbx({os.path.abspath(reference_path)!r}, {temp_blend!r})",
+            host="blender",
         )
-        try:
-            result = BlenderConnection(blender_exe=bpy.app.binary_path).run_script(
-                _FBX_STAGE_WORKER,
-                script_args=[os.path.abspath(reference_path), temp_blend, *roots],
-                timeout=300,
-            )
-        except Exception as e:  # noqa: BLE001 — launch/timeout failures reported cleanly, never raised
-            return _fail(
-                f"Failed to stage reference FBX (could not launch Blender): {e}"
-            )
-
-        if result.returncode != 0 or not (
-            os.path.isfile(temp_blend) and os.path.getsize(temp_blend)
-        ):
-            tail = (result.stdout or "").strip().splitlines()[-3:]
-            return _fail(
-                f"Reference FBX staging failed (rc={result.returncode}). "
-                + " | ".join(tail)
-            )
-        # What the import left out (takes parked nowhere in a throwaway stage).
-        for line in (result.stdout or "").splitlines():
-            if line.startswith(_FBX_STAGE_WARNING):
-                _log("warning", line[len(_FBX_STAGE_WARNING) :])
-
+        error, left_out = outcome.result["value"] if outcome.ok else (outcome.error, [])
+        for message in left_out:
+            _log("warning", message)
+        if error or not (os.path.isfile(temp_blend) and os.path.getsize(temp_blend)):
+            return _fail(f"Reference FBX staging failed: {error or 'no .blend was written'}")
         return temp_blend, temp_blend
+
+    @staticmethod
+    def _stage_fbx(fbx_path: str, blend_path: str) -> Tuple[Optional[str], List[str]]:
+        """In a fresh Blender (:meth:`stage_reference_blend`): *fbx_path* as the .blend *blend_path*.
+
+        The import is :meth:`FbxUtils.import_fbx`, so a file whose animation is split across takes (a
+        per-shot export) stages all of it: a Pull appends the staged object with its action.
+        ``stash=False``, the .blend being a throwaway: nothing is parked in Key Stash.
+
+        Returns:
+            Why it failed (``None``: it did not), and what the import left out, as its warnings say it.
+        """
+        import bpy
+
+        from blendertk.env_utils.fbx_utils import FbxUtils
+
+        left_out: List[str] = []
+
+        class _Told(logging.Handler):
+            def emit(self, record):
+                left_out.append(record.getMessage())
+
+        told = logging.getLogger("blendertk.hierarchy_sync.stage_fbx")
+        told.propagate = False
+        told.addHandler(_Told(logging.WARNING))
+
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        try:
+            FbxUtils.import_fbx(fbx_path, stash=False, logger=told)
+        except Exception as e:  # noqa: BLE001 -- any importer failure is the caller's to report
+            return f"the import failed: {e}", left_out
+        if not bpy.data.objects:
+            return "no objects imported", left_out
+        bpy.ops.wm.save_as_mainfile(filepath=blend_path)
+        return None, left_out
 
     @staticmethod
     def build_path(obj) -> str:
@@ -1009,6 +899,18 @@ class HierarchySync(ptk.LoggingMixin):
         return not matched if exclude else matched
 
 
+class _Pull(NamedTuple):
+    """One pull of a reference object, and what a merge does for it to the scene."""
+
+    path: str
+    #: The reference's name of all that is pulled, by its path there.
+    parts: Dict[str, str]
+    #: The scene's objects replaced, each with the path of what replaces it.
+    replaced: List[Tuple[Any, str]]
+    #: Those under them that stay, each with the path of its new parent.
+    kept: List[Tuple[Any, str]]
+
+
 class ObjectSwapper(ptk.LoggingMixin):
     """Pull matched reference objects into the current scene (mirror of mayatk's ``ObjectSwapper``).
 
@@ -1016,14 +918,20 @@ class ObjectSwapper(ptk.LoggingMixin):
     matched objects fresh from the source ``.blend`` (``bpy.data.libraries.load(link=False)``).
     Blender's native Append yields a fully-local copy of each object plus its mesh data,
     materials, and animation Action in one call, so none of mayatk's namespace-strip or
-    anim-curve-transfer machinery is needed. Each pulled object is grafted onto its reference
-    hierarchy position — an existing stub or a freshly-rebuilt parent chain — preserving the
-    reference world transform; the ancestor dupes Append drags in as dependencies are removed.
+    anim-curve-transfer machinery is needed. All targets come in one call, so that they keep
+    each other: a skin its armature, a constraint its target. Each is grafted onto its reference
+    hierarchy position — the parent pulled with it, an existing stub or a freshly-rebuilt parent
+    chain — preserving the reference world transform; the ancestor dupes Append drags in as
+    dependencies are removed.
 
     Modes (mirror mayatk):
         * ``pull_mode="Add to Scene"`` — keep Blender's auto ``.001`` suffix on a name collision.
         * ``pull_mode="Merge Hierarchies"`` — replace any existing local object at the target
-          path (typically a stub) so the pulled object takes its exact name and slot.
+          path (typically a stub) so the pulled object takes its exact name and slot, in every
+          use of it. What hangs under that one and the reference has not stays, in its place in
+          the world, and the new one is given the custom properties it has not; one that is
+          animated, has something animated under it, or a modifier the new one has not, is
+          preserved.
         * ``pull_children`` — append the target's whole subtree, not just the single object.
     """
 
@@ -1039,6 +947,10 @@ class ObjectSwapper(ptk.LoggingMixin):
         self.fuzzy_matching = fuzzy_matching
         self.pull_mode = pull_mode
         self.pull_children = pull_children
+        #: The path in the reference of each object the last pull placed (dry: would).
+        self.pulled: List[str] = []
+        #: Why each other one was left out, by its path there.
+        self.left: Dict[str, str] = {}
 
     def pull_objects_from_reference(
         self, target_paths: List[str], source_file, reference_path_map: Dict[str, Any]
@@ -1052,149 +964,206 @@ class ObjectSwapper(ptk.LoggingMixin):
                 its linked object (for its source name, subtree, and world matrix).
 
         Returns:
-            True if at least one object was pulled (or, in dry-run, would be).
+            True if at least one object was pulled (or, in dry-run, would be): :attr:`pulled`,
+            :attr:`left`.
         """
         source_file = Path(source_file)
+        self.pulled, self.left = [], {}
         if not target_paths:
             self.logger.error("No target objects specified for pull.")
             return False
         if not source_file.exists():
             self.logger.error(f"Source file not found: {source_file}")
+            self.left = dict.fromkeys(target_paths, "the source file is not there")
             return False
 
         targets = []
         for path in target_paths:
             ref_obj = reference_path_map.get(path)
-            if ref_obj is None:
-                self.logger.debug(f"Pull: no reference object for '{path}'")
-                continue
             try:
-                ref_obj.name  # touch to detect a removed/invalidated reference
+                if ref_obj is not None and ref_obj.name:  # raises for one that is gone
+                    targets.append((path, ref_obj))
+                    continue
             except ReferenceError:
-                continue
-            targets.append((path, ref_obj))
+                pass
+            self.left[path] = "not in the reference"
 
-        if not targets:
-            self.logger.warning("No matching objects found in the reference.")
-            return False
-
-        # With pull_children, drop targets nested under another target (already pulled with it).
+        # Parents first: a child goes under the one pulled with it.
+        targets.sort(key=lambda target: target[0].count("|"))
+        # With pull_children, a target under another one goes with that.
+        riders: Dict[str, str] = {}
         if self.pull_children:
-            paths_set = {p for p, _ in targets}
-            targets = [
-                (p, o)
-                for p, o in targets
-                if not any(p != q and p.startswith(q + "|") for q in paths_set)
-            ]
+            roots: List[Tuple[str, Any]] = []
+            for path, ref_obj in targets:
+                above = next((r for r, _ in roots if path.startswith(r + "|")), None)
+                if above is None:
+                    roots.append((path, ref_obj))
+                else:
+                    riders[path] = above
+            targets = roots
+        pulls = [self._planned(path, ref_obj) for path, ref_obj in targets]
+        targets = [pull for pull in pulls if pull is not None]
 
         if self.dry_run:
-            # ONE grouped record — a line per target rendered the plan as one
-            # blank-line-separated section per object.
-            if targets and self.logger.isEnabledFor(logging.INFO):
-                self.logger.log_group(
-                    f"[DRY-RUN] Would pull ({len(targets)})",
-                    [path for path, _ in targets],
-                )
-            self.logger.result(f"[DRY-RUN] Would pull {len(targets)} object(s).")
-            return True
+            self.pulled = [pull.path for pull in targets]
+        elif targets:
+            self.pulled = self._append(targets, source_file)
+        self.left.update(
+            (path, self.left[above]) for path, above in riders.items() if above in self.left
+        )
+        return bool(self.pulled)
 
+    def _planned(self, path: str, ref_obj) -> Optional[_Pull]:
+        """The pull of *ref_obj*, whose path is *path*; ``None``, and why in :attr:`left`, when a
+        merge must preserve the scene's object there. Nothing is changed."""
+        source = {path: ref_obj}
+        if self.pull_children:
+            source.update((HierarchySync.build_path(d), d) for d in ref_obj.children_recursive)
+        parts = {place: obj.name for place, obj in source.items()}
+        pull = _Pull(path, parts, [], [])
         merge = self.pull_mode == "Merge Hierarchies"
-        pulled = 0
-        for path, ref_obj in targets:
-            try:
-                if self._pull_one(path, ref_obj, source_file, merge=merge):
-                    pulled += 1
-            except Exception as e:
-                self.logger.error(f"Failed to pull '{path}': {e}")
-                self.logger.debug(f"Full traceback: {traceback.format_exc()}")
+        existing = self._find_local_at_path(path) if merge else None
+        if existing is None:
+            return pull
+        # Mirror mayatk's conservatism: nothing says what the replacement should do with keys.
+        if HierarchySync._has_animation_data(existing, check_descendants=True):
+            self.left[path] = (
+                "the scene's own stays as it is (it, or something under it, is animated: "
+                "clear or move it first, or use Add to Scene)"
+            )
+            return None
+        pull.replaced.append((existing, path))
+        for parent, place in pull.replaced:  # it grows
+            for child in parent.children:
+                below = f"{place}|{child.name}"
+                if below in parts:
+                    pull.replaced.append((child, below))
+                else:
+                    pull.kept.append((child, place))
+        for old, place in pull.replaced:
+            own = Counter(m.type for m in old.modifiers)
+            own.subtract(m.type for m in source[place].modifiers)
+            lost = [m.name for m in old.modifiers if own[m.type] > 0]
+            if lost:
+                self.left[path] = (
+                    f"the scene's own stays as it is (the reference has no such modifier as "
+                    f"{', '.join(lost)} on '{old.name}')"
+                )
+                return None
+        under: Dict[str, List[str]] = {}
+        for child, place in pull.kept:
+            under.setdefault(place, []).append(child.name)
+        dry = "[DRY-RUN] Would keep" if self.dry_run else "Kept"
+        for place, names in under.items():
+            self.logger.info(f"{dry} under '{place}': {', '.join(names)}")
+        return pull
 
-        self.logger.result(f"Pulled {pulled} object(s) into the scene.")
-        return pulled > 0
-
-    def _pull_one(
-        self, ref_path: str, ref_obj, source_file: Path, *, merge: bool
-    ) -> bool:
-        """Append one reference object (and, if ``pull_children``, its subtree) into the scene."""
+    def _append(self, pulls: List[_Pull], source_file: Path) -> List[str]:
+        """Append the objects of *pulls*, parents first, and put each in its place: the paths of
+        those that were."""
         import bpy
 
-        bpy.context.view_layer.update()
-        captured_world = ref_obj.matrix_world.copy()
-
-        want_names = [ref_obj.name]
-        if self.pull_children:
-            want_names += [d.name for d in ref_obj.children_recursive]
-
-        clean_leaf = ref_path.rsplit("|", 1)[-1]
-
-        # Merge: replace the existing local object at the target path (typically a stub) so the
-        # pulled object takes its place and the append can reuse the exact name. Mirror mayatk's
-        # _safe_merge_delete conservatism — never silently destroy real content: an existing that
-        # carries animation (own or descendant) or has children is PRESERVED and the pull skipped.
-        if merge:
-            existing = self._find_local_at_path(ref_path)
-            if existing is not None:
-                if existing.children or HierarchySync._has_animation_data(
-                    existing, check_descendants=True
-                ):
-                    self.logger.info(
-                        f"Preserved '{existing.name}' (has children or animation) — merge skipped "
-                        f"for '{ref_path}'. Clear or move it first, or use Add to Scene."
-                    )
-                    return False
-                bpy.data.objects.remove(existing, do_unlink=True)
-
+        want = dict.fromkeys(name for pull in pulls for name in pull.parts.values())
         before = set(bpy.data.objects)
         with bpy.data.libraries.load(str(source_file), link=False) as (
             data_from,
             data_to,
         ):
-            present = [n for n in want_names if n in data_from.objects]
-            data_to.objects = present
-        wanted = [o for o in data_to.objects if o is not None]
-        if not wanted:
-            self.logger.warning(f"Pull: append produced no object for '{ref_path}'.")
-            return False
-        newly = [o for o in bpy.data.objects if o not in before]
-        # Append drags in the target's ancestor chain as dependencies; those aren't in
-        # data_to.objects, so they're the extras to clean up.
-        extras = [o for o in newly if o not in set(wanted)]
+            there = set(data_from.objects)
+            want = [name for name in want if name in there]
+            data_to.objects = list(want)
+        loaded = {name: o for name, o in zip(want, data_to.objects) if o is not None}
+        wanted = set(loaded.values())
+        # Append drags in the targets' ancestors as dependencies, and what else they use.
+        extras = [o for o in bpy.data.objects if o not in before and o not in wanted]
 
-        # Link the pulled objects into the active scene.
         scene_coll = bpy.context.scene.collection
         for o in wanted:
             if not o.users_collection:
                 scene_coll.objects.link(o)
 
-        pulled_root = next(
-            (o for o in wanted if CoreUtils.strip_dup_suffix(o.name) == ref_obj.name),
-            wanted[0],
-        )
-
-        # Detach from the append-dragged ancestor (world preserved), then delete the dupes so
+        # Read here, its ancestors still over it: the reference's own object is in no view
+        # layer, so Blender never works out where it stands.
+        bpy.context.view_layer.update()
+        roots = [
+            o
+            for o in (loaded.get(pull.parts[pull.path]) for pull in pulls)
+            if o is not None and o.parent not in wanted
+        ]
+        worlds = {o: o.matrix_world.copy() for o in roots}
+        # Detach from the append-dragged ancestors (world preserved), then delete the dupes so
         # they don't collide with the rebuilt parent chain.
-        NodeUtils.set_parent([pulled_root], None, keep_transform=True)
+        NodeUtils.set_parent(roots, None, keep_transform=True)
         for extra in extras:
             try:
                 bpy.data.objects.remove(extra, do_unlink=True)
             except Exception:
                 pass
 
-        # Graft onto the reference hierarchy position, preserving the reference world transform.
-        target_parent = HierarchySync._ensure_parent_chain(ref_path)
-        pulled_root.matrix_world = captured_world
-        NodeUtils.set_parent([pulled_root], target_parent, keep_transform=True)
-
-        # Merge: take the exact clean name (append may have suffixed if a dupe lingered).
-        if merge and pulled_root.name != clean_leaf:
+        pulled: Dict[str, Any] = {}
+        for pull in pulls:
+            new = loaded.get(pull.parts[pull.path])
+            if new is None:
+                self.left[pull.path] = "Blender appended nothing for it"
+                continue
             try:
-                pulled_root.name = clean_leaf
-            except Exception:
-                pass
+                if new in worlds:
+                    self._graft(new, self._place_now(pull.path, pulled), worlds[new])
+                self._replace(pull, loaded)
+            except Exception as e:
+                self.left[pull.path] = str(e)
+                self.logger.debug(f"Full traceback: {traceback.format_exc()}")
+                continue
+            pulled[pull.path] = new
+            self.logger.debug(f"Pulled '{pull.path}' -> {HierarchySync.build_path(new)}")
+        return list(pulled)
 
-        self.logger.debug(
-            f"Pulled '{ref_path}' -> {HierarchySync.build_path(pulled_root)}"
-        )
-        return True
+    @staticmethod
+    def _place_now(path: str, pulled: Dict[str, Any]) -> str:
+        """*path* with the part of it that was pulled by its path in the scene, where the
+        name may be another."""
+        above = path
+        while "|" in above:
+            above = above.rsplit("|", 1)[0]
+            if above in pulled:
+                return HierarchySync.build_path(pulled[above]) + path[len(above) :]
+        return path
+
+    @staticmethod
+    def _graft(new, path: str, world) -> None:
+        """Put *new* at *path* in the scene, standing at *world*."""
+        parent = HierarchySync._ensure_parent_chain(path)
+        new.matrix_world = world
+        NodeUtils.set_parent([new], parent, keep_transform=True)
+
+    @staticmethod
+    def _replace(pull: _Pull, loaded: Dict[str, Any]) -> None:
+        """Have the objects of *pull* be used for those they replace, which go; what is kept
+        of the scene goes under them, where it stands, and they are given the custom
+        properties of the old ones, none of a stub's."""
+        import bpy
+
+        from blendertk.node_utils.properties import Properties
+
+        for child, place in pull.kept:
+            NodeUtils.set_parent([child], loaded[pull.parts[place]], keep_transform=True)
+        scene_coll = bpy.context.scene.collection
+        for old, place in pull.replaced:
+            new, homes = loaded[pull.parts[place]], set(old.users_collection)
+            old.user_remap(new)
+            for mark, value in HierarchySync._STUB_MARKS.items():
+                if old.get(mark) == value:
+                    del old[mark]
+            Properties.carry(old, new)
+            if old.data and new.data:
+                Properties.carry(old.data, new.data)
+            if homes and scene_coll not in homes and scene_coll in new.users_collection:
+                scene_coll.objects.unlink(new)
+        HierarchySync.delete_objects([old for old, _place in pull.replaced])
+        if pull.replaced:  # the exact names, free now
+            for name in pull.parts.values():
+                if name in loaded and loaded[name].name != name:
+                    loaded[name].name = name
 
     @staticmethod
     def _find_local_at_path(ref_path: str):

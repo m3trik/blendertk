@@ -11,7 +11,6 @@ standalone Maya can fault on its way out), so a failed one leaves none.
 """
 
 import logging
-import os
 import sys
 
 __TOOLKITS__
@@ -45,14 +44,21 @@ def open_scene(cmds):
 
 
 def drop_unknown(cmds):
-    """Remove the nodes of each plug-in this Maya lacks."""
-    unknown = cmds.ls(type=("unknown", "unknownDag", "unknownTransform")) or []
-    for node in unknown:
-        if cmds.objExists(node):
-            cmds.lockNode(node, lock=False)
-            cmds.delete(node)
-    if unknown:
-        warn("Left out, of a plug-in this Maya does not have: {}.".format(", ".join(unknown[:5])) + (" And {} more.".format(len(unknown) - 5) if len(unknown) > 5 else ""))
+    """Remove the nodes of each plug-in this Maya lacks: by mayatk's saver where it is found,
+    else by Maya's own Optimize Scene Size."""
+    try:
+        from mayatk import MaSaving
+    except ImportError:
+        import maya.mel as mel
+
+        held = cmds.ls() or []
+        mel.eval('source "cleanUpScene.mel"; deleteUnknownNodes();')
+        gone = [node for node in held if not cmds.objExists(node)]
+        if gone:
+            warn("Left out, of a plug-in this Maya does not have: {}.".format(", ".join(gone)))
+        return
+    for said in MaSaving.drop_unknown():
+        warn(said)
 
 
 def save(cmds):
@@ -82,7 +88,7 @@ def main():
     drop_unknown(cmds)
     progress(2, "Saving it as text")
     save(cmds)
-    os.replace(PART, OUT_PATH)  # last: a Maya that dies part way leaves no artifact
+    ptk.FileUtils.replace_file(PART, OUT_PATH)  # last: a Maya that dies part way leaves no artifact
     progress(3, "Saved")
 
 

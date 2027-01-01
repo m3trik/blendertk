@@ -168,8 +168,12 @@ try:
     fresh()
     ell = light("Oval", "AREA")
     ell.data.shape = "ELLIPSE"
+    ell.data.size, ell.data.size_y = 2.0, 1.0
     pairs, notices = LS.read([ell])
-    check("an ellipse is not stated", pairs == [], pairs)
+    st = pairs[0][1] if pairs else {}
+    check("an ellipse is the rectangle it fits in", (st.get("type"), st.get("width"), st.get("height")) == ("RectLight", 2.0, 1.0), st)
+    built, _said = LS.build(empty("Again"), st)
+    check("an ellipse is built one again", (built.data.shape, built.data.size, built.data.size_y) == ("ELLIPSE", 2.0, 1.0))
     check("an ellipse is reported by name", any("Oval" in n and "ellipse" in n.lower() for n in notices), notices)
 
     fresh()
@@ -190,17 +194,30 @@ try:
     st, _ = one(sun)
     check("a sun is a DistantLight at its strength", st and st["type"] == "DistantLight" and near(st["intensity"], 3.0), st)
     check("a sun's angle is degrees", st and near(st["angle"], 2.0), st)
+    sun.data.normalize, sun.data.angle = False, math.radians(40.0)
+    for angle in (40.0, 0.0):  # of no angle, Cycles draws it as a normalized one
+        sun.data.angle = math.radians(angle)
+        st, _ = one(sun)
+        check(f"a sun of {angle:g} degrees with normalize off is stated so", st["normalize"] is not bool(angle) and near(st["intensity"], 3.0), st)
+        built, _said = LS.build(empty("Again"), st)
+        check(f"a sun of {angle:g} degrees with normalize off is built one again", built.data.normalize is False and near(built.data.energy, 3.0), built.data.energy)
 
     # A point with normalize off states its radiance at a radius; at radius 0
-    # Cycles draws what UsdLux does not: reported, not stated.
+    # Cycles draws what UsdLux does not: stated as the light it is drawn as, and reported.
     fresh()
     off = light("Raw", "POINT")
     off.data.normalize = False
     off.data.shadow_soft_size = 0.0
+    off.data.energy = 2.0
     pairs, notices = LS.read([off])
-    check("a point with normalize off at radius 0 is not stated", pairs == [], pairs)
+    st = pairs[0][1] if pairs else {}
+    check("a point with normalize off at radius 0 is the normalized one of four times its energy",
+          st.get("normalize") is True and near(st["intensity"], 8.0 / math.pi), st)
     check("a point with normalize off at radius 0 is reported by name",
-          any("Raw" in n and "point normalize off" in n for n in notices), notices)
+          any("Raw" in n and "normalize off" in n for n in notices), notices)
+    built, _said = LS.build(empty("Again"), st)
+    check("a point with normalize off at radius 0 is built one again",
+          built.data.normalize is False and near(built.data.energy, 2.0) and built.data.shadow_soft_size == 0.0)
     off.data.shadow_soft_size = 0.05
     off.data.energy = math.pi
     st, notices = one(off)
@@ -332,9 +349,9 @@ try:
     check("a CylinderLight is reported by name", any("Tube" in n and "CylinderLight" in n for n in notices), notices)
     node = empty("Raw")
     built, notices = LS.build(node, statement(normalize=False, treatAsPoint=True))
-    check("a point with normalize off is not built (pending)",
-          built.type == "EMPTY" and any("Raw" in n and "point normalize off" in n for n in notices), notices)
-    built, notices = LS.build(node, statement(normalize=False, radius=0.05))
+    check("a point with normalize off, which lights nothing, is built at no power, and said",
+          built.type == "LIGHT" and built.data.energy == 0.0 and any("Raw" in n and "normalize off" in n for n in notices), notices)
+    built, notices = LS.build(built, statement(normalize=False, radius=0.05))
     check("a sphere with normalize off is built at energy x pi",
           built.type == "LIGHT" and built.data.normalize is False and near(built.data.energy, 10.0 * math.pi), notices)
     mesh = bpy.data.objects.new("Wall", bpy.data.meshes.new("Wall"))
@@ -347,6 +364,18 @@ try:
     node = empty("Key")
     built, notices = LS.build(node, statement(attrs={"maya": {"decay": 2}}))
     check("another host's attrs are reported by name", any("Key" in n and "decay" in n for n in notices), notices)
+    check("and ride the light by their own names", built.data.get("decay") == 2, dict(built.data))
+
+    # A setting no key of a statement holds rides attrs['blender'] where it is off Blender's default.
+    fresh()
+    haze = bpy.data.objects.new("Haze", bpy.data.lights.new("Haze", "POINT"))
+    bpy.context.scene.collection.objects.link(haze)
+    check("a fresh light has none to say", "attrs" not in LS.read([haze])[0][0][1], LS.read([haze])[0][0][1])
+    haze.data.volume_factor = 0.25
+    said = LS.read([haze])[0][0][1]
+    check("a light's volume share is said", near(said["attrs"]["blender"]["volume_factor"], 0.25), said)
+    built, notices = LS.build(empty("Haze2"), said)
+    check("and built", near(built.data.volume_factor, 0.25) and not notices, notices)
 
     # A color below 0 in the working space is reported with the cure.
     fresh()
@@ -456,9 +485,9 @@ try:
     keyl = bpy.data.objects["asset:key"]
     check("the light is turned as its node was", near([list(r) for r in keyl.matrix_world.to_3x3().normalized()], [list(r) for r in key_turn], 1e-4))
     check("it keeps its place", near(list(keyl.matrix_world.translation), [-2.0, 0.0, 0.0], 1e-4), list(keyl.matrix_world.translation))
-    check("it is at unit scale, its plate the world size",
-          near(list(keyl.matrix_world.to_scale()), [1.0, 1.0, 1.0], 1e-4)
-          and near(keyl.data.size, 1.0) and near(keyl.data.size_y, 0.5), (list(keyl.matrix_world.to_scale()), keyl.data.size))
+    check("it keeps its node's scale, its plate the world size",
+          near(list(keyl.matrix_world.to_scale()), [4.0, 4.0, 4.0], 1e-4)
+          and near(keyl.data.size * 4.0, 1.0) and near(keyl.data.size_y * 4.0, 0.5), (list(keyl.matrix_world.to_scale()), keyl.data.size))
     check("a child of it stays where it stood",
           near([list(r) for r in tag.matrix_world], [list(r) for r in tag_world], 1e-4))
     check("an object Blender numbered is the node the landing made it of", bpy.data.objects["fill.001"].type == "LIGHT")
@@ -468,7 +497,7 @@ try:
     check("a light with no statement is reported and left", any("stray" in n and "no statement" in n for n in notices)
           and near(ghost_light.data.energy, 10.0), notices)
 
-    # A keyed scale comes down with the node's own, and still plays.
+    # A keyed scale is its node's, and plays as it was keyed.
     fresh()
     scene = bpy.context.scene
     grown = empty("grown")
@@ -478,7 +507,7 @@ try:
     scene.frame_set(1)
     MayaSceneImport.build_lights({"version": ptk.HandoffManifest.VERSION, "lights": [entry(["grown"], statement())]}, [grown])
     seen = {frame: (scene.frame_set(frame), round(bpy.data.objects["grown"].matrix_world.to_scale().x, 4))[1] for frame in (1, 11)}
-    check("a keyed scale plays from one", seen == {1: 1.0, 11: 3.0}, seen)
+    check("a keyed scale plays as it is keyed", seen == {1: 2.0, 11: 6.0}, seen)
 
     # A Maya scene's own lights shine where they shine in Maya, through its file alone: an
     # area light under a turned group, and a spot that turns.
@@ -544,7 +573,7 @@ connectAttr "spot_rx.o" "spot.rx";
     dark = light("Dark", "POINT")
     dark.data.energy = 0.0
     oval = light("Oval", "AREA")
-    oval.data.shape = "ELLIPSE"
+    oval.scale = (0.0, 1.0, 1.0)
     entries, notices = LS.entries()
     by = {"|".join(e["path"]): e for e in entries}
     check("an entry is keyed by the object names, root to node", "grp.001|Key" in by, sorted(by))
@@ -555,17 +584,18 @@ connectAttr "spot_rx.o" "spot.rx";
     check("a light it cannot state is left out and said", "Oval" not in by and any("Oval" in n for n in notices), notices)
 
     # MayaBridge writes the section, and ships the lights.
+    from blendertk.env_utils.ma_file._said import SceneSaid
     from blendertk.env_utils.maya_bridge._maya_bridge import MayaBridge
 
     bridge = MayaBridge(maya_path="C:/fake/maya.exe")
     scratch_dir = _tempfile.mkdtemp(prefix="btk_light_send_")
 
     def stated(**params):
-        return bridge._manifest_sections([grp, key], os.path.join(scratch_dir, "send.ma"), bridge.merge_params(params))
+        return SceneSaid([grp, key]).read(keys=False, **params)
 
     got = [e["path"] for e in stated().get("lights", [])]
     check("the send states its light by its names, root to node", got == [["grp.001", "Key"]], got)
-    check("a send without lights states none", "lights" not in stated(INCLUDE_LIGHTS=False))
+    check("a send without lights states none", "lights" not in stated(lights=False))
     from blendertk.env_utils.unity_bridge._unity_bridge import UnityBridge
 
     for wanted in (False, True):
@@ -589,6 +619,37 @@ connectAttr "spot_rx.o" "spot.rx";
         ),
         (carried, sent_rows),
     )
+
+    # --- a light's own numbers, as what drives one tells it ---
+    # Added: 2026-12-22. What drove one was baked: each is a statement's key times a number.
+    for kind, own in (("POINT", {"shadow_soft_size": 0.25}), ("SPOT", {"spot_size": 0.7, "shadow_soft_size": 0.5}), ("SUN", {"angle": 0.02}), ("AREA", {})):
+        light = bpy.data.objects.new(f"told_{kind}", bpy.data.lights.new(f"told_{kind}", kind))
+        bpy.context.scene.collection.objects.link(light)
+        for name, value in {"energy": 40.0, "diffuse_factor": 0.5, "specular_factor": 0.25, **own}.items():
+            setattr(light.data, name, value)
+        light.data.exposure = 1.5
+        light.scale = (1.0, 1.0, 1.0)
+        said, told = LS.entries([light])[0][0]["light"], LS.stated(light)
+        off = {path: (word, light.data.path_resolve(path) * times, said.get(word)) for path, (word, times) in told.items() if abs(light.data.path_resolve(path) * times - said.get(word, 1.0)) > 1e-5 * max(abs(said.get(word, 1.0)), 1.0)}
+        check(f"stated: each number of a {kind} is its statement's key", not off and set(own) <= set(told) and "energy" in told and "color" not in told, (off, told))
+    area = next(ob for ob in bpy.data.objects if ob.name == "told_AREA")
+    check("stated: a plate's size, which its scale has a part in, is none", not {"size", "size_y"} & set(LS.stated(area)), LS.stated(area))
+
+    # What a light's own node tree multiplies it by was left out (2026-12-23): Cycles draws it.
+    lamp = next(ob for ob in bpy.data.objects if ob.name == "told_POINT")
+    bare = LS.entries([lamp])[0][0]["light"]
+    tree = btk.MatUtils.get_node_tree(lamp.data, create=True)
+    emission = next(node for node in tree.nodes if node.bl_idname == "ShaderNodeEmission")
+    emission.inputs["Color"].default_value, emission.inputs["Strength"].default_value = (1.0, 0.5, 0.25, 1.0), 3.0
+    entries, notices = LS.entries([lamp])
+    said, told = entries[0]["light"], LS.stated(lamp)
+    want = [a * b for a, b in zip(bare["color"], (1.0, 0.5, 0.25))]
+    check("a light's Emission node multiplies its color and its strength", near(said["intensity"], bare["intensity"] * 3.0, 1e-4 * bare["intensity"]) and all(near(a, b) for a, b in zip(said["color"], want)) and not notices, (said, bare, notices))
+    check("and so does what plays its energy", near(lamp.data.energy * told["energy"][1], said[told["energy"][0]], 1e-4 * said[told["energy"][0]]), (told, said))
+    falloff = tree.nodes.new("ShaderNodeLightFalloff")
+    tree.links.new(falloff.outputs["Linear"], emission.inputs["Strength"])
+    entries, notices = LS.entries([lamp])
+    check("a tree that is more than that is named, the light its own", near(entries[0]["light"]["intensity"], bare["intensity"], 1e-4 * bare["intensity"]) and any("Strength of its Emission" in line for line in notices), notices)
 
 except Exception as e:
     traceback.print_exc()

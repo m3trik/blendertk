@@ -41,7 +41,9 @@ class TestSequencerAdapterHooks(unittest.TestCase):
     #: module's "Audio = VSE sound strips").  ``_member_names``: a Blender
     #: object has ONE name -- no short name beside a long path, as a Maya node
     #: has -- so the default's names-as-given comparison is the match.
-    INHERITED = frozenset({"_content_batch", "_member_names"})
+    #: ``_half_held``: one curve keys a channel (an action has one layer), so no
+    #: edit can take one apart.
+    INHERITED = frozenset({"_content_batch", "_half_held", "_member_names"})
 
     @staticmethod
     def _classes():
@@ -100,15 +102,7 @@ class TestSequencerAdapterHooks(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    runner = unittest.TextTestRunner(verbosity=2)
-    result = runner.run(
-        unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
-    )
-    # Report the tally in the harness's (ok/attempted) form -- without it the
-    # suite counts for zero checks in run_tests.py's totals. Skips are neither
-    # passes nor failures, so they leave the ratio entirely (a fully skipped
-    # suite reports 0/0, exactly what it contributed).
-    _attempted = result.testsRun - len(result.skipped)
-    _ok = _attempted - len(result.failures) - len(result.errors)
-    _tally = f"{_ok}/{_attempted}" if _attempted else "skipped"
-    print(f"===RESULT: {'PASS' if result.wasSuccessful() else 'FAIL'}=== ({_tally})")
+    sys.path.insert(0, HERE)
+    from run_tests import report_suite
+
+    report_suite(__name__)

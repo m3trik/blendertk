@@ -7,13 +7,12 @@ slot reads for color), and an image with no alpha drives opacity off its value a
 data -- in either key order.
 """
 
+import math
 import os
 import shutil
-import struct
 import sys
 import tempfile
 import traceback
-import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -33,25 +32,9 @@ def check(name, cond, detail=""):
 
 def png(path, alpha):
     """A real 8x8 PNG -- RGBA when *alpha*, else RGB (Blender reads its depth)."""
-
-    def chunk(tag, data):
-        return (
-            struct.pack(">I", len(data))
-            + tag
-            + data
-            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-        )
-
-    px = bytes((40, 200, 40)) + (b"\x80" if alpha else b"")
-    raw = (b"\x00" + px * 8) * 8
-    ihdr = struct.pack(">IIBBBBB", 8, 8, 8, 6 if alpha else 2, 0, 0, 0)
+    pixel = bytes((40, 200, 40, 128) if alpha else (40, 200, 40))
     with open(path, "wb") as fh:
-        fh.write(
-            b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", ihdr)
-            + chunk(b"IDAT", zlib.compress(raw))
-            + chunk(b"IEND", b"")
-        )
+        fh.write(ptk.ImgUtils.encode_png(pixel * 64, 8, 8, channels=len(pixel)))
     return path
 
 
@@ -126,6 +109,22 @@ try:
             "alpha-less opacity map reads as data (Non-Color)",
             image.colorspace_settings.name == "Non-Color",
             image.colorspace_settings.name,
+        )
+
+        # --- the render method is the person's: an opacity set or wired here put a
+        # material they had made Blended back to Dithered (the blend mode Blender
+        # drew alpha by before it did so by itself was set each time).
+        wired, valued = (bpy.data.materials.new(name) for name in ("blended_wired", "blended_valued"))
+        for held in (wired, valued):
+            held.surface_render_method = "BLENDED"
+        MatManifest.restore(wired.name, {"materials": {wired.name: {"opacity": rgb}}})
+        MatManifest.set_values(valued, {"opacity": 0.5})
+        check(
+            "a Blended material stays so under an opacity map and an opacity value",
+            [held.surface_render_method for held in (wired, valued)] == ["BLENDED"] * 2
+            and alpha_source(wired) is not None
+            and valued.node_tree.nodes["Principled BSDF"].inputs["Alpha"].default_value == 0.5,
+            [(held.surface_render_method, alpha_source(held)) for held in (wired, valued)],
         )
 
         # --- the reader: one walk of the graph (ptk.MaterialWalk), 2026-12-02 ---
@@ -478,10 +477,137 @@ try:
             (refused, read),
         )
         mat, tree, refused, read = wired("wire scaled", [stated("roughness", rgb, scale=2.0, bias=0.5)])
+        got = (read["maps"] or [{}])[0]
         check(
-            "wire: a scale and bias that is no inversion is said, and nothing built for it",
-            len(refused) == 1 and refused[0].startswith("roughness:") and read["maps"] == [],
+            "wire: any scale and bias is built, a gain, an inversion and a gain",
+            refused == [] and abs(got.get("scale", 0.0) - 2.0) < 1e-6 and abs(got.get("bias", 0.0) - 0.5) < 1e-6,
             (refused, read),
+        )
+
+        # --- a map's gain: a multiply after the image, what a scene drives to fade it ---
+        # A plane's fade (an image's alpha times a driven number) was read as two images
+        # mixed, and a map with a gain was refused. Added: 2026-12-19
+        def held_numbers(tree, held):
+            return [tree.path_resolve(path)[index] if index >= 0 else tree.path_resolve(path) for path, index in held or ()]
+
+        gained = {
+            "a gain on an alpha": [stated("opacity", rgba, output="a", scale=0.5)],
+            "a gain on a color": [stated("baseColor", rgba, scale=0.5)],
+            "a gain over an inversion": [stated("roughness", rgb, scale=-0.5, bias=0.5)],
+        }
+        for label, maps in gained.items():
+            mat, tree, refused, read = wired(f"wire {label}", maps)
+            check(
+                f"wire: {label} reads back as stated",
+                refused == [] and same(read, maps) and "unread" not in read,
+                (refused, read),
+            )
+            held = MatManifest.gain(mat, maps[0]["channel"])
+            numbers = held_numbers(tree, held)
+            check(
+                f"gain: {label} is held where a driver sets it",
+                len(numbers) in (1, 3) and all(abs(n - 0.5) < 1e-6 for n in numbers),
+                (held, numbers),
+            )
+
+        plain = [stated("opacity", rgba, output="a")]
+        mat, tree, refused, read = wired("wire no gain", plain)
+        check(
+            "gain: a map no multiply follows has none, and no map has none to make",
+            MatManifest.gain(mat, "opacity") is None and MatManifest.gain(mat, "roughness", make=True) is None,
+        )
+        made = MatManifest.gain(mat, "opacity", make=True)
+        check(
+            "gain: one is made at 1, once, and is none of what the map states",
+            bool(made)
+            and held_numbers(tree, made) == [1.0]
+            and MatManifest.gain(mat, "opacity", make=True) == made
+            and MatManifest.gain(mat, "opacity") == made
+            and same(MatManifest.reading(mat), plain),
+            (made, MatManifest.reading(mat)),
+        )
+        # What the scene drives it by: the map reads at the number the driver gives now.
+        (path, index), = made
+        curve = tree.driver_add(path)
+        curve.driver.type = "SCRIPTED"
+        curve.driver.expression = "0.25"
+        bpy.context.view_layer.update()
+        tree.path_resolve(path.rsplit(".", 1)[0]).default_value = 0.25  # as the driver sets it
+        read = MatManifest.reading(mat)
+        check(
+            "gain: a driven gain is the scene's number, read at what it gives now",
+            same(read, [stated("opacity", rgba, output="a", scale=0.25)]) and MatManifest.gain(mat, "opacity") == made,
+            read,
+        )
+        # A Value node feeds it (how a rig built in Blender holds it): the number is the node's.
+        mat, tree, bsdf = graphed("read value gain")
+        tex = image_node(tree, rgba)
+        over, value = tree.nodes.new("ShaderNodeMath"), tree.nodes.new("ShaderNodeValue")
+        over.operation, value.name = "MULTIPLY", "opacity"
+        value.outputs[0].default_value = 0.75
+        tree.links.new(tex.outputs["Alpha"], over.inputs[0])
+        tree.links.new(value.outputs[0], over.inputs[1])
+        tree.links.new(over.outputs[0], bsdf.inputs["Alpha"])
+        read, held = MatManifest.reading(mat), MatManifest.gain(mat, "opacity")
+        check(
+            "gain: a Value node that feeds the multiply holds it, at its output",
+            same(read, [stated("opacity", rgba, output="a", scale=0.75)])
+            and held == [('nodes["opacity"].outputs[0].default_value', -1)]
+            and "unread" not in read,
+            (read, held),
+        )
+        # Two images multiplied are still no map of the channel.
+        mat, tree, bsdf = graphed("read two images")
+        one, two, over = image_node(tree, rgba), image_node(tree, rgb), tree.nodes.new("ShaderNodeMath")
+        over.operation = "MULTIPLY"
+        tree.links.new(one.outputs["Alpha"], over.inputs[0])
+        tree.links.new(two.outputs["Color"], over.inputs[1])
+        tree.links.new(over.outputs[0], bsdf.inputs["Alpha"])
+        read = MatManifest.reading(mat)
+        check(
+            "gain: two images multiplied are no map, and are said",
+            not [m for m in read["maps"] if m["channel"] == "opacity"]
+            and any(line.startswith("opacity:") for line in read.get("unread") or ())
+            and MatManifest.gain(mat, "opacity") is None,
+            read,
+        )
+        # A gain a chain of nodes feeds has no place to hold, and none is made over it:
+        # the map has one. A second multiply was stacked after it. Added: 2026-12-19
+        mat, tree, bsdf = graphed("read gain a chain feeds")
+        tex = image_node(tree, rgba)
+        over, chain, value = tree.nodes.new("ShaderNodeMath"), tree.nodes.new("ShaderNodeMath"), tree.nodes.new("ShaderNodeValue")
+        over.operation = chain.operation = "MULTIPLY"
+        value.outputs[0].default_value = 0.5
+        chain.inputs[1].default_value = 1.0
+        tree.links.new(value.outputs[0], chain.inputs[0])
+        tree.links.new(tex.outputs["Alpha"], over.inputs[0])
+        tree.links.new(chain.outputs[0], over.inputs[1])
+        tree.links.new(over.outputs[0], bsdf.inputs["Alpha"])
+        before = sorted(n.name for n in tree.nodes)
+        made = MatManifest.gain(mat, "opacity", make=True)
+        check(
+            "gain: one a chain of nodes feeds has no place, and none is made over it",
+            made is None
+            and sorted(n.name for n in tree.nodes) == before
+            and same(MatManifest.reading(mat), [stated("opacity", rgba, output="a", scale=0.5)]),
+            (made, sorted(n.name for n in tree.nodes), MatManifest.reading(mat)),
+        )
+        # A keyed or driven input of the Principled BSDF is still its value, the number it
+        # gives now; it went missing from the values. Added: 2026-12-19
+        mat, tree, bsdf = graphed("read keyed inputs")
+        bsdf.inputs["Roughness"].default_value = 0.3
+        bsdf.inputs["Roughness"].keyframe_insert("default_value", frame=1)
+        curve = bsdf.inputs["Emission Strength"].driver_add("default_value")
+        curve.driver.type = "SCRIPTED"
+        curve.driver.expression = "2.0"
+        bsdf.inputs["Emission Strength"].default_value = 2.0  # as the driver sets it
+        read = MatManifest.reading(mat)
+        check(
+            "reading: a keyed or driven input of the shader keeps its value",
+            abs(read["props"].get("roughness", -1.0) - 0.3) < 1e-6
+            and abs(read["props"].get("emission_weight", -1.0) - 2.0) < 1e-6
+            and "unread" not in read,
+            read,
         )
         mat, tree, refused, read = wired("wire bent normal", [stated("normal", rgb, output="g")])
         check(
@@ -572,11 +698,29 @@ try:
             and MatManifest.builds(principled, stated("ambientOcclusion", rgb, output="g")),
         )
         check(
-            "builds: not a channel with no input, a read no node makes, a bent normal, another shader",
+            "builds: not a channel with no input, a bent normal, no shader; any scale and bias; another shader's own",
             not MatManifest.builds(principled, stated("displacement", rgb))
-            and not MatManifest.builds(principled, stated("roughness", rgb, scale=2.0, bias=0.5))
+            and MatManifest.builds(principled, stated("roughness", rgb, scale=2.0, bias=0.5))
             and not MatManifest.builds(principled, stated("normal", rgb, output="g"))
-            and not MatManifest.builds("ShaderNodeBsdfDiffuse", stated("baseColor", rgb)),
+            and not MatManifest.builds("ShaderNodeTexImage", stated("baseColor", rgb))
+            and MatManifest.builds("ShaderNodeBsdfDiffuse", stated("baseColor", rgb))
+            and not MatManifest.builds("ShaderNodeBsdfDiffuse", stated("metallic", rgb)),
+        )
+        # Added: 2026-12-23. Any shader but a Principled BSDF or an Emission read as nothing.
+        check(
+            "kind_of: a shader is built again while it can say all that is stated",
+            [
+                MatManifest.kind_of(dict(entry, shader_type="ShaderNodeBsdfDiffuse"))
+                for entry in ({}, {"props": {"specular_weight": 0.0}}, {"props": {"metallic": 1.0}}, {"maps": [stated("metallic", rgb)]}, {"unlit": True})
+            ]
+            == ["ShaderNodeBsdfDiffuse", "ShaderNodeBsdfDiffuse", "ShaderNodeBsdfPrincipled", "ShaderNodeBsdfPrincipled", "ShaderNodeEmission"],
+        )
+        glass = MatUtils.create_mat("ShaderNodeBsdfGlass", "read_glass")
+        check(
+            "a shader of one lobe states what it is by its type",
+            {k: v for k, v in MatManifest.reading(glass)["props"].items() if k in ("transmission", "specular_weight", "specular_ior")}
+            == {"transmission": 1.0, "specular_weight": 1.0, "specular_ior": 1.5},
+            MatManifest.reading(glass),
         )
 
         check(
@@ -602,6 +746,13 @@ try:
             "coat_color": [0.6, 0.7, 0.8],
             "coat_roughness": 0.12,
             "coat_ior": 1.45,
+            "diffuse_roughness": 0.25,
+            "anisotropy": 0.65,
+            "sheen_weight": 0.35,
+            "sheen_color": [0.5, 0.6, 0.9],
+            "sheen_roughness": 0.21,
+            "thin_film_thickness": 320.0,
+            "thin_film_ior": 1.62,
         }
 
         def near(got, want, tolerance=1e-6):
@@ -820,8 +971,8 @@ try:
             "occlusion: the table reads a multiply, and an image's color space",
             table["ShaderNodeMix"]["kind"] == {"by": "blend_type", "when": {"MIX": "mix", "MULTIPLY": "multiply"}}
             and table["ShaderNodeMixRGB"]["kind"] == table["ShaderNodeMix"]["kind"]
-            and table["ShaderNodeMix"]["values"] == {"A_Color": "a", "B_Color": "b"}
-            and table["ShaderNodeMixRGB"]["values"] == {"Color1": "a", "Color2": "b"}
+            and table["ShaderNodeMix"]["values"] == {"A_Color": "a", "B_Color": "b", "Factor_Float": "factor"}
+            and table["ShaderNodeMixRGB"]["values"] == {"Color1": "a", "Color2": "b", "Fac": "factor"}
             and table["ShaderNodeTexImage"]["data"] == {"by": "colorspace", "when": {"Non-Color": True}},
             {k: table[k] for k in ("ShaderNodeMix", "ShaderNodeMixRGB", "ShaderNodeTexImage")},
         )
@@ -835,7 +986,7 @@ try:
             all(
                 (row.get(socket, {}).get("name") if isinstance(row.get(socket), dict) else row.get(socket)) == value
                 for value, channel in ptk.MaterialFamilies.VALUE_CHANNELS["pbr"].items()
-                for socket in _SLOT_SOCKETS.get(channel, ())
+                for socket in filter(None, [_SLOT_SOCKETS.get(channel)])
             ),
             row,
         )
@@ -856,11 +1007,146 @@ try:
         shader_inputs = table["ShaderNodeBsdfPrincipled"]["inputs"]
         missing = {
             socket: channel
-            for channel, sockets in _SLOT_SOCKETS.items()
-            for socket in sockets
+            for channel, socket in _SLOT_SOCKETS.items()
             if shader_inputs.get(socket) != channel
         }
         check("the node table's shader inputs are the manifest's socket table", not missing, missing)
+
+        # --- names: what a person named of a material's nodes is stated and built ---
+        # Added: 2026-12-20. A Maya material's file node, its placement and its shading
+        # group came back from a round trip under the writer's names. A node's name is
+        # what its header shows (its label) and what a data path holds (its name); the
+        # names Blender makes up are none a reading states.
+        named_mat, _shader = new_material("names_given")
+        given = {"image": "wood_tex", "placement": "wood_place", "invert": "flip"}
+        maps = [stated("roughness", rgb, names=given, **inverted), stated("normal", rgba, names={"normal_map": "dents"})]
+        refused = MatManifest.wire(named_mat, maps)
+        MatManifest.name_group(named_mat, "wood_set")
+        made = {n.name: (n.bl_idname, n.label) for n in named_mat.node_tree.nodes}
+        want = {
+            "wood_tex": ("ShaderNodeTexImage", "wood_tex"),
+            "wood_place": ("ShaderNodeMapping", "wood_place"),
+            "flip": ("ShaderNodeInvert", "flip"),
+            "dents": ("ShaderNodeNormalMap", "dents"),
+            "wood_set": ("ShaderNodeOutputMaterial", "wood_set"),
+        }
+        check("names: a map's nodes and the group take the names stated", not refused and all(made.get(k) == v for k, v in want.items()), made)
+        read = MatManifest.reading(named_mat)
+        by = {m["channel"]: m.get("names") for m in read["maps"]}
+        check(
+            "names: a reading states them back, each under what its node is",
+            by == {"roughness": given, "normal": {"normal_map": "dents"}} and read.get("group") == "wood_set",
+            (by, read.get("group")),
+        )
+        check("names: and it is a valid reading", ptk.MaterialReading.check(read) == [], ptk.MaterialReading.check(read))
+        own_mat, _shader = new_material("names_own")
+        MatManifest.wire(own_mat, [stated("roughness", rgb, **inverted), stated("baseColor", rgba, uv={"scale": [2.0, 2.0]})])
+        read = MatManifest.reading(own_mat)
+        check("names: a name Blender makes up is none a reading states", not any("names" in m for m in read["maps"]) and "group" not in read, read)
+        mappings = [n for n in own_mat.node_tree.nodes if n.bl_idname == "ShaderNodeMapping"]
+        check("names: an image no one placed or named a placement for has no Mapping", len(mappings) == 1, [n.name for n in mappings])
+        labeled = next(n for n in own_mat.node_tree.nodes if n.bl_idname == "ShaderNodeInvert")
+        labeled.label = "My Flip"
+        by = {m["channel"]: m.get("names") for m in MatManifest.reading(own_mat)["maps"]}
+        check("names: a label a person typed is the node's name", by.get("roughness") == {"invert": "My Flip"}, by)
+        twins, _shader = new_material("names_twins")
+        MatManifest.wire(
+            twins,
+            [stated("roughness", rgb, output="g", names={"image": "rough_tex"}), stated("metallic", rgb, output="b", names={"image": "metal_tex"})],
+        )
+        images = sorted(n.name for n in twins.node_tree.nodes if n.bl_idname == "ShaderNodeTexImage")
+        check("names: two images of one file, named apart, stay two", images == ["metal_tex", "rough_tex"], images)
+        # The multiply that puts an occlusion into the color is the occlusion's node: its
+        # name is that map's, and the color's own gain the color's.
+        shaded, _shader = new_material("names_shaded")
+        MatManifest.wire(
+            shaded,
+            [stated("baseColor", rgb, scale=0.5, names={"multiply": "dim"}), stated("ambientOcclusion", rgba, names={"multiply": "shade"})],
+        )
+        by = {m["channel"]: m.get("names") for m in MatManifest.reading(shaded)["maps"]}
+        check(
+            "names: an occlusion's multiply is named by the occlusion's map",
+            by == {"baseColor": {"multiply": "dim"}, "ambientOcclusion": {"multiply": "shade"}},
+            by,
+        )
+
+        # --- what a scene sets of a map: where it lies, and its tint ---
+        # Added: 2026-12-22. A turn about a point was not read, a color's tint was lost,
+        # and what drove either, or a number the shader holds in another unit, was keyed.
+        def drive(mat, place):
+            path, index, *_unit = place
+            tree = mat.node_tree
+            fc = tree.driver_add(path, index) if index >= 0 else tree.driver_add(path)
+            fc.driver.expression = "frame"
+            return fc
+
+        def close(got, want):
+            return len(got) == len(want) and all(abs(a - b) <= 1e-5 for a, b in zip(got, want))
+
+        def kinds(mat):
+            return sorted(n.bl_idname[10:] for n in mat.node_tree.nodes if n.bl_idname[10:] in ("Mapping", "VectorRotate", "VectorMath", "Math", "TexImage"))
+
+        spun = {"scale": [2.0, 1.0], "rotation": 30.0, "offset": [0.25, 0.0], "about": [0.5, 0.5]}
+        belt, _shader = new_material("set_spun")
+        MatManifest.wire(belt, [stated("baseColor", rgb, uv=spun)])
+        check("set: one turned about a point is a Mapping, then a Vector Rotate", kinds(belt) == ["Mapping", "TexImage", "VectorRotate"], kinds(belt))
+        plain, at = MatManifest.reading(belt)["maps"][0]["uv"], ptk.UvPlacement.of(spun)
+        check(
+            "set: one that lies still is told turned, then moved",
+            "about" not in plain and close(ptk.UvPlacement.of(plain).at(0.3, 0.7), at.at(0.3, 0.7)),
+            plain,
+        )
+        places = MatManifest.plugs(belt)
+        ((path, index, times, offset),) = places["baseColor.uv.rotation"]
+        check(
+            "set: its turn is the Vector Rotate's angle, each offset and size the Mapping's own",
+            "Vector Rotate" in path
+            and index == -1
+            and close((times, offset), (math.radians(1.0), 0.0))
+            and all("Mapping" in places[f"baseColor.uv.{word}"][0][0] for word in ("offset.x", "offset.y", "scale.x", "scale.y")),
+            places,
+        )
+        drive(belt, places["baseColor.uv.rotation"][0])
+        told = MatManifest.reading(belt)["maps"][0]["uv"]
+        check("set: one the scene turns names the point it turns about", close(told["about"], (0.5, 0.5)) and close(told["offset"], (0.25, 0.0)), told)
+        turner = next(n for n in belt.node_tree.nodes if n.bl_idname == "ShaderNodeVectorRotate")
+        turner.rotation_type = "X_AXIS"
+        check("set: one that tips the image out of its plane is no placement", "baseColor.uv.rotation" not in MatManifest.plugs(belt))
+
+        shared, _shader = new_material("set_shared")
+        lies = {"scale": [2.0, 1.0]}
+        pair = [stated("baseColor", rgb, uv=lies), stated("roughness", rgba, uv={**lies, "shares": "baseColor"})]
+        MatManifest.wire(shared, pair)
+        check("set: one placement of two images is one Mapping", kinds(shared) == ["Mapping", "TexImage", "TexImage"], kinds(shared))
+        check("set: and is told by the first", same(MatManifest.reading(shared), pair) and not any("roughness.uv" in plug for plug in MatManifest.plugs(shared)), MatManifest.reading(shared)["maps"])
+
+        tinted, _shader = new_material("set_tinted")
+        tint = {"scale": [1.0, 0.5, 0.25], "bias": [0.0, 0.0, 0.125]}
+        maps = [stated("baseColor", rgba, tint=tint), stated("opacity", rgba, output="a", tint={"scale": [0.5], "bias": [0.0]})]
+        MatManifest.wire(tinted, maps)
+        check("set: a color's tint is one Vector Math, an alpha's one Math", kinds(tinted) == ["Math", "TexImage", "VectorMath"], kinds(tinted))
+        check("set: and is read back", same(MatManifest.reading(tinted), maps), MatManifest.reading(tinted)["maps"])
+        held = {plug for plug in MatManifest.plugs(tinted) if ".tint." in plug}
+        check(
+            "set: each number of it is a plug of the material",
+            held == {f"baseColor.tint.{word}.{axis}" for word in ("scale", "bias") for axis in "xyz"} | {"opacity.tint.scale", "opacity.tint.bias"},
+            held,
+        )
+
+        bare, shader = new_material("set_bare")
+        MatManifest.wire(bare, [stated("roughness", rgb)])
+        check("set: a map nothing places has no plug to lay it", not any(".uv." in plug for plug in MatManifest.plugs(bare)))
+        ((path, index, *unit),) = MatManifest.held(bare, "roughness.uv.offset.x")
+        check("set: asked for, it is made: a Mapping that moves nothing", kinds(bare) == ["Mapping", "TexImage"] and "Mapping" in path and (index, unit) == (0, [1.0, 0.0]), (kinds(bare), path, index, unit))
+        check("set: and the map reads as it did", same(MatManifest.reading(bare), [stated("roughness", rgb)]), MatManifest.reading(bare)["maps"])
+        ((path, index, times, offset),) = MatManifest.held(bare, "specular_weight.value")
+        check("set: a weight the shader holds as a half of it is driven as one", "Principled" in path and (index, times, offset) == (-1, 0.5, 0.0), (path, index, times, offset))
+        weighed = MatManifest.held(bare, "base_weight.value", {"base_color": [0.8, 0.4, 0.0]})
+        check(
+            "set: a weight it has no input for is each part of the color it is of",
+            [(index, round(times, 6), offset) for _path, index, times, offset in weighed or ()] == [(0, 0.8, 0.0), (1, 0.4, 0.0)] and MatManifest.held(bare, "base_weight.value") is None,
+            weighed,
+        )
 
 except Exception as e:
     traceback.print_exc()

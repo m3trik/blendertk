@@ -109,9 +109,6 @@ LIGHTMAP_UV_SET = "Lightmap"
 #: such a layer to fill its atlas cell (``LightmapBaker._refittable``).
 LIGHTMAP_UV_TAG = "lightmapUVSet"
 _LIGHTMAP_UV_NAMES = ("lightmap", "lightmapuv", "uv2", "uvchannel_2", "uvmap.001")
-#: Overlapping texels a lightmap layout may carry and still count as clean: a sample
-#: lying exactly on the boundary two islands share is claimed by both.
-LIGHTMAP_OVERLAP_TOLERANCE: float = 1e-3
 
 
 # ---------------------------------------------------------------- UV islands / shells
@@ -151,40 +148,28 @@ class _UvUtilsInternal(object):
         island linking makes them), *loop ids* mapping each loop onto its UV.
         ``None`` without a layer or a triangle."""
         import numpy as np
+        from blendertk.uv_utils._uv_read import _UvReadInternal as read
 
-        mesh = obj.data
-        if mesh.uv_layers.active is None:
-            return None
-        mesh.calc_loop_triangles()
-        count = len(mesh.loop_triangles)
-        if not count:
-            return None
-        uv = cls._loop_uvs(obj).astype(np.float64)
-        vert = np.empty(len(mesh.loops), dtype=np.int64)
-        mesh.loops.foreach_get("vertex_index", vert)
-        loops = np.empty(count * 3, dtype=np.int64)
-        mesh.loop_triangles.foreach_get("loops", loops)
+        with read.layer(obj) as (mesh, layer):
+            if layer is None:
+                return None
+            uv, vert, loops = read.uvs(layer), read.vertices(mesh), read.corners(mesh)
+            pts = read.points(obj, mesh) if areas else None
         key = np.column_stack([vert, np.round(uv * 1e6).astype(np.int64)])
         _, first, ids = np.unique(key, axis=0, return_index=True, return_inverse=True)
         ids = ids.reshape(-1)
         world = None
         if areas:
-            co = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
-            mesh.vertices.foreach_get("co", co)
-            m = np.asarray(obj.matrix_world, dtype=np.float64)
-            pts = co.astype(np.float64).reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
-            p = pts[vert[loops]].reshape(-1, 3, 3)
+            p = pts[vert[loops]]
             world = np.linalg.norm(np.cross(p[:, 1] - p[:, 0], p[:, 2] - p[:, 0]), axis=1) / 2
-        return uv[first], ids[loops].reshape(-1, 3), ids, world
+        return uv[first], ids[loops], ids, world
 
     @classmethod
-    def _island_overlaps(cls, meshes, map_size: int, corner=(0.0, 0.0)) -> int:
-        """Texels where two islands of *meshes*' active UV layers meet, across
+    def _island_overlaps(cls, meshes) -> int:
+        """Triangles of *meshes*' active UV layers that lie on another island, across
         all of them (``ptk.UvPack.island_overlaps``, the check mayatk holds its
-        packs to); *corner* the UDIM tile's lower-left (:meth:`_loop_layout`'s
-        islands). Linked duplicates share one mesh, so one layout: read once."""
-        import numpy as np
-
+        packs to; the islands are :meth:`_loop_layout`'s). Linked duplicates
+        share one mesh, so one layout: read once."""
         layouts, seen = [], set()
         for obj in meshes:
             if obj.data.name_full in seen:
@@ -193,8 +178,8 @@ class _UvUtilsInternal(object):
             layout = cls._loop_layout(obj)
             if layout is not None:
                 uvs, tris, _ids, _areas = layout
-                layouts.append((uvs - np.asarray(corner, dtype=np.float64), tris))
-        return ptk.UvPack.island_overlaps(layouts, map_size)
+                layouts.append((uvs, tris))
+        return ptk.UvPack.island_overlaps(layouts)
 
     @classmethod
     def _xatlas_pack(
@@ -235,10 +220,10 @@ class _UvUtilsInternal(object):
         )
         placed = [place(uvs, page) for uvs, page in zip(packed.uvs, packed.pages)]
         overlap = ptk.UvPack.island_overlaps(
-            [(p, tris) for p, (_u, tris, _i, _a) in zip(placed, layouts)], map_size
+            [(p, tris) for p, (_u, tris, _i, _a) in zip(placed, layouts)]
         )
         if overlap:
-            why = f"the pack put {overlap} texel(s) of islands on each other; nothing written"
+            why = f"the pack put {overlap} triangle(s) of islands on each other; nothing written"
             return PackUvsResult(
                 engine="xatlas", failed=failed + [(o.name, why) for o in owners]
             )
@@ -376,26 +361,13 @@ class _UvUtilsInternal(object):
                     return False
             return True
 
-        parent = {f: f for f in bm.faces}
-
-        def find(x):
-            while parent[x] is not x:
-                parent[x] = parent[parent[x]]
-                x = parent[x]
-            return x
-
-        for e in bm.edges:
-            link = e.link_faces
-            if len(link) < 2:
-                continue
-            first = link[0]
-            for other in link[1:]:
-                if _continuous(first, other, e):
-                    parent[find(first)] = find(other)
-        groups = {}
-        for f in bm.faces:
-            groups.setdefault(find(f), []).append(f)
-        return list(groups.values())
+        links = (
+            (e.link_faces[0], other)
+            for e in bm.edges
+            for other in e.link_faces[1:]
+            if _continuous(e.link_faces[0], other, e)
+        )
+        return ptk.IterUtils.group_linked(bm.faces, links)
 
     @staticmethod
     def _island_bounds(island, uv_layer):
@@ -815,51 +787,16 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
             ``(N, 3, 2)`` float array of ``(u, v)`` corners; ``(0, 3, 2)`` when
             the layer is missing or the mesh has no faces.
         """
-        me = getattr(obj, "data", None)
-        if getattr(me, "is_editmode", False):
-            # A mesh being edited holds no UV data in its layers (measured, Blender 5.1: a layer's data has
-            # length 0 in Edit Mode): the edit is written back, and a copy, which is not being edited, is read.
-            import bpy
-
-            obj.update_from_editmode()
-            active = me.uv_layers.active.name if me.uv_layers.active else None
-            scratch = me.copy()
-            try:
-                return UvUtils._uv_triangles(scratch, uv_set, faces, active)
-            finally:
-                bpy.data.meshes.remove(scratch)
-        return UvUtils._uv_triangles(me, uv_set, faces)
-
-    @staticmethod
-    def _uv_triangles(me, uv_set=None, faces=None, active=None):
-        """Body of :meth:`get_uv_triangles` over mesh data *me* (*active*: the layer read when *uv_set* names
-        none, for a copy whose own active layer is not its source's)."""
         import numpy as np
+        from blendertk.uv_utils._uv_read import _UvReadInternal as read
 
-        empty = np.zeros((0, 3, 2), dtype=np.float64)
-        layers = getattr(me, "uv_layers", None)
-        if not layers:
-            return empty
-        layer = layers.get(uv_set or active) if (uv_set or active) else layers.active
-        if layer is None:
-            return empty
-        me.calc_loop_triangles()
-        count = len(me.loop_triangles)
-        if not count:
-            return empty
-        loops = np.empty(count * 3, dtype=np.int64)
-        me.loop_triangles.foreach_get("loops", loops)
-        # float32, the property's own type: a float64 buffer makes foreach_get
-        # convert per element (measured 3x slower, Blender 5.1). The loop-triangle
-        # indices measured the same in every int buffer (int32, intc, int64).
-        uv = np.empty(len(me.loops) * 2, dtype=np.float32)
-        layer.data.foreach_get("uv", uv)
-        triangles = uv.astype(np.float64).reshape(-1, 2)[loops].reshape(count, 3, 2)
-        if faces is None:
-            return triangles
-        of_face = np.empty(count, dtype=np.int32)
-        me.loop_triangles.foreach_get("polygon_index", of_face)
-        return triangles[np.isin(of_face, np.asarray(list(faces), dtype=np.int64))]
+        with read.layer(obj, uv_set) as (mesh, layer):
+            if layer is None:
+                return np.zeros((0, 3, 2), dtype=np.float64)
+            triangles = read.uvs(layer)[read.corners(mesh)]
+            if faces is None:
+                return triangles
+            return triangles[np.isin(read.faces(mesh), np.asarray(list(faces), dtype=np.int64))]
 
     @classmethod
     def get_texture_footprint(cls, path: str, faces: Optional[dict] = None) -> tuple:
@@ -991,20 +928,66 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
             has no faces.
         """
         import numpy as np
+        from blendertk.uv_utils._uv_read import _UvReadInternal as read
 
-        uvs = UvUtils.get_uv_triangles(obj, uv_set)
-        if not len(uvs):
-            return uvs, np.zeros((0, 3, 3), dtype=np.float64)
-        me = obj.data  # its loop triangles are current: get_uv_triangles built them
-        loops = np.empty(len(me.loop_triangles) * 3, dtype=np.int64)
-        me.loop_triangles.foreach_get("loops", loops)
-        vertex_of = np.empty(len(me.loops), dtype=np.int64)
-        me.loops.foreach_get("vertex_index", vertex_of)
-        co = np.empty(len(me.vertices) * 3, dtype=np.float32)
-        me.vertices.foreach_get("co", co)
-        w = np.array(obj.matrix_world, dtype=np.float64)
-        world = co.astype(np.float64).reshape(-1, 3) @ w[:3, :3].T + w[:3, 3]
-        return uvs, world[vertex_of[loops]].reshape(len(uvs), 3, 3)
+        with read.layer(obj, uv_set) as (mesh, layer):
+            if layer is None:
+                return np.zeros((0, 3, 2), dtype=np.float64), np.zeros((0, 3, 3), dtype=np.float64)
+            corners = read.corners(mesh)
+            return read.uvs(layer)[corners], read.points(obj, mesh)[read.vertices(mesh)[corners]]
+
+    @staticmethod
+    def get_uv_check(objects, uv_set=None):
+        """The UV layout of the meshes in *objects* (descendants included), read once where they
+        stand: to ask whether it is sound (``ptk.UvCheck.report``), or to hold it to later
+        (:meth:`compare_uvs`) -- mirror of ``mtk.UvUtils.get_uv_check``. Several are read as one
+        layout, as they lie on one map. Changes nothing, the active layer included.
+
+        Parameters:
+            objects: The object(s): each is read with all beneath it, once however often it is
+                given. A mesh in Edit Mode is read as it is edited.
+            uv_set: UV layer name. Each mesh's active layer when omitted.
+
+        Returns:
+            The ``ptk.UvCheck``, its faces numbered as the mesh's own polygons, a later mesh's on from
+            the one before. A mesh with no such layer has no UVs in it; ``None`` where none has it, so
+            one such object stops no batch.
+
+        Example:
+            report = UvUtils.get_uv_check(wall, "Lightmap").report(ptk.UvLimits(outside=0, overlap=0))
+            faces = report.overlap.faces
+        """
+        from blendertk.uv_utils._uv_read import _UvReadInternal as read
+
+        objects = CoreUtils._with_children(ptk.make_iterable(objects))
+        CoreUtils._evaluate_given([objects])  # what was moved a moment ago stands there now
+        return read.check(objects, uv_set)
+
+    @staticmethod
+    def compare_uvs(objects, original, uv_set=None, tolerance=None):
+        """Whether the meshes in *objects* still have the UVs of *original* (``ptk.UvCheck.compare``),
+        also where their faces were renumbered, cut, added to, joined or split among objects: matched
+        by number, else by where they stand in the world -- mirror of ``mtk.UvUtils.compare_uvs``.
+        Changes nothing.
+
+        Parameters:
+            objects: The changed object(s), each with all beneath it.
+            original: What they were made from: object(s), or their :meth:`get_uv_check` taken
+                before.
+            uv_set: UV layer name, of both. Each mesh's active layer when omitted.
+            tolerance: The farthest a UV may move and still be the same;
+                ``ptk.UvCheck.TOLERANCE`` when ``None``.
+
+        Returns:
+            The ``ptk.UvChange``: ``ok``, ``issues``, and the faces that moved or lost their UVs,
+            numbered as :meth:`get_uv_check` numbers *objects*'.
+
+        Raises:
+            ValueError: Either has no such layout to read.
+        """
+        return ptk.UvCheck.between(
+            original, objects, lambda given: UvUtils.get_uv_check(given, uv_set), tolerance
+        )
 
     @staticmethod
     def get_neighbor_shell_bounds(objects):
@@ -1573,35 +1556,22 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
             )
         return results
 
-    @classmethod
-    def _is_bakeable_lightmap(
-        cls, obj, uv_set: str, overlap_tolerance: float = LIGHTMAP_OVERLAP_TOLERANCE
-    ) -> bool:
+    @staticmethod
+    def _is_bakeable_lightmap(obj, uv_set: str, map_size: int = 1024) -> bool:
         """Body of :meth:`UvDiagnostics.is_bakeable_lightmap` -- kept here, where
         :meth:`create_lightmap_uvs` asks it (``uv_utils`` ranks below the
         diagnostics)."""
-        import numpy as np
+        return not UvUtils._lightmap_faults(obj, uv_set, map_size)
 
-        if not uv_set:
-            return False  # never the active layer by default: name the lightmap set
-        uv_tris = cls.get_uv_triangles(obj, uv_set)
-        count = len(uv_tris)
-        if not count:
-            return False
-        me = obj.data  # get_uv_triangles has just refreshed its loop triangles
-        verts = np.empty(count * 3, dtype=np.int64)
-        me.loop_triangles.foreach_get("vertices", verts)
-        co = np.empty(len(me.vertices) * 3, dtype=np.float32)  # see get_uv_triangles
-        me.vertices.foreach_get("co", co)
-        pts = co.astype(np.float64).reshape(-1, 3)[verts].reshape(count, 3, 3)
+    @staticmethod
+    def _lightmap_faults(obj, uv_set: str, map_size: int) -> list:
+        """What keeps light from being baked through *uv_set* of *obj*'s own mesh, a sentence each."""
+        from blendertk.uv_utils._uv_read import _UvReadInternal as read
 
-        if uv_tris.min() < -1e-4 or uv_tris.max() > 1.0 + 1e-4:
-            return False
-        e1, e2 = uv_tris[:, 1] - uv_tris[:, 0], uv_tris[:, 2] - uv_tris[:, 0]
-        if 0.5 * np.abs(e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]).sum() < 1e-6:
-            return False  # degenerate: everything stacked on a point or a line
-        overlaps, covered = ptk.UvTransfer.layout_overlaps(uv_tris, pts)
-        return covered > 0 and overlaps <= overlap_tolerance * covered
+        check = read.check([obj], uv_set) if uv_set else None  # never the active layer by default
+        if check is None:
+            return ["There are no such UVs."]
+        return [issue.message for issue in check.report(ptk.UvLimits.lightmap(map_size)).issues]
 
     @staticmethod
     def find_lightmap_uv_set(obj):
@@ -1817,15 +1787,15 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
     # scene's default layer, not the one the window shows.
     @CoreUtils.window_context_override()
     def create_lightmap_uvs(
-        objects, uv_set=LIGHTMAP_UV_SET, margin=0.02, quiet=True, force=False
+        objects, uv_set=LIGHTMAP_UV_SET, margin=0.02, quiet=True, force=False, map_size=1024
     ):
         """Ensure each mesh has a packed, non-overlapping lightmap UV layer (UV2).
 
         Mirror of ``mtk.UvUtils.create_lightmap_uvs``: a pre-existing lightmap-named layer
         (:func:`find_lightmap_uv_set`) whose layout passes
-        ``UvDiagnostics.is_bakeable_lightmap`` (in 0-1, non-overlapping) is REUSED unless
-        *force*, moved to the second UV map when it sits elsewhere (:meth:`reorder_uv_sets`,
-        its UVs kept); otherwise its layout is regenerated by ``bpy.ops.uv.smart_project``
+        ``UvDiagnostics.is_bakeable_lightmap`` (in 0-1, no overlap wider than a texel of a map
+        *map_size* pixels a side) is REUSED unless *force*, moved to the second UV map when
+        it sits elsewhere (:meth:`reorder_uv_sets`, its UVs kept); otherwise its layout is regenerated by ``bpy.ops.uv.smart_project``
         (``scale_to_bounds`` packs the islands into the 0-1 square), into that layer or a
         new second ``uv_set`` layer. Reuse is what keeps an artist's layout -- and, through
         the Maya bridge, the Maya scene's own lightmap set -- intact: the bridge writes the
@@ -1859,7 +1829,7 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
                     if (
                         name is not None
                         and not force
-                        and UvUtils._is_bakeable_lightmap(o, name)
+                        and UvUtils._is_bakeable_lightmap(o, name, map_size)
                     ):
                         # Reused at the second UV map, its UVs kept (mirror of
                         # mayatk's): a layer reused where it sat was refused.
@@ -1941,12 +1911,12 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
                     # The regenerated layout answers to the check that sent it
                     # here (mirror of mayatk's): an unwrap can still overlap, and
                     # faces sharing texels mix each other's light. Named loudly.
-                    if not UvUtils._is_bakeable_lightmap(o, name):
+                    faults = UvUtils._lightmap_faults(o, name, map_size)
+                    if faults:
                         UvUtils.logger.warning(
-                            f"[lightmap-uv] {o.name}: the generated lightmap UVs "
-                            "still overlap or leave the 0-1 square; faces sharing "
-                            "texels mix each other's light. Unwrap it by hand (or "
-                            "with UvUtils.auto_unwrap) for a clean bake."
+                            f"[lightmap-uv] {o.name}: the generated lightmap UVs do not "
+                            f"bake cleanly. {' '.join(faults)} Unwrap it by hand (or "
+                            "with UvUtils.auto_unwrap)."
                         )
                     done.append(o.name)
         finally:
@@ -2130,11 +2100,11 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
     @staticmethod
     def _transfer_uv_pair(src, dst):
         """Copy one mesh's active UV layer onto another's; how (``"topology"``,
-        ``"nearest"``), or ``None`` when *src* has no UV layer."""
+        ``"nearest"``), or ``None`` when *src* has no UV layer, or a library holds *dst*."""
         import bpy
 
         src_uv = src.data.uv_layers.active
-        if src_uv is None:
+        if src_uv is None or not CoreUtils._editable([dst], "transfer_uvs", data=True):
             return None
         dst_uv = dst.data.uv_layers.active or dst.data.uv_layers.new(name=src_uv.name)
 
@@ -2156,18 +2126,17 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
                     bpy.ops.object.mode_set(mode="OBJECT")
             except Exception:  # noqa: BLE001
                 pass
-            bpy.ops.object.select_all(action="DESELECT")
-            dst.select_set(True)
-            src.select_set(True)
-            bpy.context.view_layer.objects.active = src  # active = transfer SOURCE
-            bpy.ops.object.data_transfer(
-                use_reverse_transfer=False,
-                data_type="UV",
-                use_create=True,
-                loop_mapping="POLYINTERP_NEAREST",
-                layers_select_src="ACTIVE",
-                layers_select_dst="ACTIVE",
-            )
+            with CoreUtils._operating_on([src, dst], "transfer_uvs", read=[src]) as taken:
+                if len(taken) < 2:
+                    return None
+                bpy.ops.object.data_transfer(  # from the active one, the first
+                    use_reverse_transfer=False,
+                    data_type="UV",
+                    use_create=True,
+                    loop_mapping="POLYINTERP_NEAREST",
+                    layers_select_src="ACTIVE",
+                    layers_select_dst="ACTIVE",
+                )
         return "nearest"
 
     @staticmethod
@@ -2530,7 +2499,7 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
             map_size (int): Texture size the gutter derives from when neither
                 *margin* nor *padding* is given.
             udim (int): Target UDIM tile number, e.g. 1001. ``pack_islands`` has
-                no target tile (4.x packs an island into the tile it already
+                no target tile (it packs an island into the tile it already
                 occupies, ``udim_source="CLOSEST_UDIM"``), so the map moves by
                 the delta from the tile actually packed into.
             coverage (tuple): (u, v) fraction of the tile to fill, anchored at
@@ -2550,8 +2519,8 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
         Returns:
             (PackUvsResult): ``succeeded`` the meshes' names, ``targets`` the
             meshes; ``[]`` with nothing selected. Every layout is held to the
-            check mayatk holds its packs to (no texel where two islands meet,
-            across the meshes): one that fails is packed again by each
+            check mayatk holds its packs to (no island on another, across the
+            meshes): one that fails is packed again by each
             island's hull, then its box (:attr:`PACK_SHAPES`), and put back as
             it was, every mesh in ``failed``, if none passes.
 
@@ -2602,7 +2571,7 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
                     cls.scale_uvs(
                         meshes, su=cu, sv=cv, pivot=(float(u_tile), float(v_tile))
                     )
-            overlap = cls._island_overlaps(meshes, map_size, (u_tile, v_tile))
+            overlap = cls._island_overlaps(meshes)
             if not overlap:
                 return PackUvsResult(
                     engine="standard", succeeded=[o.name for o in meshes], targets=meshes
@@ -2610,7 +2579,7 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
         for obj, uv in original.items():
             cls._set_loop_uvs(obj, uv)
         why = (
-            f"Blender's packer left {overlap} texel(s) of islands on each other "
+            f"Blender's packer left {overlap} triangle(s) of islands on each other "
             f"with every footprint; restored"
         )
         return PackUvsResult(engine="standard", failed=[(o.name, why) for o in meshes])
@@ -2862,10 +2831,7 @@ class UvUtils(_UvUtilsInternal, ptk.LoggingMixin):
                     angle_limit=math.radians(min(max(angle, 1.0), 89.0)),
                     island_margin=margin,
                 )
-                try:
-                    bpy.ops.uv.pack_islands(rotate=orient, margin=margin)
-                except TypeError:  # an older pack_islands signature
-                    bpy.ops.uv.pack_islands(margin=margin)
+                bpy.ops.uv.pack_islands(rotate=orient, margin=margin)
             else:  # the crease seams only
                 bpy.ops.mesh.select_all(action="DESELECT")
                 bpy.ops.mesh.edges_select_sharp(sharpness=math.radians(angle))

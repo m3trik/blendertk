@@ -507,9 +507,7 @@ try:
     declare_shots(("ShotA", 1, 24), ("ShotB", 25, 48))
     FbxUtils.begin_export()
     try:
-        FbxUtils.publish(
-            FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF, scope=("panel",))
-        )
+        FbxUtils.publish(FbxUtils.export_context(scope=("panel",)))
         FbxUtils.apply_takes_from_node()
         FbxUtils.export(
             filepath=_scoped_fbx,
@@ -622,38 +620,19 @@ try:
             (delivered, stated["emissiveFactor"], entry["emission_strength"]),
         )
 
-    # --- the emission curve is read through the package's slot-aware,
-    # legacy-safe AnimUtils, never Blender 4.4+'s bpy_extras channelbag helper
-    # (absent before 4.4): with it gone, a keyed copy's keys read, its copy
-    # keys nothing of its base's and its keys clear. --------------------------
+    # --- a keyed copy's keys read, its copy keys nothing of its base's and
+    # its keys clear. ----------------------------------------------------------
     hull, panel = reset()
-    (_lc_copy,) = EmissiveGroups.add_group("legacy", {"hull": [0]}, weight=0.5)
-    EmissiveGroups.key_weight("legacy", 0.0, frame=1)
-    EmissiveGroups.key_weight("legacy", 1.0, frame=24)
-    import bpy_extras.anim_utils as _bx_anim
-
-    _bx_saved = _bx_anim.__dict__.pop("action_get_channelbag_for_slot", None)
-    _lc_seen = {}
-    try:
-        _lc_seen["keys"] = len(HOST.emission_keys(_lc_copy))
-        _lc_seen["channel"] = HOST.emission_channel(_lc_copy) is not None
-        _lc_fresh = HOST.make_copy(_lc_copy, "hullMat_fresh")
-        _lc_seen["fresh"] = HOST.emission_keys(_lc_fresh)
-        HOST.clear_emission_keys(_lc_copy)
-        _lc_seen["cleared"] = HOST.emission_keys(_lc_copy)
-    except Exception as e:
-        _lc_seen["error"] = repr(e)
-    finally:
-        if _bx_saved is not None:
-            _bx_anim.action_get_channelbag_for_slot = _bx_saved
+    (_lc_copy,) = EmissiveGroups.add_group("keyed", {"hull": [0]}, weight=0.5)
+    EmissiveGroups.key_weight("keyed", 0.0, frame=1)
+    EmissiveGroups.key_weight("keyed", 1.0, frame=24)
+    _lc_seen = {"keys": len(HOST.emission_keys(_lc_copy)), "channel": HOST.emission_channel(_lc_copy) is not None}
+    _lc_seen["fresh"] = HOST.emission_keys(HOST.make_copy(_lc_copy, "hullMat_fresh"))
+    HOST.clear_emission_keys(_lc_copy)
+    _lc_seen["cleared"] = HOST.emission_keys(_lc_copy)
     check(
-        "the emission curve reads, copies clean and clears without the 4.4+ "
-        "channelbag helper",
-        _lc_seen.get("keys") == 2
-        and _lc_seen.get("channel") is True
-        and _lc_seen.get("fresh") == []
-        and _lc_seen.get("cleared") == []
-        and "error" not in _lc_seen,
+        "the emission curve reads, copies clean and clears",
+        _lc_seen == {"keys": 2, "channel": True, "fresh": [], "cleared": []},
         _lc_seen,
     )
 

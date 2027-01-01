@@ -36,9 +36,8 @@ Divergence from mayatk (by design, not a gap to fill in later):
       The only animatable visibility in Blender is the object's OWN hide flags, which
       ``AnimUtils.set_visibility_keys`` already covers. Permanent scope cut, matching the
       precedent set porting ``hierarchy_sync``.
-    * Name-based references, not UUIDs. See ``bake_session.py``'s module docstring — object
-      names are force-unique within ``bpy.data.objects`` and survive save/reopen, unlike
-      Blender's process-local ``session_uid``.
+    * A session holds its objects and actions by a pointer Blender keeps, not by a UUID. See
+      ``bake_session.py``'s module docstring.
 """
 
 import logging
@@ -944,6 +943,9 @@ class SmartBake(_SmartBakeInternal):
                         "original_action": bake_session.BakeSessionStore.node_ref(
                             original_action
                         ),
+                        "transforms": bake_session.BakeSessionStore.snapshot_transforms(
+                            obj
+                        ),
                     }
                     if original_action is not None:
                         entry["original_action_prior_fake_user"] = unflipped[
@@ -964,9 +966,7 @@ class SmartBake(_SmartBakeInternal):
                     prior_fake_user[obj.name] = unflipped[original_action.as_pointer()]
                     original_action.use_fake_user = True
                 pre_bake_actions[obj.name] = original_action
-                pre_bake_slots[obj.name] = (
-                    getattr(ad, "action_slot", None) if ad is not None else None
-                )
+                pre_bake_slots[obj.name] = ad.action_slot if ad is not None else None
 
             _anim_utils.AnimUtils.bake_keys(
                 objects_to_bake,
@@ -1007,7 +1007,7 @@ class SmartBake(_SmartBakeInternal):
                         original_action,
                         pre_bake_slots.get(obj.name),
                         baked_action,
-                        getattr(ad, "action_slot", None),
+                        ad.action_slot,
                         time_range,
                     )
 
@@ -1152,6 +1152,12 @@ class SmartBake(_SmartBakeInternal):
             baked_bs_objects = _anim_utils.AnimUtils._write_blend_shapes(
                 targets, samples
             )
+            if session is not None:
+                for entry, (_, sk) in zip(session["blend_shape_key_actions"], targets):
+                    # Keyed into the Key's own Action, else into one the bake made.
+                    entry["baked_action"] = None if entry["action"] else bake_session.BakeSessionStore.node_ref(
+                        getattr(sk.animation_data, "action", None)
+                    )
             for obj in baked_bs_objects:
                 data = blend_shape_keys.get(obj.name)
                 names = data.driven_sources.get("blend_shape", []) if data else []
@@ -1230,30 +1236,54 @@ class SmartBake(_SmartBakeInternal):
 
         Restores from the manifest persisted on the ``data_internal`` carrier, so this works in a
         later Blender session after a scene save/reopen: swaps each baked object's action back
-        (deleting the baked Action datablock), unmutes constraints/drivers to their recorded prior
-        state, and best-effort rebuilds any blend-shape driver ``bake_blend_shapes()`` removed.
+        (deleting the baked Action datablock, unless a person renamed or uses it), unmutes
+        constraints/drivers to their recorded prior state, and best-effort rebuilds any blend-shape
+        driver ``bake_blend_shapes()`` removed. An object whose own action was deleted since keeps
+        its bake.
 
         Parameters:
-            session_id: Session to restore. None (default) restores the most recent (LIFO). The
-                session is removed from the manifest only AFTER the restore pass completes — an
-                unexpected failure mid-restore leaves it in place, retryable.
+            session_id: Session to restore. None (default) restores the most recent (LIFO) of this
+                scene. An older one is refused, nothing changed, while a later bake of one of its
+                objects stands: that is restored first; and any is while one plays a strip in Tweak
+                Mode, which has to be left first. So is one of another scene, such as the one this is a
+                full or an appended copy of: it is restored where it was made, or in a linked copy,
+                which has its very objects. The session is removed from the manifest only AFTER the restore pass
+                completes — an unexpected failure mid-restore leaves it in place, retryable.
 
         Returns:
-            RestoreResult with the success flag, per-category restore lists, and warnings.
+            RestoreResult with the success flag (``False``: not found, refused, not
+            restorable, or nothing left to restore), per-category restore lists, and warnings.
         """
         from blendertk.anim_utils.smart_bake.bake_session import (
             BakeSessionStore,
             RestoreResult,
         )
 
-        session = BakeSessionStore.peek(session_id)
-        if session is None:
+        session = BakeSessionStore.peek(session_id) if session_id else BakeSessionStore.last_here()
+        elsewhere = BakeSessionStore.elsewhere(session) if session and session.get("restorable", True) else None
+        since = BakeSessionStore.baked_since(session) if session else None
+        tweaked = BakeSessionStore.tweaked(session) if session else None
+        if session is None or elsewhere or since or tweaked:
             result = RestoreResult(session_id=session_id)
-            msg = (
-                "No bake session found to restore."
-                if session_id is None
-                else f"Bake session '{session_id}' not found."
-            )
+            if elsewhere:
+                msg = (
+                    f"Bake session '{session.get('id')}' was not restored, nothing is changed: what it baked is "
+                    f"in another scene, and in a copy of that one the bake stays as keys. Restore it in {elsewhere}."
+                )
+            elif since:
+                msg = (
+                    f"Bake session '{session_id}' was not restored, nothing is changed: '{since[1]}' "
+                    f"was baked again in session '{since[0]}'. Restore that one first."
+                )
+            elif tweaked:
+                msg = (
+                    f"Bake session '{session.get('id')}' was not restored, nothing is changed: '{tweaked}' "
+                    f"is in Tweak Mode. Leave it (Tab in the Nonlinear Animation editor), then restore."
+                )
+            elif session_id is None:
+                msg = "No bake session found to restore."
+            else:
+                msg = f"Bake session '{session_id}' not found."
             result.warnings.append(msg)
             logger.warning(f"SmartBake: {msg}")
             return result

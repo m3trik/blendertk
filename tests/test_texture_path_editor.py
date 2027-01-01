@@ -459,6 +459,24 @@ try:
           samepath(_abspath(local_twin), os.path.join(keep_dest, "lib_tex.png")),
           _abspath(local_twin))
 
+    # 8c. A linked image's path is its library's: nothing here rewrites it. Written from the
+    # open file's folder it is read from the library's, so the picture was lost and the path
+    # grew at each pass. Fixed: 2026-12-26
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(tmp, "opener.blend"))
+    stored = linked.filepath
+    for mode in ("relative", "absolute", "copy", "move"):
+        n_linked = btk.normalize_texture_paths(mode, project_dir=os.path.join(tmp, "brought"), images=[linked])
+        check(f"normalize({mode}) leaves a linked image's path",
+              n_linked == 0 and linked.filepath == stored and os.path.exists(lib_tex),
+              f"n={n_linked} {linked.filepath!r}")
+        linked.filepath = stored
+    os.rename(lib_tex, lib_tex + ".away")
+    write_png(os.path.join(tmp, "found", "lib_tex.png"))
+    n_linked = btk.resolve_missing_textures(os.path.join(tmp, "found"), images=[linked])
+    check("resolve_missing_textures leaves a linked image's path",
+          n_linked == 0 and linked.filepath == stored, f"n={n_linked} {linked.filepath!r}")
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
     # 13. image_texture_nodes / select_image_nodes -- the Blender answer to Maya's
     # "Select File Node". Maya's file node is ONE object; Blender splits it into the image
     # datablock (owns the path) and the ShaderNodeTexImage nodes referencing it, so a row maps
@@ -1672,17 +1690,6 @@ try:
         except OSError:
             return None
 
-    def _junction(link, target):
-        """A directory junction *link* naming *target* (no elevation needed;
-        mayatk's tests' way); ``None`` where none can be made."""
-        try:
-            import _winapi
-
-            _winapi.CreateJunction(os.path.normpath(target), os.path.normpath(link))
-        except (ImportError, AttributeError, OSError):
-            return None
-        return link
-
     def _source(folder, sub, name, data):
         """*data* written to ``folder/sub/name`` and an image reading it."""
         os.makedirs(os.path.join(folder, sub), exist_ok=True)
@@ -1710,9 +1717,10 @@ try:
     def _set_directory_move_alias():
         folder = _udim_case("move_alias")
         src, img = _source(folder, "real", "metal.png", b"ONLY COPY")
-        alias = _junction(os.path.join(folder, "alias"), os.path.dirname(src))
-        if alias is None:
-            check("...through a junction: SKIPPED, no junction can be made here", True)
+        alias = os.path.join(folder, "alias")
+        remove = ptk.TestSandbox.link_folder(alias, os.path.dirname(src))
+        if remove is None:
+            check("...through a link: SKIPPED, no folder link can be made here", True)
             return
         try:
             editor, _said = _editor()
@@ -1726,7 +1734,7 @@ try:
                 f"n={n} {_abspath(img)} src={_bytes(src)}",
             )
         finally:
-            os.rmdir(alias)  # the junction, never its target
+            remove()
 
     def _set_directory_move_shared():
         folder = _udim_case("move_shared")

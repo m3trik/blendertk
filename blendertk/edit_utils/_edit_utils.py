@@ -20,6 +20,7 @@ import pythontk as ptk
 from blendertk.core_utils._core_utils import (
     CoreUtils,
 )  # shared OBJECT-mode guard + window-independent selection read
+from blendertk.edit_utils._mirrored_copies import MirroredCopies
 from blendertk.node_utils._node_utils import NodeUtils  # keep-transform reparent
 
 logger = logging.getLogger(__name__)
@@ -92,16 +93,83 @@ class _EditUtilsInternal(object):
         ]
 
     @staticmethod
-    def _bmesh_edit(obj, fn):
-        """Run ``fn(bm)`` against a bmesh built from ``obj``'s data, then write it back (headless)."""
+    def _solid(objects, tool) -> list:
+        """Those of *objects* a plane of the world can cut or mirror: one with a scale of zero is left out,
+        and *tool* says so."""
+        flat = [obj.name for obj in objects if CoreUtils._is_flat(obj)]
+        if flat:
+            print(f"[{tool}] Skipped {', '.join(flat)}: a scale is zero.")
+        return [obj for obj in objects if obj.name not in flat]
+
+    @staticmethod
+    def _reshapable(objects, tool) -> list:
+        """Those of *objects* that Blender gives another mesh: not what a library holds, nor an override of
+        it, which *tool* names."""
+        overrides = [obj.name for obj in objects if obj.override_library]
+        if overrides:
+            print(f"[{tool}] Skipped {', '.join(overrides)}: an override of a library's object.")
+        return CoreUtils._editable([obj for obj in objects if not obj.override_library], tool)
+
+    @staticmethod
+    def _bmesh_edit(obj, fn, keep_normals=False):
+        """Run ``fn(bm)`` against a bmesh built from ``obj``'s data, then write it back (headless).
+        A mesh a library holds is left as it is, and said. With *keep_normals* its custom normals point
+        after as they did (:meth:`_hold_normals`), whatever *fn* does to the faces round them."""
         import bmesh
 
+        if not CoreUtils._editable([obj], "edit", data=True):
+            return
+        if keep_normals:
+            _EditUtilsInternal._hold_normals(obj)
         bm = bmesh.new()
         bm.from_mesh(obj.data)
         fn(bm)
         bm.to_mesh(obj.data)
         bm.free()
         obj.data.update()
+        if keep_normals:
+            _EditUtilsInternal._put_normals(obj)
+
+    #: The corner attribute :meth:`_hold_normals` keeps a mesh's custom normals in.
+    _HELD_NORMALS = "btk_held_normals"
+
+    @staticmethod
+    def _hold_normals(obj, world=True):
+        """Keep the custom normals of *obj*, as they point in the world (*world* off: in its own space), in an
+        attribute of its mesh, which a cut blends and a join carries along: Blender's own are angles from a
+        normal that changes with the faces round it. Nothing for a mesh with none. A reduction, which blends
+        across borders, takes :meth:`_hold_look`."""
+        import numpy as np
+
+        mesh = obj.data
+        if mesh.has_custom_normals:
+            normals = np.empty(len(mesh.loops) * 3, dtype=np.float32)
+            mesh.corner_normals.foreach_get("vector", normals)
+            normals = normals.reshape(-1, 3)
+            if world:
+                normals = normals @ np.linalg.pinv(np.array(obj.matrix_world.to_3x3()))
+            held = mesh.attributes.new(_EditUtilsInternal._HELD_NORMALS, "FLOAT_VECTOR", "CORNER")
+            held.data.foreach_set("vector", normals.astype(np.float32).ravel())
+
+    @staticmethod
+    def _put_normals(obj, world=True):
+        """Give *obj* the custom normals :meth:`_hold_normals` kept in its mesh, *world* as it was there, or in
+        one joined to it: a corner of a mesh that had none keeps Blender's own."""
+        import numpy as np
+
+        mesh = obj.data
+        held = mesh.attributes.get(_EditUtilsInternal._HELD_NORMALS)
+        if held is None:
+            return
+        normals = np.empty(len(mesh.loops) * 3, dtype=np.float32)
+        held.data.foreach_get("vector", normals)
+        mesh.attributes.remove(held)
+        if len(normals):
+            normals = normals.reshape(-1, 3)
+            if world:
+                normals = normals @ np.array(obj.matrix_world.to_3x3())
+            normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-12)
+            mesh.normals_split_custom_set(normals.tolist())
 
     @staticmethod
     def _bmesh_each(objects, fn):
@@ -124,21 +192,8 @@ class _EditUtilsInternal(object):
 
     @staticmethod
     def _face_shells(bm):
-        """Yield each shell (edge-connected face island) of ``bm`` as a list of faces."""
-        seen = set()
-        for f in bm.faces:
-            if f.index in seen:
-                continue
-            shell, stack = [], [f]
-            while stack:
-                cur = stack.pop()
-                if cur.index in seen:
-                    continue
-                seen.add(cur.index)
-                shell.append(cur)
-                for e in cur.edges:
-                    stack.extend(lf for lf in e.link_faces if lf.index not in seen)
-            yield shell
+        """The shells (edge-connected face islands) of ``bm``, each a list of its faces."""
+        return ptk.IterUtils.group_linked(bm.faces, (e.link_faces for e in bm.edges))
 
     @staticmethod
     def _edit_mesh_each(meshes, fn):
@@ -156,38 +211,69 @@ class _EditUtilsInternal(object):
         import bpy
         import bmesh
 
-        # The window's view layer + context: windowless, mode_set poll-fails and
-        # select_all / select_set / the active write address the scene's default
-        # layer, not the one the window shows.
+        def run(meshes):
+            total = 0
+            for o in meshes:
+                n = fn(bmesh.from_edit_mesh(o.data), o)
+                if n:
+                    bmesh.update_edit_mesh(o.data)
+                    total += n
+            return total
+
+        # The window's view layer + context: windowless, mode_set poll-fails.
         with CoreUtils.window_context_override():
-            active = bpy.context.view_layer.objects.active
-            prev_mode = active.mode if active else "OBJECT"
-            if prev_mode != "EDIT":
-                bpy.ops.object.select_all(action="DESELECT")
-                for o in meshes:
-                    o.select_set(True)
-                bpy.context.view_layer.objects.active = meshes[0]
+            if getattr(CoreUtils.active_object(), "mode", "OBJECT") == "EDIT":
+                return run(meshes)
+            with CoreUtils._operating_on(meshes, "edit") as taken:
+                if not taken:
+                    return 0
                 bpy.ops.object.mode_set(mode="EDIT")
-            try:
-                total = 0
-                for o in meshes:
-                    n = fn(bmesh.from_edit_mesh(o.data), o)
-                    if n:
-                        bmesh.update_edit_mesh(o.data)
-                        total += n
-                return total
-            finally:
-                if prev_mode != "EDIT":
+                try:
+                    return run(taken)
+                finally:
                     bpy.ops.object.mode_set(mode="OBJECT")
 
     @staticmethod
-    def _apply_modifier(obj, mod_name):
+    def _apply_modifier(obj, mod_name, shared=False):
+        """Apply the modifier *mod_name* of *obj*, one that takes it (:meth:`_bakeable`, asked before the
+        modifier is made). Blender applies none to a mesh that linked duplicates share: *obj* gets one of
+        its own, or, with *shared*, they all get what is made."""
         import bpy
 
-        bpy.ops.object.select_all(action="DESELECT")
-        obj.select_set(True)
-        bpy.context.view_layer.objects.active = obj
-        bpy.ops.object.modifier_apply(modifier=mod_name)
+        mesh = obj.data
+        with CoreUtils._operating_on([obj], "modifier_apply") as taken:
+            if taken:
+                bpy.ops.object.modifier_apply(modifier=mod_name, single_user=mesh.users > 1)
+        if shared and obj.data != mesh:
+            name = mesh.name
+            mesh.user_remap(obj.data)
+            bpy.data.meshes.remove(mesh)
+            obj.data.name = name
+
+    @staticmethod
+    def _bakeable(meshes, tool, note=None) -> list:
+        """Those of *meshes* a modifier can be applied to: this file's own that can be selected
+        (``CoreUtils._operating_on``), and without shape keys, where Blender applies none that makes or
+        takes away points. Any other is left out, and said (*note*; the log)."""
+        with CoreUtils.preserved_selection(), CoreUtils._operating_on(meshes, tool) as taken:
+            meshes = list(taken)
+        for o in meshes:
+            if o.data.shape_keys:
+                (note or logger.warning)(f"{o.name} is left as it is: no modifier can be applied to its shape keys.")
+        return [o for o in meshes if not o.data.shape_keys]
+
+    @staticmethod
+    def _show_as(objects, source):
+        """Put *objects* in *source*'s collections alone, and hide them where it is hidden."""
+        homes = list(source.users_collection)
+        layer = CoreUtils.active_view_layer()
+        for obj in objects:
+            for home in [c for c in obj.users_collection if c not in homes]:
+                home.objects.unlink(obj)
+            for flag in ("hide_viewport", "hide_render", "hide_select"):
+                setattr(obj, flag, getattr(source, flag))
+            if source.hide_get(view_layer=layer):
+                obj.hide_set(True, view_layer=layer)
 
     @staticmethod
     def _collapse(obj, ratio, triangulate, symmetry, vgroup=None):
@@ -215,7 +301,7 @@ class _EditUtilsInternal(object):
 
     @staticmethod
     @CoreUtils._object_mode
-    def _decimate_meshes(meshes, scoped, target, unit, limit, preserve_quads, symmetry, apply, say):
+    def _decimate_meshes(meshes, scoped, target, unit, limit, hard_edges, preserve_quads, symmetry, apply, say):
         """Worker for :meth:`EditUtils.decimate` — ``scoped`` are the meshes (a subset of ``meshes``)
         that were in Edit Mode at call time and so decimate only across their selected components.
         Runs in Object Mode (``modifier_apply`` needs it); the Edit-Mode selection is flushed onto
@@ -224,10 +310,18 @@ class _EditUtilsInternal(object):
         import bmesh
         import bpy
 
+        from blendertk.edit_utils.components import Components
+
         internal = _EditUtilsInternal
-        done = []
-        for o in meshes:
+        done, made = [], set()  # a mesh that linked duplicates share is reduced once, for them all
+        looks = []
+        for o in internal._bakeable(meshes, "decimate", say) if apply else meshes:
             me = o.data
+            if apply and me in made:
+                done.append(o)
+                continue
+            if apply:
+                looks.append((o, internal._hold_look(me, hard_edges)))
             if o in scoped:
                 pct = max(0.0, min(99.0, 100.0 - float(target)))
                 selected = [v.index for v in me.vertices if v.select]
@@ -266,9 +360,10 @@ class _EditUtilsInternal(object):
                 mod = internal._collapse(o, ratio, False, symmetry, vgroup)
                 if apply:
                     vg_name = vgroup.name
-                    internal._apply_modifier(o, mod.name)
+                    internal._apply_modifier(o, mod.name, shared=True)
                     # (re-fetch: the apply invalidates the RNA handle)
                     o.vertex_groups.remove(o.vertex_groups[vg_name])
+                made.add(o.data)
                 done.append(o)
                 continue
 
@@ -278,11 +373,14 @@ class _EditUtilsInternal(object):
             def reduce_to(asked, o=o, total=total):
                 mod = internal._collapse(o, float(asked) / max(total, 1), not preserve_quads, symmetry)
                 if apply:
-                    internal._apply_modifier(o, mod.name)
+                    internal._apply_modifier(o, mod.name, shared=True)
+                    made.add(o.data)
                 return o
 
+            mends = apply and not preserve_quads
+            stands = Components.get_shape_check(o) if mends or limit is not None else None
             if limit is None:  # made in place: nothing to measure, nothing to discard
-                ptk.MeshReduction.reduce(
+                fit = ptk.MeshReduction.reduce(
                     o.name,
                     total,
                     make=reduce_to,
@@ -291,14 +389,13 @@ class _EditUtilsInternal(object):
                     count=count,
                     note=say,
                 )
+                if fit.made is not None and mends:
+                    internal._mend_reduced(o, stands)
                 done.append(o)
                 continue
             # Held: trials on copies that share the mesh, each with the modifier
             # live, measured as written against the mesh as it stands; the count
             # that holds is then made in place.
-            from blendertk.edit_utils.components import Components
-
-            spread = Components.get_surface_points([o], ptk.MeshReduction.DEVIATION_SAMPLES)
             home = o.users_collection[0] if o.users_collection else bpy.context.scene.collection
             asked, trials = {}, []
 
@@ -310,8 +407,8 @@ class _EditUtilsInternal(object):
                 trials.append(trial.name)
                 return trial
 
-            def measure(trial, o=o, spread=spread):
-                return internal._triangles(trial), Components.get_surface_deviation(trial, o, reference_points=spread)
+            def measure(trial, stands=stands):
+                return internal._triangles(trial), Components.get_surface_deviation(trial, stands, limit=limit)
 
             def discard(trial):
                 bpy.data.objects.remove(trial, do_unlink=True)
@@ -327,13 +424,120 @@ class _EditUtilsInternal(object):
                         discard(bpy.data.objects[name])
             if kept is not None:
                 reduce_to(kept)
+                if mends:
+                    internal._mend_reduced(o, stands, limit)
             done.append(o)
+        for o, look in looks:
+            internal._put_look(o.data, look)
         if apply:  # ``_apply_modifier`` narrows the selection to its last target; re-select what
-            for o in (
-                done
-            ):  # we touched so the mode restore re-enters multi-object Edit Mode.
-                o.select_set(True)
+            # we touched so the mode restore re-enters multi-object Edit Mode.
+            CoreUtils.select(done, "add")
         return done
+
+    @staticmethod
+    def _hold_look(mesh, hard_edges):
+        """What *mesh* carries, as it is, for :meth:`_put_look`: ``(corners, normals, colors, hard)``,
+        *normals* its custom ones, ``None`` for a mesh with none, and *hard* its edges marked sharp,
+        ``None`` unless *hard_edges*."""
+        from blendertk.edit_utils._surface_read import SurfaceRead
+        from blendertk.edit_utils.components import Components
+
+        colors = {
+            layer.name: SurfaceRead.rows(layer.data, "color", 4)
+            for layer in mesh.color_attributes
+            if layer.domain == "CORNER"
+        }
+        corners, normals = SurfaceRead.corners(mesh)
+        hard = Components._hard_edges(mesh) if hard_edges else None
+        return corners, normals if mesh.has_custom_normals else None, colors, hard
+
+    @staticmethod
+    def _put_look(mesh, look):
+        """Give *mesh*, reduced since, the look of its place on the mesh as it was (:meth:`_hold_look`):
+        each corner its colors and custom normals, each edge its mark. Blender blends the colors on
+        either side of a border, carries a custom normal over as numbers that only mean it where it
+        was, and drops the marks of the edges it collapses."""
+        from blendertk.edit_utils.components import Components
+
+        was, normals, colors, hard = look
+        now, own = Components._read_corners(mesh)
+        if was.same_faces(now):
+            return
+        if hard is not None:
+            Components._write_hard_edges(mesh, was.carry_lines(hard, now))
+        if not (colors or normals is not None):
+            return
+        pins = was.pins(now)
+        for name, value in colors.items():
+            value = was.carry(value, now, pins=pins)
+            mesh.color_attributes[name].data.foreach_set("color", value.astype("f4").reshape(-1))
+        if normals is not None:
+            taken = was.carry_normals(normals, now, own, pins=pins)
+            # Its edges have their marks where they were put: only one the normals part at takes another.
+            Components._write_normals(mesh, now, own if hard is None else taken, taken)
+        mesh.update()
+
+    @staticmethod
+    def _mend_reduced(o, stands, limit=None):
+        """The triangles of *o* that a reduction left with no width, folded back
+        over their neighbors or on edge, taken away (``ptk.MeshReduction.mends``:
+        an edge flipped, or a vertex merged into the one at its place or at a flap's foot): held
+        to *stands*, the mesh as it was (its ``ptk.ShapeCheck``), and to *limit*, its
+        max deviation, if any. An edge stays where a flip would show: along a UV seam
+        (not where a map's halves meet at one end, as at a ball's pole), between
+        materials, and a hard one the flip would soften. Only a mesh of
+        triangles is read. Returns how many edges were mended. Mirror of mayatk's."""
+        from blendertk.edit_utils.components import Components
+
+        mended = 0
+        if stands is None or o.modifiers:  # nothing to be held to, or not yet made
+            return 0
+        for _pass in range(20):  # each leaves fewer: one mended may free the one beside it
+            points, triangles, faces = Components.get_world_triangles(o)
+            if len(set(faces)) != len(triangles):
+                break
+            made = _EditUtilsInternal._mend_once(o, points, triangles, stands, limit)
+            if not made:
+                break
+            mended += made
+        return mended
+
+    @staticmethod
+    def _mend_once(o, points, triangles, stands, limit):
+        """One pass of :meth:`_mend_reduced` over *o*'s *triangles*."""
+        import bmesh
+        import pythontk as ptk
+
+        mesh = bmesh.new()
+        try:
+            mesh.from_mesh(o.data)
+            mesh.verts.ensure_lookup_table()
+            maps = mesh.loops.layers.uv.values()
+
+            def edge(u, v):
+                return mesh.edges.get((mesh.verts[u], mesh.verts[v]))
+
+            def free(u, v, w):
+                between = edge(u, v)
+                sides = between.link_faces
+                if len(sides) != 2 or sides[0].material_index != sides[1].material_index or between.seam:
+                    return False
+                if not between.smooth and any(edge(w, end).smooth for end in (u, v)):
+                    return False
+                corners = [{loop.vert.index: loop for loop in side.loops} for side in sides]
+                return all(any(corners[0][end][uv].uv == corners[1][end][uv].uv for end in (u, v)) for uv in maps)
+
+            flips, merges = ptk.MeshReduction.mends(stands, points, triangles, limit, free)
+            for u, v in flips:
+                bmesh.ops.rotate_edges(mesh, edges=[edge(u, v)], use_ccw=False)
+            if merges:
+                bmesh.ops.weld_verts(mesh, targetmap={mesh.verts[v]: mesh.verts[u] for u, v in merges})
+            if flips or merges:
+                mesh.to_mesh(o.data)
+                o.data.update()
+        finally:
+            mesh.free()
+        return len(flips) + len(merges)
 
     @staticmethod
     @CoreUtils._object_mode
@@ -348,9 +552,12 @@ class _EditUtilsInternal(object):
 
         limit = math.radians(angle_tolerance)
         delimit = set(delimit or ())
-        done = []
+        done, made = [], set()  # as in _decimate_meshes
         narrowed = False
-        for o in meshes:
+        for o in _EditUtilsInternal._bakeable(meshes, "dissolve_coplanar") if apply else meshes:
+            if apply and o.data in made:
+                done.append(o)
+                continue
             if o in scoped:
                 if not any(e.select for e in o.data.edges):
                     continue  # nothing to dissolve between
@@ -375,12 +582,12 @@ class _EditUtilsInternal(object):
             if delimit:
                 mod.delimit = delimit
             if apply:
-                _EditUtilsInternal._apply_modifier(o, mod.name)
+                _EditUtilsInternal._apply_modifier(o, mod.name, shared=True)
+                made.add(o.data)
                 narrowed = True
             done.append(o)
         if narrowed:  # see _decimate_meshes
-            for o in done:
-                o.select_set(True)
+            CoreUtils.select(done, "add")
         return done
 
     @staticmethod
@@ -400,6 +607,65 @@ class _EditUtilsInternal(object):
         return False
 
     @staticmethod
+    def _selected_edges(bm):
+        """The selected edges of ``bm``, else those of its selected vertices (Maya's conversion
+        of a vertex selection to edges)."""
+        return {e for e in bm.edges if e.select} or {
+            e for v in bm.verts if v.select for e in v.link_edges
+        }
+
+    @staticmethod
+    def _smooth_faces(faces, given):
+        """Shade ``faces`` smooth, their edges outside ``given`` keeping their look: a flat face's
+        edges all look hard whatever their flag, so its other edges turn sharp."""
+        for face in faces:
+            if face.smooth:
+                continue
+            face.smooth = True
+            for edge in face.edges:
+                if edge not in given and len(edge.link_faces) == 2:
+                    edge.smooth = False
+
+    @staticmethod
+    @CoreUtils._object_mode
+    def _clear_selected_split_normals(objects):
+        """Clear the custom split normals at the vertices of the selected edges; returns the number
+        of meshes changed. The mesh's other normals stay, and its other edges keep their look: one
+        sharp under normals that hid it (as an import can state it) turns smooth."""
+        changed = 0
+        for o in _EditUtilsInternal._meshes(objects):
+            me = o.data
+            if not me.has_custom_normals:
+                continue
+            normals = [n.vector.copy() for n in me.corner_normals]
+            starts = [polygon.loop_start for polygon in me.polygons]
+            touched = set()
+
+            def _corner(face, vert):
+                at = next(i for i, loop in enumerate(face.loops) if loop.vert is vert)
+                return normals[starts[face.index] + at]
+
+            def _f(bm):
+                given = _EditUtilsInternal._selected_edges(bm)
+                verts = {v for e in given for v in e.verts}
+                touched.update(v.index for v in verts)
+                for edge in {e for v in verts for e in v.link_edges} - given:
+                    if edge.smooth or len(edge.link_faces) != 2:
+                        continue
+                    a, b = edge.link_faces
+                    if all((_corner(a, v) - _corner(b, v)).length < 1e-3 for v in edge.verts):
+                        edge.smooth = True
+
+            _EditUtilsInternal._bmesh_edit(o, _f)
+            if touched:
+                for loop in me.loops:
+                    if loop.vertex_index in touched:
+                        normals[loop.index] = (0.0, 0.0, 0.0)  # Blender's own normal
+                me.normals_split_custom_set(normals)
+                changed += 1
+        return changed
+
+    @staticmethod
     @CoreUtils._object_mode
     def _set_custom_split_normals(objects, add):
         """Add/clear custom split normals on the given mesh object(s); returns the number of meshes
@@ -417,9 +683,10 @@ class _EditUtilsInternal(object):
         for o in _EditUtilsInternal._meshes(objects):
             if o.data.has_custom_normals == add:
                 continue
-            bpy.context.view_layer.objects.active = o
             try:
-                op()
+                # Named, not made active: one that no view layer holds cannot be.
+                with bpy.context.temp_override(object=o, active_object=o, mesh=o.data):
+                    op()
                 changed += 1
             except RuntimeError:
                 pass  # poll refusal (library-linked / non-editable mesh) — skip it, keep the batch going
@@ -427,8 +694,7 @@ class _EditUtilsInternal(object):
 
     @staticmethod
     def _crease_layer(bm):
-        """The bmesh edge-crease float layer (Blender 4.0+ moved it to the ``crease_edge`` attribute,
-        so the legacy ``bm.edges.layers.crease`` no longer exists)."""
+        """The bmesh edge-crease float layer: the ``crease_edge`` attribute."""
         return bm.edges.layers.float.get("crease_edge") or bm.edges.layers.float.new(
             "crease_edge"
         )
@@ -489,7 +755,7 @@ class _EditUtilsInternal(object):
         return None
 
     @staticmethod
-    def _plane_frame(obj, axis, pivot, axis_frame=None):
+    def _plane_frame(obj, axis, pivot, axis_frame=None, box_of=None):
         """World-space ``(point, unit normal)`` of the mirror/cut plane for ``axis`` about ``pivot``.
 
         ``pivot``: ``"manip"`` (Blender's current Transform Pivot Point, see :func:`_manip_point`),
@@ -502,7 +768,8 @@ class _EditUtilsInternal(object):
         plane itself).
 
         ``axis_frame`` overrides which axes the normal comes from without touching
-        the point — see :func:`_resolve_axis_frame`.
+        the point — see :func:`_resolve_axis_frame`. ``box_of``: the objects whose bounding
+        box a box pivot is of, else ``obj``'s own.
         """
         from mathutils import Vector
 
@@ -535,7 +802,7 @@ class _EditUtilsInternal(object):
             return Vector(pivot), n
         if pivot == "world":
             return Vector((0.0, 0.0, 0.0)), n
-        mn, mx = XformUtils.get_world_bbox(obj)
+        mn, mx = XformUtils._combined_bbox(box_of or [obj])
         p = (mn + mx) / 2.0
         if isinstance(pivot, str) and len(pivot) == 4 and pivot[1:] in ("min", "max"):
             face_idx = _AXIS_INDEX[pivot[0]]
@@ -569,10 +836,78 @@ class _EditUtilsInternal(object):
         return m.inverted() @ point, (m.to_3x3().transposed() @ normal).normalized()
 
     @staticmethod
-    def _duplicate_reflect(bm, refl, weld=None, threshold=1e-3):
-        """Duplicate all geometry in ``bm`` and reflect the copy by the local matrix ``refl``
-        (reversing the copy's winding). ``weld=(point, normal)`` (local) merges verts within
-        ``threshold`` of that plane — the mirror seam."""
+    def _rounding(mesh) -> float:
+        """How far apart two readings of one point of *mesh* may lie, in its own units. Points are
+        single precision, so it grows with their numbers: a hundredfold in a scene of centimeters."""
+        import numpy as np
+
+        points = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
+        mesh.vertices.foreach_get("co", points)
+        return 1e-6 * float(np.abs(points).max(initial=0.0))
+
+    @staticmethod
+    def _reflect(bm, verts, faces, refl, across):
+        """Reflect *verts* of *bm* by the local matrix *refl*, each where every shape key has it too, and
+        reverse the winding of *faces*. The normals held for them (:meth:`_hold_normals`) are reflected
+        across the plane, whose normal in the world is *across*."""
+        import bmesh
+
+        shapes = bm.verts.layers.shape.values()
+        for v in verts:
+            v.co = refl @ v.co
+            for shape in shapes:
+                v[shape] = refl @ v[shape]
+        held = bm.loops.layers.float_vector.get(_EditUtilsInternal._HELD_NORMALS)
+        if held is not None:
+            for face in faces:
+                for corner in face.loops:
+                    corner[held] = corner[held].reflect(across)
+        bmesh.ops.reverse_faces(bm, faces=faces)
+
+    @staticmethod
+    def _flip_mesh(obj, axis_index):
+        """Mirror the mesh of *obj*, every shape of it, along an axis of its own, its faces still outward and
+        its custom normals mirrored with it."""
+        from mathutils import Matrix, Vector
+
+        across = Vector([float(i == axis_index) for i in range(3)])
+        flip = Matrix.Scale(-1.0, 4, across)
+        internal = _EditUtilsInternal
+        internal._hold_normals(obj, world=False)
+        internal._bmesh_edit(obj, lambda bm: internal._reflect(bm, bm.verts, bm.faces[:], flip, across))
+        internal._put_normals(obj, world=False)
+
+    @staticmethod
+    def _to_mirror(objects, children) -> tuple:
+        """``(nodes, tops)`` of a mirror of *objects*: those and, with *children*, all under them, and for each
+        the highest of them that it is, or is under, whose plane it takes."""
+        nodes = [obj for obj in CoreUtils.get_objects(objects) if hasattr(obj, "matrix_world")]
+        if children:
+            nodes += [child for obj in nodes for child in obj.children_recursive]
+        nodes = list(dict.fromkeys(nodes))
+        known, tops = set(nodes), {}
+        for obj in nodes:
+            top = over = obj
+            while over is not None:
+                top, over = (over if over in known else top), over.parent
+            tops[obj] = top
+        return nodes, tops
+
+    @staticmethod
+    def _mirror_planes(tops, axis, pivot, axis_frame=None) -> dict:
+        """``{top: (point, normal)}``: the plane of each of :meth:`_to_mirror`'s *tops*, a box pivot's being of
+        all that is mirrored with it."""
+        planes = {}
+        for top in dict.fromkeys(tops.values()):
+            drawn = [obj for obj, over in tops.items() if over == top and obj.type != "EMPTY"]
+            planes[top] = _EditUtilsInternal._plane_frame(top, axis, pivot, axis_frame, box_of=drawn)
+        return planes
+
+    @staticmethod
+    def _duplicate_reflect(bm, refl, across, weld=None, threshold=1e-3):
+        """Duplicate all geometry in ``bm`` and reflect the copy (:meth:`_reflect`) by the local matrix
+        ``refl``, across the plane of world normal ``across``. ``weld=(point, normal)`` (local) merges verts within
+        ``threshold`` of that plane — the mirror seam, which stands on the plane in every shape key."""
         import bmesh
 
         dup = bmesh.ops.duplicate(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:])[
@@ -580,13 +915,15 @@ class _EditUtilsInternal(object):
         ]
         verts = [g for g in dup if isinstance(g, bmesh.types.BMVert)]
         faces = [g for g in dup if isinstance(g, bmesh.types.BMFace)]
-        for v in verts:
-            v.co = refl @ v.co
-        bmesh.ops.reverse_faces(bm, faces=faces)
+        _EditUtilsInternal._reflect(bm, verts, faces, refl, across)
         if weld is not None:
             p, n = weld
             near = [v for v in bm.verts if abs((v.co - p).dot(n)) <= threshold]
-            bmesh.ops.remove_doubles(bm, verts=near, dist=threshold)
+            doubles = bmesh.ops.find_doubles(bm, verts=near, dist=threshold)["targetmap"]
+            for shape in bm.verts.layers.shape.values()[1:]:  # the first is the mesh itself
+                for v, kept in doubles.items():  # between a point and its reflection: on the plane
+                    kept[shape] = (v[shape] + kept[shape]) / 2
+            bmesh.ops.weld_verts(bm, targetmap=doubles)
 
     @staticmethod
     def _link_like(new, src):
@@ -599,12 +936,21 @@ class _EditUtilsInternal(object):
 
     @staticmethod
     def _copy_object(src, instance=True):
-        """A linked duplicate (``instance=True`` — shared data) or a full copy of ``src``,
-        linked into the same collections."""
+        """A linked duplicate (``instance=True`` — shared data) or a full copy of ``src``, where it
+        stands, linked into the same collections. As Maya's duplicate it has no animation and no
+        constraint of its source's, which would put it back on the source; nor do the shape keys of a
+        full copy."""
         new = src.copy()
         if not instance and src.data is not None:
             new.data = src.data.copy()
+            keys = getattr(new.data, "shape_keys", None)
+            if keys:
+                keys.animation_data_clear()
         _EditUtilsInternal._link_like(new, src)
+        if new.animation_data or new.constraints:
+            new.animation_data_clear()
+            new.constraints.clear()
+            new.matrix_world = src.matrix_world
         return new
 
     @staticmethod
@@ -671,32 +1017,26 @@ class _EditUtilsInternal(object):
     def _join_copies(copies, name):
         """Join ``copies`` into a single mesh named ``name`` (object-level op, headless-safe).
 
-        The selectability probe runs first — copies outside the active view layer are
-        skipped (``select_set`` raises on them and would abort the caller) and the
-        abort/skip paths mutate nothing. Only the objects actually about to be joined
-        are made single-user and have their children reparented (world-preserving)
-        onto the surviving object — ``bpy.ops.object.join`` deletes the non-active
-        sources and would otherwise orphan their children at their bare
-        ``matrix_basis`` placement.
+        Hidden ones are joined with the rest (``CoreUtils._operating_on``); one that cannot be
+        selected is left as it is. Only the objects actually about to be joined are made
+        single-user and have their children reparented onto the surviving object, in place, keyed
+        ones too — ``bpy.ops.object.join`` deletes the non-active sources and would otherwise
+        orphan their children at their bare ``matrix_basis`` placement.
         """
-        import bpy
+        with CoreUtils._operating_on(copies, "combine_objects", data=False) as selected:
+            if len(selected) < 2 or copies[0] not in selected:
+                return copies[0]
+            return _EditUtilsInternal._join_selected(selected, name)
 
-        bpy.ops.object.select_all(action="DESELECT")
-        selected = []
-        for c in copies:
-            try:
-                c.select_set(True)
-                selected.append(c)
-            except RuntimeError:  # not in the active view layer
-                continue
-        if len(selected) < 2 or copies[0] not in selected:
-            for c in selected:
-                c.select_set(False)
-            return copies[0]
-        for (
-            c
-        ) in selected:  # join chokes on multi-user data — make each single-user first
-            if c.data is not None and c.data.users > 1:
+    @staticmethod
+    def _join_selected(selected, name):
+        """Worker for :meth:`_join_copies`: join what is selected into the first, the active one."""
+        import bpy
+        from blendertk.edit_utils._joined_modifiers import JoinedModifiers
+
+        kept = selected[0]
+        for c in selected:  # join chokes on multi-user or a library's data — make each single-user first
+            if c.data is not None and (c.data.users > 1 or not c.data.is_editable):
                 c.data = c.data.copy()
         # join merges UV maps BY NAME: a source whose UVs live in "UVChannel_1" lands
         # in a separate map and reads as unmapped in the result's primary one (verified
@@ -704,48 +1044,45 @@ class _EditUtilsInternal(object):
         # (mirror of mayatk's ``_align_uv_sets``); a map already named like any of
         # them, or whose target name already exists on that mesh, is left for the
         # by-name merge.
-        ref = [uv.name for uv in copies[0].data.uv_layers]
-        for c in selected:
-            if c is copies[0]:
-                continue
+        ref = [uv.name for uv in kept.data.uv_layers]
+        for c in selected[1:]:
             layers = c.data.uv_layers
             for layer, target in zip(list(layers), ref):
                 if layer.name not in ref and target not in layers:
                     layer.name = target
-        bpy.context.view_layer.update()
-        for c in selected:
-            if c is copies[0]:
-                continue
+        layer = CoreUtils.active_view_layer()
+        layer.update()
+        for c in selected[1:]:
             for child in list(c.children):
-                world = child.matrix_world.copy()
-                child.parent = copies[0]
-                child.matrix_world = world
-        bpy.context.view_layer.update()
-        bpy.context.view_layer.objects.active = copies[0]
+                if child.parent_type == "OBJECT":
+                    over = c.matrix_world @ child.matrix_parent_inverse
+                else:  # a vertex of what goes: the child hangs from the whole
+                    over = child.matrix_world @ child.matrix_basis.inverted_safe()
+                child.parent, child.parent_type = kept, "OBJECT"
+                child.matrix_parent_inverse = kept.matrix_world.inverted_safe() @ over
+        layer.update()
+        modifiers = JoinedModifiers(selected)
+        for c in selected:
+            _EditUtilsInternal._hold_normals(c)
+            if (kept.matrix_world.inverted_safe() @ c.matrix_world).determinant() < 0:
+                c.data.flip_normals()  # the join moves the points alone: mirrored, they would face in
         bpy.ops.object.join()
-        joined = bpy.context.view_layer.objects.active
-        joined.name = name
-        return joined
+        _EditUtilsInternal._put_normals(kept)
+        said = modifiers.said(kept)
+        kept.name = name
+        if said:
+            logger.warning(f"combine_objects: {name} has its own modifiers alone: {said}.")
+        return kept
 
     @staticmethod
-    def _count_shells(bm):
-        """Number of connected vertex components (mesh shells) in ``bm`` — Maya's polyEvaluate
-        ``shell``."""
-        seen, shells = set(), 0
-        for start in bm.verts:
-            if start in seen:
-                continue
-            shells += 1
-            stack = [start]
-            seen.add(start)
-            while stack:
-                v = stack.pop()
-                for e in v.link_edges:
-                    nv = e.other_vert(v)
-                    if nv not in seen:
-                        seen.add(nv)
-                        stack.append(nv)
-        return shells
+    def _count_shells(mesh):
+        """Number of connected vertex components (shells) in the mesh data ``mesh`` — Maya's
+        polyEvaluate ``shell``."""
+        import numpy as np
+
+        ends = np.empty(len(mesh.edges) * 2, dtype=np.int32)
+        mesh.edges.foreach_get("vertices", ends)
+        return len(set(ptk.MathUtils.connected_components(len(mesh.vertices), ends.reshape(-1, 2))))
 
     @staticmethod
     def _mesh_metrics(obj, flags):
@@ -773,10 +1110,7 @@ class _EditUtilsInternal(object):
         if "bounding_box" in flags:
             m["bounding_box"] = [round(d, 6) for d in obj.dimensions]
         if "shell" in flags:
-            bm = bmesh.new()
-            bm.from_mesh(me)
-            m["shell"] = _EditUtilsInternal._count_shells(bm)
-            bm.free()
+            m["shell"] = _EditUtilsInternal._count_shells(me)
         if "world_area" in flags:
             bm = bmesh.new()
             bm.from_mesh(me)
@@ -935,10 +1269,10 @@ class EditUtils(_EditUtilsInternal):
     #: The keywords each Decimate algorithm honors -- ``"reduce"``
     #: (:meth:`decimate`) and ``"planar"`` (:meth:`dissolve_coplanar`): what a
     #: panel offers per algorithm. Twin of mayatk's ``DECIMATE_OPTIONS``. The
-    #: collapse cannot hold borders, hard edges or UV borders; the planar
-    #: dissolve can (``use_dissolve_boundaries``, delimit SHARP / UV).
+    #: collapse cannot hold borders or UV borders; the planar dissolve can
+    #: (``use_dissolve_boundaries``, delimit SHARP / UV).
     DECIMATE_OPTIONS = {
-        "reduce": ("target", "deviation", "preserve_quads", "symmetry"),
+        "reduce": ("target", "deviation", "preserve_hard_edges", "preserve_quads", "symmetry"),
         "planar": (
             "angle_tolerance",
             "preserve_borders",
@@ -964,6 +1298,7 @@ class EditUtils(_EditUtilsInternal):
         target: Optional[float] = 50.0,
         unit: str = "percent",
         deviation: Optional[float] = None,
+        preserve_hard_edges: bool = True,
         preserve_quads: bool = True,
         symmetry: Optional[str] = None,
         apply: bool = True,
@@ -982,12 +1317,15 @@ class EditUtils(_EditUtilsInternal):
         mesh that came out other than as asked is said in one sentence (``note``; the log when
         ``None``).
 
-        ``preserve_quads`` keeps quads (skips collapse-triangulate); ``symmetry`` is the object
+        ``preserve_hard_edges`` keeps the edges marked sharp so: one of the reduced mesh that runs
+        along one is marked, and no other is (Blender's reducer drops the marks of the edges it
+        collapses). ``preserve_quads`` keeps quads (skips collapse-triangulate); ``symmetry`` is the object
         axis the reduction is held symmetric about (``ptk.MeshReduction.SYMMETRY_AXES``: ``"x"``
         mirrors across the plane through the object's origin that its Y and Z axes span; ``None``:
         not held; ``True``, the former switch, is ``"x"`` with a deprecation notice). ``apply``
-        bakes the modifier (destructive, matching Maya's ``replaceOriginal``); pass ``False`` to
-        keep it live, at the count found.
+        bakes the modifier (destructive, matching Maya's ``replaceOriginal``) and gives each corner
+        the colors and custom normals of its place on the mesh as it was, which Blender's blends;
+        pass ``False`` to keep it live, at the count found, the look as Blender's reducer leaves it.
 
         **Mode-aware** (like :meth:`crease_edges`): a mesh that is in **Edit Mode** is decimated only
         across its **selected components** — the mayatk twin's "handed faces, reduce those" — with
@@ -995,7 +1333,9 @@ class EditUtils(_EditUtilsInternal):
         geometry (and so the region's outline) is held fixed, and an empty selection is a no-op. That
         path drives the modifier through a temporary vertex group (removed again on ``apply``; with
         ``apply=False`` the live modifier keeps a ``Decimate`` group). A triangle count and a max
-        deviation are asked of whole meshes (Object Mode). Returns the processed objects.
+        deviation are asked of whole meshes (Object Mode). A mesh that linked duplicates share is
+        reduced once and they all show it; one with shape keys is left as it is, and said, as
+        Blender applies no modifier to it. Returns the processed objects.
 
         ``objects`` None takes the selection (``[]``, nothing runs, when it is empty). One undo
         step. ``delete_history`` is Maya's (construction history): Blender keeps none, so it is
@@ -1025,8 +1365,109 @@ class EditUtils(_EditUtilsInternal):
         if whole:  # all of it kept: nothing to remove
             return meshes
         return _EditUtilsInternal._decimate_meshes(
-            meshes, scoped, target, unit, limit, preserve_quads, symmetry, apply, note or logger.warning
+            meshes,
+            scoped,
+            target,
+            unit,
+            limit,
+            preserve_hard_edges,
+            preserve_quads,
+            symmetry,
+            apply,
+            note or logger.warning,
         )
+
+    @staticmethod
+    @CoreUtils.undoable(name="Straighten Topology")
+    def straighten_topology(
+        objects=None, turn: str = "auto", circularize: float = 0.0, spacing: float = 0.0
+    ):
+        """Run a mesh's edge lines straight, keeping its shape, bends and outline
+        (``ptk.QuadFlow``). One undo step. Mirror of mayatk's.
+
+        A tube (a pipe, a hose, a sleeve) has each edge loop turned square to its path and
+        the twist taken out, which also gives a pinched bend its width back. A panel's inside
+        vertices slide along its surface until its rows and columns run straight, and so does
+        any other vertex four edges meet at. Quads cut into triangles are read as quads. No
+        component is made or removed: UVs, materials and sharp edges stay on theirs, and each
+        shape key moves with the mesh, vertex by vertex.
+
+        Parameters:
+            objects (list, optional): Meshes; ``None``: the selection. In Edit Mode a mesh is
+                worked on at its selection: selected faces (face select mode) are a region
+                whose border with other faces stays; of vertices or edges, only those
+                selected move. With nothing selected in any, the whole mesh; hidden faces
+                are left alone.
+            turn (str): Which end of a tube turns to let its twist out: ``"auto"`` (the one
+                fewer loops are in line with), ``"other"``, ``"both"`` (each by half) or
+                ``"neither"`` (the twist is spread along it). An end joined to other faces
+                always stays.
+            circularize (float): Make a true circle of each tube loop within this share of its
+                radius of one (0.1: a tenth). 0: every loop keeps its shape.
+            spacing (float): How far to slide a tube's loops along its path to an even spacing,
+                closer together where it bends (1: all the way). 0: every loop keeps its place.
+
+        Returns:
+            (dict/list): ``{object: ptk.StraightenResult}``, in world space (one result for
+                objects that share a mesh); ``[]`` with nothing to act on.
+
+        Raises:
+            ValueError: *turn* is no such choice, or no edge line runs through what is given.
+        """
+        import bmesh
+        import bpy
+        from mathutils import Vector
+
+        meshes = _EditUtilsInternal._meshes(
+            objects if objects is not None else CoreUtils.selected_objects()
+        )
+        by_face = bpy.context.scene.tool_settings.mesh_select_mode[2]
+        shared = {}  # a mesh is worked on once, as the first of its objects stands
+        for o in meshes:
+            shared.setdefault(o.data, []).append(o)
+
+        def picked(mesh):
+            """What is selected of a mesh in Edit Mode, as ``ptk.QuadFlow`` takes it."""
+            if by_face and any(f.select for f in mesh.faces):
+                return {"region": [i for i, f in enumerate(mesh.faces) if f.select]}
+            vertices = [i for i, v in enumerate(mesh.verts) if v.select]
+            return {"vertices": vertices} if vertices else {}
+
+        edited = {d: bmesh.from_edit_mesh(d) for d, own in shared.items() if own[0].mode == "EDIT"}
+        scopes = {data: picked(mesh) for data, mesh in edited.items()}
+        results = {}
+        for data, owners in shared.items():
+            o, editing, scope = owners[0], data in edited, scopes.get(data, {})
+            if editing:
+                if not scope and any(scopes.values()):
+                    continue  # something is picked, and it is not here
+                mesh = edited[data]
+                mesh.verts.ensure_lookup_table()
+                vertices, faces = mesh.verts, [[v.index for v in f.verts] for f in mesh.faces]
+                if not scope and any(f.hide for f in mesh.faces):
+                    scope = {"region": [i for i, f in enumerate(mesh.faces) if not f.hide]}
+            else:
+                vertices, faces = data.vertices, [list(f.vertices) for f in data.polygons]
+            world = o.matrix_world
+            flow = ptk.QuadFlow([tuple(world @ v.co) for v in vertices], faces, **scope)
+            result = flow.straighten(turn, circularize, spacing)
+            results.update(dict.fromkeys(owners, result))
+            if not result.moved:
+                continue
+            local = world.inverted()
+            keys = [] if editing or not o.data.shape_keys else o.data.shape_keys.key_blocks
+            for i in result.moved:
+                place = local @ Vector(result.points[i])
+                shift = place - vertices[i].co
+                vertices[i].co = place
+                for key in keys:  # each shape is held as its own points: all move together
+                    key.data[i].co += shift
+            if editing:
+                bmesh.update_edit_mesh(o.data)
+            else:
+                o.data.update()
+        ptk.StraightenResult.check_read(results.values())
+        return results or []
 
     @staticmethod
     @CoreUtils.selected
@@ -1231,15 +1672,20 @@ class EditUtils(_EditUtilsInternal):
         return [base] if base is not None else []
 
     @staticmethod
+    @CoreUtils.undoable
     @CoreUtils._object_mode
     def boolean_op(objects, operation="DIFFERENCE", apply=True):
         """Boolean the first mesh by the remaining ones via Boolean modifiers (the §5 map for
         Maya's boolean macros). ``operation``: ``UNION`` / ``DIFFERENCE`` / ``INTERSECT``.
-        ``apply`` bakes each modifier (destructive, matching Maya). Returns the base object."""
+        ``apply`` bakes each modifier (destructive, matching Maya) into a mesh of the base's own.
+        Returns the base object; ``None`` with fewer than two meshes, or a base that takes none
+        (shape keys, a library's)."""
         objs = _EditUtilsInternal._meshes(objects)
         if len(objs) < 2:
             return None
         base, operands = objs[0], objs[1:]
+        if apply and not _EditUtilsInternal._bakeable([base], "boolean_op"):
+            return None
         for operand in operands:
             mod = base.modifiers.new(name="Boolean", type="BOOLEAN")
             mod.operation = operation
@@ -1254,10 +1700,10 @@ class EditUtils(_EditUtilsInternal):
         smooth preview — the Blender analog of Maya's smooth-mesh preview / smoothLevel).
 
         Ensures a Subsurf modifier exists (unless ``ensure=False``) and sets the given viewport /
-        render levels. Returns the objects changed.
+        render levels. An object a library holds is left out, and named. Returns the objects changed.
         """
         changed = []
-        for o in _EditUtilsInternal._meshes(objects):
+        for o in CoreUtils._editable(_EditUtilsInternal._meshes(objects), "set_subdivision"):
             mod = next((m for m in o.modifiers if m.type == "SUBSURF"), None)
             if mod is None:
                 if not ensure:
@@ -1281,7 +1727,7 @@ class EditUtils(_EditUtilsInternal):
         None takes the selection. One undo step. Returns the objects whose modifier was applied.
         """
         applied = []
-        for o in _EditUtilsInternal._meshes(objects):
+        for o in _EditUtilsInternal._bakeable(_EditUtilsInternal._meshes(objects), "apply_subdivision"):
             # show_viewport gate: a disabled Subsurf isn't a visible preview — and modifier_apply
             # raises on disabled modifiers, which would abort the batch mid-way.
             mod = next(
@@ -1305,8 +1751,9 @@ class EditUtils(_EditUtilsInternal):
         polySoftEdge-on-faces contained-edge semantics; boundary edges to unselected neighbors are
         left alone). Face precedence matters because ``bmesh.from_mesh`` flushes a face selection
         down to its boundary edges, so a pure edge read would spill onto neighboring faces. A pure
-        edge selection sets the edges' smooth flag; softening also smooth-shades the bordering
-        faces, since per-edge smoothing is invisible on flat-shaded faces. The ``_object_mode``
+        edge selection sets the edges' smooth flag (a selected vertex stands for its edges);
+        softening also smooth-shades the bordering faces, since per-edge smoothing is invisible on
+        flat-shaded faces, and keeps those faces' other edges looking hard. The ``_object_mode``
         round-trip has already flushed the caller's Edit-Mode selection to the mesh data this
         reads. Falls back to whole-object when nothing is component-selected (Maya: acts on the
         whole selection).
@@ -1314,7 +1761,9 @@ class EditUtils(_EditUtilsInternal):
 
         def _f(bm):
             sel_faces = [f for f in bm.faces if f.select] if selected_only else []
-            sel_edges = [e for e in bm.edges if e.select] if selected_only else []
+            sel_edges = (
+                _EditUtilsInternal._selected_edges(bm) if selected_only else set()
+            )
             if sel_faces:
                 selset = set(sel_faces)
                 for f in sel_faces:
@@ -1324,12 +1773,11 @@ class EditUtils(_EditUtilsInternal):
                     if lf and all(f in selset for f in lf):
                         e.smooth = smooth
             elif sel_edges:
+                if smooth:
+                    faces = {f for e in sel_edges for f in e.link_faces}
+                    _EditUtilsInternal._smooth_faces(faces, sel_edges)
                 for e in sel_edges:
                     e.smooth = smooth
-                if smooth:
-                    for e in sel_edges:
-                        for f in e.link_faces:
-                            f.smooth = True
             else:
                 for face in bm.faces:
                     face.smooth = smooth
@@ -1338,33 +1786,31 @@ class EditUtils(_EditUtilsInternal):
 
     @staticmethod
     @CoreUtils._object_mode  # bmesh on obj.data reads/writes STALE data while the object is in Edit Mode
-    def average_normals(objects, by_uv_shell=False):
+    def average_normals(objects, by_uv_shell=False, selected_only=False):
         """Average vertex normals by softening edges — Blender mirror of ``mtk.Components.average_normals``
         (Maya's ``polySoftEdge a=180``). Softens all faces/edges (smooth shading — normals are averaged
         across shared faces). With ``by_uv_shell`` the edges on UV-island boundaries stay sharp, so each
         UV shell is smoothed independently (smooth within islands, hard at the UV seams — the common
-        game-art normal setup). bmesh on ``obj.data`` (headless). Returns the count processed."""
-        import bmesh
+        game-art normal setup). ``selected_only`` restricts it to the selected edges, the others keeping
+        their look. bmesh on ``obj.data`` (headless). Returns the count processed."""
 
-        count = 0
-        for o in _EditUtilsInternal._meshes(objects):
-            me = o.data
-            bm = bmesh.new()
-            bm.from_mesh(me)
-            for face in bm.faces:
-                face.smooth = True
-            for edge in bm.edges:
-                edge.smooth = True  # smooth == not sharp
-            uv = bm.loops.layers.uv.active
-            if by_uv_shell and uv is not None:
-                for edge in bm.edges:
-                    if _EditUtilsInternal._edge_is_uv_seam(edge, uv):
-                        edge.smooth = False  # keep UV-island boundaries hard
-            bm.to_mesh(me)
-            bm.free()
-            me.update()
-            count += 1
-        return count
+        def _f(bm):
+            edges = (
+                _EditUtilsInternal._selected_edges(bm)
+                if selected_only
+                else set(bm.edges)
+            )
+            faces = {f for e in edges for f in e.link_faces} if selected_only else bm.faces
+            _EditUtilsInternal._smooth_faces(faces, edges)
+            uv = bm.loops.layers.uv.active if by_uv_shell else None
+            for edge in edges:  # smooth == not sharp; UV-island boundaries stay hard
+                edge.smooth = uv is None or not _EditUtilsInternal._edge_is_uv_seam(
+                    edge, uv
+                )
+
+        meshes = _EditUtilsInternal._meshes(objects)
+        _EditUtilsInternal._bmesh_each(meshes, _f)
+        return len(meshes)
 
     @staticmethod
     @CoreUtils.undoable
@@ -1406,7 +1852,9 @@ class EditUtils(_EditUtilsInternal):
 
     @staticmethod
     @CoreUtils._object_mode
-    def set_edge_hardness(objects, angle=30.0, upper_hardness=0, lower_hardness=180):
+    def set_edge_hardness(
+        objects, angle=30.0, upper_hardness=0, lower_hardness=180, selected_only=False
+    ):
         """Smooth-shade, then mark interior edges hard/soft by their dihedral angle relative to
         ``angle`` — Blender split normals follow sharp edges automatically (mirror of ``mtk``
         set-normals-by-angle). Boundary edges (one face) are left untouched. bmesh, headless.
@@ -1415,6 +1863,7 @@ class EditUtils(_EditUtilsInternal):
         Blender edges are binary sharp/smooth, so the Maya 0..180 hardness *value* collapses to
         hard (< 90) / soft (≥ 90); ``None`` (the Maya -1 "disable") leaves that bucket as-is. The
         defaults (upper 0 = hard, lower 180 = soft) reproduce plain mark-sharp-by-angle.
+        ``selected_only`` sets the selected edges alone, the others keeping their flag and look.
         """
         limit = math.radians(angle)
 
@@ -1431,24 +1880,38 @@ class EditUtils(_EditUtilsInternal):
         lower = _smooth_for(lower_hardness)
 
         def _f(bm):
-            for face in bm.faces:
-                face.smooth = True
-            for edge in bm.edges:
+            edges = (
+                _EditUtilsInternal._selected_edges(bm) if selected_only else bm.edges
+            )
+            targets = {}
+            for edge in edges:
                 if len(edge.link_faces) != 2:
                     continue
                 target = upper if edge.calc_face_angle() >= limit else lower
                 if target is not None:
-                    edge.smooth = target
+                    targets[edge] = target
+            # A soft edge shows only between smooth faces.
+            faces = (
+                {f for e, soft in targets.items() if soft for f in e.link_faces}
+                if selected_only
+                else bm.faces
+            )
+            _EditUtilsInternal._smooth_faces(faces, targets)
+            for edge, soft in targets.items():
+                edge.smooth = soft
 
         _EditUtilsInternal._bmesh_each(objects, _f)
 
     @staticmethod
-    def clear_custom_split_normals(objects):
+    def clear_custom_split_normals(objects, selected_only=False):
         """Clear custom split normals on the given mesh object(s) — the Blender analog of Maya's
         "unlock normals". Imported assets (FBX / Marmoset) carry custom split normals that override
         smooth/flat shading and silently block a re-smoothing pass, so this is run first by the
-        set-normals-by-angle path. Returns the number of meshes cleared.
+        set-normals-by-angle path. ``selected_only`` clears them at the vertices of the selected
+        edges alone, the other edges keeping their look. Returns the number of meshes cleared.
         """
+        if selected_only:
+            return _EditUtilsInternal._clear_selected_split_normals(objects)
         return _EditUtilsInternal._set_custom_split_normals(objects, add=False)
 
     @staticmethod
@@ -1503,7 +1966,8 @@ class EditUtils(_EditUtilsInternal):
         """Maya ``polyNormal`` Propagate (normalMode 1) / Reverse-and-Propagate (mode 4):
         every shell containing a selected face becomes consistent with the selected face's
         original orientation (``reverse=True`` → with its *reversed* orientation). Shells with
-        no selected face are untouched (Maya parity: the selection seeds the direction)."""
+        no selected face are untouched (Maya parity: the selection seeds the direction). Of
+        several selected in one shell, the face of the lowest index seeds it."""
         import bmesh
 
         def _f(bm):
@@ -1559,8 +2023,8 @@ class EditUtils(_EditUtilsInternal):
     @staticmethod
     def crease_edges(objects, amount=10.0, angle=None):
         """Set Subdivision-Surface edge crease on the given mesh object(s) — mirror of Maya's
-        ``crease_edges(amount, angle)``. ``amount`` is the Maya 0–10 scale, normalized to Blender's
-        0–1 crease (``polyCrease``); ``None`` leaves the crease.
+        ``crease_edges(amount, angle)``. ``amount`` is the Maya 0–10 scale (``polyCrease``), stated as
+        the Blender 0–1 crease that shows as sharp (``ptk.MaSmooth.share``); ``None`` leaves it.
 
         When ``angle`` (degrees) is given it also softens/hardens the same edges by it — the Blender
         equivalent of Maya's ``polySoftEdge -angle``: an edge whose dihedral angle **exceeds** ``angle``
@@ -1572,7 +2036,7 @@ class EditUtils(_EditUtilsInternal):
         """
         import bmesh
 
-        value = None if amount is None else max(0.0, min(1.0, amount / 10.0))
+        value = None if amount is None else float(ptk.MaSmooth.share(amount))
         threshold = None if angle is None else math.radians(angle)
 
         def _apply(bm, selected_only):
@@ -1606,6 +2070,7 @@ class EditUtils(_EditUtilsInternal):
     MIRROR_MERGE_MODES = (-1, 0, 1)
 
     @staticmethod
+    @CoreUtils.undoable
     @CoreUtils._object_mode
     def mirror(
         objects,
@@ -1614,126 +2079,112 @@ class EditUtils(_EditUtilsInternal):
         mergeMode=-1,
         delete_original=False,
         merge_threshold=0.001,
-        center_pivot=True,
+        center_pivot=None,
         axis_frame=None,
+        children=False,
+        keys=False,
     ):
-        """Mirror mesh object(s) across an axis plane — mirror of ``mtk.EditUtils.mirror``.
+        """Mirror the objects given across an axis plane — mirror of ``mtk.EditUtils.mirror``. One undo step.
 
-        ``mergeMode``: ``-1`` the mirrored half becomes a **separate object**
-        (``<name>_mirror``); ``0`` mirrored into the same mesh, seam left unwelded;
-        ``1`` same mesh with seam verts welded (``merge_threshold``).
-        ``delete_original`` (mergeMode ``-1`` only): remove the source object afterwards.
-        Shared (linked) mesh data is **always** made single-user first — mirroring in place
-        would otherwise rewrite every linked duplicate's geometry, and there is no way to
-        surface that in a UI; edit the shared datablock directly if you want that. The
-        bounding-box *center*
-        pivot (symmetrize) is not handled here — route it through
+        ``mergeMode``: ``-1`` makes each its mirror image as a **separate object** (``<name>_mirror``): a mesh
+        with every shape of its shape keys, a curve, or an Empty. Its origin and its axes are mirrored with
+        its points, so a rig's copy plays as the image of the rig. Any other object is left out, and named.
+        ``0`` mirrors a mesh into itself, its seam left unwelded; ``1`` welds it (``merge_threshold``).
+        Objects given with their parent keep that hierarchy, and take the plane of the highest one given.
+        ``delete_original`` (mergeMode ``-1`` only): the copy takes its source's place and name, and what else
+        was under the source, where it stands.
+        A merge makes shared (linked) mesh data single-user first: mirroring in place would otherwise rewrite
+        every linked duplicate's geometry; edit the shared datablock directly if you want that. The
+        bounding-box *center* pivot (symmetrize) is not handled here — route it through
         :func:`cut_along_axis` ``(delete=True, mirror=True)`` like the Maya slot does.
-        ``center_pivot`` (default True): give each result an origin on its own bounding-box
-        center — the pre-mirror origin is meaningless once the halves are combined
-        (``mergeMode >= 0``) or a new half is created. In separate mode (``mergeMode == -1``)
-        only the new half is centered; the source object's origin is left untouched.
+        ``center_pivot``: ``True`` gives each result an origin on its own bounding-box center, ``False`` none.
+        By default (``None``) a merged one alone, whose old origin is meaningless once the halves are combined.
+        Not one a constraint, a changing turn or a changing size plays about: it would move.
+        One with a scale of zero is left out, and named.
         ``axis_frame`` picks which axes the plane is normal to — ``None``/``"auto"``
         derives it from the pivot, ``"world"`` forces world axes, ``"object"`` /
         ``"manip"`` force the object's. Same vocabulary as ``mtk.EditUtils.mirror``.
+        ``children``: mirror all that is under the objects too. ``keys`` (mergeMode ``-1`` only): give each copy
+        its source's keys, mirrored; without them it stands still, and it never has the source's constraints,
+        drivers or skin, whose pose its mesh holds. Exact at every frame, except across an axis that is turned against a copy under no parent:
+        each key is exact there, and what is between two is eased anew.
         Returns the created objects (mergeMode ``-1``) or the modified sources.
         """
-        import bpy
-
-        from blendertk.node_utils._node_utils import NodeUtils
+        internal = _EditUtilsInternal
+        nodes, tops = internal._to_mirror(objects, children)
+        planes = internal._mirror_planes(tops, axis, pivot, axis_frame)
+        if mergeMode < 0:
+            copies = MirroredCopies(_AXIS_INDEX[str(axis).lstrip("-").lower()], internal._flip_mesh, keys=keys)
+            across = {top: internal._world_reflection(*plane) for top, plane in planes.items()}
+            out = copies.make(internal._solid(nodes, "mirror"), across)
+            if center_pivot:
+                copies.center_pivots()
+            if delete_original:
+                copies.replace_sources("mirror")
+            copies.say("mirror")
+            return out
 
         out = []
-        to_center = []  # results whose origin should be re-centered on their own bbox
-        for obj in _EditUtilsInternal._meshes(objects):
+        meshes = internal._meshes(nodes)
+        if nodes and not meshes:
+            print(f"[mirror] Skipped {', '.join(obj.name for obj in nodes[:6])}: no mesh was given to merge.")
+        for obj in CoreUtils._editable(internal._solid(meshes, "mirror"), "mirror"):
             # Always fork shared data first (see docstring) — via the canonical helper,
             # which re-checks the object-user count so a pair mirrored together doesn't
             # copy the datablock twice and orphan the original.
             NodeUtils.uninstance(obj)
-            point, normal = _EditUtilsInternal._plane_frame(
-                obj, axis, pivot, axis_frame
+            if not CoreUtils._editable([obj], "mirror", data=True):
+                continue
+            point, normal = planes[tops[obj]]
+            refl = internal._local_reflection(obj, point, normal)
+            weld = internal._local_bisect_plane(obj, point, normal) if mergeMode >= 1 else None
+            internal._bmesh_edit(
+                obj,
+                lambda bm, r=refl, n=normal, w=weld: internal._duplicate_reflect(
+                    bm, r, n, weld=w, threshold=merge_threshold
+                ),
+                keep_normals=True,
             )
-            refl = _EditUtilsInternal._local_reflection(obj, point, normal)
-            if mergeMode < 0:
-
-                def _reflect_all(bm, refl=refl):
-                    import bmesh
-
-                    for v in bm.verts:
-                        v.co = refl @ v.co
-                    bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
-
-                new = obj.copy()
-                new.data = obj.data.copy()
-                new.name = f"{obj.name}_mirror"
-                for coll in obj.users_collection:
-                    coll.objects.link(new)
-                _EditUtilsInternal._bmesh_edit(new, _reflect_all)
-                out.append(new)
-                # Separate mode doesn't combine — center only the fresh half so its
-                # origin sits on itself, not floating over the (untouched) source.
-                to_center.append(new)
-                if delete_original:
-                    data = obj.data
-                    bpy.data.objects.remove(obj, do_unlink=True)
-                    if data.users == 0:  # don't leak an orphaned datablock
-                        bpy.data.batch_remove([data])
-            else:
-                weld = (
-                    _EditUtilsInternal._local_bisect_plane(obj, point, normal)
-                    if mergeMode >= 1
-                    else None
-                )
-                _EditUtilsInternal._bmesh_edit(
-                    obj,
-                    lambda bm, r=refl, w=weld: _EditUtilsInternal._duplicate_reflect(
-                        bm, r, weld=w, threshold=merge_threshold
-                    ),
-                )
-                out.append(obj)
-                # Combined into this same object — its old origin is now off to one
-                # side of the doubled result, so center it (allowed: it IS the result).
-                to_center.append(obj)
-        if center_pivot and to_center:
-            # Re-center on the bounding box (BOUNDS = Maya's centerPivots); the shared
-            # helper also drops any stale freeze-location bake the moved origin invalidates.
+            out.append(obj)
+        if center_pivot is not False and out:
+            # Combined into the same object, its old origin is off to one side of the doubled result: center
+            # it on the bounding box (BOUNDS = Maya's centerPivots); the shared helper also drops any stale
+            # freeze-location bake the moved origin invalidates.
             from blendertk.xform_utils._xform_utils import XformUtils
 
-            XformUtils.center_pivot(to_center, mode="object")
+            XformUtils._center_if_still(out)
         return out
 
     @staticmethod
+    @CoreUtils.undoable
     @CoreUtils._object_mode
-    def mirror_instance(objects, axis="x", pivot="object", axis_frame=None):
-        """Mirror as **linked duplicates**: each object gets a copy that shares its mesh data,
-        reflected across the mirror plane — mirror of ``mtk.EditUtils.mirror_instance``.
+    def mirror_instance(objects, axis="x", pivot="object", axis_frame=None, children=False, keys=False):
+        """Mirror as **linked duplicates**: each object gets a copy that shares its data, reflected across the
+        mirror plane — mirror of ``mtk.EditUtils.mirror_instance``.
 
-        The counterpart to :func:`mirror`, which builds new geometry. Here the halves stay live
-        (edit either, both follow) because the reflection lives entirely in the copy's
-        ``matrix_world``, giving it a negative determinant. Blender flips the winding for display,
-        so normals still read outward. Tradeoff: a mirrored linked duplicate can't have its
-        normals corrected per-copy — the mesh datablock is shared. Use :func:`mirror` when the
-        halves must diverge, or when baking to an engine that dislikes negative scale.
+        The counterpart to :func:`mirror`, which builds new geometry. Here the halves stay live (edit either,
+        both follow) because the reflection lives entirely in the copy's transform, as a negative scale on the
+        highest one given of a hierarchy. Blender flips the winding for display, so normals still read
+        outward. Tradeoff: a mirrored linked duplicate can't have its normals corrected per-copy — the mesh
+        datablock is shared. Use :func:`mirror` when the halves must diverge, or when baking to an engine
+        that dislikes negative scale.
 
-        ``axis`` / ``pivot`` / ``axis_frame`` take the same vocabulary as :func:`mirror` (the axis
-        sign only picks a side for the bounding-box pivots, never the plane, so it is stripped).
-        Returns the new objects.
+        ``axis`` / ``pivot`` / ``axis_frame`` / ``children`` / ``keys`` take the same vocabulary as
+        :func:`mirror` (the axis sign only picks a side for the bounding-box pivots, never the plane, so it is
+        stripped). Returns the new objects.
         """
-        out = []
-        for obj in _EditUtilsInternal._meshes(objects):
-            point, normal = _EditUtilsInternal._plane_frame(
-                obj, axis, pivot, axis_frame
-            )
-            new = obj.copy()  # shares obj.data — the linked duplicate
-            new.name = f"{obj.name}_mirror"
-            for coll in obj.users_collection:
-                coll.objects.link(new)
-            new.matrix_world = (
-                _EditUtilsInternal._world_reflection(point, normal) @ obj.matrix_world
-            )
-            out.append(new)
+        internal = _EditUtilsInternal
+        nodes, tops = internal._to_mirror(objects, children)
+        planes = internal._mirror_planes(tops, axis, pivot, axis_frame)
+        copies = MirroredCopies(
+            _AXIS_INDEX[str(axis).lstrip("-").lower()], internal._flip_mesh, linked=True, keys=keys
+        )
+        out = copies.make(nodes, {top: internal._world_reflection(*plane) for top, plane in planes.items()})
+        copies.say("mirror_instance")
         return out
 
     @staticmethod
+    @CoreUtils.undoable
     @CoreUtils._object_mode
     def cut_along_axis(
         objects,
@@ -1751,8 +2202,9 @@ class EditUtils(_EditUtilsInternal):
         merge_threshold=1e-4,
         center_pivot=True,
         axis_frame=None,
+        children=False,
     ):
-        """Cut mesh object(s) along an axis — mirror of ``mtk.EditUtils.cut_along_axis``.
+        """Cut mesh object(s) along an axis — mirror of ``mtk.EditUtils.cut_along_axis``. One undo step.
 
         ``amount`` cuts distributed across a span centered on the pivot (+ ``offset`` along the
         signed axis). ``spacing`` sets the span (``0`` = the legacy even-fill of the axis
@@ -1763,14 +2215,19 @@ class EditUtils(_EditUtilsInternal):
         ``delete`` clears the **+axis** side beyond the
         deepest cut (Maya convention: ``"x"`` deletes the +X half — slots invert the UI sign).
         ``mirror`` (with ``delete``) reflects the surviving half across that cut plane and
-        welds the seam — the bounding-box-center *symmetrize* used by the Mirror panel.
+        welds the seam — the bounding-box-center *symmetrize* used by the Mirror panel; the
+        object gets a mesh of its own first, so its linked duplicates stay whole.
         ``center_pivot`` (default True): when this is a symmetrize (``mirror and delete``),
         the object becomes a combined result whose old origin is off-center, so re-center it
-        on its own bounding box. Plain cuts (no ``mirror``) leave the origin alone.
+        on its own bounding box, unless something plays about it (as :func:`mirror`). Plain cuts (no
+        ``mirror``) leave the origin alone.
         ``axis_frame`` picks which axes the cuts run along — ``None``/``"auto"`` derives it
         from the pivot, ``"world"`` forces world axes, ``"object"`` / ``"manip"`` force the
         object's. The cut, the delete and the mirror all share the one plane resolved here,
-        so unlike Maya's they cannot disagree about the frame.
+        so unlike Maya's they cannot disagree about the frame. An object with a scale of zero is
+        left out, and named.
+        ``children`` (with ``mirror`` and ``delete``): make all the meshes under each object symmetric with it,
+        across the one plane of the whole; one that lies past it is left with no points.
         """
         import bmesh
         from mathutils import Vector
@@ -1782,14 +2239,22 @@ class EditUtils(_EditUtilsInternal):
             return
 
         symmetrized = []  # combined results (mirror+delete) to re-center afterwards
-        for obj in _EditUtilsInternal._meshes(objects):
-            point, normal = _EditUtilsInternal._plane_frame(
+        planes, whole = {}, bool(children and delete and mirror)
+        if whole:
+            objects, tops = _EditUtilsInternal._to_mirror(objects, True)
+            of_top = _EditUtilsInternal._mirror_planes(tops, axis, pivot, axis_frame)
+            planes = {obj: of_top[top] for obj, top in tops.items()}
+        objects = CoreUtils._editable(_EditUtilsInternal._meshes(objects), "cut_along_axis")
+        for obj in _EditUtilsInternal._solid(objects, "cut_along_axis"):
+            if delete and mirror:  # before a face goes: an instance keeps both its halves
+                NodeUtils.uninstance(obj)
+            point, normal = planes.get(obj) or _EditUtilsInternal._plane_frame(
                 obj, axis, pivot, axis_frame
             )
             corners = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
             dots = [(c - point).dot(normal) for c in corners]
             span = max(dots) - min(dots)
-            if span <= 0:
+            if span <= 0 and (not whole or abs(dots[0]) <= 1e-5):  # on the plane it is its own image
                 continue
             # Span from the first to the last cut: an explicit ``spacing`` fixes it,
             # else the legacy even-fill (identical to the old span/(amount+1) stepping).
@@ -1806,46 +2271,40 @@ class EditUtils(_EditUtilsInternal):
                 )
             ]
 
-            def _cut(bm, obj=obj, rel=rel, point=point, normal=normal):
+            rounding = _EditUtilsInternal._rounding(obj.data)
+
+            def _cut(bm, obj=obj, rel=rel, point=point, normal=normal, rounding=rounding):
+                deepest = max(rel) if sign > 0 else min(rel)
                 for d in rel:
                     p_l, n_l = _EditUtilsInternal._local_bisect_plane(
-                        obj, point + d * normal, normal
+                        obj, point + d * normal, normal * sign
                     )
                     bmesh.ops.bisect_plane(
                         bm,
                         geom=bm.verts[:] + bm.edges[:] + bm.faces[:],
+                        dist=rounding,
                         plane_co=p_l,
                         plane_no=n_l,
                         clear_inner=False,
-                        clear_outer=False,
+                        # clears the side plane_no points to (the signed axis), as it cuts: a second
+                        # cut in the same place would leave slivers
+                        clear_outer=delete and d == deepest,
                     )
-                if delete:
-                    deepest = max(rel) if sign > 0 else min(rel)
-                    p_deep = point + deepest * normal
-                    p_l, n_l = _EditUtilsInternal._local_bisect_plane(
-                        obj, p_deep, normal * sign
-                    )
-                    bmesh.ops.bisect_plane(
-                        bm,
-                        geom=bm.verts[:] + bm.edges[:] + bm.faces[:],
-                        plane_co=p_l,
-                        plane_no=n_l,
-                        clear_inner=False,
-                        clear_outer=True,  # clears the side plane_no points to (the signed axis)
-                    )
-                    if mirror:
-                        refl = _EditUtilsInternal._local_reflection(obj, p_deep, normal)
-                        _EditUtilsInternal._duplicate_reflect(
-                            bm,
-                            refl,
-                            weld=_EditUtilsInternal._local_bisect_plane(
-                                obj, p_deep, normal
-                            ),
-                            threshold=max(merge_threshold, 1e-5),
-                        )
 
-            _EditUtilsInternal._bmesh_edit(obj, _cut)
-            if delete and mirror:
+                if delete and mirror:
+                    seam = point + deepest * normal
+                    _EditUtilsInternal._duplicate_reflect(
+                        bm,
+                        _EditUtilsInternal._local_reflection(obj, seam, normal),
+                        normal,
+                        weld=_EditUtilsInternal._local_bisect_plane(obj, seam, normal),
+                        threshold=max(merge_threshold, 1e-5, 4 * rounding),
+                    )
+
+            if not CoreUtils._editable([obj], "cut_along_axis", data=True):
+                continue
+            _EditUtilsInternal._bmesh_edit(obj, _cut, keep_normals=True)
+            if delete and mirror and obj.data.vertices:
                 symmetrized.append(obj)
         # Symmetrize combines the reflected half back into the object; its old origin is now
         # off the center of the doubled result, so re-center it on the bounding box (matches
@@ -1853,7 +2312,7 @@ class EditUtils(_EditUtilsInternal):
         if center_pivot and symmetrized:
             from blendertk.xform_utils._xform_utils import XformUtils
 
-            XformUtils.center_pivot(symmetrized, mode="object")
+            XformUtils._center_if_still(symmetrized)
 
     @staticmethod
     @CoreUtils.undoable
@@ -2262,7 +2721,8 @@ class EditUtils(_EditUtilsInternal):
     ):
         """Separate mesh(es) into loose parts, or one object per material (``by_material``) — Blender
         mirror of mayatk's ``EditUtils.separate_objects`` (``mesh.separate`` LOOSE/MATERIAL). Optionally
-        renames the results (``<base>``, ``<base>_part01`` …) and centers their origins on geometry.
+        renames the results (``<base>``, ``<base>_part01`` …) and centers their origins on geometry, unless
+        a constraint, a changing turn or a changing size plays about them.
         Returns the newly-created objects (the originals are not included). Headless-testable.
         ``@_object_mode``: the ``select_all``/``mode_set`` dance below poll-fails when called from
         Edit Mode (its siblings ``combine_objects``/``boolean_op`` were guarded; this one wasn't).
@@ -2277,6 +2737,7 @@ class EditUtils(_EditUtilsInternal):
         objs = _EditUtilsInternal._meshes(
             objects if objects is not None else CoreUtils.selected_objects()
         )
+        objs = _EditUtilsInternal._reshapable(objs, "separate_objects")
         if not objs:
             return []
         if uninstance:
@@ -2292,17 +2753,18 @@ class EditUtils(_EditUtilsInternal):
         by_source = []
         for obj in objs:
             before = set(bpy.data.objects)
-            bpy.ops.object.select_all(action="DESELECT")
-            obj.select_set(True)
-            bpy.context.view_layer.objects.active = obj
-            bpy.ops.object.mode_set(mode="EDIT")
-            bpy.ops.mesh.select_all(action="SELECT")
-            try:
-                bpy.ops.mesh.separate(type=sep_type)
-            except RuntimeError:
-                pass
-            bpy.ops.object.mode_set(mode="OBJECT")
+            with CoreUtils._operating_on([obj], "separate_objects") as taken:
+                if not taken:
+                    continue
+                bpy.ops.object.mode_set(mode="EDIT")
+                bpy.ops.mesh.select_all(action="SELECT")
+                try:
+                    bpy.ops.mesh.separate(type=sep_type)
+                except RuntimeError:
+                    pass
+                bpy.ops.object.mode_set(mode="OBJECT")
             parts = [o for o in bpy.data.objects if o not in before]
+            _EditUtilsInternal._show_as(parts, obj)  # it was shown to be separated
             if parts:  # something actually separated — post-process only then (no-op shouldn't mutate)
                 produced = [obj] + parts  # the source keeps one part
                 if center_pivots:
@@ -2313,7 +2775,7 @@ class EditUtils(_EditUtilsInternal):
                     # source (Blender's origin IS the translate reference), and
                     # only that path drops it. A stale bake would make a later
                     # Un-Freeze double-apply the translation.
-                    XformUtils.center_pivot(produced, mode="median")
+                    XformUtils._center_if_still(produced, mode="median")
                 if rename and not group_by_material:
                     base = obj.name.split(".")[0]
                     for i, p in enumerate(produced):
@@ -2349,10 +2811,20 @@ class EditUtils(_EditUtilsInternal):
         single-user first. ``object.join`` builds the result IN the active object's datablock,
         so a linked duplicate sharing that mesh silently mutates into the combined geometry
         (verified live, Blender 5.1) — the same sibling-loss hazard as Maya's instanced combine.
+
+        Skinned objects on one armature stay skinned. The result has the first object's modifiers alone:
+        one warning names what each of the others loses, its skin on another armature or a modifier the first
+        has not with the same settings, and whether one they share gives the whole another shape: a Mirror goes
+        by the first object's place then, an Array by the whole mesh. What cannot be joined (a library's, an
+        override, one that nothing can select) is left out, and named; with fewer than two left nothing is
+        done, and ``None`` comes back.
         """
         objs = _EditUtilsInternal._meshes(
             objects if objects is not None else CoreUtils.selected_objects()
         )
+        objs = _EditUtilsInternal._reshapable(objs, "combine_objects")
+        with CoreUtils.preserved_selection(), CoreUtils._operating_on(objs, "combine_objects", data=False) as taken:
+            objs = list(taken)
         if len(objs) < 2:
             return None
         if uninstance:
@@ -2411,7 +2883,7 @@ class EditUtils(_EditUtilsInternal):
           ``center_pivot``   give each newly created object its own centered pivot (split geo /
                              multiple objects are centered separately) instead of inheriting the
                              source's off-in-the-corner origin. Only the in-place ``separate=False``
-                             path (no new object) skips it.
+                             path (no new object) skips it, and an object something plays about.
 
         Returns the newly created object(s). Requires an active mesh already in EDIT mode (the op
         is selection-based — silently entering edit mode would extract the wrong thing).
@@ -2439,7 +2911,7 @@ class EditUtils(_EditUtilsInternal):
                 if center_pivot and objs:
                     from blendertk.xform_utils._xform_utils import XformUtils
 
-                    XformUtils.center_pivot(objs, mode="object")
+                    XformUtils._center_if_still(objs)
                 return objs
 
             if duplicate:  # extract a copy: duplicate the selection in place first

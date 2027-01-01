@@ -3,8 +3,8 @@
 
 """Import the bridged payload into a headless ``mayapy`` and save it as a Maya scene.
 
-The ``save_as`` half of the Blender->Maya hand-off: same payload and same
-manifest the interactive ``import`` template consumes, but delivered to
+The ``save_as`` half of the Blender->Maya hand-off: the payload the interactive
+``import`` template consumes, but delivered to
 ``mayapy`` so the Blender artist ends up with a real ``.ma`` on disk instead of an open
 Maya session. Nothing here re-implements the send -- ``MayaBridge`` produces the payload
 exactly once, for both modes. ``mayapy`` (not ``maya -batch``) is the ecosystem's headless
@@ -29,40 +29,31 @@ Underscore-prefixed: hidden from the bridge panel's template list (this is not a
 user-pickable send recipe; it belongs to ``MayaBridge.save_as``).
 """
 
-import os
-
-# The payload, its manifest inside it.
+# The payload.
 PAYLOAD = r"__PAYLOAD_PATH__"
 OUT_FILE = r"__OUT_FILE__"
 # What the save writes before it renames to OUT_FILE, its last step: a mayapy that
 # dies part way through its save leaves no OUT_FILE, so the run fails and the user's
 # file stands (the exit code cannot say it: standalone teardown crashes after good saves).
 OUT_PART = r"__OUT_PART__"
-# The file the user gets: OUT_FILE is its hidden staging sibling until the run
-# succeeds, so what is named after the scene is named after this.
-ARTIFACT_FILE = r"__ARTIFACT_FILE__"
-# Which Maya shader the manifest rebuild targets (GameShader's vocabulary:
-# standard_surface / open_pbr / stingray).
+# Where what the saved scene keeps outside itself goes: its project's
+# <sourceimages>/<scene stem>, the one home of a source's media, a "sourceimages"
+# beside the file where it is saved in no project.
+MEDIA_DIR = r"__MEDIA_DIR__"
+# Which Maya shader the materials become (GameShader's vocabulary: standard_surface /
+# open_pbr / stingray; auto keeps the shader the payload states).
 SHADER_TYPE = __SHADER_TYPE__
+# How the keys a rig's motion was baked into are thinned: None keeps every key.
+REDUCE_KEYS = __REDUCE_KEYS__
 
 
 __LANDING__
 
 
 def media_home():
-    """Where the import copies a texture it would read from temp before the save:
-    the saved scene's project's ``<sourceimages>/<scene stem>``, the one home of a
-    source's media (``BlenderSceneImport._media_home``), a ``sourceimages`` beside the
-    file where it is saved in no project. A file saved naming what lies beside the
-    payload loses those textures with it. Best-effort, as the import's repairs are: a
-    home it cannot find never undoes the save."""
-    try:
-        workspace = pythontk.Workspace.for_path(ARTIFACT_FILE)
-        root = workspace.root if workspace else os.path.dirname(ARTIFACT_FILE)
-        return scene_import()._media_home(ARTIFACT_FILE, root)
-    except Exception as error:  # noqa: BLE001 -- the repair is best-effort
-        print("No media home for {} ({}).".format(ARTIFACT_FILE, error))
-        return None
+    """Where the import copies a texture it would read from temp before the save: a file
+    saved naming what lies beside the payload loses those textures with it."""
+    return MEDIA_DIR
 
 
 def main():
@@ -70,14 +61,26 @@ def main():
 
     maya.standalone.initialize(name="python")
     cmds.file(new=True, force=True)
-    imported = import_payload(PAYLOAD, SHADER_TYPE, media_home)
+    imported = import_payload(PAYLOAD, SHADER_TYPE, media_home, REDUCE_KEYS)
 
     # The extension the caller asked for decides the writer: .mb only when explicitly
     # requested, since a .ma is diffable, greppable, and survives a version bump.
     file_type = "mayaBinary" if OUT_FILE.lower().endswith(".mb") else "mayaAscii"
+    # Run on another machine, it reads each file at its place there: a binary scene names
+    # them, and what its records say of them, where they are for the person who sent it,
+    # as a text one is told to on its way.
+    paths = pythontk.RemotePaths.of_run()
+    named = (("file", "fileTextureName"), ("audio", "filename"), ("imagePlane", "imageName"))
+    plugs = ["{}.{}".format(node, name) for kind, name in named for node in cmds.ls(type=kind) if paths.pairs]
+    for node in cmds.ls() if paths.pairs else ():
+        plugs += ["{}.{}".format(node, name) for name in cmds.listAttr(node, userDefined=True) or ()]
+    for plug in plugs:
+        said = cmds.getAttr(plug) if cmds.getAttr(plug, type=True) == "string" else ""
+        if said and paths.here(said) != said and cmds.getAttr(plug, settable=True):
+            cmds.setAttr(plug, paths.here(said), type="string")
     cmds.file(rename=OUT_PART)
     cmds.file(save=True, type=file_type, force=True)
-    os.replace(OUT_PART, OUT_FILE)  # last: OUT_FILE exists once the save finished
+    pythontk.FileUtils.replace_file(OUT_PART, OUT_FILE)  # last: OUT_FILE exists once the save finished
     print("Saved {} object(s) into {}".format(len(imported), OUT_FILE))
 
 

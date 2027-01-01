@@ -11,11 +11,12 @@ reproduces the exact failing condition headlessly.
 Run: blender --background --factory-startup --python blendertk/tests/test_core_utils.py
 """
 import sys, os, traceback
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)            # blendertk/
 MONO = os.path.dirname(REPO)           # _scripts/
-for p in (REPO, os.path.join(MONO, "pythontk")):
+for p in (HERE, REPO, os.path.join(MONO, "pythontk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -26,6 +27,7 @@ def check(name, cond, detail=""):
 try:
     import bpy
     import blendertk as btk
+    from scene_states import linked, tried
 
     def reset():
         bpy.ops.object.select_all(action="DESELECT")
@@ -210,8 +212,8 @@ try:
           btk.user_config_path("x.json", base=os.path.join("a", "b")) == os.path.join("a", "b", "x.json"))
     check("get_recent_files still reads through it (list)", isinstance(btk.get_recent_files(), list))
 
-    # ---- _mesh_face_counts: the ONE fan-count primitive behind get_scene_info /
-    # analyze_scene / _mesh_metrics / AutoInstancer / InstancingStrategy.
+    # ---- _mesh_face_counts: the ONE fan-count primitive behind the scene audit /
+    # _mesh_metrics / AutoInstancer / InstancingStrategy.
     # Pins it against the per-polygon Python idiom it replaced -- the counts must be
     # identical on a mesh carrying tris, quads AND ngons, or the five call sites drift.
     import bmesh
@@ -284,10 +286,6 @@ try:
     check("InstancingStrategy._get_triangle_count matches the primitive",
           AutoInstancer(verbose=False).strategy_analyzer._get_triangle_count(grid)
           == expected_tris)
-    info = btk.get_scene_info(objects=[grid])
-    check("get_scene_info triangles/ngons match the primitive",
-          (info["triangles"], info["ngons"]) == _CoreUtilsInternal._mesh_face_counts(grid.data),
-          f"{info['triangles']}/{info['ngons']}")
     reset()
 
     # ---- ensure_packages: resolver-aware install into the TAIL-precedence dir ----
@@ -565,6 +563,173 @@ try:
     )
     _scn.frame_set(1)
 
+    # --- frame_player: how a sampler goes to a frame ----------------------------------------
+    # Bug, fixed 2026-12-23: Blender may read a driven property of an object with another driver
+    # before it is worked out, the value of the frame before. A sampler read it, and a rig that
+    # was right was refused. One is evaluated again at each frame, and no other object is.
+    # Bug, fixed 2026-12-30: the whole scene was, six times over for one driven property, so each frame of
+    # a scene of many rigs took six times as long for the one that has it.
+    _evaluated, _again = [], []
+
+    def _count(scene, _graph=None):
+        if scene == _scn:
+            _evaluated.append((scene.frame_current, round(scene.frame_subframe, 4)))
+
+    def _count_again(_scene, graph):
+        _again.append({update.id.original.name for update in graph.updates if isinstance(update.id, bpy.types.Object)})
+
+    def _settled(at, times):
+        """The whole scene twice at *at*, and what was evaluated between, *times* less those two, one object."""
+        return _evaluated == [at] * 2 and _again == [{_held.name}] * (times - 2)
+
+    _beside = bpy.data.objects.new("beside", None)  # it moves, and nothing of it may be late
+    _scn.collection.objects.link(_beside)
+    _beside.driver_add("location", 0).driver.expression = "frame"
+
+    _held = bpy.data.objects.new("held", None)
+    _scn.collection.objects.link(_held)
+    _held["own"] = 0.0
+    bpy.app.handlers.frame_change_post.append(_count)
+    bpy.app.handlers.depsgraph_update_post.append(_count_again)
+    try:
+        _held.driver_add('["own"]').driver.expression = "frame"
+        btk.CoreUtils.frame_player(_scn)(4)
+        check("frame_player: a driven property alone is evaluated once", _evaluated == [(4, 0.0)] and not _again, (_evaluated, _again))
+        _held.driver_add("location", 0).driver.expression = "frame"
+        del _evaluated[:], _again[:]
+        btk.CoreUtils.frame_player()(5, 0.5)
+        check("frame_player: beside another driver, it alone until it is settled", _settled((5, 0.5), btk.CoreUtils.SETTLED_CUSTOM), (_evaluated, _again))
+        check("frame_player: and each says the frame's own", abs(_held.location.x - 5.5) < 1e-4 and abs(_held["own"] - 5.5) < 1e-4, (_held.location.x, _held["own"]))
+        # Bug, fixed 2026-12-30: over a run of frames too the whole scene was evaluated twice at each and what follows
+        # that object four times more: of 1.15 seconds a frame of 8,195 objects 0.84, for one object of them.
+        del _evaluated[:], _again[:]
+        _scenes, _read = len(bpy.data.scenes), []
+        with btk.CoreUtils.frames_played(_scn) as _go:
+            for _at in (6, 7, 8):
+                _go(_at)
+                _read.append((round(_held.location.x, 4), round(_held["own"], 4), round(_held.evaluated_get(_scn.view_layers[0].depsgraph)["own"], 4)))
+        check("frames_played: over a run of frames the scene is evaluated once at each, and at its own again", _evaluated[:3] == [(6, 0.0), (7, 0.0), (8, 0.0)] and {*_evaluated[3:]} == {(5, 0.5)}, _evaluated)
+        check("frames_played: each says the frame's own", _read == [(float(at),) * 3 for at in (6, 7, 8)], _read)
+        check("frames_played: the frame is back after, and nothing of it stays", (_scn.frame_current, round(_scn.frame_subframe, 4), len(bpy.data.scenes)) == (5, 0.5, _scenes) and _held.users_scene == (_scn,), (_scn.frame_current, len(bpy.data.scenes)))
+        # Bug, fixed 2026-12-31: what has a driver that reads its own scene was looked for once an object: 200 of them
+        # among 2,400 drivers took 14 seconds before the first frame, for 0.2.
+        _twin = _held.copy()
+        _scn.collection.objects.link(_twin)
+        _asked, _theirs = [], btk.CoreUtils._by_their_scene
+        with mock.patch.object(btk.CoreUtils, "_by_their_scene", staticmethod(lambda objects: _asked.append(len(objects)) or _theirs(objects))):
+            with btk.CoreUtils.frames_played(_scn) as _go:
+                _go(6)
+        check("frames_played: whose driver reads the scene it is in is asked for all at once, here and by the scene apart", _asked == [2, 2], _asked)
+        bpy.data.objects.remove(_twin)
+        # Bug, fixed 2026-12-29: a driven bone slips as a custom property does, and was read as it came
+        # (Blender 5.3.1: a bone of 100 behind on 23 of a hundred frames), so an exported rig hitched.
+        bpy.data.objects.remove(_held)
+        _held = bpy.data.objects.new("held", bpy.data.armatures.new("held"))
+        _scn.collection.objects.link(_held)
+        bpy.context.view_layer.objects.active = _held
+        bpy.ops.object.mode_set(mode="EDIT")
+        _held.data.edit_bones.new("bone").tail = (0.0, 1.0, 0.0)
+        bpy.ops.object.mode_set(mode="OBJECT")
+        _held.driver_add('pose.bones["bone"].location', 0).driver.expression = "frame"
+        del _evaluated[:]
+        btk.CoreUtils.frame_player()(6)
+        check("frame_player: a driven bone alone is evaluated once", _evaluated == [(6, 0.0)], _evaluated)
+        _held.driver_add("hide_render").mute = True
+        del _evaluated[:], _again[:]
+        btk.CoreUtils.frame_player()(7)
+        check("frame_player: beside another driver of its object, muted too, it alone until it is settled", _settled((7, 0.0), btk.CoreUtils.SETTLED), (_evaluated, _again))
+        _held.animation_data.drivers.find('pose.bones["bone"].location', index=0).mute = True
+        del _evaluated[:]
+        btk.CoreUtils.frame_player()(8)
+        check("frame_player: one that is muted itself plays nothing to settle", _evaluated == [(8, 0.0)], _evaluated)
+        # A constraint that is cleared, a modifier that is applied, leaves its driver behind: Blender still
+        # writes the held values back for it (5.1.2: 330 of 72,000 reads late when it was passed over).
+        _held.driver_remove("hide_render")
+        _held.constraints.new("COPY_LOCATION").driver_add("influence").driver.expression = "1"
+        _held.constraints.clear()
+        _held.animation_data.drivers.find('pose.bones["bone"].location', index=0).mute = False
+        del _evaluated[:], _again[:]
+        btk.CoreUtils.frame_player()(9)
+        check("frame_player: beside the driver of what is gone, it alone until it is settled", _settled((9, 0.0), btk.CoreUtils.SETTLED), (_evaluated, _again))
+        _held.animation_data.drivers.find('pose.bones["bone"].location', index=0).data_path = 'pose.bones["gone"].location'
+        del _evaluated[:]
+        btk.CoreUtils.frame_player()(10)
+        check("frame_player: the driver of a bone that is gone plays nothing to settle", _evaluated == [(10, 0.0)], _evaluated)
+    finally:
+        bpy.app.handlers.frame_change_post.remove(_count)
+        bpy.app.handlers.depsgraph_update_post.remove(_count_again)
+        bpy.data.objects.remove(_held)
+
+    # --- scene_apart: what is worked out costs what is asked for ---------------------------------
+    _scn.frame_set(3)
+    _near = bpy.data.objects.new("near", None)
+    _scn.collection.objects.link(_near)
+    _near.parent = _beside
+    _near.keyframe_insert("location", frame=1)
+    _far = bpy.data.objects.new("far", None)
+    _scn.collection.objects.link(_far)
+    _scn.view_layers[0].update()
+    _scenes = len(bpy.data.scenes)
+    with btk.CoreUtils.scene_apart([_near]) as _apart:
+        btk.CoreUtils.frame_player(_apart)(9)
+        _graph = _apart.view_layers[0].depsgraph
+        check("scene_apart: an object, and what it hangs under, stand at the frame gone to there", abs(_near.evaluated_get(_graph).matrix_world.translation.x - 9.0) < 1e-6)
+        check("scene_apart: nothing else is worked out", not _far.evaluated_get(_graph).is_evaluated and {held.name for held in _graph.objects} == {"near"}, [held.name for held in _graph.objects])
+        check("scene_apart: the scene and its objects stay where they are", _scn.frame_current == 3 and abs(_near.matrix_world.translation.x - 3.0) < 1e-6 and abs(_beside.location.x - 3.0) < 1e-6, (_scn.frame_current, _beside.location.x))
+    check("scene_apart: it is gone after", len(bpy.data.scenes) == _scenes and _near.name in _scn.objects)
+    # Bug, fixed 2026-12-30: what is hidden was not worked out there at all, though it was asked for.
+    _near.hide_viewport = True
+    _near.keyframe_insert("hide_viewport", frame=1)
+    _scn.frame_set(4)
+    with btk.CoreUtils.scene_apart([_near]) as _apart:
+        btk.CoreUtils.frame_player(_apart)(7)
+        check("scene_apart: a hidden object stands at the frame too, one a key hides", abs(_near.evaluated_get(_apart.view_layers[0].depsgraph).matrix_world.translation.x - 7.0) < 1e-6)
+    check("scene_apart: and is hidden after, by its key", _near.hide_viewport and not btk.CoreUtils.animating_fcurves(_near)[-1].mute)
+    btk.CoreUtils.evaluate([_near])
+    check("evaluate: a hidden object is worked out", abs(_near.matrix_world.translation.x - 4.0) < 1e-6 and _near.hide_viewport, _near.matrix_world.translation.x)
+
+    # Bug, fixed 2026-12-30: a driver that reads a property of the scene it is worked out in found none in a scene apart,
+    # and Blender took it for broken from then on, till the file was opened again.
+    _scn["gain"], _width = 2.0, _scn.render.resolution_x
+    _scn.render.resolution_x = 1234
+    for _index, _path in enumerate(('["gain"]', "render.resolution_x")):
+        _driver = _far.driver_add("location", _index).driver
+        _driver.type, _variable = "AVERAGE", _driver.variables.new()
+        _variable.type = "CONTEXT_PROP"
+        _variable.targets[0].context_property, _variable.targets[0].data_path = "ACTIVE_SCENE", _path
+    _driver = _far.driver_add("location", 2).driver  # and one that names the scene, which stays where it is meanwhile
+    _driver.type, _variable = "AVERAGE", _driver.variables.new()
+    _variable.targets[0].id_type = "SCENE"
+    _variable.targets[0].id, _variable.targets[0].data_path = _scn, "frame_current"
+    _far["own"] = 0.0
+    _far.driver_add('["own"]').driver.expression = "frame"  # beside the others: settled at each frame
+    _by_far = bpy.data.objects.new("by_far", None)
+    _scn.collection.objects.link(_by_far)
+    _by_far.constraints.new("COPY_LOCATION").target = _far
+    _scn.frame_set(5)
+    _drivers = [_fc.driver for _fc in _far.animation_data.drivers][:2]
+    for _what, _objs in (("what has such a driver", [_far]), ("what follows it", [_by_far])):
+        btk.CoreUtils.evaluate(_objs)
+        check(f"evaluate: {_what} reads the scene it is in", [_driver.is_valid for _driver in _drivers] == [True, True] and tuple(_by_far.matrix_world.translation)[:2] == (2.0, 1234.0), ([_driver.is_valid for _driver in _drivers], tuple(_by_far.matrix_world.translation)))
+    with btk.CoreUtils.scene_apart([_by_far]) as _apart:
+        btk.CoreUtils.frame_player(_apart)(9)
+        _stood = tuple(_by_far.evaluated_get(_apart.view_layers[0].depsgraph).matrix_world.translation)
+    check("scene_apart: as it does at a frame gone to there", _stood == (2.0, 1234.0, 9.0) and _scn.frame_current == 5, (_stood, _scn.frame_current))
+    with btk.CoreUtils.frames_played(_scn) as _go:
+        _go(6)
+        _stood = tuple(_far.evaluated_get(_scn.view_layers[0].depsgraph).location)
+    check("frames_played: and over a run of frames", _stood == (2.0, 1234.0, 6.0) and all(_driver.is_valid for _driver in _drivers), _stood)
+    _scn["gain"] = 7.0
+    _scn.update_tag()
+    _far.update_tag()
+    _scn.frame_set(8)
+    check("scene_apart: such a driver goes on after", round(_far.location.x, 4) == 7.0, _far.location.x)
+    del _scn["gain"]
+    _scn.render.resolution_x = _width
+    for _obj in (_near, _far, _beside, _by_far):
+        bpy.data.objects.remove(_obj)
+    _scn.frame_set(1)
+
     # --- select: Blender's cmds.select (replace / add / remove, the first one active) -------
     reset()
     bpy.ops.mesh.primitive_cube_add()
@@ -662,6 +827,30 @@ try:
         "edit_mode: a raising body restores the state and re-raises",
         raised and m2.mode == "OBJECT" and vl.objects.active == m1,
     )
+
+    # what is put away is edited with the rest, and stays put away
+    m2.hide_set(True)
+    kept = bpy.data.collections.new("kept")
+    bpy.context.scene.collection.children.link(kept)
+    m3 = bpy.data.objects.new("m3", m1.data.copy())
+    kept.objects.link(m3)
+    vl.layer_collection.children["kept"].exclude = True
+    got = {}
+    try:
+        with btk.CoreUtils.edit_mode([m1, m2, m3]) as scope:
+            got["inside"] = [o.mode for o in scope]
+    except Exception as e:  # noqa: BLE001
+        got["raised"] = repr(e)
+    got["after"] = [o.mode for o in (m1, m2, m3)]
+    got["away"] = (m2.hide_get(), list(m3.users_collection) == [kept])
+    check(
+        "edit_mode: a hidden mesh and one in an excluded collection are edited, and stay put away",
+        got == {"inside": ["EDIT"] * 3, "after": ["OBJECT"] * 3, "away": (True, True)},
+        f"{got}",
+    )
+    m2.hide_set(False)
+    bpy.data.objects.remove(m3)
+    bpy.data.collections.remove(kept)
 
     # the Qt-pump state: bpy.context.window is None, so context.view_layer falls back to the
     # scene's DEFAULT layer, while window_context_override enters windows[0] -- whose layer
@@ -968,16 +1157,17 @@ try:
                     f"evaluated faces={faces} (24 subdivided, 6 raw) audit tris={tris}",
                 )
                 # the Marmoset cage's unit match measures the EVALUATED target: an
-                # Array of the subdivided cube spans ~3.36, the raw cube 2
+                # Array of the subdivided cube has a diagonal of ~4.1, the raw cube 3.5
                 sub.modifiers.new("Arr", "ARRAY").count = 2
+                from blendertk.mat_utils.marmoset_bridge.marmoset_bake import MarmosetBake
+
                 with bpy.context.temp_override(window=None):
-                    lo, hi = btk.MarmosetBridge._world_bounds([sub])
-                width = (hi[0] - lo[0]) if lo else None
+                    diagonal = MarmosetBake.HOST.standoffs([sub], [sub])[1]
                 check(
-                    "depsgraph (pump): the Marmoset bridge's world bounds are the "
+                    "depsgraph (pump): the Marmoset bake measures its target as the "
                     "window layer's evaluated mesh",
-                    width is not None and width > 3.0,
-                    f"width={width} (~3.36 evaluated, 2 raw)",
+                    diagonal is not None and diagonal > 3.8,
+                    f"diagonal={diagonal} (~4.1 evaluated, 3.5 raw)",
                 )
             finally:
                 bpy.data.objects.remove(sub)
@@ -1139,12 +1329,119 @@ try:
         core_log.removeHandler(handler)
         _CoreUtilsInternal._undo_push_warned = False
 
+    # In Sculpt Mode a step of Blender's holds the sculpted mesh alone: undone back to a
+    # stroke, or to the entering of the mode, a tool's step left all that the tool did
+    # (measured on 5.1). So the tool's chunk takes one step more, from before it.
+    def mode_state():
+        o = bpy.data.objects["Sculpted"]
+        return o.get("edit"), round(max(v.co.z for v in o.data.vertices), 3)
+
+    def in_mode(mode, strokes=1):
+        """A grid in *mode* with *strokes* sculpted, if that is the mode: each lifts it by 1."""
+        if bpy.context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        reset()
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=2, y_subdivisions=2)
+        bpy.context.object.name = "Sculpted"
+        bpy.data.objects["Sculpted"].data.color_attributes.new("c", "FLOAT_COLOR", "POINT")
+        bpy.ops.ed.undo_push(message="baseline")
+        bpy.ops.object.mode_set("EXEC_DEFAULT", True, mode=mode)
+        for _ in range(strokes if mode == "SCULPT" else 0):
+            bpy.ops.sculpt.mesh_filter("EXEC_DEFAULT", True, type="INFLATE", strength=1.0)
+        return _CoreUtilsInternal._undo_pushed
+
+    def states_of(*steps):
+        """The state now, and after each of *steps* (``undo``, ``redo``)."""
+        said = [mode_state()]
+        for step in steps:
+            getattr(bpy.ops.ed, step)()
+            said.append(mode_state())
+        return said
+
+    def tool(may_cancel=False, begins=False, cancels=False, edits=True):
+        with CoreUtils.undo_chunk("Tool", may_cancel=may_cancel) as step:
+            if begins:
+                step.begin()
+            if edits:
+                bpy.data.objects["Sculpted"]["edit"] = 2
+            if cancels:
+                step.cancel()
+
+    def nested_tool(may_cancel):
+        with CoreUtils.undo_chunk("Outer", may_cancel=may_cancel):
+            tool()
+            tool(may_cancel=True, begins=True)
+
+    try:
+        # a panel's slot runs with no window, where Blender says OBJECT whatever the mode is
+        for strokes, where in ((0, contextlib.nullcontext), (1, contextlib.nullcontext), (1, windowless)):
+            for said, edit in {
+                "a chunk": tool,
+                "one that may be canceled, begun": lambda: tool(True, True),
+                "nested ones": lambda: nested_tool(False),
+                "nested ones in one that may be canceled": lambda: nested_tool(True),
+            }.items():
+                before = in_mode("SCULPT", strokes)
+                with where():
+                    edit()
+                pushed = _CoreUtilsInternal._undo_pushed - before
+                got = states_of("undo", "redo", "undo", "undo")
+                done, undone = (2, float(strokes)), (None, float(strokes))
+                check(
+                    f"undo: in Sculpt Mode after {strokes} stroke(s), {said}"
+                    f"{' with no window' if where is windowless else ''}: one undo takes the tool back "
+                    "and leaves the strokes, a redo brings it, one undo more shows nothing",
+                    got == [done, undone, done, undone, undone] and pushed == 2,
+                    f"{got} {pushed} steps",
+                )
+        before = in_mode("SCULPT", 2)
+        tool(may_cancel=True, cancels=True, edits=False)
+        with CoreUtils.undo_chunk("Canceled", may_cancel=True) as outer:
+            outer.cancel()
+            tool(edits=False)  # as a preview's passes run
+        got = states_of("undo")
+        check(
+            "undo: in Sculpt Mode a canceled chunk, and what is nested in one, leaves no step",
+            got == [(None, 2.0), (None, 1.0)] and _CoreUtilsInternal._undo_pushed == before,
+            f"{got} {_CoreUtilsInternal._undo_pushed - before} steps",
+        )
+        for mode in ("OBJECT", "EDIT", "VERTEX_PAINT", "WEIGHT_PAINT", "TEXTURE_PAINT"):
+            before = in_mode(mode)
+            tool()
+            pushed = _CoreUtilsInternal._undo_pushed - before
+            got = states_of("undo", "redo")
+            check(
+                f"undo: in {mode} a tool takes the one step it did",
+                got == [(2, 0.0), (None, 0.0), (2, 0.0)] and pushed == 1,
+                f"{got} {pushed} steps",
+            )
+        bpy.context.preferences.edit.use_global_undo = False
+        before = in_mode("SCULPT")
+        tool()
+        check("undo: global undo stays as the person has it", not bpy.context.preferences.edit.use_global_undo)
+    except Exception as e:
+        check("undo: Sculpt Mode", False, f"raised {type(e).__name__}: {e}")
+    finally:
+        bpy.context.preferences.edit.use_global_undo = True
+        if bpy.context.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+
     # Every push goes through the one helper: a direct ``ed.undo_push`` call anywhere else
     # in the package fails its poll in exactly the context the panels run in.
     import ast
 
     pkg_root = os.path.join(REPO, "blendertk")
-    direct = []
+    direct, unsaid, unbegun = [], [], []
+    #: What hands its chunk on, or never edits under it: who begins it then.
+    _BEGUN_ELSEWHERE = {
+        ("blendshape_host.py", "one_undo"): "the edit's first write (_begins)",
+        ("preview.py", "run"): "canceled at once: a pass takes no step",
+        ("preview.py", "undo_step"): "commit() and apply() open a plain chunk inside",
+        ("texture_path_editor.py", "repath"): "_repath_nodes and _repoint_lightmaps, in one of their own",
+        ("texture_path_editor.py", "rename_lightmap"): "rename_texture_file, whose chunk is in it",
+        ("_mat_utils.py", "rename_texture_file"): "_rename_texture_file, in one of its own",
+        ("_articulated_rig.py", "_step"): "each edit, past its checks (test_articulated_rig)",
+    }
     for dirpath, _dirs, files in os.walk(pkg_root):
         if "__pycache__" in dirpath:
             continue
@@ -1159,7 +1456,36 @@ try:
                 for f in ast.walk(tree):
                     if isinstance(f, ast.FunctionDef) and f.name == "undo_push":
                         allowed.update(id(n) for n in ast.walk(f))
+            for f in ast.walk(tree):
+                cancelable = [
+                    n
+                    for n in (ast.walk(f) if isinstance(f, ast.FunctionDef) else ())
+                    if isinstance(n, ast.Call) and "undo_chunk(" in ast.unparse(n) and "may_cancel" in [k.arg for k in n.keywords]
+                ]
+                if not cancelable or (fn, f.name) in _BEGUN_ELSEWHERE:
+                    continue
+                handles = [
+                    f"{ast.unparse(item.optional_vars)}.begin()"
+                    for n in ast.walk(f)
+                    if isinstance(n, ast.With)
+                    for item in n.items
+                    if item.context_expr in cancelable and item.optional_vars
+                ]
+                inner = [
+                    n
+                    for n in ast.walk(f)
+                    if isinstance(n, ast.Call) and ast.unparse(n.func).endswith("undo_chunk") and n not in cancelable
+                ]
+                if len(handles) < len(cancelable) or not (inner or all(h in ast.unparse(f) for h in handles)):
+                    unbegun.append(f"{fn}:{f.lineno} {f.name}()")
             for n in ast.walk(tree):
+                for item in n.items if isinstance(n, ast.With) else ():
+                    call, name = item.context_expr, item.optional_vars
+                    if not (isinstance(call, ast.Call) and ast.unparse(call.func).endswith("undo_chunk") and name):
+                        continue
+                    canceled = f"{ast.unparse(name)}.cancel()"
+                    if "may_cancel" not in [k.arg for k in call.keywords] and canceled in ast.unparse(n):
+                        unsaid.append(f"{fn}:{n.lineno}")
                 if (
                     isinstance(n, ast.Call)
                     and ast.unparse(n.func) == "bpy.ops.ed.undo_push"
@@ -1172,6 +1498,10 @@ try:
         not direct,
         "; ".join(direct),
     )
+    # Else a refused edit in Sculpt Mode leaves the step pushed ahead of it.
+    check("static: a chunk that may be canceled says so (may_cancel)", not unsaid, "; ".join(unsaid))
+    # Else an undo in Sculpt Mode leaves what it did.
+    check("static: a chunk that may be canceled says when it changes the scene (begin)", not unbegun, "; ".join(unbegun))
 
     # --- static guard: no view-layer access outside the window override -----------------
     # The runtime cases above pin a sample; this pins every site. Windowless,
@@ -1183,7 +1513,8 @@ try:
     # the allowlist names each deliberate exception and why. The same holds for the
     # screen-context members (``bpy.context.selected_objects`` / ``active_object`` /
     # ``object`` / ``selected_editable_objects``: empty or ABSENT windowless -- read
-    # ``CoreUtils.selected_objects()`` / ``active_object()``) and for
+    # ``CoreUtils.selected_objects()`` / ``active_object()``; ``mode``: OBJECT windowless,
+    # whatever it is) and for
     # ``bpy.context.evaluated_depsgraph_get()`` (the default layer's depsgraph, which
     # never evaluates a collection excluded there -- use ``CoreUtils._evaluated_depsgraph()``).
     import ast
@@ -1194,10 +1525,13 @@ try:
         "edit_mode",
         "_object_mode",
         "_active_mode",
+        "_operating_on",
     )
     _LAYER_CALLS = ("select_set", "select_get", "hide_set", "hide_get", "visible_get")
-    _SCREEN = ("selected_objects", "active_object", "object", "selected_editable_objects")
+    _SCREEN = ("selected_objects", "active_object", "object", "selected_editable_objects", "mode")
     _ALLOW = {
+        ("anim_utils/blendshape_animator/blendshape_host.py", "name"): "a shortcut: one "
+        "in view in any layer is in a scene, and users_scene tells of the rest",
         ("edit_utils/selection.py", "select_island"): "BMFace.select_set on an edit "
         "bmesh, not an Object's view-layer state",
         ("core_utils/diagnostics/mesh_diag.py", "_reselect_faces"): "BMFace.select_set "
@@ -1221,10 +1555,9 @@ try:
         "(select_by_type)",
         ("edit_utils/selection.py", "_select_uv_overlap"): "context-relative helper "
         "(select_by_type)",
-        ("edit_utils/_edit_utils.py", "_apply_modifier"): "only called from "
-        "@_object_mode functions",
-        ("edit_utils/_edit_utils.py", "_join_copies"): "only called from "
-        "@_object_mode combine_objects",
+        ("testing/_trial_reading.py", "read"): "a trial runs in a background Blender's own "
+        "window",
+        ("testing/_trial_scenes.py", "_start"): "build() only, under its override",
         ("env_utils/usd.py", "_reveal"): "context-relative: export runs it under its "
         "override, bake_transform_caches evaluates in the context's layer",
         ("env_utils/usd.py", "_restore_hidden"): "context-relative (see _reveal)",
@@ -1477,6 +1810,29 @@ try:
         f"got={getattr(got, 'name', got)} inside={pump_mode} after={cm_mesh.mode}",
     )
 
+    # ---- Edit Mode left for a block: exactly those that were in it are in it again.
+    # Bug, fixed 2026-12-30: all that was selected was taken in, and what was not left out.
+    btk.CoreUtils.ensure_object_mode()
+    em = {}
+    for em_name in "abc":
+        bpy.ops.mesh.primitive_cube_add()
+        em[em_name] = bpy.context.view_layer.objects.active
+    btk.CoreUtils.select([em["a"], em["b"]])
+    bpy.ops.object.mode_set(mode="EDIT")
+    btk.CoreUtils.select([em["c"], em["a"]])
+    cm_vl.objects.active = em["a"]
+    em_look = lambda: ({n: (o.mode, o.select_get()) for n, o in em.items()}, cm_vl.objects.active)  # noqa: E731
+    em_was, em_in = em_look(), {}
+    with btk.CoreUtils._in_object_mode():
+        em_in["_in_object_mode"] = {o.mode for o in em.values()}
+    em_after = {"_in_object_mode": em_look()}
+    with btk.CoreUtils.edit_mode([em["c"]]):
+        em_in["edit_mode"] = {o.mode for n, o in em.items() if n != "c"}
+    em_after["edit_mode"] = em_look()
+    for em_name in em_in:
+        check(f"{em_name}: Edit Mode is left by all, and entered by those that were in it", em_in[em_name] == {"OBJECT"} and em_after[em_name] == em_was, f"{em_in[em_name]} {em_was} {em_after[em_name]}")
+    btk.CoreUtils.ensure_object_mode()
+
     # ---- animating_fcurves: the fcurves animating one ID, through the slot
     # assigned to it (the kernel's reader, for a part below anim_utils: Emissive
     # Groups reads a node tree's). A slotted action holding two IDs' channels
@@ -1509,6 +1865,116 @@ try:
         btk.CoreUtils.animating_fcurves(bpy.data.objects.new("anim_none", None)) == [],
     )
 
+    # ---- driver_plays: whether a driver gives another value as the scene plays, as far
+    # as what it reads does. Added: 2026-12-29
+    _names = ("plays_read", "plays_kid", "plays_led", "plays_strip", "plays_still", "plays_host")
+    _read, _kid, _led, _strip, _still, _host = (bpy.data.objects.new(n, None) for n in _names)
+    for _o in (_read, _kid, _led, _strip, _still, _host):
+        bpy.context.scene.collection.objects.link(_o)
+        _o["on"] = _o["off"] = 1.0
+    _kid.parent = _read
+    _read.keyframe_insert('["on"]', frame=1)
+    _read.keyframe_insert("location", index=0, frame=1)
+    _led.constraints.new("COPY_LOCATION").target = _still
+    _strip.keyframe_insert('["on"]', frame=1)
+    _anim = _strip.animation_data
+    _anim.nla_tracks.new().strips.new("held", 1, _anim.action).select = False
+    _anim.action = None
+
+    def _driven(owner, path, *reads, text=""):
+        """A driver of *owner*'s *path* that reads *reads*, ``(an object, a data path; none: where it stands)``."""
+        fc = owner.driver_add(path)
+        fc.driver.type = "SCRIPTED" if text else "SUM"
+        for name, (end, at) in zip("ab", reads):
+            var = fc.driver.variables.new()
+            var.name, var.type = name, "SINGLE_PROP" if at else "TRANSFORMS"
+            if at:
+                var.targets[0].id_type = end.id_type
+            var.targets[0].id = end
+            if at:
+                var.targets[0].data_path = at
+        fc.driver.expression = text or fc.driver.expression
+        return fc
+
+    _driven(_still, '["on"]', (_read, '["on"]'))
+    _driven(_still, '["off"]', (_read, '["off"]'))
+    # what a path reaches in another data-block, or that is worked out as the scene is
+    _shape, _bones = bpy.data.meshes.new("plays_shape"), bpy.data.armatures.new("plays_bones")
+    _shape.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+    _worn, _rig, _calm, _corner = (bpy.data.objects.new(f"plays_{n}", d) for n, d in (("worn", _shape), ("rig", _bones), ("calm", bpy.data.meshes.new("plays_calm")), ("corner", None)))
+    for _o in (_worn, _rig, _calm, _corner):
+        bpy.context.scene.collection.objects.link(_o)
+    _shape["on"] = _shape["off"] = 1.0
+    _shape.keyframe_insert('["on"]', frame=1)
+    for _n in ("Basis", "on", "off"):
+        _worn.shape_key_add(name=_n)
+    _shape.shape_keys.key_blocks["on"].keyframe_insert("value", frame=1)
+    _paint = bpy.data.materials.new("plays_paint")
+    _dials = [_paint.node_tree.nodes.new("ShaderNodeValue") for _n in range(2)]
+    _dials[0].outputs[0].keyframe_insert("default_value", frame=1)
+    _bevel = _calm.modifiers.new("cut", "BEVEL")
+    _bevel.keyframe_insert("width", frame=1)
+    _corner.parent, _corner.parent_type = _worn, "VERTEX"
+    _posed = bpy.data.objects.new("plays_posed", _bones)
+    bpy.context.scene.collection.objects.link(_posed)
+    bpy.context.view_layer.objects.active = _rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    _bones.edit_bones.new("b").tail = (0, 1, 0)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    _rig.pose.bones["b"].keyframe_insert("location", frame=1)
+    _bones.bones["b"].keyframe_insert("use_inherit_rotation", frame=1)
+    _calm["on"] = 1.0
+    _calm.keyframe_insert('["on"]', frame=1)
+    _calm.animation_data.nla_tracks.new().strips.new("held", 1, _calm.animation_data.action).select = True
+    _calm.animation_data.action = None
+    bpy.context.view_layer.objects.active = _calm
+    _calm.select_set(True)
+    _area = bpy.context.screen.areas[0]
+    _area.type, _was = "NLA_EDITOR", _area.type
+    with bpy.context.temp_override(area=_area, region=next(r for r in _area.regions if r.type == "WINDOW")):
+        bpy.ops.nla.meta_add()
+    _area.type = _was
+    check("_nla_fcurves: those of a strip in a meta strip too", [(s.name, fc.data_path) for s, fc in btk.CoreUtils._nla_fcurves(_calm) if fc.data_path == '["on"]'] == [("held", '["on"]')], [s.type for s in _calm.animation_data.nla_tracks[0].strips])
+    _tells = {
+        "a number its mesh is keyed by": (True, [(_worn, 'data["on"]')], ""),
+        "one its mesh is not": (False, [(_worn, 'data["off"]')], ""),
+        "a shape key that is keyed": (True, [(_worn, 'data.shape_keys.key_blocks["on"].value')], ""),
+        "that by its number": (True, [(_worn, "data.shape_keys.key_blocks[1].value")], ""),
+        "a shape key that is not": (False, [(_worn, 'data.shape_keys.key_blocks["off"].value')], ""),
+        "a node of a material that is keyed": (True, [(_paint, f'node_tree.nodes["{_dials[0].name}"].outputs[0].default_value')], ""),
+        "one of it that is not": (False, [(_paint, f'node_tree.nodes["{_dials[1].name}"].outputs[0].default_value')], ""),
+        "where a bone's head is": (True, [(_rig, 'pose.bones["b"].head.x')], ""),
+        "how a bone stands": (True, [(_rig, 'pose.bones["b"].matrix[3][0]')], ""),
+        "a number of a bone that is not keyed": (False, [(_rig, 'pose.bones["b"].scale.x')], ""),
+        "how wide a thing is": (True, [(_worn, "dimensions.x")], ""),
+        "a point of a mesh": (True, [(_worn, "data.vertices[0].co.x")], ""),
+        "a number told from one that is keyed": (True, [(_calm, 'modifiers["cut"].width_pct')], ""),
+        "where one stands on a corner of a mesh": (True, [(_corner, "")], ""),
+        "where that mesh stands": (False, [(_worn, "")], ""),
+        "where one stands whose bones hang as their own data plays": (True, [(_posed, "")], ""),
+        "nothing that is there": (True, [(_worn, "gone.x")], ""),
+        "a number nothing keys, of one that is keyed": (False, [(_read, '["off"]')], ""),
+        "a number that is keyed": (True, [(_read, '["on"]')], ""),
+        "one of three that are keyed": (True, [(_read, "location.x")], ""),
+        "a number a clip keys": (True, [(_strip, '["on"]')], ""),
+        "a number driven by one that is keyed": (True, [(_still, '["on"]')], ""),
+        "a number driven by one that is not": (False, [(_still, '["off"]')], ""),
+        "where one stands that nothing moves": (False, [(_still, "")], ""),
+        "where one stands under one that is keyed": (True, [(_kid, "")], ""),
+        "the matrix of that": (True, [(_kid, "matrix_world[0][3]")], ""),
+        "where one stands that is led": (True, [(_led, "")], ""),
+        "the scene's frame": (True, [(bpy.context.scene, "frame_current")], ""),
+        "the frame, by its name": (True, [(_read, '["off"]')], "a if frame > 4 else 0"),
+        "a formula of its own numbers": (False, [(_read, '["off"]')], "min(a, 1e3) * sin(pi / 2) if a else 0"),
+        "a function of a person's": (True, [(_read, '["off"]')], "mine(a)"),
+        "nothing": (False, [], "1.0"),
+    }
+    _told = {}
+    for _name, (_want, _reads, _text) in _tells.items():
+        _told[_name] = btk.CoreUtils.driver_plays(_driven(_host, '["on"]', *_reads, text=_text))
+        _host.driver_remove('["on"]')
+    check("driver_plays: a driver plays as what it reads does", _told == {n: row[0] for n, row in _tells.items()}, {n: v for n, v in _told.items() if v != _tells[n][0]})
+
     # ---- purge_unused_data: the shared Edit panel's Optimize (Blender)
     _orphan = bpy.data.meshes.new("PurgeMe")
     _removed = btk.CoreUtils.purge_unused_data()
@@ -1517,6 +1983,192 @@ try:
         _removed >= 1 and "PurgeMe" not in bpy.data.meshes,
         _removed,
     )
+
+    # ---- one undo takes back what a tool did to an OBJECT while a mesh was in Edit Mode, and
+    # leaves the person's own mesh edit before it: Blender stores the edited mesh alone there.
+    @CoreUtils.undoable
+    @CoreUtils._object_mode
+    def moves_the_object(obj):
+        obj.location.x = 7.0
+
+    def edited_state():
+        obj = bpy.data.objects["Edited"]
+        obj.update_from_editmode()
+        return obj.mode, obj.location.x, round(obj.data.vertices[0].co.z, 3)
+
+    try:
+        reset()
+        bpy.ops.mesh.primitive_cube_add(size=2)
+        bpy.context.view_layer.objects.active.name = "Edited"
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.ed.undo_push(message="baseline")
+        bpy.ops.transform.translate(value=(0, 0, 1))
+        bpy.ops.ed.undo_push(message="the person's edit")
+        moves_the_object(bpy.data.objects["Edited"])
+        got = [edited_state()]
+        for step in (bpy.ops.ed.undo, bpy.ops.ed.redo, bpy.ops.ed.undo, bpy.ops.ed.undo):
+            step()
+            got.append(edited_state())
+        bpy.ops.object.mode_set(mode="OBJECT")
+    except Exception as e:
+        got = f"raised {type(e).__name__}: {e}"
+    moved, before = ("EDIT", 7.0, 0.0), ("EDIT", 0.0, 0.0)
+    check(
+        "undo: an object changed from Edit Mode comes back, the person's edit before it kept",
+        got == [moved, before, moved, before, ("EDIT", 0.0, -1.0)],
+        got,
+    )
+
+    # ---- what no view shows stands where it stands for a tool too: Blender does not evaluate it,
+    # so its matrix_world is old, or none at all after an undo or a file is opened.
+    @CoreUtils._object_mode
+    def stands_at(objects):
+        return [round(o.matrix_world.translation.x, 3) for o in objects]
+
+    # one a script has just moved or reshaped is read as it is now
+    reset()
+    bpy.ops.mesh.primitive_cube_add(size=2)
+    o = bpy.context.view_layer.objects.active
+    o.location.x = 5
+    for vert in o.data.vertices:
+        vert.co.x *= 3
+    o.data.update()
+    got = CoreUtils._object_mode(lambda objects: [(o.matrix_world.translation.x, o.bound_box[0][0]) for o in objects])([o])
+    check("_object_mode: an object changed since the last evaluation is read as it is", got == [(5.0, -3.0)], got)
+
+    def unseen(kind):
+        """A 2 m cube under a group at x=2, itself at x=3 under it, shown to no view as *kind* says."""
+        reset()
+        top = bpy.context.scene.collection
+        group = bpy.data.objects.new("grp", None)
+        group.location.x = 2
+        top.objects.link(group)
+        bpy.ops.mesh.primitive_cube_add(size=2)
+        o = bpy.context.view_layer.objects.active
+        o.name, o.parent, o.location.x = "unseen", group, 3
+        if kind == "hide_viewport":
+            o.hide_viewport = True
+        else:
+            layer = bpy.data.collections.new("put away")
+            top.children.link(layer)
+            layer.objects.link(o)
+            for home in [c for c in o.users_collection if c != layer]:
+                home.objects.unlink(o)
+            bpy.context.view_layer.layer_collection.children["put away"].exclude = True
+        return o
+
+    for kind in ("hide_viewport", "excluded"):
+        o = unseen(kind)
+        homes, flag = [c.name for c in o.users_collection], o.hide_viewport
+        got = stands_at([o])
+        check(f"_object_mode: an object no view shows is evaluated first ({kind})", got == [5.0], got)
+        check(
+            f"_object_mode: and is as hidden after ({kind})",
+            [c.name for c in o.users_collection] == homes and o.hide_viewport == flag and not o.visible_get(),
+        )
+        with CoreUtils._operating_on([o], "tool") as taken:
+            shown = [t.select_get() for t in taken]
+            is_active = bpy.context.view_layer.objects.active == o
+        check(f"_operating_on: takes the select while the block runs ({kind})", shown == [True] and is_active, shown)
+        check(
+            f"_operating_on: and is put away again ({kind})",
+            [c.name for c in o.users_collection] == homes and o.hide_viewport == flag and not o.visible_get(),
+        )
+    reset()
+
+    # ---- edit_mode with nothing it can edit says so in plain words
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    theirs = linked(bpy.context.view_layer.objects.active)
+    said = tried(lambda: CoreUtils.edit_mode([theirs]).__enter__())
+    check("edit_mode: none can be edited: a plain sentence, naming them",
+          "RuntimeError" in said and theirs.name in said.partition("RuntimeError")[2] and "poll" not in said, said)
+
+    # ---- all_ids: Blender 5.2 lists every datablock again in one collection of them all
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    every = CoreUtils.all_ids()
+    check("all_ids: each datablock once, of every kind",
+          len(every) == len(set(every)) and {"OBJECT", "MESH", "SCENE"} <= {held.id_type for held in every}, len(every))
+
+    # ---- frame_rate: Blender keeps it as two numbers
+    scene, off = bpy.context.scene, []
+    was = scene.render.fps, scene.render.fps_base
+    for rate in (24, 23.976, 29.97, 59.94, 0.5, 12.5, 240):
+        CoreUtils.set_frame_rate(rate)
+        off += [(rate, CoreUtils.frame_rate())] if abs(CoreUtils.frame_rate(scene) - rate) > 1e-5 * rate else []
+    check("frame_rate: is what set_frame_rate set, a fractional one too", not off, off)
+    scene.render.fps, scene.render.fps_base = was
+
+    # ---- layer_collection: what a view layer has for a collection, however deep
+    outer, inner, loose = (bpy.data.collections.new(name) for name in ("outer", "inner", "loose"))
+    scene.collection.children.link(outer)
+    outer.children.link(inner)
+    held = [entry.collection for entry in CoreUtils.layer_collections()]
+    check("layer_collections: the scene's own first, each before those in it",
+          held[0] == scene.collection and held.index(outer) < held.index(inner), held)
+    CoreUtils.layer_collection(inner).exclude = True
+    other = scene.view_layers.new("other")
+    check("layer_collection: found in the layer asked for",
+          bpy.context.view_layer.layer_collection.children["outer"].children["inner"].exclude
+          and not CoreUtils.layer_collection(inner, other).exclude and CoreUtils.layer_collection(loose) is None)
+    scene.view_layers.remove(other)
+
+    # ---- preserved_unkeyed: a frame step plays the keys over what a person set
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    keyed = bpy.context.view_layer.objects.active
+    for frame, place in ((1, (0, 0, 0)), (20, (5, 0, 0))):
+        keyed.location = place
+        keyed.keyframe_insert("location", frame=frame)
+    scene.frame_set(7)
+    keyed.location = (0, 9, 0)
+    reads = CoreUtils.scene_reads_time()
+    check("scene_reads_time: asks the scene and leaves it", reads and tuple(keyed.location) == (0, 9, 0), tuple(keyed.location))
+    with CoreUtils.preserved_unkeyed(), CoreUtils.preserved_frame():
+        CoreUtils.frame_player()(1)
+        within = tuple(keyed.location)
+    check("preserved_unkeyed: what is not keyed is as it was set", within == (0, 0, 0) and tuple(keyed.location) == (0, 9, 0), (within, tuple(keyed.location)))
+    # what only looks at the frames holds it by itself (not the motion and deform checks: ``test_motion_check``)
+    keyed.shape_key_add(name="Basis")
+    shape = keyed.shape_key_add(name="up")
+    for frame, value in ((1, 0.0), (20, 1.0)):
+        shape.value = value
+        shape.keyframe_insert("value", frame=frame)
+    for name, look in {
+        "ScaleKeys' distance": lambda: btk.ScaleKeys._sample_motion_distance(keyed, 1, 20, 4),
+        "bake_blend_shapes' samples": lambda: btk.AnimUtils._sample_blend_shapes([keyed], (1, 20)),
+    }.items():
+        scene.frame_set(7)
+        keyed.location, shape.value = (0, 9, 0), 0.75
+        look()
+        stands = tuple(keyed.location), shape.value, scene.frame_current
+        check(f"{name}: what a person set and did not key is as it was set", stands == ((0, 9, 0), 0.75, 7), stands)
+
+    # ---- reveal: a mesh hidden by what a property of its own plays (fixed 2026-12-30: Blender 5.1 went down)
+    reset()
+    blinks = []
+    for at in range(4):
+        mesh = bpy.data.meshes.new(f"blinks{at}")
+        mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+        blinks.append(bpy.data.objects.new(mesh.name, mesh))
+        scene.collection.objects.link(blinks[-1])
+        for frame, on in ((1, 1.0), (20, 0.0)):
+            mesh["on"] = on
+            mesh.keyframe_insert('["on"]', frame=frame)
+        for flag in ("hide_viewport", "hide_render"):
+            driver = blinks[-1].driver_add(flag).driver
+            read = driver.variables.new()
+            read.name, read.targets[0].id_type = "a", "MESH"
+            read.targets[0].id, read.targets[0].data_path = mesh, '["on"]'
+            driver.expression = "abs(a) < 0.5"
+    seen = []
+    for _turn in range(12):
+        scene.frame_set(1)
+        scene.frame_set(20)
+        with CoreUtils.evaluable_override(blinks):
+            seen.append(all(obj.visible_get() for obj in blinks))
+    check("evaluable_override: shows a mesh that a property of its own hides", all(seen) and all(obj.hide_viewport for obj in blinks), seen)
 
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")

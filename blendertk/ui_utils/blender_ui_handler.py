@@ -61,15 +61,12 @@ class BlenderUiHandler(UiHandler):
 
         PresetEditor.register_app_label("blendertk", "Blender")
 
-        # Route the log panel's node actions through uitk's dependency-inverted
+        # Route the log panel's links (node actions, the preview) through uitk's dependency-inverted
         # registry so uitk needn't import blendertk (mirror of MayaUiHandler).
         # Before this, uitk hard-imported mayatk, so Blender-session node links
         # were dead despite blendertk shipping its own dispatch_log_link.
         try:
-            from uitk import ParamPanelSlots
-            from blendertk.ui_utils._ui_utils import UiUtils
-
-            ParamPanelSlots.register_log_link_handler(UiUtils.dispatch_log_link)
+            self.wire_log_links()
         except Exception:  # never let a wiring hiccup block UI-handler startup
             pass
 
@@ -82,6 +79,8 @@ class BlenderUiHandler(UiHandler):
         # Blender only: an articulated rig's end control is solved by blendertk's
         # handlers (Maya's by an expression node the scene carries).
         self._install_articulated_rig_solve()
+        # And show the shadow plane of a file saved while a preview hid it.
+        self._install_shadow_preview()
         # And teach uitk how to cancel in this host (mirror of MayaUiHandler).
         self._install_cancel_provider()
 
@@ -138,6 +137,35 @@ class BlenderUiHandler(UiHandler):
             return btk.ArticulatedRig.install()
         except Exception:  # never let a wiring hiccup block UI-handler startup
             return False
+
+    @staticmethod
+    def _install_shadow_preview() -> bool:
+        """``ShadowPreview.install``, once per session: a shadow plane hidden
+        behind its preview is in no file, and shown in one that has it (mirror
+        of :meth:`MayaUiHandler._install_shadow_preview`). Never blocks
+        UI-handler startup."""
+        try:
+            import blendertk as btk  # the root: rig_utils ranks above ui_utils
+
+            return btk.ShadowPreview.install()
+        except Exception:  # never let a wiring hiccup block UI-handler startup
+            return False
+
+    @staticmethod
+    def wire_log_links() -> None:
+        """Route ``action://`` links to the parts that act on them.
+
+        uitk's log panel hands its links to ``UiUtils.dispatch_log_link``, and
+        that hands ``preview`` to the WebXR preview. Wired here, the
+        composition root, so neither uitk nor the UI utilities name a part
+        above them. Idempotent.
+        """
+        from uitk import ParamPanelSlots
+        from blendertk.env_utils.webxr_preview import WebXrPreview
+        from blendertk.ui_utils._ui_utils import UiUtils
+
+        ParamPanelSlots.register_log_link_handler(UiUtils.dispatch_log_link)
+        UiUtils.register_link_action("preview", WebXrPreview.open_link)
 
     @staticmethod
     def _install_deprecation_sink() -> bool:

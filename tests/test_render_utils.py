@@ -37,7 +37,7 @@ try:
     renderers = RenderUtils.get_available_renderers()
     names = [r["name"] for r in renderers]
     check("get_available_renderers: EEVEE and Workbench first",
-          names[:2] == [RenderUtils._eevee_id(), "BLENDER_WORKBENCH"], str(names))
+          names[:2] == ["BLENDER_EEVEE", "BLENDER_WORKBENCH"], str(names))
     check("...Cycles registered as an engine", "CYCLES" in names, str(names))
     check("...every entry is mayatk's shape",
           all(set(r) == {"name", "label", "loaded"} for r in renderers))

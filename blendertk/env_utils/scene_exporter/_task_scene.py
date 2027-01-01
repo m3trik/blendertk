@@ -192,7 +192,7 @@ class _SceneTasksMixin(_TaskDataMixin):
         if not eligible:
             return
         keep = self.run.lod_write_back
-        originals: List[tuple] = []  # (object, name, parent, parent inverse) per mesh grouped
+        originals: List[tuple] = []  # (object, name, parent, how it follows that, parent inverse) per mesh grouped
         groups: List[Any] = []
         if not keep:
             # Staged before the first mesh: a run that stops midway still puts
@@ -202,7 +202,8 @@ class _SceneTasksMixin(_TaskDataMixin):
             )
         failed: List[str] = []
         for obj in eligible:
-            record = (obj, obj.name, obj.parent, obj.matrix_parent_inverse.copy())
+            how = obj.parent_type, obj.parent_bone, obj.parent_vertices[:]
+            record = (obj, obj.name, obj.parent, how, obj.matrix_parent_inverse.copy())
             originals.append(record)
             try:
                 made_here = LodUtils._generate([obj])  # no undo step: the run puts it back
@@ -235,8 +236,9 @@ class _SceneTasksMixin(_TaskDataMixin):
 
     @staticmethod
     def _restore_lod_meshes(originals: List[tuple], groups: List[Any]) -> None:
-        """Put each grouped mesh back as it was: its parent and parent inverse
-        (its own transform never changed, so its world placement is exact),
+        """Put each grouped mesh back as it was: its parent, the bone or the
+        vertices it follows there, and its parent inverse (its own transform
+        never changed, so its world placement is exact),
         then the groups go with their copies -- a group a failed generation
         left half made too -- then each name back (the group holds it until
         it is gone)."""
@@ -246,14 +248,15 @@ class _SceneTasksMixin(_TaskDataMixin):
 
         doomed = list(groups)
         kept = {record[0] for record in originals}
-        for obj, _name, parent, inverse in originals:
+        for obj, _name, parent, how, inverse in originals:
             try:
                 current = obj.parent
                 if current is not parent and current is not None and current not in doomed:
                     if current.get(LodUtils.FBX_TYPE) == "LodGroup":
                         doomed.append(current)
                 obj.parent = parent
-                obj.matrix_parent_inverse = inverse
+                obj.parent_type, obj.parent_bone, obj.parent_vertices = how
+                obj.matrix_parent_inverse = inverse  # last: each link written resets it
             except ReferenceError:
                 continue
         for group in doomed:
@@ -267,7 +270,7 @@ class _SceneTasksMixin(_TaskDataMixin):
                 bpy.data.objects.remove(group, do_unlink=True)
             except ReferenceError:
                 continue
-        for obj, name, _parent, _inverse in originals:
+        for obj, name, *_link in originals:
             try:
                 obj.name = name
             except ReferenceError:

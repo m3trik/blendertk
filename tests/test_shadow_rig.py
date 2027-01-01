@@ -34,7 +34,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MONO = os.path.dirname(REPO)
-for p in (REPO, os.path.join(MONO, "pythontk")):
+for p in (REPO, os.path.join(MONO, "pythontk"), os.path.join(MONO, "uitk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -52,14 +52,20 @@ def approx(a, b, tol=2e-2):
 
 
 try:
+    import contextlib
+    import logging
     import math
+    import stat
     import numpy as np
     import bpy
     from blendertk.mat_utils._mat_utils import MatUtils
     from blendertk.rig_utils.shadow_rig import ShadowRig, ShadowPreview
     from pythontk import HeightFieldMap, ShadowAtlas, ShadowProjection
     import pythontk as ptk
+    from pythontk.core_utils.engines.lighting.shadow_images import ShadowImages
+    from pythontk.core_utils.engines.scene_export.writer_record import WriterRecord
     from blendertk.env_utils._env_utils import EnvUtils
+
 
     # Every map this suite writes lands in a throwaway project: an unsaved
     # file has no project of its own, and the rig never falls back to temp.
@@ -69,8 +75,9 @@ try:
 
     # A section's maps go with it: the next one's rig would find a map in the
     # texture folder that no plane reads -- another file's, to it -- and take
-    # a ``_<k>`` name (ShadowRig._free_path).
+    # a ``_<k>`` name.
     _maps_dir = ShadowRig.default_texture_dir()
+    os.makedirs(_maps_dir, exist_ok=True)
     _maps_before = set(os.listdir(_maps_dir))
 
     def reset():
@@ -893,7 +900,7 @@ try:
         and again.image is rig.image
         and again.canvas == rig.canvas
         and approx(again.footprint_radius, rig.footprint_radius, 1e-6)
-        and again._base == "Box",
+        and again._name_base == "Box",
     )
     check(
         "the retired _from_plane spelling stays removed (2026-09-21)",
@@ -994,12 +1001,51 @@ try:
     if os.path.exists(path):
         os.remove(path)
 
+    # ---- the targets, by pointer and by name: a rename keeps the pointers, which cross a
+    # transfer as the links Maya's twin holds (a message attribute a target); the names are
+    # what a released blendertk reads ----
+    reset()
+    c, d = cube("Box"), cube("Crate")
+    bpy.context.view_layer.update()
+    rig = ShadowRig.create([c, d], light_pos=(5, 5, 10), texture_res=32)
+    held = rig.shadow_plane[ptk.ShadowRecord.TARGET_LINKS]
+    check(
+        "the plane holds its targets as pointers, each under its place",
+        hasattr(held, "keys") and sorted(held.keys()) == ["0", "1"] and [held[k] for k in ("0", "1")] == [c, d],
+        held,
+    )
+    # Bug: the pointers took the names' property, so a released blendertk raised on the
+    # plane or found no target in it. Fixed: 2026-12-24
+    check(
+        "...and as the names a released blendertk reads",
+        rig.shadow_plane["shadowRigTargets"] == '["Box", "Crate"]',
+        rig.shadow_plane["shadowRigTargets"],
+    )
+    c.name = "Box_renamed"
+    check("a renamed target is still the rig's", ShadowRig._rig_links(rig.shadow_plane)[0] == [c, d])
+    del rig.shadow_plane[ptk.ShadowRecord.TARGET_LINKS]
+    rig.shadow_plane["shadowRigTargets"] = '["%s", "gone"]' % d.name
+    check("a rig stamped with names alone still reads", ShadowRig._rig_links(rig.shadow_plane)[0] == [d])
+    rig.shadow_plane["shadowRigTargets"] = {"1": d, "0": c}
+    check(
+        "and one whose pointers stand under the names' property",
+        ShadowRig._rig_links(rig.shadow_plane)[0] == [c, d],
+    )
+    rig.set_source("lamp", (3, 3, 9), size=32)
+    check(
+        "...which its next stamp gives both forms",
+        rig.shadow_plane["shadowRigTargets"] == '["Box_renamed", "Crate"]'
+        and [o for _k, o in sorted(rig.shadow_plane[ptk.ShadowRecord.TARGET_LINKS].items())] == [c, d],
+        rig.shadow_plane["shadowRigTargets"],
+    )
+
     # ---- unstamped rig ----
     reset()
     c = cube("Box")
     bpy.context.view_layer.update()
     rig = ShadowRig.create([c], light_pos=(5, 5, 10), texture_res=32)
-    del rig.shadow_plane[ShadowRig._TARGETS_PROP]
+    for _name in (ShadowRig._TARGETS_PROP, ptk.ShadowRecord.TARGET_LINKS):
+        del rig.shadow_plane[_name]
     check(
         "refresh skips an unstamped rig",
         ShadowRig.refresh_silhouette([rig.shadow_plane]) == [],
@@ -1193,77 +1239,43 @@ try:
     check("second bake is a no-op", ShadowRig.bake_planes([p]) == [])
     bpy.context.scene.frame_set(1)
 
-    # ---- a v2 bake's fade keys are retired at export ----
-    # Bug: a plane baked under shadows v2 kept its keyed ["opacity"] -- a bake
-    # skips a baked plane, and only Set Source and Unbake cleared it -- so its
-    # export still shipped its fade in render_effects, and every v3 reader,
-    # which evaluates the fade itself, faded it twice. An export strips the
-    # keys before any record is produced, holds the fade at the intensity, and
-    # says so once. Added: 2026-11-07.
-    from blendertk.env_utils.fbx_utils import FbxUtils
-    from blendertk.mat_utils.render_opacity.render_effects import RenderEffects
-
-    as_v2_bake(rig)
-    for f, v in ((1, 0.6), (2, 0.0), (3, 0.4)):
-        p[ShadowRig.OPACITY_ATTR] = v
-        p.keyframe_insert(f'["{ShadowRig.OPACITY_ATTR}"]', frame=f)
-    _v2_keyed = p.name in [c["target"] for c in RenderEffects.effect_curves().get("curves", ())]
-    with FbxUtils.export_prepared(FbxUtils.export_context()) as _v2_snap:
-        _v2_fx = _v2_snap.produced.get("render_effects")
-    _v2_nodes = [c["target"] for c in (_v2_fx.payload.get("curves", []) if _v2_fx else [])]
-    _v2_left = [
-        f for f in action_fcurves(p.animation_data.action) if f.data_path == '["opacity"]'
-    ]
-    _v2_told = [n for n in _v2_snap.noted.get("shadows", []) if p.name in n]
-    check(
-        "an export retires a v2 bake's fade keys: no render_effects curve, held, told once",
-        _v2_keyed
-        and p.name not in _v2_nodes
-        and not _v2_left
-        and approx(float(p[ShadowRig.OPACITY_ATTR]), 1.0, 1e-6)
-        and approx(ShadowRig.viewport_fade(p), 0.7, 1e-6)
-        and len(_v2_told) == 1,
-        f"keyed {_v2_keyed}, {_v2_nodes}, {len(_v2_left)} curve(s), "
-        f"{float(p[ShadowRig.OPACITY_ATTR]):.3f}, {ShadowRig.viewport_fade(p):.3f}, "
-        f"{_v2_snap.noted}",
-    )
-    with FbxUtils.export_prepared(FbxUtils.export_context()) as _v2_again:
-        pass
-    check(
-        "...and the next export says nothing of it",
-        not [n for n in _v2_again.noted.get("shadows", []) if p.name in n],
-        f"{_v2_again.noted}",
-    )
-
-    # ---- a failed re-bake and a left-out plane are told once ----
+    # ---- a failed re-bake and a left-out plane are told by each export ----
     # Bug: an export that could not re-bake a plane's existing map shipped the
-    # old one in silence, and a plane left out with no map was only logged, on
-    # every authoring publish. Both go through the export's report, once a
-    # session per plane. Added: 2026-11-07.
+    # old one in silence, and a plane left out with no map was only logged.
+    # Added: 2026-11-07. Bug: only the first export of a session said it.
+    # Fixed: 2026-12-25
     bpy.data.objects.remove(c, do_unlink=True)  # no target to re-bake from
     _n1, _n2 = ptk.ExportContext(), ptk.ExportContext()
     _kept = ShadowRig.export_record(_n1)
     ShadowRig.export_record(_n2)
     _told = [n for n in _n1.notes if "re-baked" in n]
     check(
-        "a failed re-bake of a plane's map is told once",
+        "a failed re-bake of a plane's map is told by each export",
         _kept is not None
         and len(_told) == 1
         and p.name in _told[0]
-        and not [n for n in _n2.notes if "re-baked" in n],
+        and [n for n in _n2.notes if "re-baked" in n] == _told,
         f"{_n1.notes} / {_n2.notes}",
     )
+    # Bug: one that still named the map that is gone was said to be left out, and
+    # shipped. Fixed: 2026-12-26
     os.remove(ShadowRig._plane_horizon_path(p))
-    p[ShadowRig._HORIZON_TEX_PROP] = ""
-    _n1, _n2 = ptk.ExportContext(), ptk.ExportContext()
-    _gone = ShadowRig.export_record(_n1) is None and ShadowRig.export_record(_n2) is None
-    check(
-        "a plane left out with no map is told once",
-        _gone
-        and len([n for n in _n1.notes if "no horizon map" in n]) == 1
-        and not [n for n in _n2.notes if "no horizon map" in n],
-        f"{_n1.notes} / {_n2.notes}",
-    )
+    for _named in (True, False):
+        if not _named:
+            p[ShadowAtlas.KINDS["horizon"].texture] = ""
+        _n1, _n2 = ptk.ExportContext(), ptk.ExportContext()
+        _gone = ShadowRig.export_record(_n1) is None and ShadowRig.export_record(_n2) is None
+        check(
+            "a plane left out with no map is told by each export"
+            + (", one that still names its map too" if _named else ""),
+            _gone
+            and all(
+                len([n for n in _n.notes if "no horizon map" in n]) == 1
+                and not [n for n in _n.notes if "re-baked" in n]
+                for _n in (_n1, _n2)
+            ),
+            f"{_gone} {_n1.notes} / {_n2.notes}",
+        )
     # Bug: the bake's error was dropped, and the note guessed the cause.
     # Fixed: 2026-12-03
     check(
@@ -1284,9 +1296,9 @@ try:
         tuple(rig.light.matrix_world.translation),
         up=2,
     )
-    _peak = int(ShadowRig._read_png(ShadowRig._plane_texture_path(p))[..., 3].max())
+    _peak = int(ShadowRig.HOST.read_png(ShadowRig._plane_texture_path(p))[..., 3].max())
     _path = ShadowRig.detach_planes([p]).get(p.name, "")
-    _got = int(ShadowRig._read_png(_path)[..., 3].max()) if os.path.isfile(_path) else -1
+    _got = int(ShadowRig.HOST.read_png(_path)[..., 3].max()) if os.path.isfile(_path) else -1
     check(
         "detach bakes a baked plane's fade, not its held intensity",
         _want < 0.65 and abs(_got - round(_peak * _want)) <= 1,
@@ -1462,7 +1474,7 @@ try:
     # baked one) has it baked by the producer. Added: 2026-11-07.
     _hz = ShadowRig._plane_horizon_path(p)
     os.remove(_hz)
-    p[ShadowRig._HORIZON_TEX_PROP] = ""
+    p[ShadowAtlas.KINDS["horizon"].texture] = ""
     _missing = "horizon" not in ShadowRig.plane_record(p)
     _rebaked = ShadowRig.export_record(ptk.ExportContext()).payload["planes"][0]
     check(
@@ -1783,11 +1795,11 @@ try:
     _linked_map = ShadowRig._plane_horizon_path(linked)
     if _linked_map and os.path.exists(_linked_map):
         os.remove(_linked_map)
-    if ShadowRig._HORIZON_TEX_PROP in linked:  # a plane from before shadows v3
-        del linked[ShadowRig._HORIZON_TEX_PROP]
+    if ShadowAtlas.KINDS["horizon"].texture in linked:  # a plane from before shadows v3
+        del linked[ShadowAtlas.KINDS["horizon"].texture]
     _linked_ctx = ptk.ExportContext()
     with _link_mock.patch.object(
-        ShadowRig, "bake_horizon", side_effect=RuntimeError("read-only")
+        ShadowRig, "_baked_map", side_effect=RuntimeError("read-only")
     ):
         _linked_rec = ShadowRig.export_record(_linked_ctx)
     _linked_told = [n for n in _linked_ctx.notes if "Left out" in n]
@@ -1975,7 +1987,7 @@ try:
         hz["rect"] == [1.0, 1.0, 0.0, 0.0],
         f"{hz}",
     )
-    hpx = ShadowRig._read_png(rig.horizon_path)
+    hpx = ShadowRig.HOST.read_png(rig.horizon_path)
     check(
         "horizon PNG holds the K + 2 tiles, S texels square, side by side",
         hpx is not None and hpx.shape[:2] == (32, 4 * 32),
@@ -2124,7 +2136,7 @@ try:
         )
         check(
             "combined: a set scaled to nothing is unknowable, not an error",
-            _zero[0] == "" and _zero[1] is False,
+            _zero == ("", False, False),
             _zero,
         )
     except Exception as _err:  # noqa: BLE001 -- the check IS that nothing raises
@@ -2278,7 +2290,7 @@ try:
         atlas.endswith("shadow_atlas_projected.png") and os.path.exists(atlas),
         f"{packed}",
     )
-    apx = ShadowRig._read_png(atlas)
+    apx = ShadowRig.HOST.read_png(atlas)
     check(
         "the atlas is two 32 px cells side by side",
         apx is not None and apx.shape[:2] == (32, 64),
@@ -2321,11 +2333,11 @@ try:
     )
 
     def cells():
-        data = ShadowRig._read_png(atlas)
+        data = ShadowRig.HOST.read_png(atlas)
         return data[0:32, 0:32], data[0:32, 32:64]
 
     def tile(plane):
-        return ShadowRig._read_png(ShadowRig._plane_texture_path(plane))
+        return ShadowRig.HOST.read_png(ShadowRig._plane_texture_path(plane))
 
     box_cell, crate_cell = cells()
     check(
@@ -2339,7 +2351,7 @@ try:
     box_cell, crate_cell = cells()
     check(
         "Recalculate rewrites one tile in place (the atlas is not repacked)",
-        ShadowRig._read_png(atlas).shape[:2] == (32, 64),
+        ShadowRig.HOST.read_png(atlas).shape[:2] == (32, 64),
     )
     check(
         "the rewritten cell is the plane's new tile",
@@ -2375,20 +2387,13 @@ try:
         "the plane's cell is its tile after that Recalculate",
         cells()[0].shape == tile(box).shape and bool((cells()[0] == tile(box)).all()),
     )
-    # With the atlas gone from disk the re-bake cannot rewrite the tile, and
-    # says so, naming it, where it passed in silence.
-    os.replace(atlas, atlas + ".aside")
-    grab = _Grab()
-    ShadowRig.logger.addHandler(grab)
-    try:
-        ShadowRig.refresh_silhouette([box])
-    finally:
-        ShadowRig.logger.removeHandler(grab)
-        os.replace(atlas + ".aside", atlas)
+    # Bug: with the atlas gone from disk the plane went on showing nothing: a
+    # warning, and no atlas. It is drawn again, with every plane's tile. Fixed: 2026-12-24
+    os.remove(atlas)
+    ShadowRig.refresh_silhouette([box])
     check(
-        "Recalculate with the atlas gone names it in a warning",
-        any(os.path.basename(atlas) in m for m in grab.messages),
-        grab.messages,
+        "Recalculate with the atlas gone draws it again, each plane its tile",
+        os.path.isfile(atlas) and all((a == tile(o)).all() for a, o in zip(cells(), (box, crate))),
     )
     # Unpack restores unit UVs and the plane's own image.
     ShadowRig.unpack_atlas([box, crate])
@@ -2458,17 +2463,1371 @@ try:
         ),
         f"{record('Crate_shadow')['silhouette']['atlas']['rect']}",
     )
-    survivor = ShadowRig._read_png(ShadowRig._atlas_path("projected"))
+    survivor = ShadowRig.HOST.read_png(ShadowRig._atlases(crate)["projected"])
     check(
         "the survivor's cell still holds its own tile",
         bool(
             (
                 survivor[0:32, 0:32]
-                == ShadowRig._read_png(ShadowRig._plane_texture_path(crate))
+                == ShadowRig.HOST.read_png(ShadowRig._plane_texture_path(crate))
             ).all()
         ),
     )
     ShadowRig.delete_rigs(None, delete_textures=True)
+
+    # ---- a tile that cannot be read (a sync's half-written file) leaves it the same way ----
+    # Bug: with no tile left to pack, the atlas nothing samples stayed on disk.
+    # Fixed: 2026-12-23
+    reset()
+    c = cube("Box")
+    bpy.context.view_layer.update()
+    box = ShadowRig.create([c], texture_res=32).shadow_plane
+    atlas = ShadowRig.pack_atlas([box])["projected"]
+    c.location.x = 1.0
+    bpy.context.view_layer.update()
+    ShadowRig.refresh_silhouette([box])
+    check(
+        "a Recalculate names the atlas as the pack did",
+        ShadowRig._plane_texture_image(box).filepath_raw == atlas and "\\" not in atlas,
+        f"{ShadowRig._plane_texture_image(box).filepath_raw} != {atlas}",
+    )
+    with open(ShadowRig._plane_texture_path(box), "wb") as f:
+        f.write(b"no image")
+    check(
+        "a plane whose tile PNG cannot be read leaves the atlas",
+        ShadowRig.pack_atlas([box]) == {} and not ShadowRig.plane_is_atlased(box),
+    )
+    check("the atlas nothing samples is removed", not os.path.exists(atlas), atlas)
+    # Bug: its datablock stayed in the file when the pack itself found nothing
+    # left (an unpack let it go). Fixed: 2026-12-24
+    check(
+        "...and its datablock with it",
+        "shadow_atlas_projected" not in bpy.data.images,
+        [i.name for i in bpy.data.images],
+    )
+    ShadowRig.delete_rigs(None, delete_textures=True)
+
+    # ---- a renamed plane shows the silhouette it is redrawn with ----
+    # Bug: the redraw went into a datablock of the new name, over the same file,
+    # and the material kept the old one: the viewport showed the shadow of
+    # before until the file was reopened. Fixed: 2026-12-24
+    reset()
+    c = cube("Box")
+    bpy.context.view_layer.update()
+    plane = ShadowRig.create([c], texture_res=32).shadow_plane
+    plane.name = "Crate_shadow"
+    bpy.data.objects["shadow_source"].location = (-9, 2, 3)
+    bpy.context.view_layer.update()
+    ShadowRig.refresh_silhouette([plane])
+    _shown = ShadowRig._plane_texture_image(plane)
+    _alpha = sum(list(_shown.pixels)[3::4])
+    _drawn = ShadowRig.HOST.read_png(ShadowRig._plane_texture_path(plane))[:, :, 3].sum() / 255.0
+    check(
+        "a renamed plane shows the silhouette it is redrawn with",
+        approx(_alpha, _drawn, 1.0),
+        f"{_alpha} shown, {_drawn} drawn",
+    )
+    # Bug: a new rig took the datablock of its name whatever that showed, so the
+    # rig renamed before showed the new rig's shadow, and the preview looked
+    # for the new map by its file's name (``Box_horizon_1``) and found none.
+    # Fixed: 2026-12-24
+    _own = ShadowRig._plane_texture_path(plane)
+    plane.parent.name = "Crate_shadow_grp"  # the whole rig renamed: its name is free
+    second = ShadowRig.create([c], texture_res=32)
+    check(
+        "a second rig of the name leaves the first its silhouette",
+        ShadowRig._plane_texture_path(plane) == _own and second.texture_path != _own,
+        (_own, ShadowRig._plane_texture_path(plane), second.texture_path),
+    )
+    _maps = [ShadowPreview._horizon_image(o) for o in (plane, second.shadow_plane)]
+    check(
+        "the preview finds each its own horizon map",
+        all(_maps)
+        and [os.path.basename(i.filepath_raw) for i in _maps]
+        == [o[ShadowAtlas.KINDS["horizon"].texture] for o in (plane, second.shadow_plane)],
+        [i and i.filepath_raw for i in _maps],
+    )
+    ShadowRig.delete_rigs(None, delete_textures=True)
+
+    # ---- a source given as an object names the rig as its name does ----
+    # Bug: the rig took the object's repr ("Box_<bpy_struct, ...>_shadow").
+    # Fixed: 2026-12-24
+    reset()
+    c, lamp = cube("Box"), bpy.data.objects.new("lamp", None)
+    bpy.context.collection.objects.link(lamp)
+    lamp.location = (5, 5, 9)
+    bpy.context.view_layer.update()
+    rig = ShadowRig.create([c], texture_res=32, source_name=lamp)
+    check(
+        "a source given as an object names the rig as its name does",
+        rig.shadow_plane.name == "Box_lamp_shadow" and rig.light == lamp,
+        rig.shadow_plane.name,
+    )
+    ShadowRig.delete_rigs(None, delete_textures=True)
+
+    # ---- a linked plane beside one of its name ----
+    # Bugs: the pack knew a plane by its name, so the linked one's stood in for
+    # the file's own and neither was packed; and a linked image's relative path
+    # was read beside this file, not beside its library. The linked one is its
+    # library's to pack. Fixed: 2026-12-24
+    reset()
+    c = cube("Box")
+    bpy.context.view_layer.update()
+    own = ShadowRig.create([c], texture_res=32).shadow_plane
+    _twin_store = ptk.TempArtifacts("btk_shadow_twin", policy="scoped")
+    _twin_dir = _twin_store.dir_path()
+    _img = ShadowRig._plane_texture_image(own)
+    _here = _img.filepath_raw
+    with open(_here, "rb") as _src, open(os.path.join(_twin_dir, "Box_shadow.png"), "wb") as _dst:
+        _dst.write(_src.read())
+    _img.filepath_raw = "//Box_shadow.png"
+    bpy.ops.wm.save_as_mainfile(
+        filepath=os.path.join(_twin_dir, "twin.blend"), copy=True, relative_remap=False
+    )
+    _img.filepath_raw = _here
+    with bpy.data.libraries.load(os.path.join(_twin_dir, "twin.blend"), link=True) as (src, dst):
+        dst.objects = ["Box_shadow"]
+    twin = next(o for o in ShadowRig.find_shadow_planes() if o.library)
+    _path = ShadowRig._plane_texture_path(twin)
+    check(
+        "a linked plane's silhouette is read beside its library",
+        os.path.normcase(os.path.normpath(_path))
+        == os.path.normcase(os.path.normpath(os.path.join(_twin_dir, "Box_shadow.png"))),
+        _path,
+    )
+    packed = ShadowRig.pack_atlas()
+    check(
+        "of two planes of one name the file's own is packed, the linked one left as it is",
+        own.name == twin.name
+        and ptk.ImgUtils.get_image_size(packed.get("projected", "")) == (32, 32)
+        and [ShadowRig.plane_is_atlased(o) for o in (own, twin)] == [True, False],
+        packed,
+    )
+    bpy.data.libraries.remove(next(iter(bpy.data.libraries)))
+    ShadowRig.delete_rigs(None, delete_textures=True)
+    _twin_store.cleanup()
+
+    # ---- a rig another file holds keeps its images ----
+    # Bugs: Rebuild deleted the silhouette of the library and left a second rig
+    # here; an unpack here deleted the library's atlases, and packing one local
+    # rig wrote both again with its tile in them; and the preview of the linked
+    # plane drew the map of a local rig whose file has the same name.
+    # Fixed: 2026-12-24
+    reset()
+    _lib_store = ptk.TempArtifacts("btk_shadow_held", policy="scoped")
+    _lib_dir = _lib_store.dir_path().replace("\\", "/")
+    _marched = dict(texture_res=32, rig_type="horizon", horizon_size=16, horizon_spans=2)
+
+    def _written(paths):
+        out = {}
+        for path in paths:
+            with open(path, "rb") as fh:
+                out[path] = fh.read()
+        return out
+
+    c = cube("Box")
+    bpy.context.view_layer.update()
+    with _link_mock.patch.object(ShadowRig, "default_texture_dir", staticmethod(lambda: _lib_dir)):
+        ShadowRig.create([c], **_marched)
+        ShadowRig.pack_atlas()
+    _held = os.path.join(_lib_dir, "held.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=_held, copy=True)
+    reset()
+    local = cube("Box", loc=(6, 0, 1))  # its rig made first, so its files take the same names
+    local.scale.z = 2.0
+    bpy.context.view_layer.update()
+    rig = ShadowRig.create([local], **_marched)
+    with bpy.data.libraries.load(_held, link=True) as (src, dst):
+        dst.objects = list(src.objects)
+    for o in dst.objects:
+        bpy.context.scene.collection.objects.link(o)
+    bpy.context.view_layer.update()
+    linked = next(o for o in ShadowRig.find_shadow_planes() if o.library)
+    _kept = _written(
+        os.path.join(_lib_dir, n) for n in sorted(os.listdir(_lib_dir)) if n.endswith(".png")
+    )
+    check("the library's rig has two maps and two atlases", len(_kept) == 4, sorted(_kept))
+    _count = len(bpy.data.objects)
+    check("a linked rig is not rebuilt", ShadowRig.rebuild(linked) is None)
+    check("...and no second one is made", len(bpy.data.objects) == _count)
+    check("a linked rig is not unpacked", ShadowRig.unpack_atlas() == [])
+    _drawn = {
+        o: ShadowPreview._horizon_image(o) for o in (rig.shadow_plane, linked)
+    }
+    check(
+        "a local rig's preview draws its own map, of the file name the library's has",
+        _drawn[rig.shadow_plane] is not None
+        and ShadowRig._spelled(_drawn[rig.shadow_plane].filepath_raw)
+        == ShadowRig._spelled(os.path.join(_maps_dir, "Box_horizon.png")),
+        _drawn[rig.shadow_plane],
+    )
+    check(
+        "...and the linked one's never that",
+        _drawn[linked] != _drawn[rig.shadow_plane],
+        _drawn[linked] and _drawn[linked].filepath_raw,
+    )
+    ShadowRig._loaded_image(ShadowRig._plane_horizon_path(linked))
+    _found = ShadowPreview._horizon_image(linked)
+    check(
+        "...but its library's",
+        _found is not None
+        and ShadowRig._spelled(_found.filepath_raw)
+        == ShadowRig._spelled(os.path.join(_lib_dir, "Box_horizon.png")),
+        _found and _found.filepath_raw,
+    )
+    ShadowRig.delete_rigs(delete_textures=True)
+    with _link_mock.patch.object(ShadowRig, "default_texture_dir", staticmethod(lambda: _lib_dir)):
+        rig = ShadowRig.create([local], **_marched)
+        packed = ShadowRig.pack_atlas()
+        ShadowRig.delete_rigs(delete_textures=True)
+    check(
+        "a local rig packs atlases of its own beside the library's",
+        sorted(map(os.path.basename, packed.values()))
+        == ["shadow_atlas_1_horizon.png", "shadow_atlas_1_projected.png"],
+        packed,
+    )
+    check(
+        "nothing the library's rig reads was written or deleted",
+        _written(_kept) == _kept
+        and sorted(n for n in os.listdir(_lib_dir) if n.endswith(".png"))
+        == sorted(map(os.path.basename, _kept)),
+        sorted(os.listdir(_lib_dir)),
+    )
+    bpy.data.libraries.remove(next(iter(bpy.data.libraries)))
+    _lib_store.cleanup()
+
+    # ---- a copy of a linked rig, and a scene whose images are another project's ----
+    # A copy of a linked plane keeps its material, and may keep its mesh. Bugs:
+    # a pack put its new atlases in the library's folder and moved the linked
+    # plane's UVs, the material showed the library's atlas again once reopened,
+    # and with the linked rig gone from the file an unpack deleted both of the
+    # library's atlases. A packed scene saved into another project wrote the
+    # first one's atlases, or deleted its images. Fixed: 2026-12-24
+    _projects = ptk.TempArtifacts("btk_shadow_projects", policy="scoped")
+    _first, _second = (
+        f"{_projects.dir_path()}/{n}".replace("\\", "/") for n in ("First", "Second")
+    )
+    for _root in (_first, _second):
+        os.makedirs(_root)
+        ptk.Workspace.create(_root)
+
+    def images_under(root):
+        """What every image under *root* holds, by its path."""
+        paths = (
+            os.path.join(where, name)
+            for where, _dirs, names in os.walk(root)
+            for name in names
+            if name.endswith(".png")
+        )
+        return {os.path.relpath(k, root): v for k, v in _written(paths).items()}
+
+    def start_over():
+        """The first project with the images of its source alone, the second with none."""
+        for root in (_first, _second):
+            for name in images_under(root):
+                os.remove(os.path.join(root, name))
+        for name, held in _before.items():
+            with open(os.path.join(_first, name), "wb") as fh:
+                fh.write(held)
+
+    def new_scene(root, name):
+        reset()
+        bpy.data.orphans_purge(do_recursive=True)
+        os.makedirs(f"{root}/scenes", exist_ok=True)
+        bpy.ops.wm.save_as_mainfile(filepath=f"{root}/scenes/{name}.blend")
+
+    def reopen():
+        path = bpy.data.filepath
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.read_homefile(use_empty=True)
+        bpy.ops.wm.open_mainfile(filepath=path)
+
+    def link_all(blend):
+        with bpy.data.libraries.load(blend, link=True) as (src, dst):
+            dst.objects = list(src.objects)
+        for o in dst.objects:
+            bpy.context.scene.collection.objects.link(o)
+        bpy.context.view_layer.update()
+
+    def shadow(linked):
+        return next(p for p in ShadowRig.find_shadow_planes() if bool(p.library) == linked)
+
+    def worn(plane):
+        """What *plane* is seen by: its image and its UVs."""
+        uvs = [tuple(round(v, 6) for v in loop.uv) for loop in plane.data.uv_layers[0].data]
+        return ShadowRig._spelled(ShadowRig.HOST.bound_map(plane)), uvs
+
+    def fade_reads(plane):
+        """The planes the fade of *plane*'s material is driven by."""
+        ad = plane.data.materials[0].node_tree.animation_data
+        ids = {t.id for d in ad.drivers for v in d.driver.variables for t in v.targets}
+        return [o for o in ids if o is not None and o.get("basePlaneSize") is not None]
+
+    new_scene(_first, "source")
+    for _x, _name in ((0, "Box"), (6, "Tall")):
+        cube(_name, loc=(_x, 0, 1)).scale.z = 1 + _x / 6
+        bpy.context.view_layer.update()
+        ShadowRig.create([bpy.data.objects[_name]], **_marched)
+    ShadowRig.pack_atlas()
+    _source = f"{_first}/scenes/source.blend"
+    bpy.ops.wm.save_as_mainfile(filepath=_source)
+    _before = images_under(_first)
+    check("the source has four maps and two atlases", len(_before) == 6, sorted(_before))
+
+    def pack_it(_copy):
+        ShadowRig.pack_atlas()
+
+    def unpack_it(_copy):
+        ShadowRig.unpack_atlas()
+
+    def delete_it(copy):
+        ShadowRig.delete_rigs([copy], delete_textures=True)
+
+    _acts = {
+        "pack": (pack_it,),
+        "unpack": (unpack_it,),
+        "pack, unpack": (pack_it, unpack_it),
+        "recalculate": (lambda copy: ShadowRig.refresh_silhouette([copy]),),
+        "rebuild": (ShadowRig.rebuild,),
+        "detach": (lambda copy: ShadowRig.detach_planes([copy]),),
+        "delete": (delete_it,),
+        "pack, delete": (pack_it, delete_it),
+    }
+    for _root in (_first, _second):
+        for _left in ("linked", "deleted"):
+            for _act, _steps in _acts.items():
+                _says = f"{_act} on a copy, its source {_left}, in the {os.path.basename(_root).lower()} project"
+                start_over()
+                try:
+                    new_scene(_root, "shot")
+                    link_all(_source)
+                    linked = next(
+                        p for p in ShadowRig.find_shadow_planes() if p.name.startswith("Box")
+                    )
+                    copy = linked.copy()
+                    copy.name = "Copy_shadow"
+                    bpy.context.scene.collection.objects.link(copy)
+                    bpy.context.view_layer.update()
+                    _seen = worn(linked)
+                    if _left == "deleted":  # the copy keeps the library's material and mesh
+                        for o in [o for o in bpy.data.objects if o.library]:
+                            bpy.data.objects.remove(o)
+                    else:
+                        _others = {o.name for o in bpy.data.objects if o.library}
+                    for _step in _steps:
+                        _step(copy)
+                    _after = images_under(_first)
+                    check(
+                        f"{_says}: the source keeps its images",
+                        {k: _after.get(k) for k in _before} == _before
+                        and (_root == _first or set(_after) == set(_before)),
+                        sorted(set(_after) ^ set(_before)),
+                    )
+                    if _left == "linked":
+                        check(f"{_says}: the linked plane is seen as it was", worn(linked) == _seen)
+                        check(
+                            f"{_says}: the linked objects stay",
+                            {o.name for o in bpy.data.objects if o.library} == _others,
+                        )
+                    if _act.endswith("delete"):
+                        _made = set(images_under(_root)) - (set(_before) if _root == _first else set())
+                        check(
+                            f"{_says}: nothing made for it is left",
+                            not _made and "Copy_shadow" not in bpy.data.objects,
+                            sorted(_made),
+                        )
+                        continue
+                    copy = bpy.data.objects.get("Copy_shadow") or shadow(False)
+                    if _act == "rebuild" and _left == "deleted":
+                        continue  # its targets went with the library
+                    if _act == "recalculate" and _left == "deleted":
+                        continue
+                    if _act in ("pack", "recalculate"):
+                        check(f"{_says}: its own fade", fade_reads(copy) == [copy], fade_reads(copy))
+                    if _act == "pack":
+                        reopen()
+                        copy = bpy.data.objects["Copy_shadow"]
+                    _shown = ShadowRig.HOST.bound_map(copy)
+                    check(
+                        f"{_says}: the copy shows an image of its own, or its source's as it is",
+                        os.path.isfile(_shown or "")
+                        and (
+                            _act.endswith("unpack")
+                            or os.path.relpath(_shown, _root) in images_under(_root)
+                            and (_root == _second or os.path.relpath(_shown, _root) not in _before)
+                        )
+                        and copy.data.library is None
+                        and copy.data.materials[0].library is None,
+                        _shown,
+                    )
+                except Exception:
+                    check(f"{_says}: raised", False, traceback.format_exc()[-600:])
+
+    for _act, _step in {
+        "pack": pack_it,
+        "unpack": unpack_it,
+        "rebuild": lambda _p: [ShadowRig.rebuild(p) for p in ShadowRig.find_shadow_planes()],
+        "recalculate": lambda _p: ShadowRig.refresh_silhouette(),
+        "detach": lambda _p: ShadowRig.detach_planes(),
+        "delete": lambda _p: ShadowRig.delete_rigs(delete_textures=True),
+    }.items():
+        _says = f"{_act} in a packed scene saved into another project"
+        start_over()
+        try:
+            bpy.ops.wm.open_mainfile(filepath=_source)
+            bpy.ops.wm.save_as_mainfile(filepath=f"{_second}/scenes/moved.blend")
+            cube("New", loc=(20, 0, 1))
+            bpy.context.view_layer.update()
+            ShadowRig.create([bpy.data.objects["New"]], texture_res=32)
+            _step(None)
+            check(
+                f"{_says}: the first project keeps its images",
+                images_under(_first) == _before,
+                sorted(set(images_under(_first)) ^ set(_before)),
+            )
+            for plane in ShadowRig.find_shadow_planes():
+                _paths = [ShadowRig.HOST.bound_map(plane), *ShadowRig._maps(plane)]
+                check(
+                    f"{_says}: {plane.name} finds its images",
+                    all(map(os.path.isfile, _paths))
+                    and (_act == "unpack" or all(map(ShadowImages(ShadowRig).mine, _paths))),
+                    _paths,
+                )
+        except Exception:
+            check(f"{_says}: raised", False, traceback.format_exc()[-600:])
+
+    # ---- whose images a scene writes over and deletes ----
+    # Those it wrote, which hold what was written and nothing else in it reads
+    # (``ShadowImages.may_write``; mirror of mayatk's tests). Bugs: Recalculate
+    # drew over the images of a file linked, appended from or saved from, and of
+    # the rig another was copied from; a delete with the images removed them; after
+    # an undo each packed plane showed another's picture. Fixed: 2026-12-24
+    def changed(step):
+        """Every rig's target another shape (a map is of the shape less its
+        height: the taller is not another), and its source elsewhere."""
+        for plane in ShadowRig.find_shadow_planes():
+            targets, source = ShadowRig._rig_links(plane)
+            if targets and not targets[0].library:
+                targets[0].scale.x = 1 + step / 4
+                source.location = (-6 - 2 * step, 3 + step, 9)
+        bpy.context.view_layer.update()
+
+    def bring(blend, **how):
+        with bpy.data.libraries.load(blend, **how) as (src, dst):
+            dst.objects = list(src.objects)
+        for o in dst.objects:
+            if o.name not in bpy.context.scene.collection.objects:
+                bpy.context.scene.collection.objects.link(o)
+        bpy.context.view_layer.update()
+
+    _pin = DataNodes._workspace_pin
+
+    def unsaved(root):
+        reset()
+        bpy.data.orphans_purge(do_recursive=True)
+        bpy.ops.wm.read_homefile(use_empty=True)
+        DataNodes._workspace_pin = root
+
+    def save_as(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+
+    def saved_from(blend, path):
+        bpy.ops.wm.open_mainfile(filepath=blend)
+        save_as(path)
+
+    def released():
+        saved_from(_source, f"{_first}/scenes/released.blend")
+        for _spec in ShadowRig.RECORDS:
+            DataNodes.write(ptk.Scope.PRIVATE, _spec.key, None)
+
+    def seen(plane):
+        """The picture *plane* shows, whatever file and tile hold it, and what its
+        horizon map holds; ``None`` where an image is gone."""
+        image, uvs = worn(plane)
+        pixels = ShadowRig.HOST.read_png(image)
+        horizon = ShadowRig.HOST.read_png(ShadowRig._plane_horizon_path(plane))
+        horizon = None if horizon is None else horizon.tobytes()
+        if pixels is None:
+            return None, horizon
+        h, w = pixels.shape[:2]
+        u, v = [x * w for x, _y in uvs], [(1 - y) * h for _x, y in uvs]
+        tile = pixels[round(min(v)) : round(max(v)), round(min(u)) : round(max(u))]
+        trim = 0 if tile.shape[0] % 32 else ShadowAtlas.GUTTER  # a packed tile's is left out
+        tile = tile[trim : tile.shape[0] - trim, trim : tile.shape[1] - trim]
+        return tile.tobytes(), horizon
+
+    def unshown():
+        """The images the planes read that are not on disk."""
+        return [
+            path
+            for plane in ShadowRig.find_shadow_planes()
+            for path in (ShadowRig.HOST.bound_map(plane), *ShadowRig._reads(plane).values())
+            if not os.path.isfile(path or "")
+        ]
+
+    _all = ShadowRig.find_shadow_planes
+    _buttons = {
+        "recalculate": lambda: ShadowRig.refresh_silhouette(),
+        "export": lambda: ShadowRig.export_record(ptk.ExportContext()),
+        "rebuild": lambda: [ShadowRig.rebuild(p) for p in _all()],
+        "pack": lambda: ShadowRig.pack_atlas(),
+        "unpack": lambda: ShadowRig.unpack_atlas(),
+        "unpack one": lambda: ShadowRig.unpack_atlas(_all()[:1]),
+        "detach": lambda: ShadowRig.detach_planes(),
+        "bake maps": lambda: [
+            ShadowRig.from_plane(p).bake_horizon(24) for p in _all() if not p.library
+        ],
+        "delete one": lambda: ShadowRig.delete_rigs(_all()[-1:], delete_textures=True),
+        "delete": lambda: ShadowRig.delete_rigs(delete_textures=True),
+    }
+
+    def override(blend):
+        """Every object of *blend* overridden, a plane after what it names."""
+        bring(blend, link=True)
+        held = [o for o in bpy.context.scene.objects if o.library]
+        for o in sorted(held, key=lambda o: o.get("basePlaneSize") is not None):
+            o.override_create(remap_local_usages=True)
+        bpy.context.view_layer.update()
+
+    _strange = {
+        "linked": lambda: (new_scene(_first, "shot"), bring(_source, link=True)),
+        "linked in another project": lambda: (new_scene(_second, "shot"), bring(_source, link=True)),
+        "overridden": lambda: (new_scene(_first, "shot"), override(_source)),
+        "overridden in another project": lambda: (new_scene(_second, "shot"), override(_source)),
+        "appended": lambda: (new_scene(_first, "shot"), bring(_source)),
+        "appended in another project": lambda: (new_scene(_second, "shot"), bring(_source)),
+        "appended in an unsaved file": lambda: (unsaved(_first), bring(_source)),
+        "saved as v2": lambda: saved_from(_source, f"{_first}/scenes/v2.blend"),
+        "saved as v2 in another project": lambda: saved_from(_source, f"{_second}/scenes/v2.blend"),
+        "released, with no record": released,
+    }
+    for _how, _come in _strange.items():
+        for _act, _step in _buttons.items():
+            _says = f"{_act} on a rig {_how}"
+            _root = _second if "another project" in _how else _first
+            WriterRecord._session.clear()
+            start_over()
+            DataNodes._workspace_pin = None
+            try:
+                _come()
+                changed(1)
+                _worn = [worn(p) for p in _all()]
+                _step()
+                _after = images_under(_first)
+                check(
+                    f"{_says}: the images of its source are as they were",
+                    {k: _after.get(k) for k in _before} == _before,
+                    sorted(k for k in _before if _after.get(k) != _before[k]),
+                )
+                check(f"{_says}: every plane finds its images", unshown() == [], unshown())
+                _fixed = _how.startswith("linked")  # nothing of it can be changed here
+                if _act == "export":
+                    # Drawn for the file alone: each ships the maps of its targets as
+                    # they stand, and no project gets one.
+                    check(f"{_says}: the scene is as it was", [worn(p) for p in _all()] == _worn)
+                    for _turn in () if _fixed else (1, 2):
+                        changed(_turn)
+                        _planes = ShadowRig.export_record(ptk.ExportContext()).payload["planes"]
+                        _names = [p["horizon"]["texture"] for p in _planes]
+                        _held = [
+                            ShadowRig.HOST.read_png(ptk.MaterialFamilies.packed_file(n) or "")
+                            for n in _names
+                        ]
+                        _fresh = [
+                            ShadowRig.from_plane(p)._baked_map(16, 2, False)[0].to_rgba()
+                            for p in _all()
+                        ]
+                        check(
+                            f"{_says}: its maps are of the targets as they stand ({_turn})",
+                            sorted(b"" if m is None else m.tobytes() for m in _held)
+                            == sorted(m.tobytes() for m in _fresh),
+                            _names,
+                        )
+                    check(
+                        f"{_says}: no project gets an image",
+                        images_under(_first) == _before and images_under(_second) == {},
+                        sorted(set(images_under(_first)) - set(_before)) + sorted(images_under(_second)),
+                    )
+                if _act != "recalculate":
+                    continue
+                _once = images_under(_root)
+                check(
+                    f"{_says}: it is drawn in files of the scene's own",
+                    (len(_once) > (len(_before) if _root == _first else 0)) != _fixed,
+                    sorted(_once),
+                )
+                changed(2)
+                _step()
+                _again = images_under(_root)
+                check(
+                    f"{_says}: the next is over the same files",
+                    sorted(_again) == sorted(_once) and (_again != _once) != _fixed,
+                    sorted(set(_again) ^ set(_once)),
+                )
+                if bpy.data.filepath and not _fixed:
+                    _worn = {p.name: worn(p) for p in _all()}
+                    reopen()
+                    check(
+                        f"{_says}: reopened, its planes show what was drawn",
+                        {p.name: worn(p) for p in _all()} == _worn,
+                        _worn,
+                    )
+                    changed(3)
+                    ShadowRig.refresh_silhouette()
+                    check(
+                        f"{_says}: reopened, its files are its own",
+                        sorted(images_under(_root)) == sorted(_once),
+                        sorted(set(images_under(_root)) ^ set(_once)),
+                    )
+            except Exception:
+                check(f"{_says}: raised", False, traceback.format_exc()[-900:])
+
+    # A linked rig is said to be left, once.
+    start_over()
+    new_scene(_first, "shot")
+    bring(_source, link=True)
+    with _link_mock.patch.object(ShadowRig.logger, "warning") as _warned:
+        ShadowRig.refresh_silhouette()
+        ShadowRig.refresh_silhouette()
+    _said = [str(call.args[0]) for call in _warned.call_args_list]
+    check(
+        "a linked rig is said to be left as it is, once",
+        len(_said) == 2 and all("is linked and cannot be changed here" in line for line in _said),
+        _said,
+    )
+
+    # ---- the same scene, moved, renamed, recovered or saved for the first time ----
+    def carried(whole):
+        bpy.ops.wm.open_mainfile(filepath=_source)
+        for img in bpy.data.images if whole else ():
+            if img.filepath_raw:
+                img.filepath_raw = bpy.path.abspath(img.filepath_raw)
+        bpy.ops.wm.save_as_mainfile(filepath=_source, relative_remap=False)
+        bpy.ops.wm.read_homefile(use_empty=True)
+        os.rename(_first, f"{_first}_moved")
+        bpy.ops.wm.open_mainfile(filepath=f"{_first}_moved/scenes/source.blend")
+
+    def recovered():
+        bpy.ops.wm.open_mainfile(filepath=_source)
+        _auto = f"{_first}/recovery/source_autosave.blend"
+        os.makedirs(os.path.dirname(_auto), exist_ok=True)
+        bpy.ops.wm.save_as_mainfile(filepath=_auto, copy=True)
+        saved_from(_auto, _source)
+
+    with open(_source, "rb") as fh:
+        _blend = fh.read()
+    for _how, _come in {
+        "opened again": lambda: bpy.ops.wm.open_mainfile(filepath=_source),
+        "recovered from an autosave": recovered,
+        "moved with its project": lambda: carried(False),
+        "moved, its paths whole": lambda: carried(True),
+    }.items():
+        try:
+            WriterRecord._session.clear()
+            start_over()
+            _come()
+            _root = f"{_first}_moved" if _how.startswith("moved") else _first
+            _was = images_under(_root)
+            if "whole" not in _how:
+                _gone = [i.filepath for i in bpy.data.images if not i.has_data and i.size[0] == 0]
+                check(f"a scene {_how} shows its images", _gone == [], _gone)
+            changed(1)
+            _drawn = ShadowRig.refresh_silhouette()
+            _now = images_under(_root)
+            check(
+                f"a scene {_how} goes on drawing over its own images",
+                len(_drawn) == 2 and sorted(_now) == sorted(_was) and _now != _was and not unshown(),
+                sorted(set(_now) ^ set(_was)),
+            )
+        except Exception:
+            check(f"a scene {_how}: raised", False, traceback.format_exc()[-900:])
+        bpy.ops.wm.read_homefile(use_empty=True)
+        if os.path.isdir(f"{_first}_moved"):
+            os.rename(f"{_first}_moved", _first)
+        with open(_source, "wb") as fh:
+            fh.write(_blend)
+
+    _sets = []
+    for _number in range(2):  # two unsaved files of one project, and the first save of one
+        if not _number:
+            start_over()
+            for name in images_under(_first):
+                os.remove(os.path.join(_first, name))
+        ptk.PendingFiles._session = ptk.PendingFiles()  # each in a Blender of its own
+        unsaved(_first)
+        cube("Box")
+        bpy.context.view_layer.update()
+        _was = images_under(_first)
+        ShadowRig.create([bpy.data.objects["Box"]], texture_res=32)
+        changed(1)
+        ShadowRig.refresh_silhouette()
+        _now = images_under(_first)
+        _sets.append(sorted(os.path.basename(k) for k in set(_now) - set(_was)))
+        check("an unsaved file leaves another's images", {k: _now[k] for k in _was} == _was)
+    save_as(f"{_first}/scenes/first.blend")
+    WriterRecord._session.clear()
+    changed(2)
+    ShadowRig.refresh_silhouette()
+    check(
+        "...and goes on with its own once it is saved",
+        _sets == [["Box_horizon.png", "Box_shadow.png"], ["Box_1_horizon.png", "Box_1_shadow.png"]]
+        and sorted(images_under(_first)) == sorted(_now),
+        _sets,
+    )
+
+    # ---- the copy of a rig, in one scene ----
+    def picked(names):
+        bpy.ops.object.select_all(action="DESELECT")
+        for name in names:
+            bpy.data.objects[name].select_set(True)
+            bpy.context.view_layer.objects.active = bpy.data.objects[name]
+
+    def twin():
+        planes = [p for p in _all() if p.name.startswith("Box") and p.name != "Box_shadow"]
+        return planes[0] if planes else None
+
+    start_over()
+    bpy.ops.wm.open_mainfile(filepath=_source)
+    ShadowRig.unpack_atlas()
+    _whole = f"{_first}/scenes/whole.blend"
+    save_as(_whole)
+    _unpacked = images_under(_first)
+    start_over()
+    # The atlases an unpack removed are back; each file finds the images it was saved with.
+    _copy_acts = {
+        **_buttons,
+        "recalculate one": lambda: ShadowRig.refresh_silhouette([twin()]),
+        "rebuild one": lambda: ShadowRig.rebuild(twin()),
+        "unpack one": lambda: ShadowRig.unpack_atlas([twin()]),
+        "delete one": lambda: ShadowRig.delete_rigs([twin()], delete_textures=True),
+        "delete the original": lambda: ShadowRig.delete_rigs(
+            [bpy.data.objects["Box_shadow"]], delete_textures=True
+        ),
+        "detach the original": lambda: ShadowRig.detach_planes([bpy.data.objects["Box_shadow"]]),
+        "set source": lambda: ShadowRig.from_plane(twin()).set_source("other", (3, 3, 9)),
+    }
+    for _packed, (_blendfile, _images) in {
+        "packed": (_source, _before),
+        "unpacked": (_whole, _unpacked),
+    }.items():
+        for _linked, _entire in ((False, False), (True, False), (False, True), (True, True)):
+            for _act, _step in _copy_acts.items():
+                _says = (
+                    f"{_act}, {'Alt' if _linked else 'Shift'}+D of a {'rig' if _entire else 'plane'}, "
+                    f"{_packed}"
+                )
+                try:
+                    WriterRecord._session.clear()
+                    for name in images_under(_first):
+                        os.remove(os.path.join(_first, name))
+                    for name, _bytes in _images.items():
+                        with open(os.path.join(_first, name), "wb") as fh:
+                            fh.write(_bytes)
+                    bpy.ops.wm.open_mainfile(filepath=_blendfile)
+                    picked(
+                        [o.name for o in bpy.data.objects if o.name.startswith("Box")]
+                        if _entire
+                        else ["Box_shadow"]
+                    )
+                    bpy.ops.object.duplicate(linked=_linked)
+                    bpy.context.view_layer.update()
+                    _box, _copy = bpy.data.objects["Box_shadow"], twin()
+                    _was = {o.name: seen(o) for o in (_box, _copy)}
+                    if _entire and not _linked:
+                        ShadowRig._rig_links(_copy)[0][0].scale.x = 2
+                        bpy.context.view_layer.update()
+                    _step()
+                    if "original" not in _act and _act not in ("delete", "detach", "rebuild"):
+                        check(f"{_says}: the original looks as it did", seen(_box)[0] == _was["Box_shadow"][0])
+                    if _act == "export" or _act.endswith(" one"):
+                        _after = images_under(_first)
+                        _own = [k for k in _images if os.path.basename(k).startswith("Box_")]
+                        check(
+                            f"{_says}: the original's images are as they were",
+                            all(_after.get(k) == _images[k] for k in _own),
+                            sorted(k for k in _own if _after.get(k) != _images[k]),
+                        )
+                    if "original" in _act:
+                        check(f"{_says}: the copy looks as it did", seen(_copy) == _was[_copy.name])
+                    check(f"{_says}: every plane finds its images", unshown() == [], unshown())
+                except Exception:
+                    check(f"{_says}: raised", False, traceback.format_exc()[-900:])
+
+    # ---- an image a plain object shows ----
+    start_over()
+    new_scene(_first, "prop")
+    _mat = bpy.data.materials.new("prop_mat")
+    _tree = MatUtils.get_node_tree(_mat, create=True)
+    _tree.nodes.new("ShaderNodeTexImage").image = bpy.data.images.load(
+        ShadowRig._spelled(f"{_first}/sourceimages/Box_shadow.png")
+    )
+    cube("Prop").data.materials.append(_mat)
+    _prop = bpy.data.filepath
+    bpy.ops.wm.save_as_mainfile(filepath=_prop)
+    _kept = next(k for k in _before if k.endswith("Box_shadow.png"))
+    for _link in (True, False):
+        for _act, _step in _buttons.items():
+            _says = f"{_act} on a rig whose image a {'linked' if _link else 'local'} object shows"
+            try:
+                WriterRecord._session.clear()
+                start_over()
+                bpy.ops.wm.open_mainfile(filepath=_source)
+                bring(_prop, link=_link)
+                changed(1)
+                _step()
+                check(f"{_says}: it is kept", images_under(_first).get(_kept) == _before[_kept])
+                check(f"{_says}: every plane finds its images", unshown() == [], unshown())
+            except Exception:
+                check(f"{_says}: raised", False, traceback.format_exc()[-900:])
+
+    # ---- undo ----
+    def scaled():
+        bpy.data.objects["Box"].scale.x = 2
+        bpy.context.view_layer.update()
+        ShadowRig.refresh_silhouette()
+
+    def joined():
+        cube("New", loc=(12, 0, 1)).scale.z = 3
+        bpy.context.view_layer.update()
+        ShadowRig.create([bpy.data.objects["New"]], **_marched)
+        ShadowRig.pack_atlas()
+
+    for _act, _step in {
+        "scaled": scaled,
+        "joined": joined,
+        "unpack": ShadowRig.unpack_atlas,
+        "unpack one": lambda: ShadowRig.unpack_atlas([bpy.data.objects["Tall_shadow"]]),
+        "delete one": lambda: ShadowRig.delete_rigs([bpy.data.objects["Box_shadow"]]),
+        "detach one": lambda: ShadowRig.detach_planes([bpy.data.objects["Box_shadow"]]),
+        "rebuild one": lambda: ShadowRig.rebuild(bpy.data.objects["Box_shadow"], texture_res=64),
+    }.items():
+        try:
+            WriterRecord._session.clear()
+            start_over()
+            bpy.ops.wm.open_mainfile(filepath=_source)
+            _was = {p.name: seen(p) for p in _all()}
+            bpy.ops.ed.undo_push(message="before")
+            _step()
+            if not _act.startswith("detach"):  # which is an undo step of its own
+                bpy.ops.ed.undo_push(message=_act)
+            bpy.ops.ed.undo()
+            bpy.context.view_layer.update()
+            _wrong = [
+                p.name
+                for p in _all()
+                if seen(p) != _was[p.name]
+                if not ShadowRig.silhouette_is_stale(p)
+            ]
+            check(f"{_act}, undone: a plane that looks another way is stale", _wrong == [], _wrong)
+            ShadowRig.export_record(ptk.ExportContext())
+            check(
+                f"{_act}, undone: an export ships the map of the target as it stands",
+                seen(bpy.data.objects["Box_shadow"])[1] == _was["Box_shadow"][1],
+            )
+            ShadowRig.refresh_silhouette()
+            check(
+                f"{_act}, undone: Recalculate draws every plane as it was",
+                {p.name: seen(p) for p in _all()} == _was
+                and not any(map(ShadowRig.silhouette_is_stale, _all())),
+                [p.name for p in _all() if seen(p) != _was.get(p.name)],
+            )
+        except Exception:
+            check(f"{_act}, undone: raised", False, traceback.format_exc()[-900:])
+
+    # ---- closed, previewed, moved to another project, edited ----
+    from blendertk.core_utils.preview import BlenderPreviewSession
+
+    def two_empty(open_as):
+        WriterRecord._session.clear()
+        start_over()
+        for name in images_under(_first):
+            os.remove(os.path.join(_first, name))
+        bpy.ops.wm.read_homefile(use_empty=True)  # no record of an earlier scene
+        open_as()
+        cube("Box", loc=(0, 0, 1))
+        bpy.context.view_layer.update()
+
+    def drawn():
+        return sorted(map(os.path.basename, images_under(_first)))
+
+    class _Build:
+        """What the panel's preview runs, and the images it wrote."""
+
+        made = []
+
+        def perform_operation(self, objects):
+            rig = ShadowRig.create(
+                [bpy.data.objects["Box"]], texture_res=32, rig_type="horizon",
+                horizon_size=16, horizon_spans=2,
+            )
+            self.made += [rig.texture_path, rig.horizon_path]
+
+    _pair = ["Box_horizon.png", "Box_shadow.png"]
+    for _how, _open_as in {
+        "saved": lambda: new_scene(_first, "shot"),
+        "unsaved": lambda: unsaved(_first),
+    }.items():
+        try:
+            two_empty(_open_as)
+            ShadowRig.ensure_source("shadow_source")
+            _session, _steps = BlenderPreviewSession(_Build()), []
+            for _cycle in range(2):
+                _session.begin([bpy.data.objects["Box"]])
+                _session.run()
+                for _refresh in range(2):
+                    _session.rollback()
+                    _session.run()
+                _steps.append(drawn())
+                _session.rollback()
+                _session.discard(True)
+                ShadowRig.delete_orphaned_textures(_Build.made)
+                _Build.made.clear()
+                _steps.append(drawn())
+            check(
+                f"{_how} scene, a preview refreshed and canceled: no image left",
+                _steps == [_pair, [], _pair, []],
+                _steps,
+            )
+            _session.begin([bpy.data.objects["Box"]])
+            _session.run()
+            _session.commit()
+            check(f"...and one kept has the first names, {_how}", drawn() == _pair, drawn())
+            bpy.ops.wm.read_homefile(use_empty=True)
+            # Set aside at the close, they were gone from a file an autosave, a paste
+            # into another session or Blender's own export had named them in.
+            check(f"{_how} scene closed without a save: its images stay", drawn() == _pair, drawn())
+        except Exception:
+            check(f"a preview of an {_how} scene: raised", False, traceback.format_exc()[-900:])
+
+    # Two scenes of one name of rig in two projects: one is saved into the other's.
+    try:
+        two_empty(lambda: new_scene(_second, "z"))
+        ShadowRig.create([bpy.data.objects["Box"]], texture_res=32)
+        save_as(bpy.data.filepath)
+        _theirs = images_under(_second)
+        two_empty(lambda: unsaved(_first))
+        ShadowRig.create([bpy.data.objects["Box"]], texture_res=32)
+        _mine = images_under(_first)
+        for name, held in _theirs.items():
+            with open(os.path.join(_second, name), "wb") as fh:
+                fh.write(held)
+        check(
+            "two scenes that draw one picture never write the same file",
+            len(_theirs) == 2 and not set(_theirs.values()) & set(_mine.values()),
+        )
+        save_as(f"{_second}/scenes/a.blend")
+        changed(1)
+        ShadowRig.refresh_silhouette()
+        _after = images_under(_second)
+        check(
+            "a scene saved into another project leaves the image of its name there",
+            {k: _after[k] for k in _theirs} == _theirs and len(_after) == 4,
+            sorted(_after),
+        )
+    except Exception:
+        check("a scene saved into another project: raised", False, traceback.format_exc()[-900:])
+
+    # The mesh edited in place, and an export: the silhouette is older than the map.
+    try:
+        two_empty(lambda: new_scene(_first, "shot"))
+        ShadowRig.create([bpy.data.objects["Box"]], **{**_marched, "rig_type": "horizon"})
+        _plane = _all()[0]
+        for _vertex in bpy.data.objects["Box"].data.vertices[:4]:
+            _vertex.co.x *= 3
+        bpy.data.objects["Box"].data.update()
+        bpy.context.view_layer.update()
+        with _link_mock.patch.object(ShadowRig.logger, "warning") as _warned:
+            for _export in range(2):
+                ShadowRig.export_record(ptk.ExportContext())
+        _said = [str(call.args[0]) for call in _warned.call_args_list]
+        check(
+            "each export of an edited mesh names the silhouette older than its map",
+            len(_said) == 2 and all(_plane.name in line for line in _said),
+            _said,
+        )
+        ShadowRig.refresh_silhouette()
+        check("...until it is drawn again", not ShadowRig.silhouette_is_stale(_plane))
+        save_as(bpy.data.filepath)
+
+        # Another scene that reads its images is told when they are drawn over.
+        _source_shot = bpy.data.filepath
+        new_scene(_first, "reader")
+        bring(_source_shot)
+        save_as(bpy.data.filepath)
+        _was_stale = [ShadowRig.silhouette_is_stale(p) for p in _all()]
+        bpy.ops.wm.open_mainfile(filepath=_source_shot)
+        changed(2)
+        ShadowRig.refresh_silhouette()
+        save_as(_source_shot)
+        bpy.ops.wm.open_mainfile(filepath=f"{_first}/scenes/reader.blend")
+        _stale = [ShadowRig.silhouette_is_stale(p) for p in _all()]
+        check(
+            "an image drawn over by the scene it came from is noticed",
+            (_was_stale, _stale) == ([False], [True]),
+            (_was_stale, _stale),
+        )
+        _held = ShadowRig._plane_texture_image(_all()[0]).filepath_raw
+        _named = ShadowRig.HOST.bound_map(_all()[0])
+        check(
+            "an image kept by a relative path is named by a plain one",
+            _held.startswith("//..") and ".." not in _named and "\\" not in _named,
+            (_held, _named),
+        )
+    except Exception:
+        check("an edited mesh: raised", False, traceback.format_exc()[-900:])
+
+    # ---- what cannot be written ----
+    def whole():
+        _props = {
+            o.name: {k: v for k, v in o.items() if isinstance(v, (str, int, float))} for o in _all()
+        }
+        _names = sorted(b.name for kind in ("objects", "materials", "meshes") for b in getattr(bpy.data, kind))
+        return _names, _props, [worn(p) for p in _all()], images_under(_first)
+
+    def read_only(on):
+        for name in images_under(_first):
+            os.chmod(os.path.join(_first, name), stat.S_IREAD if on else stat.S_IWRITE | stat.S_IREAD)
+
+    for _why, _patch in {
+        "read-only files": lambda: contextlib.nullcontext(),
+        "a folder that takes no file": lambda: _link_mock.patch.object(
+            ptk.FileUtils, "describe_unwritable", return_value="the folder is not writable"
+        ),
+        "no project": lambda: _link_mock.patch.object(
+            ShadowRig, "default_texture_dir", staticmethod(lambda: (_ for _ in ()).throw(ValueError("no project")))
+        ),
+    }.items():
+        for _act, _step in {
+            "rebuild": lambda: ShadowRig.rebuild(bpy.data.objects["Box_shadow"]),
+            "recalculate": ShadowRig.refresh_silhouette,
+        }.items():
+            _says = f"{_act} with {_why}"
+            try:
+                WriterRecord._session.clear()
+                start_over()
+                bpy.ops.wm.open_mainfile(filepath=_source)
+                changed(1)
+                _was = whole()
+                read_only(_why == "read-only files")
+                with _patch(), _link_mock.patch.object(ShadowRig.logger, "warning") as _warned:
+                    _did = _step()
+                check(
+                    f"{_says} changes nothing and says so",
+                    not _did and whole() == _was and 1 <= _warned.call_count <= 2,
+                    [str(c.args[0]) for c in _warned.call_args_list],
+                )
+            except Exception:
+                check(f"{_says}: raised", False, traceback.format_exc()[-900:])
+            read_only(False)
+
+    start_over()
+    bpy.ops.wm.open_mainfile(filepath=_source)
+    bpy.data.objects["Box_shadow"].name = "Under the table"
+    _was, _looked = whole(), seen(bpy.data.objects["Under the table"])
+    try:
+        with _link_mock.patch.object(ShadowRig, "setup_drivers", side_effect=RuntimeError("x")):
+            ShadowRig.rebuild(bpy.data.objects["Under the table"])
+        check("a rebuild that fails raises", False)
+    except RuntimeError as error:
+        check(
+            "a rebuild that fails leaves the rig as it was",
+            str(error) == "x" and whole() == _was and seen(bpy.data.objects["Under the table"]) == _looked,
+            [sorted(set(a) ^ set(b)) for a, b in zip(whole()[::3], _was[::3])],
+        )
+    _named = ShadowRig.rebuild(bpy.data.objects["Under the table"]).shadow_plane.name
+    check(
+        "a rebuild keeps the name of a plane renamed since, and its images, which the saved file reads",
+        _named == "Under the table" and images_under(_first).keys() == _was[3].keys(),
+        (_named, sorted(images_under(_first))),
+    )
+
+    # Bug: a rig whose images had taken a number took the names without one at a Rebuild,
+    # and deleted the images the saved file reads. Fixed: 2026-12-26
+    for name in images_under(_first):
+        os.remove(os.path.join(_first, name))
+    new_scene(_first, "numbered")
+    cube("Box")
+    bpy.context.view_layer.update()
+    _taken = [os.path.join(ShadowRig.HOST.texture_dir(), f"Box_{kind}.png") for kind in ("shadow", "horizon")]
+    os.makedirs(os.path.dirname(_taken[0]), exist_ok=True)
+    for path in _taken:
+        with open(path, "wb") as fh:
+            fh.write(b"another scene's")
+    ShadowRig.create([bpy.data.objects["Box"]], texture_res=32)
+    ShadowRig.pack_atlas()
+    save_as(bpy.data.filepath)
+    _numbered = bpy.data.filepath
+    for path in _taken:
+        os.remove(path)
+    _was = set(images_under(_first))
+    ShadowRig.rebuild(bpy.data.objects["Box_shadow"])
+    _now = set(images_under(_first))
+    bpy.ops.wm.open_mainfile(filepath=_numbered)
+    _read = ShadowRig._maps(bpy.data.objects["Box_shadow"])
+    check(
+        "a rebuild closed without a save leaves the saved file its images",
+        _now == _was and len(_read) == 2 and all(map(os.path.isfile, _read)),
+        (sorted(_was), sorted(_now), _read),
+    )
+
+    # Bug: so did a rig whose plane is no longer called what its images are, as a duplicated
+    # one's never is (Box_shadow.001). Fixed: 2026-12-26
+    for _how in ("renamed", "duplicated"):
+        for _packed in (False, True):
+            for name in images_under(_first):
+                os.remove(os.path.join(_first, name))
+            new_scene(_first, "renamed")
+            cube("Box")
+            bpy.context.view_layer.update()
+            ShadowRig.create([bpy.data.objects["Box"]], **_marched)
+            if _how == "renamed":
+                bpy.data.objects["Box_shadow"].name = "Under the table"
+            else:
+                for o in bpy.context.scene.objects:
+                    o.select_set(o.name.startswith("Box"))
+                bpy.ops.object.duplicate()
+                bpy.context.view_layer.update()
+                ShadowRig.refresh_silhouette()  # which gives the copy images of its own
+            if _packed:
+                ShadowRig.pack_atlas()
+            save_as(bpy.data.filepath)
+            _saved, _was = bpy.data.filepath, set(images_under(_first))
+            for plane in _all():
+                ShadowRig.rebuild(plane)
+            _now = set(images_under(_first))
+            bpy.ops.wm.open_mainfile(filepath=_saved)
+            _read = [path for plane in _all() for path in ShadowRig._reads(plane).values()]
+            check(
+                f"so does one of a {_how} rig ({'packed' if _packed else 'not packed'})",
+                _now == _was and len(set(_read)) >= 2 and all(map(os.path.isfile, _read)),
+                (sorted(_was), sorted(_now), _read),
+            )
+
+    # ---- the passes of a preview ----
+    for _commit in (False, True):
+        for name in images_under(_first):
+            os.remove(os.path.join(_first, name))
+        new_scene(_first, "passes")
+        cube("Box")
+        bpy.context.view_layer.update()
+        _made = []
+        for _number in range(3):
+            bpy.ops.ed.undo_push(message="before")
+            bpy.data.objects["Box"].scale.x = 1 + _number
+            bpy.context.view_layer.update()
+            _made += ShadowRig._maps(ShadowRig.create([bpy.data.objects["Box"]], texture_res=32).shadow_plane)
+            if not (_commit and _number == 2):
+                bpy.ops.ed.undo_push(message="pass")
+                bpy.ops.ed.undo()
+        ShadowRig.delete_orphaned_textures(dict.fromkeys(_made))
+        _left_over = {os.path.basename(path) for path in images_under(_first)}
+        check(
+            f"the passes of a preview {'committed' if _commit else 'discarded'} leave nothing else",
+            _left_over == ({"Box_shadow.png", "Box_horizon.png"} if _commit else set()),
+            sorted(_left_over),
+        )
+    bpy.ops.wm.read_homefile(use_empty=True)
+    DataNodes._workspace_pin = _pin
+    _projects.cleanup()
+
+    # ---- a copy of a rig's plane hangs on that rig ----
+    # Bug: a copy reads the contact and the group of the rig it was made from,
+    # and to delete, detach or bake the copy took their drivers, or the contact
+    # itself, from that rig. Fixed: 2026-12-24
+    for _act, _step in {
+        "delete": lambda p: ShadowRig.delete_rigs([p]),
+        "detach": lambda p: ShadowRig.detach_planes([p]),
+        "bake": lambda p: ShadowRig.bake_planes([p], start=1, end=2),
+    }.items():
+        reset()
+        c = cube("Box")
+        bpy.context.view_layer.update()
+        rig = ShadowRig.create([c], light_pos=(5, 5, 10), texture_res=32)
+        twin = rig.shadow_plane.copy()
+        bpy.context.collection.objects.link(twin)
+        bpy.context.view_layer.update()
+        (_mat,) = ShadowRig._fade_materials(rig.shadow_plane)
+        _fade = [d.driver.expression for d in _mat.node_tree.animation_data.drivers]
+        _step(twin)
+        check(
+            f"{_act} on a copy leaves the material of the rig its fade",
+            ShadowRig._fade_materials(rig.shadow_plane) == [_mat]
+            and [d.driver.expression for d in _mat.node_tree.animation_data.drivers] == _fade,
+        )
+        check(
+            f"{_act} on a copy leaves the rig it was made from live",
+            ShadowRig._plane_contact(rig.shadow_plane) is not None
+            and len(rig.contact.animation_data.drivers) == len(ShadowRig._CONTACT_PROPS)
+            and len(rig.group.animation_data.drivers) == len(ShadowRig._GROUP_PROPS),
+        )
+        ShadowRig.delete_rigs(None, delete_textures=True)
+
+    # ---- a deleted target ----
+    # Bug: the plane's link to it keeps a deleted object in the file, in no
+    # scene, and it went on casting. Fixed: 2026-12-24
+    reset()
+    c, d = cube("Box", loc=(0, 0, 1)), cube("Crate", loc=(5, 0, 1))
+    bpy.context.view_layer.update()
+    pair = ShadowRig.create([c, d], texture_res=32, light_pos=(4, 4, 9))
+    lone = ShadowRig.create([d], texture_res=32, light_pos=(4, 4, 9))
+    plane = pair.shadow_plane
+    bpy.ops.object.select_all(action="DESELECT")
+    d.select_set(True)
+    bpy.context.view_layer.objects.active = d
+    bpy.ops.object.delete()
+    bpy.context.view_layer.update()
+    check("a deleted target is held by its rig's link", bpy.data.objects.get("Crate") is not None)
+    check("...and is no target any more", ShadowRig._rig_links(plane)[0] == [c])
+    check("the set it left is stale", ShadowRig.silhouette_is_stale(plane))
+    ShadowRig.refresh_silhouette([plane])
+    check(
+        "...and drawn of what is left of it",
+        approx(plane["footprintRadius"], math.sqrt(2.0)) and not ShadowRig.silhouette_is_stale(plane),
+        plane["footprintRadius"],
+    )
+    with _link_mock.patch.object(ShadowRig.logger, "warning") as _warned:
+        check("a rig whose only target is deleted is not rebuilt", ShadowRig.rebuild(lone.shadow_plane) is None)
+        ShadowRig.refresh_silhouette([lone.shadow_plane])
+    _said = [str(call.args[0]) for call in _warned.call_args_list]
+    check(
+        "...nor recalculated, and both say why",
+        len(_said) == 2 and all("its targets are gone" in s for s in _said),
+        _said,
+    )
+    ShadowRig.delete_rigs(None, delete_textures=True)
+
+    # ---- a material that came home from Maya ----
+    # Bug: its image node was looked for by the name the rig gives it, and one
+    # that crossed is called after its Maya node: a redraw wrote a new file each
+    # time, and a pack left the plane out without a word. Fixed: 2026-12-24
+    reset()
+    c = cube("Box")
+    bpy.context.view_layer.update()
+    rig = ShadowRig.create([c], texture_res=32)
+    plane, _own = rig.shadow_plane, rig.texture_path
+    _tree = rig.material.node_tree
+    _tree.nodes["shadow_tex"].name = "shadow_tex1"
+    _stray = _tree.nodes.new("ShaderNodeTexImage")  # feeds nothing
+    _stray.image = bpy.data.images.new("Stray", 4, 4)
+    _files = sorted(os.listdir(_maps_dir))
+    check(
+        "the image node is found by what it feeds",
+        ShadowRig._spelled(ShadowRig._plane_texture_path(plane) or "") == ShadowRig._spelled(_own),
+        ShadowRig._plane_texture_path(plane),
+    )
+    ShadowRig.refresh_silhouette([plane])
+    check("...a redraw is over its own file", sorted(os.listdir(_maps_dir)) == _files)
+    packed = ShadowRig.pack_atlas()
+    check(
+        "...a pack takes it in, and its material shows the atlas",
+        ShadowRig.plane_is_atlased(plane)
+        and ShadowRig._spelled(_tree.nodes["shadow_tex1"].image.filepath_raw)
+        == ShadowRig._spelled(packed.get("projected", ""))
+        and _stray.image.name == "Stray",
+        packed,
+    )
+    _tree.nodes.remove(_tree.nodes["shadow_tex1"])
+    _tree.nodes.remove(_stray)
+    with _link_mock.patch.object(ShadowRig.logger, "warning") as _warned:
+        ShadowRig.pack_atlas()
+    check(
+        "a plane whose material shows no image is named by the pack that leaves it out",
+        any(plane.name in str(call.args[0]) for call in _warned.call_args_list),
+        _warned.call_args_list,
+    )
+    ShadowRig.delete_rigs(None, delete_textures=True)
+
+    # ---- a packed plane whose own image is gone ----
+    # Bug: the pack dropped it, yet its material kept showing the atlas, so the
+    # Recalculate the warning asks for drew it over every tile. Fixed: 2026-12-24
+    reset()
+    c, d = cube("Box"), cube("Crate", loc=(5, 0, 0))
+    bpy.context.view_layer.update()
+    box, crate = (ShadowRig.create([o], texture_res=32).shadow_plane for o in (c, d))
+    atlas = ShadowRig.pack_atlas()["projected"]
+    _own = ShadowRig._plane_texture_path(box)
+    os.remove(_own)
+    bpy.data.images.remove(ShadowRig._image_at(_own))  # nothing shows it: gone once reopened
+    ShadowRig.pack_atlas()
+    _node = box.data.materials[0].node_tree.nodes["shadow_tex"]
+    check(
+        "a plane whose image is gone keeps the path of it, not the atlas",
+        ShadowRig._spelled(_node.image.filepath_raw) == ShadowRig._spelled(_own),
+        _node.image.filepath_raw,
+    )
+    _packed = _written([atlas])
+    ShadowRig.refresh_silhouette([box])
+    check(
+        "...is drawn again as its own file, the atlas left as it is",
+        os.path.exists(_own) and _written([atlas]) == _packed
+        and ShadowRig._spelled(_node.image.filepath_raw) == ShadowRig._spelled(_own),
+        _node.image.filepath_raw,
+    )
+    ShadowRig.delete_rigs(None, delete_textures=True)
+
+    # ---- a set scaled flat, or to nothing ----
+    # Bug: Blender keeps a scale of 0, and a frame with one flat axis has no
+    # inverse: Recalculate raised LinAlgError on it, and on a set popping in from
+    # scale 0, which kept every rig after it from being drawn. Fixed: 2026-12-24
+    reset()
+    setgrp = bpy.data.objects.new("Set", None)
+    bpy.context.collection.objects.link(setgrp)
+    setgrp.rotation_euler.z = 0.4
+    c, d = cube("Box"), cube("Crate", loc=(4, 0, 0))
+    c.parent = d.parent = setgrp
+    bpy.context.view_layer.update()
+    rig = ShadowRig.create([c, d], light_pos=(6, 5, 9), texture_res=32)
+    plane = rig.shadow_plane
+    for _scale in ((1.0, 1.0, 0.0), (0.0, 0.5, 0.5)):
+        setgrp.scale = _scale
+        bpy.context.view_layer.update()
+        check(f"a set at {_scale} is recalculated", ShadowRig.refresh_silhouette([plane]) == [plane])
+        _still = []
+        for _step in range(6):
+            for o in (setgrp, rig.light):
+                o.location.x += 1.37
+                o.location.y += 0.73
+            bpy.context.view_layer.update()
+            _still.append(ShadowRig.silhouette_is_stale(plane))
+        check(f"...and is not stale carried with its source, at {_scale}", not any(_still), _still)
+        rig.light.location.x -= 14
+        bpy.context.view_layer.update()
+        check(f"...but is when the source moves, at {_scale}", ShadowRig.silhouette_is_stale(plane))
+        rig.light.location.x += 14
+    setgrp.scale = (0.0, 0.0, 0.0)
+    bpy.context.view_layer.update()
+    _packed = _written([rig.texture_path])
+    check("a set scaled to nothing is not recalculated", ShadowRig.refresh_silhouette([plane]) == [])
+    check("...and keeps its image", _written([rig.texture_path]) == _packed)
+    ShadowRig.delete_rigs(None, delete_textures=True)
+
+    # ---- a name no file can take ----
+    # Bug: Blender names hold a ":" (an imported namespace) or a "/", and the
+    # maps' files took them: Windows hid the map in a stream of a file named
+    # for the namespace, so nothing shipped it, and a "/" named a folder that
+    # is not there. Fixed: 2026-12-23
+    for _name in ("ns:Box", "Box/1"):
+        reset()
+        c = cube(_name)
+        bpy.context.view_layer.update()
+        rig = ShadowRig.create([c], texture_res=32)
+        listed = os.listdir(_maps_dir)
+        check(
+            f"{_name}: its maps are files of the texture folder",
+            all(
+                os.path.dirname(p).replace("\\", "/") == _maps_dir.replace("\\", "/")
+                and os.path.basename(p) in listed
+                for p in (rig.texture_path, rig.horizon_path)
+            ),
+            (rig.texture_path, rig.horizon_path, sorted(listed)),
+        )
+        check(
+            f"{_name}: its nodes keep the name",
+            rig.shadow_plane.name == f"{_name}_shadow",
+            rig.shadow_plane.name,
+        )
+        ShadowRig.delete_rigs(None, delete_textures=True)
 
     # ---- horizon maps pack into their own atlas ----
     reset()
@@ -2547,14 +3906,14 @@ try:
     check(
         "a new rig's maps take the first free names",
         (os.path.basename(rig.texture_path), os.path.basename(rig.horizon_path))
-        == ("Box_shadow_1.png", "Box_horizon_1.png"),
+        == ("Box_1_shadow.png", "Box_1_horizon.png"),
         f"{rig.texture_path} {rig.horizon_path}",
     )
     packed = ShadowRig.pack_atlas([plane])
     check(
         "a new atlas takes the first free names",
         sorted(os.path.basename(p) for p in packed.values())
-        == ["shadow_atlas_horizon_1.png", "shadow_atlas_projected_1.png"],
+        == ["shadow_atlas_1_horizon.png", "shadow_atlas_1_projected.png"],
         f"{packed}",
     )
     check("a repack rewrites the file's own atlases", ShadowRig.pack_atlas([plane]) == packed)
@@ -2568,7 +3927,7 @@ try:
             os.path.basename(ShadowRig._plane_texture_path(plane)),
             os.path.basename(ShadowRig._plane_horizon_path(plane)),
         )
-        == ("Box_shadow_1.png", "Box_horizon_1.png"),
+        == ("Box_1_shadow.png", "Box_1_horizon.png"),
     )
     ShadowRig.unpack_atlas([plane])
     check(
@@ -2614,6 +3973,13 @@ try:
         os.path.exists(rig.texture_path),
         rig.texture_path,
     )
+    # Bug: the horizon map's datablock went with the deleted rig, no material
+    # holding it, so the preview of the other found no map. Fixed: 2026-12-24
+    check(
+        "...and its datablock, which the other's preview draws",
+        ShadowPreview._horizon_image(twin) is not None,
+        [i.name for i in bpy.data.images],
+    )
     ShadowRig.delete_rigs(None, delete_textures=True)
 
     # ========== PREVIEW HYGIENE: a pass never packs; a discard spares the atlas ==========
@@ -2630,7 +3996,7 @@ try:
         ShadowRig.create_for_sources(
             [target], [ShadowRig.DEFAULT_SOURCE_NAME], texture_res=32
         )
-    atlas_path = ShadowRig._atlas_path("projected")
+    atlas_path = f"{_maps_dir}/{ShadowRig.ATLAS_BASENAMES['projected']}"
     check(
         "a pass builds every plane",
         len(ShadowRig.find_shadow_planes()) == 2,
@@ -2651,7 +4017,7 @@ try:
         and all(ShadowRig.plane_is_atlased(p) for p in ShadowRig.find_shadow_planes()),
     )
 
-    committed = ShadowRig._read_png(atlas_path)
+    committed = ShadowRig.HOST.read_png(atlas_path)
     kept = [ShadowRig._plane_texture_path(p) for p in ShadowRig.find_shadow_planes()]
     third = cube("Prop", loc=(-4, 0, 0))
     bpy.context.view_layer.update()
@@ -2665,7 +4031,7 @@ try:
     removed = ShadowRig.delete_orphaned_textures(written + kept)
     check(
         "a discarded pass leaves the committed atlas byte-identical",
-        bool((ShadowRig._read_png(atlas_path) == committed).all()),
+        bool((ShadowRig.HOST.read_png(atlas_path) == committed).all()),
     )
     check(
         "the committed rigs are still packed after the discard",
@@ -2832,8 +4198,8 @@ try:
         check(
             "the distance restamps",
             restamped > 1.5 * stamped
-            and approx(restamped, rig._source_distance(), 1e-3),
-            f"{restamped} vs {rig._source_distance()}",
+            and approx(restamped, rig._source_bearing()[1], 1e-3),
+            f"{restamped} vs {rig._source_bearing()[1]}",
         )
         # a parent's move moves the world matrix the watcher compares
         grp = bpy.data.objects.new("lightRig", None)
@@ -2952,7 +4318,7 @@ try:
         # (unlit, blended, the fade), published for the write by the bracket
         # and shipped on its carrier -- the build is handed nothing beside it.
         with FbxUtils.export_prepared(
-            FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF),
+            FbxUtils.export_context(),
             only=[ptk.SceneRecords.MATERIALS],
         ):
             FbxUtils.export(
@@ -3058,7 +4424,7 @@ try:
     bpy.data.materials.remove(lit)
 
     source = ShadowRig._plane_texture_path(plane)
-    peak = int(ShadowRig._read_png(source)[..., 3].max())
+    peak = int(ShadowRig.HOST.read_png(source)[..., 3].max())
     # Its links broken by hand, as on the production plane: the fade holds a
     # value of its own.
     cut_fade(plane, 0.5)
@@ -3071,7 +4437,7 @@ try:
 
     check("detach names the plane", list(result) == [plane_name], f"{result}")
     path = result.get(plane_name, "")
-    detached = ShadowRig._read_png(path) if os.path.isfile(path) else None
+    detached = ShadowRig.HOST.read_png(path) if os.path.isfile(path) else None
     check(
         "the PNG carries the fade in its alpha",
         detached is not None
@@ -3406,17 +4772,9 @@ try:
     # the authored value and the preview fade lives on its material; measured
     # 2026-11-08 the mirror driver shipped the export frame's fade as the
     # plane's static ``opacity`` user property (0.379 on a Scene Exporter write).
+    # A rig from before the move keeps its fade there, and ships it as it stands
+    # (``test_fbx_utils``).
     from blendertk.env_utils.fbx_utils import FbxUtils as _FadeFbx
-
-    def _shipped_opacity(plane, objects, name):
-        with ptk.TempArtifacts("btk_fade_ships", policy="scoped") as fade_tmp:
-            path = os.path.join(fade_tmp.dir_path(), f"{name}.fbx")
-            with _FadeFbx.export_prepared(_FadeFbx.export_context()) as snap:
-                _FadeFbx.export(filepath=path, objects=objects, use_custom_props=True)
-            values = dict(
-                ptk.FbxFile.load(path).user_properties("opacity", named=True)
-            )
-        return values.get(plane.name), snap
 
     reset()
     box = cube("FadeBox")
@@ -3427,7 +4785,11 @@ try:
     plane.update_tag()
     bpy.context.view_layer.update()
     drawn = ShadowRig.viewport_fade(plane)
-    shipped, _snap = _shipped_opacity(plane, [box, plane], "live")
+    with ptk.TempArtifacts("btk_fade_ships", policy="scoped") as fade_tmp:
+        path = os.path.join(fade_tmp.dir_path(), "live.fbx")
+        with _FadeFbx.export_prepared(_FadeFbx.export_context()):
+            _FadeFbx.export(filepath=path, objects=[box, plane], use_custom_props=True)
+        shipped = dict(ptk.FbxFile.load(path).user_properties("opacity", named=True)).get(plane.name)
     check(
         "a live plane ships its authored opacity, never the preview fade",
         shipped is not None and approx(float(shipped), 1.0, 1e-6) and drawn < 0.99,
@@ -3451,25 +4813,7 @@ try:
     mirror.driver.expression = "op"
     RigUtils.refresh_drivers([plane, nt])
     bpy.context.view_layer.update()
-    old = float(plane.evaluated_get(bpy.context.evaluated_depsgraph_get())[ShadowRig.OPACITY_ATTR])
-    shipped, snap = _shipped_opacity(plane, [box, plane], "old")
-    bpy.context.view_layer.update()
-    told = [n for n in snap.noted.get("shadows", []) if plane.name in n]
-    check(
-        "a rig built before the move is moved over at export: its authored "
-        "opacity ships, the preview stays on the material, told once",
-        old < 0.99
-        and drv(plane, f'["{ShadowRig.OPACITY_ATTR}"]', None) is None
-        and shipped is not None and approx(float(shipped), 1.0, 1e-6)
-        and approx(ShadowRig.viewport_fade(plane), drawn, 1e-4)
-        and len(told) == 1,
-        f"old {old:.4f}, shipped {shipped}, drawn {ShadowRig.viewport_fade(plane):.4f}, {snap.noted}",
-    )
-    check(
-        "...and moving it again does nothing",
-        ShadowRig.retire_preview_fade([plane]) == [],
-    )
-    # A rig built before the plane carried the prop: its drivers rebuilt read
+    # ...and before the plane carried the prop at all: its drivers rebuilt read
     # one at 1, never a missing one (which a driver reads as 0: no shadow).
     del plane[ShadowRig.OPACITY_ATTR]
     ShadowRig.from_plane(plane).setup_drivers()
@@ -3539,12 +4883,17 @@ try:
         f"{authored(p)}",
     )
     rig.bake(1, 3)
+    def played(plane):
+        """Whether what animates *plane*'s ``opacity``, a key or a driver, plays."""
+        found = [*plane.animation_data.drivers, *_btk.AnimUtils.get_fcurves([plane])]
+        return [not f.mute for f in found if f.data_path == _OP] == [True]
+
     with _KeyFbx.export_prepared(_KeyFbx.export_context()):
-        pass
+        _plays = played(p)
     check(
-        "an export keeps a baked plane's authored keys",
-        authored(p) == _AUTHORED and ShadowRig.retire_v2_fade([p]) == [],
-        f"{authored(p)}",
+        "an export ships a baked plane's authored keys, and keeps them",
+        _plays and authored(p) == _AUTHORED,
+        f"{_plays} {authored(p)}",
     )
     ShadowRig.unbake_planes([p])
     ShadowRig.set_intensity([p], 0.5)
@@ -3588,39 +4937,6 @@ try:
         f"baked opacity {_baked_op}, fade {_baked_fade}, unbaked {p[ShadowRig.OPACITY_ATTR]}",
     )
 
-    # Bug: the export stages ran on every plane in the file, so a selection
-    # export retired planes it did not ship.
-    reset()
-    near, far = key_rig("NearBox"), key_rig("FarBox", (6, 0, 0))
-    for r in (near, far):
-        r.bake(1, 3)
-        as_v2_bake(r)
-        for f, v in ((1, 0.6), (2, 0.0), (3, 0.4)):
-            r.shadow_plane[ShadowRig.OPACITY_ATTR] = v
-            r.shadow_plane.keyframe_insert(_OP, frame=f)
-    with _KeyFbx.export_prepared(_KeyFbx.export_context(scope=[near.group])):
-        pass
-    check(
-        "a scoped export retires only the v2 planes it ships",
-        _OP not in authored(near.shadow_plane) and _OP in authored(far.shadow_plane),
-        f"{authored(near.shadow_plane)} / {authored(far.shadow_plane)}",
-    )
-    reset()
-    near, far = key_rig("NearBox"), key_rig("FarBox", (6, 0, 0))
-    for r in (near, far):
-        as_pre_move(r)
-    with _KeyFbx.export_prepared(_KeyFbx.export_context(scope=[near.group])) as _snap:
-        pass
-    _told = [n for n in _snap.noted.get("shadows", []) if near.shadow_plane.name in n]
-    check(
-        "...and moves only the pre-move live planes it ships, told once",
-        drv(near.shadow_plane, _OP, None) is None
-        and drv(far.shadow_plane, _OP, None) is not None
-        and len(_told) == 1
-        and "preview fade" in _told[0],
-        f"{_snap.noted}",
-    )
-
     # Regression: create() bakes every rig's horizon map inside its rollback,
     # so a failed bake aborted a Projected rig. It warns and builds; a Horizon
     # rig, which draws the map, still fails and rolls back.
@@ -3648,6 +4964,245 @@ try:
         f"{[o.name for o in ShadowRig.find_shadow_planes()]}",
     )
     ShadowRig.delete_rigs(None, delete_textures=True)
+
+    # ---- an export that ships copies of the file's textures ----
+    # Bug: Optimize Textures (a Texture File Type too, and two images of one name) points a
+    # plane's image at a copy in a folder of its own, and the horizon map and the atlas were
+    # looked for there. A map was baked again for the file, a packed plane left its atlas, an
+    # unchanged silhouette was said to be out of date, and a plane whose targets were gone was
+    # left out. Fixed: 2026-12-26
+    from blendertk.env_utils.scene_exporter._scene_exporter import SceneExporter
+
+    _ship_store = ptk.TempArtifacts("btk_ship", policy="scoped")
+    _marched = dict(texture_res=256, rig_type="horizon", horizon_size=16, horizon_spans=2)
+
+    class _Told(logging.Handler):
+        def __init__(self):
+            super().__init__(logging.WARNING)
+            self.said = set()
+
+        def emit(self, record):
+            if record.levelno in (logging.WARNING, logging.ERROR) and "hadow" in record.getMessage():
+                self.said.add(record.getMessage())
+
+    def _ship(**tasks):
+        """Export the file as an FBX and a GLB of it: ``({plane: (its map's rect, its map's
+        pixels, whether what it shows is inside)}, the images in the FBX, what was said)``."""
+        exporter, told, out = SceneExporter(log_level="WARNING"), _Told(), _ship_store.dir_path()
+        exporter.confirm = lambda question: False
+        for logger in (ShadowRig.logger, exporter.logger):
+            logger.addHandler(told)
+        try:
+            exporter.perform_export(
+                export_dir=out,
+                objects=list(bpy.context.scene.objects),
+                output_name="ship",
+                tasks={"export_data_node": True, "output_format": "fbx_glb", **tasks},
+            )
+        finally:
+            for logger in (ShadowRig.logger, exporter.logger):
+                logger.removeHandler(told)
+        fbx, inside = os.path.join(out, "ship.fbx"), os.path.join(out, "inside")
+        os.makedirs(inside)
+        _ship.out = out
+        ptk.FbxMedia.extract(fbx, inside)
+        record = ptk.FbxMedia.record(fbx, "shadows") or {"planes": []}
+        gltf = ptk.GlbReader.load(os.path.join(out, "ship.glb")).gltf
+        carried = {view.get("name") for view in gltf["bufferViews"]}
+        shipped = {}
+        for block in record["planes"]:
+            shown = (block["silhouette"].get("atlas") or block["silhouette"])["texture"]
+            horizon = block["horizon"]
+            shipped[block["name"]] = (
+                horizon.get("rect"),
+                ShadowRig.HOST.read_png(os.path.join(inside, horizon["texture"])),
+                os.path.isfile(os.path.join(inside, shown)) and {shown, horizon["texture"]} <= carried,
+            )
+        return shipped, sorted(os.listdir(inside)), told.said
+
+    def _ships_what_the_file_reads(planes, shipped):
+        tile = ShadowAtlas.KINDS["horizon"]
+        for plane in planes:
+            _rect, pixels, shows = shipped.get(plane.name, (None, None, False))
+            reads = ShadowRig._reads(plane)
+            own = ShadowRig.HOST.read_png(reads[tile.atlas if tile.atlas in reads else tile.texture])
+            if not shows or pixels is None or not np.array_equal(pixels, own):
+                return False
+        return len(shipped) == len(planes)
+
+    _ways = {
+        "optimized": {"optimize_textures": True},
+        "another file type": {"optimize_textures": True, "texture_file_type": "tga"},
+        "a template": {"convert_textures": "glTF 2.0", "optimize_textures": "glTF 2.0"},
+    }
+    _stems = lambda names: [os.path.splitext(name)[0] for name in names]  # noqa: E731
+    for _packed in (False, True):
+        for _gone in (False, True):
+            reset()
+            _boxes = [cube(name, loc=(6 * i, 0, 1)) for i, name in enumerate(("Box", "Crate"))]
+            bpy.context.view_layer.update()
+            _planes = [ShadowRig.create([box], light_pos=(5, 5, 10), **_marched).shadow_plane for box in _boxes]
+            if _packed:
+                ShadowRig.pack_atlas()
+            for box in _boxes if _gone else ():
+                bpy.data.objects.remove(box, do_unlink=True)
+            bpy.context.view_layer.update()
+            _paths = [ShadowRig.HOST.bound_map(plane) for plane in _planes]
+            _plain, _media, _said = _ship()
+            _which = f"({'packed' if _packed else 'not packed'}, targets {'gone' if _gone else 'there'})"
+            check(
+                f"an export ships the maps the file reads {_which}",
+                _ships_what_the_file_reads(_planes, _plain)
+                and bool(_said) == _gone
+                and all("could not be re-baked" in line for line in _said),
+                f"{_media} {_said}",
+            )
+            for _way, _tasks in _ways.items():
+                _shipped, _names, _told = _ship(**_tasks)
+                check(
+                    f"...and the same with its textures staged: {_way} {_which}",
+                    _ships_what_the_file_reads(_planes, _shipped)
+                    and _told == _said
+                    and _stems(_names) == _stems(_media)
+                    and {k: v[0] for k, v in _shipped.items()} == {k: v[0] for k, v in _plain.items()}
+                    and [ShadowRig.HOST.bound_map(plane) for plane in _planes] == _paths,
+                    f"{_names} {_told}",
+                )
+
+    # Bug: what a material shows claimed no name, so the silhouettes of a linked rig and of the
+    # file's own shipped under one, and an atlas packed elsewhere was the one that lay in the
+    # project under its name. Fixed: 2026-12-26
+    def _not_shipped(planes):
+        """``(plane, name)`` of each image the last GLB states of *planes* that is not in it as
+        the plane reads it."""
+        wrong = []
+        with ptk.MeshConvert.open_glb(os.path.join(_ship.out, "ship.glb")) as edit:
+            views = {view["name"]: view for view in edit.gltf["bufferViews"] if view.get("name")}
+            record = ptk.MeshConvert.glb_record(edit.gltf, ptk.SceneRecords.SHADOWS)
+            blocks = {block["name"]: block for block in record["planes"]}
+            for plane in planes:
+                silhouette, tiles = blocks[plane.name]["silhouette"], ShadowAtlas.KINDS
+                names = {tiles["projected"].texture: silhouette["texture"]}
+                if "atlas" in silhouette:
+                    names[tiles["projected"].atlas] = silhouette["atlas"]["texture"]
+                kind = tiles["horizon"].atlas if "atlas" in silhouette else tiles["horizon"].texture
+                names[kind] = blocks[plane.name]["horizon"]["texture"]
+                for stamp, name in names.items():
+                    start = views[name].get("byteOffset", 0)
+                    with open(ShadowRig._reads(plane)[stamp], "rb") as file:
+                        if bytes(edit.bin_data[start : start + views[name]["byteLength"]]) != file.read():
+                            wrong.append((plane.name, name))
+        return wrong
+
+    def _drawn_wrong(objects):
+        """``(object, the image it draws)`` of each of *objects* (``{name: the image it shows}``)
+        whose material in the last GLB draws another."""
+        wrong = []
+        with ptk.MeshConvert.open_glb(os.path.join(_ship.out, "ship.glb")) as edit:
+            for node in (n for n in edit.gltf["nodes"] if n.get("name") in objects):
+                worn = edit.gltf["meshes"][node["mesh"]]["primitives"][0]["material"]
+                shown = edit.gltf["materials"][worn]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+                image = edit.gltf["images"][edit.gltf["textures"][shown]["source"]]
+                with open(objects[node["name"]], "rb") as file:
+                    if edit.image_bytes(image) != file.read():
+                        wrong.append((node["name"], image.get("name")))
+        return wrong
+
+    _roots = [f"{_ship_store.dir_path()}/{name}".replace("\\", "/") for name in ("Theirs", "Ours")]
+    for _root in _roots:
+        ptk.Workspace.create(_root)
+    for _held_packed, _own_packed in ((False, False), (True, False), (True, True)):
+        for _root, _packed in zip(_roots, (_held_packed, _own_packed)):
+            for _old in images_under(_root):
+                os.remove(os.path.join(_root, _old))
+            _blend = f"box_{_held_packed}_{_own_packed}"  # Blender writes over no file it linked
+            new_scene(_root, _blend)
+            cube("Box").scale.x = 1 if _root == _roots[1] else 2
+            bpy.context.view_layer.update()
+            _own = ShadowRig.create([bpy.data.objects["Box"]], light_pos=(5, 5, 10), **_marched).shadow_plane
+            if _packed:
+                ShadowRig.pack_atlas()
+            bpy.ops.wm.save_as_mainfile(filepath=bpy.data.filepath)
+        _own.name = "Own_shadow"
+        if _held_packed and not _own_packed:  # another scene's
+            for _kind in ("projected", "horizon"):
+                _path = os.path.join(ShadowRig.HOST.texture_dir(), f"shadow_atlas_{_kind}.png")
+                ShadowRig.HOST.save_png(_path, np.zeros((16, 16, 4), np.uint8), "theirs")
+        override(f"{_roots[0]}/scenes/{_blend}.blend")
+        _planes = ShadowRig.find_shadow_planes()
+        _shipped, _names, _told = _ship()
+        check(
+            "a linked rig and the file's own ship the images each reads "
+            f"({'packed' if _held_packed else 'not packed'}, {'packed' if _own_packed else 'not packed'})",
+            len(_planes) == 2 and _not_shipped(_planes) == [],
+            f"{_not_shipped(_planes)} {_names} {_told}",
+        )
+        # Bug: their materials have one name, and the GLB drew one's image on both.
+        _wrong = _drawn_wrong({plane.name: ShadowRig._shown(plane) for plane in _planes})
+        check("...and each plane draws its own", _wrong == [], _wrong)
+
+        # Bug: an ordinary texture of another folder, called as an image of the rig is, shipped
+        # in its place in the record. Fixed: 2026-12-26
+        _others, _folder = {}, f"{_ship_store.dir_path()}/elsewhere_{_blend}"
+        os.makedirs(_folder)
+        for _k, _path in enumerate(sorted({p for plane in _planes for p in ShadowRig._reads(plane).values()})):
+            _image = os.path.join(_folder, os.path.basename(_path))
+            if _image in _others.values():
+                continue
+            ShadowRig.HOST.save_png(_image, np.full((4, 4, 4), 40 * _k + 9, np.uint8), f"other{_k}")
+            _others[f"Crate{_k}"] = _image
+            _crate = cube(f"Crate{_k}", loc=(9, 3 * _k, 0))
+            _mat = bpy.data.materials.new(f"Crate{_k}_mat")
+            _tree = MatUtils.get_node_tree(_mat, create=True)
+            _texture = _tree.nodes.new("ShaderNodeTexImage")
+            _texture.image = bpy.data.images.load(_image, check_existing=True)
+            _surface = next(n for n in _tree.nodes if n.type == "BSDF_PRINCIPLED")
+            _tree.links.new(_texture.outputs["Color"], _surface.inputs["Base Color"])
+            _crate.data.materials.append(_mat)
+        _shipped, _names, _told = _ship()
+        _wrong = _drawn_wrong({**_others, **{plane.name: ShadowRig._shown(plane) for plane in _planes}})
+        check(
+            "...beside ordinary textures called as the rigs' images are",
+            len(_others) > 1 and _not_shipped(_planes) == [] and _wrong == [],
+            f"{_not_shipped(_planes)} {_wrong} {_names} {_told}",
+        )
+
+    # Bug: with Smart Bake a plane hidden by a key shipped as shown: its record stated the
+    # baked opacity, and a GLB had no gate where the bake scales the plane. Fixed: 2026-12-26
+    reset()
+    bpy.ops.wm.read_homefile(use_empty=True)
+    if not EnvUtils.workspace_root():
+        EnvUtils.set_current_workspace(_workspace_store.dir_path())
+    _scene = bpy.context.scene
+    _scene.frame_start, _scene.frame_end = 1, 30
+    cube("Box", loc=(0, 0, 1))
+    bpy.context.view_layer.update()
+    _rig = ShadowRig.create([bpy.data.objects["Box"]], light_pos=(5, 5, 10), **_marched)
+    _light = ShadowRig._rig_links(_rig.shadow_plane)[1]
+    for _frame, _x, _hidden in ((1, 5.0, False), (15, 0.0, True), (30, -5.0, True)):
+        _light.location.x = _x
+        _light.keyframe_insert("location", index=0, frame=_frame)
+        _rig.shadow_plane.hide_render = _rig.shadow_plane.hide_viewport = _hidden
+        _rig.shadow_plane.keyframe_insert("hide_render", frame=_frame)
+        _rig.shadow_plane.keyframe_insert("hide_viewport", frame=_frame)
+    _scene.frame_set(1)
+    for _bakes in (False, True):
+        _ship(smart_bake=_bakes)
+        _record = ptk.FbxMedia.record(os.path.join(_ship.out, "ship.fbx"), "render_effects") or {}
+        _curves = {
+            curve["channel"]: [key[1] for key in curve["keys"]]
+            for curve in _record.get("curves", ())
+            if curve["target"] == _rig.shadow_plane.name
+        }
+        _played = ptk.GlbReader.load(os.path.join(_ship.out, "ship.glb"))
+        _scales = [_played.sample(0, _rig.shadow_plane.name, "scale", at) for at in (0.2, 0.9)]
+        check(
+            f"a plane hidden by a key ships hidden ({'baked' if _bakes else 'not baked'})",
+            1 in _curves.get("visibility", ()) and 0 in _curves.get("visibility", ())
+            and None not in _scales and min(map(abs, _scales[0])) > 0.01 and max(map(abs, _scales[1])) == 0.0,
+            f"{_curves} {_scales}",
+        )
+    _ship_store.cleanup()
 
     reset()
     check(

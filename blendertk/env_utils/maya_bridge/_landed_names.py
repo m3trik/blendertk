@@ -1,6 +1,7 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Which object a landing made is the one a document names.
+"""Which object a landing made is the one a document names, and what it made of a node
+that became no object.
 
 What :class:`~blendertk.env_utils.maya_bridge._scene_import.MayaSceneImport` and its parts find objects by.
 """
@@ -28,6 +29,17 @@ class _LandedNames:
         self._spell = spell or (lambda path: path.rsplit("|", 1)[-1])
         #: ``{a node's path: (the object made of it, its bone or "")}``, which the maker fills.
         self.made: Dict[str, Tuple[str, str]] = {}
+        #: ``{a shader's name in its file: (the material made of it, the name it was given)}``,
+        #: which the maker fills and a rebuild sets anew (:class:`~._material_landing._MaterialLanding`).
+        self.shaders: Dict[str, Tuple[Any, str]] = {}
+        #: ``{a node's name, as its file tells it from every other: the link to what a step
+        #: made of it}`` (``NodeUtils.link_to``), of the nodes that became no object: a
+        #: shader its material, a constraint or a math node what the rig's record of it
+        #: stands as. The step that makes them fills it, and then calls :meth:`settle`.
+        self.became: Dict[str, Any] = {}
+        #: ``[(a node's name, point(link))]``: the links the maker could not point when it
+        #: made their holders (``MaMaking.land(owed=)``), their nodes being no objects.
+        self.owed: List[Tuple[str, Callable[[Any], None]]] = []
         self._read = -1
         self._landed: Dict[str, Tuple[str, str]] = {}
         self._paths: Dict[str, str] = {}
@@ -45,6 +57,9 @@ class _LandedNames:
                 steps.append(above.name)
                 above = getattr(above, "parent", None)
             names.made["|" + "|".join(reversed(steps))] = (obj.name, "")
+            for slot in getattr(obj, "material_slots", ()):
+                if slot.material is not None:
+                    names.shaders[slot.material.name] = slot.material, slot.material.name
         return names
 
     @classmethod
@@ -61,10 +76,28 @@ class _LandedNames:
             self._read = len(self.made)
         return self._landed
 
-    def resolve(self, name: str) -> Optional[str]:
-        """The name of the object the document's *name* landed as; None for a bone, and for
+    def settle(self) -> int:
+        """Point each link still owed (:attr:`owed`) at what its node became since
+        (:attr:`became`), and return how many that was. One whose node became nothing yet
+        stays owed: a later step may make it, and a link to what no step makes is not kept."""
+        still = [(name, point) for name, point in self.owed if name not in self.became]
+        for name, point in self.owed:
+            if name in self.became:
+                point(self.became[name])
+        settled, self.owed[:] = len(self.owed) - len(still), still
+        return settled
+
+    def landed(self, name: str) -> Tuple[str, str]:
+        """``(the object, its bone or "")`` the document's *name* landed as; ``("", "")`` for
         a name of nothing made here."""
+        return self._index().get(name, ("", ""))
+
+    def resolve(self, name: str) -> Optional[str]:
+        """The name of the object the document's *name* landed as, or of the material where it
+        names a shader; None for a bone, and for a name of nothing made here."""
         obj, bone = self._index().get(name, ("", ""))
+        if not obj and name in self.shaders:
+            return self.shaders[name][0].name
         return obj if obj and not bone else None
 
     def stand_in(self, name: str) -> Optional[str]:
@@ -84,8 +117,8 @@ class _LandedNames:
                 continue  # removed, or replaced by a later step
 
         def resolve(name: str) -> Optional[str]:
-            obj = self.resolve(name)
-            return obj if obj in left else None
+            found = self.resolve(name)
+            return found if found in left or self._index().get(name) is None else None
 
         def stand_in(name: str) -> Optional[str]:
             obj, bone = self._index().get(name, ("", ""))

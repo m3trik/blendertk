@@ -446,7 +446,6 @@ class LightmapIsolateSet(BakeSet):
             anim = current.animation_data
             curves = []
             if anim is not None:
-                # Slot-aware: Blender 5's layered actions have no flat fcurves.
                 curves.extend(CoreUtils.animating_fcurves(current))
                 curves.extend(anim.drivers)
             if len(current.constraints) or any(

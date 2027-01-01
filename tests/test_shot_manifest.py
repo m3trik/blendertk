@@ -908,6 +908,25 @@ def _insert_in_sheet_order_checks(check, _BS, _BO):
         )
         bpy.context.scene.frame_set(was_frame)
 
+    # A helper is placed at its step's frame, which played the keys over what a person had set and not keyed.
+    beside = bpy.data.objects.new("PLACE_BESIDE", None)
+    bpy.context.scene.collection.objects.link(beside)
+    for frame, x in ((1, 0.0), (90, 10.0)):
+        beside.location.x = x
+        beside.keyframe_insert("location", frame=frame)
+    store3.define_shot("P01", 60, 80, objects=[], metadata={"step": "P01"})
+    beside.location.x = 123.0
+    cam = bpy.data.objects.get("CAM_A01")
+    cam.keyframe_insert("hide_viewport", frame=1)  # one that plays is placed as any other
+    cam.location.x += 5.0
+    moved_x = cam.location.x
+    again = mani3.place_again([_BS("P01", "A", "t", "", rows=rows)], ["CAM_A01"])
+    check(
+        "place: a person's unkeyed edit elsewhere stays, and a helper that plays is placed",
+        again["placed"] == ["CAM_A01"] and beside.location.x == 123.0 and abs(cam.location.x - moved_x) > 1.0,
+        f"{again} beside={beside.location.x} cam={cam.location.x} was={moved_x}",
+    )
+
     # Dials on the back of a panel behind a door, the delivery reaching out behind them (-Y): by bounds alone the
     # outer side for the dials is the door's, where the panel and the door hide them. Clear of the cubes above (+50 X).
     cabinet = bpy.data.objects.new("PLACE_CABINET", None)

@@ -1,611 +1,421 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Logic for separating and reassembling mesh assemblies (bpy adapter).
+"""Blender's side of taking combined meshes apart and putting repeated assemblies
+together.
 
-The clustering itself (same-material touch graph, GCD count splits,
-distance-consistency assignment, orphan recovery, cross-copy support gate)
-is the shared DCC-neutral ``pythontk.AssemblySorter`` — this module extracts
-the per-part features from bpy and turns the returned index groups into
-scene structure. Maya→Blender mappings:
-
-- ``polySeparate``           → ``EditUtils.separate_objects`` (LOOSE). The
-  original object keeps one shell (no shapeless husk is left behind, so
-  ``cleanup_empty_sources`` is a no-op kept for API parity).
-- Maya group nodes           → Empties carrying the ``autoInstancerAssembly``
-  custom property.
-- ``polyUnite``              → ``bpy.ops.object.join`` (single-user guard —
-  join chokes on multi-user data).
-- UUID tracking              → object names + ``session_uid``.
-- instanced-shape guard      → shared mesh datablock (``_object_users > 1``).
-- locked-normal preservation → custom split normals captured in world space
-  and re-set after the transform edit.
+The steps are pythontk's ``AssemblyReconstructorBase``;
+:class:`BlenderAssemblyReconstructorHost` is the scene they are done to.
 """
 
 from __future__ import annotations
 
-import logging
-from typing import Any, Dict, List, Optional, Tuple
-from collections import defaultdict
+from collections import Counter
+from typing import (
+    Any,
+    Dict,
+    Hashable,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 import numpy as np
 
 import pythontk as ptk
+from pythontk.core_utils.engines.instancing.assembly_reconstructor import (
+    ASSEMBLY_TAG_ATTR,
+    CANONICAL_BAKE_PREFIX,
+    AssemblyReconstructorBase,
+)
 
-from blendertk.core_utils._core_utils import CoreUtils
 from blendertk.core_utils.auto_instancer.geometry_matcher import GeometryMatcher
 from blendertk.node_utils._node_utils import NodeUtils
 
-logger = logging.getLogger(__name__)
 
-# Custom property stamped on assembly groups this tool creates, so later
-# passes never mistake a user's own ``Assembly_*``-named object for ours.
-ASSEMBLY_TAG_ATTR = "autoInstancerAssembly"
+class BlenderAssemblyReconstructorHost:
+    """pythontk's ``AssemblyReconstructorHost`` over the open Blender file. A node is an
+    object, which finds itself again however it is renamed or parented."""
 
-#: Bake-history prefix for the instancer's own re-basing of a local frame.
-#: Deliberately NOT the default prefix the user-facing freeze uses —
-#: canonicalization is the tool's bookkeeping, not a freeze the user asked for,
-#: and composing the two histories would corrupt Un-Freeze. Mirrors mayatk.
-CANONICAL_BAKE_PREFIX = "canonical"
-
-
-class _AssemblyReconstructorInternal(object):
-    """Internal helpers for AssemblyReconstructor."""
-
-    @staticmethod
-    def _alive(obj) -> bool:
-        """True when *obj* is a live object still registered in ``bpy.data``."""
+    # ------------------------------------------------------------------ the scene
+    def live(self, nodes: Iterable[Any]) -> List[Any]:
         import bpy
 
-        try:
-            return obj is not None and bpy.data.objects.get(obj.name) is not None
-        except ReferenceError:
-            return False
+        def alive(node: Any) -> bool:
+            try:
+                return node is not None and bpy.data.objects.get(node.name) is not None
+            except ReferenceError:  # removed
+                return False
 
+        return [node for node in nodes if alive(node)]
 
-class AssemblyReconstructor(_AssemblyReconstructorInternal):
-    """Handles the separation and intelligent reassembly of combined meshes."""
+    def identity(self, node: Any) -> Any:
+        return node
 
-    def __init__(
-        self,
-        matcher: GeometryMatcher,
-        combine_assemblies: bool = True,
-        search_radius_mult: float = 1.5,
-        verbose: bool = False,
-    ):
-        self.matcher = matcher
-        self.combine_assemblies = combine_assemblies
-        self.search_radius_mult = search_radius_mult
-        self.verbose = verbose
-        # Assembly group Empties created by this run; ones emptied by later
-        # combining are deleted (see cleanup_empty_assembly_groups).
-        self._created_assembly_uids: List[int] = []
-        # session_uids of the combined per-copy assembly meshes this run
-        # produced. A combined copy that fails to instance is still a
-        # semantic unit — the remainder-combine must not dissolve it into a
-        # material blob.
-        self._combined_assembly_uids: List[int] = []
+    def names(self, node: Any) -> Tuple[str, str]:
+        return node.name, node.name
 
-    # ------------------------------------------------------------------
-    # Separation
-    # ------------------------------------------------------------------
-    def separate_combined_meshes(self, objects: List[object]) -> List[object]:
-        """Separate any combined (multi-shell) meshes into their shells.
+    def instanced(self, nodes: Sequence[Any]) -> Set[Any]:
+        import bpy
 
-        Unlike Maya's ``polySeparate``, Blender's separate keeps the source
-        object holding one shell — the returned list contains the source
-        plus the new shell objects; no empty husk is left behind.
-        """
-        import bmesh
+        users = Counter(o.data for o in bpy.data.objects if o.type == "MESH")
+        return {n for n in nodes if n.type == "MESH" and users[n.data] > 1}
 
+    def shell_count(self, node: Any, mesh: Any) -> int:
         from blendertk.edit_utils._edit_utils import EditUtils
 
-        new_nodes: List[object] = []
-        for obj in objects:
-            if not _AssemblyReconstructorInternal._alive(obj):
-                continue
-            me = GeometryMatcher._mesh(obj)
-            if me is None:
-                new_nodes.append(obj)
-                continue
+        return EditUtils._count_shells(mesh)
 
-            # Never split an already-instanced mesh — separation would
-            # collapse the sharing the user (or a prior run) set up.
-            if NodeUtils._object_users(me) > 1:
-                new_nodes.append(obj)
-                continue
-
-            bm = bmesh.new()
-            bm.from_mesh(me)
-            num_shells = EditUtils._count_shells(bm)
-            bm.free()
-
-            if num_shells > 1:
-                if self.verbose:
-                    logger.info(
-                        "Separating combined mesh: %s (%s shells)",
-                        obj.name,
-                        num_shells,
-                    )
-                try:
-                    # NOTE: Do NOT canonicalize here — it expands bounding
-                    # boxes and breaks BFS grouping. Canonicalization is done
-                    # after reassemble_assemblies for instancing purposes.
-                    parts = EditUtils.separate_objects([obj], center_pivots=False)
-                    # separate mutates the source datablock in place (it
-                    # keeps one shell) — drop any cached geometry for it.
-                    self.matcher.invalidate(me)
-                    new_nodes.append(obj)  # source keeps one shell
-                    new_nodes.extend(parts)
-                except RuntimeError as e:
-                    logger.warning("Failed to separate %s: %s", obj.name, e)
-                    new_nodes.append(obj)
-            else:
-                new_nodes.append(obj)
-
-        return new_nodes
-
-    def cleanup_empty_sources(self) -> None:
-        """No-op (API parity with mayatk).
-
-        Blender's separate keeps the source object as a real shell — there
-        is no shapeless leftover transform to delete.
-        """
-
-    def cleanup_empty_assembly_groups(self) -> None:
-        """Delete assembly group Empties this run created that have emptied.
-
-        Combining the non-instanced remainder joins a kept group's children
-        into top-level meshes, leaving the Empty behind. Scoped to this
-        run's own groups via session_uid — never touches groups from earlier
-        runs the user may have kept.
-        """
-        import bpy
-
-        uids = set(self._created_assembly_uids)
-        self._created_assembly_uids = []
-        if not uids:
-            return
-        for obj in [o for o in bpy.data.objects if o.session_uid in uids]:
-            if not obj.children:
-                try:
-                    bpy.data.objects.remove(obj, do_unlink=True)
-                except Exception as e:
-                    logger.debug("Could not delete empty group %s: %s", obj, e)
-
-    # ------------------------------------------------------------------
-    # Canonicalization
-    # ------------------------------------------------------------------
-    def _capture_custom_normals_world(self, obj) -> Optional[np.ndarray]:
-        """World-space per-loop custom normals, or ``None`` when absent.
-
-        Custom split normals live in object space and do NOT follow the
-        transform edits below — without an explicit restore, the custom
-        shading of CAD/FBX imports rotates with the transform. Meshes
-        without custom normals recompute from geometry and need no
-        compensation (the analog of Maya's locked-normal capture).
-        """
-        me = obj.data
-        if not me.has_custom_normals:
-            return None
-        n = len(me.loops)
-        buf = np.empty(n * 3, dtype=np.float32)
-        me.corner_normals.foreach_get("vector", buf)
-        local = buf.astype(np.float64).reshape(-1, 3)
-        # Normal matrix = inverse-transpose of the linear block.
-        nm = np.array(obj.matrix_world, dtype=float)[:3, :3]
-        nm = np.linalg.inv(nm).T
-        world = local @ nm.T
-        lengths = np.linalg.norm(world, axis=1)
-        nz = lengths > 1e-12
-        world[nz] /= lengths[nz, None]
-        return world
-
-    @staticmethod
-    def _restore_custom_normals_world(obj, world_normals: np.ndarray) -> None:
-        """Re-set custom split normals from world-space vectors."""
-        nm = np.array(obj.matrix_world, dtype=float)[:3, :3]
-        nm = np.linalg.inv(nm).T  # world = nm @ local  ->  local = nm^-1 @ world
-        local = world_normals @ np.linalg.inv(nm).T
-        lengths = np.linalg.norm(local, axis=1)
-        nz = lengths > 1e-12
-        local[nz] /= lengths[nz, None]
-        obj.data.normals_split_custom_set(local.tolist())
-
-    def center_transform_on_geometry(self, obj) -> None:
-        """Move the transform to the center of its geometry without moving it.
-
-        Stamps bake history under :data:`CANONICAL_BAKE_PREFIX` first: this
-        re-bases the object's local frame, and without a record the user's
-        authored frame is destroyed unrecoverably. Callers that continue on to
-        rotate the frame (:meth:`canonicalize_transform`) must NOT stamp again
-        — the history is cumulative, so the single pre-mutation snapshot taken
-        here is the whole state a restore needs. Mirrors the mayatk twin.
-        """
-        import bpy
-        from mathutils import Vector
-        from blendertk.xform_utils._xform_utils import XformUtils
-
-        me = GeometryMatcher._mesh(obj)
-        if me is None:
-            return
-        pts = self.matcher._object_points(me)
-        if not len(pts):
-            return
-        XformUtils.store_transforms(obj, prefix=CANONICAL_BAKE_PREFIX)
-        w = np.array(obj.matrix_world, dtype=float)
-        world_pts = pts @ w[:3, :3].T + w[:3, 3]
-        center = Vector(world_pts.mean(axis=0).tolist())
-
-        w_old = obj.matrix_world.copy()
-        w_new = w_old.copy()
-        w_new.translation = center
-        inv = w_new.inverted(None)
-        if inv is None:  # degenerate transform (zero-scale axis) — skip
-            return
-        # Pure translation in mesh space — custom normals unaffected.
-        me.transform(inv @ w_old)
-        obj.matrix_world = w_new
-        self.matcher.invalidate(me)
-        bpy.context.view_layer.update()
-
-    def canonicalize_transform(self, obj) -> None:
-        """Align the transform's rotation to the geometry's PCA axes.
-
-        The pre-canonicalization local frame is recorded by the
-        ``center_transform_on_geometry`` call below (prefix
-        :data:`CANONICAL_BAKE_PREFIX`), so the re-basing stays reversible via
-        ``XformUtils.restore_transforms(obj, prefix=CANONICAL_BAKE_PREFIX)``
-        — while the object still owns its data. Canonicalization runs BEFORE
-        the objects are instanced, so once a prototype has linked duplicates
-        that restore SKIPS it (writing the shared datablock would move every
-        duplicate); the bake is retained, and ``NodeUtils.uninstance`` first
-        makes it reversible again.
-        """
-        import bpy
-        from mathutils import Matrix
-
-        me = GeometryMatcher._mesh(obj)
-        if me is None:
-            return
-        # Editing points through one instance would counter-rotate the
-        # shared datablock for every OTHER user — never canonicalize
-        # instanced geometry (the robust matcher handles it uncanonicalized).
-        if NodeUtils._object_users(me) > 1:
-            return
-
-        try:
-            self.center_transform_on_geometry(obj)
-
-            basis = self.matcher.get_pca_basis(obj)
-            if basis is None:
-                return
-
-            w_old = obj.matrix_world.copy()
-            loc = w_old.to_translation()
-            scale = w_old.to_scale()
-            w_new = Matrix.LocRotScale(loc, basis.to_quaternion(), scale)
-
-            custom = self._capture_custom_normals_world(obj)
-            me.transform(w_new.inverted() @ w_old)
-            obj.matrix_world = w_new
-            self.matcher.invalidate(me)
-            bpy.context.view_layer.update()
-            if custom is not None:
-                self._restore_custom_normals_world(obj, custom)
-        except Exception as e:
-            if self.verbose:
-                logger.warning("Canonicalization failed for %s: %s", obj.name, e)
-
-    def canonicalize_leaf_meshes(self, objects: List[object]) -> List[object]:
-        """Canonicalize all leaf mesh objects for instancing.
-
-        Called AFTER reassemble_assemblies (canonicalization expands
-        bounding boxes and would break touch detection). Centers each
-        mesh's transform on its geometry and aligns rotation to PCA axes;
-        for group Empties, canonicalizes mesh children one level deep.
-        """
-        for obj in objects:
-            if not _AssemblyReconstructorInternal._alive(obj):
-                logger.debug("canonicalize_leaf_meshes: skipping stale object")
-                continue
-            if GeometryMatcher._mesh(obj) is not None:
-                self.canonicalize_transform(obj)
-            else:
-                for child in obj.children:
-                    if GeometryMatcher._mesh(child) is not None:
-                        self.canonicalize_transform(child)
-        return objects
-
-    # ------------------------------------------------------------------
-    # Reassembly
-    # ------------------------------------------------------------------
-    def reassemble_assemblies(self, objects: List[object]) -> List[object]:
-        """Reassemble separated shells into logical assemblies.
-
-        Feature extraction here; the sorting itself is the shared
-        ``ptk.AssemblySorter`` (see its docstring for the algorithm). A
-        multi-part group becomes an Empty carrying ``ASSEMBLY_TAG_ATTR``.
-        """
+    def measure(self, node: Any, mesh: Any) -> Tuple[Sequence[float], float]:
         import bmesh
 
-        if not objects:
-            return []
-        self._created_assembly_uids = []
-
-        # Filter to valid mesh objects. Already-instanced meshes are passed
-        # through untouched: they are deduplicated already, and joining them
-        # into per-copy combined assemblies would re-duplicate their data.
-        valid_nodes = []
-        passthrough: List[object] = []
-        for o in objects:
-            if not _AssemblyReconstructorInternal._alive(o):
-                continue
-            if GeometryMatcher._mesh(o) is None:
-                continue
-            if NodeUtils._object_users(o.data) > 1:
-                passthrough.append(o)
-            else:
-                valid_nodes.append(o)
-
-        if not valid_nodes:
-            return [o for o in objects if _AssemblyReconstructorInternal._alive(o)]
-
-        # Build part info (exact world-vert bbox — the corner-transformed
-        # local bbox overestimates for rotated parts and would create false
-        # touches; world surface area is rotation invariant).
-        parts: List[Dict[str, Any]] = []
-        for obj in valid_nodes:
-            try:
-                me = obj.data
-                pts = self.matcher._object_points(me)
-                if not len(pts):
-                    continue
-                w = np.array(obj.matrix_world, dtype=float)
-                world_pts = pts @ w[:3, :3].T + w[:3, 3]
-                mins = world_pts.min(axis=0)
-                maxs = world_pts.max(axis=0)
-
-                bm = bmesh.new()
-                bm.from_mesh(me)
-                bm.transform(obj.matrix_world)
-                area = float(sum(f.calc_area() for f in bm.faces))
-                bm.free()
-
-                parts.append(
-                    {
-                        "idx": len(parts),
-                        "node": obj,
-                        "bbox": [*mins.tolist(), *maxs.tolist()],
-                        "topo": (len(me.vertices), len(me.polygons)),
-                        "area": area,
-                        "center": (mins + maxs) / 2.0,
-                        "volume": float(np.prod(maxs - mins)),
-                        "material": self._get_material(obj),
-                    }
-                )
-            except Exception:
-                pass
-
-        if not parts:
-            return list(objects)
-
-        # Sort parts into assembly copies via the shared DCC-neutral
-        # clustering (mayatk consumes the same implementation).
-        sorter = ptk.AssemblySorter(
-            search_radius_mult=self.search_radius_mult, verbose=self.verbose
-        )
-        final_groups = sorter.sort(parts)
-
-        if self.verbose:
-            logger.info("Final assembly count: %s", len(final_groups))
-
-        return self._create_assembly_groups(parts, final_groups) + passthrough
-
-    def _get_material(self, obj) -> Optional[str]:
-        """Material identity key for an object, or ``None``.
-
-        Always material-aware regardless of the matcher's
-        ``require_same_material``: a material boundary is physical evidence
-        that parts belong to different objects (see mayatk's measured
-        precision collapse without it). Multi-material objects produce a
-        sorted composite key for run-to-run determinism.
-        """
+        points = GeometryMatcher.HOST.world_points(node, mesh)
+        bm = bmesh.new()
         try:
-            mats = sorted({s.material.name for s in obj.material_slots if s.material})
-            if mats:
-                return ",".join(mats)
-        except Exception:
-            pass
-        return None
+            bm.from_mesh(mesh)
+            bm.transform(node.matrix_world)
+            area = float(sum(face.calc_area() for face in bm.faces))
+        finally:
+            bm.free()
+        return [*points.min(axis=0), *points.max(axis=0)], area
 
-    def _create_assembly_groups(
-        self, parts: List[Dict], groups: List[List[int]]
-    ) -> List[object]:
-        """Create an Empty per multi-part assembly; parent parts under it."""
+    def assembly_groups(self) -> List[Any]:
         import bpy
 
-        result: List[object] = []
-        used: set = set()
+        return [node for node in bpy.data.objects if node.get(ASSEMBLY_TAG_ATTR)]
 
-        for group in groups:
-            if len(group) <= 1:
-                for idx in group:
-                    obj = parts[idx]["node"]
-                    if obj.session_uid not in used:
-                        result.append(obj)
-                        used.add(obj.session_uid)
-                continue
+    # ------------------------------------------------------------------ edits
+    def separate(self, node: Any) -> List[Any]:
+        """*node* keeps one of its shells."""
+        from blendertk.edit_utils._edit_utils import EditUtils
 
-            root_idx = max(group, key=lambda i: parts[i]["volume"])
-            root = parts[root_idx]["node"]
-            children = [parts[idx]["node"] for idx in group if idx != root_idx]
+        return [node, *EditUtils.separate_objects([node], center_pivots=False)]
 
-            if root.session_uid in used or any(c.session_uid in used for c in children):
-                for idx in group:
-                    obj = parts[idx]["node"]
-                    if obj.session_uid not in used:
-                        result.append(obj)
-                        used.add(obj.session_uid)
-                continue
-
-            try:
-                grp = bpy.data.objects.new("Assembly", None)
-                collections = list(root.users_collection) or [
-                    bpy.context.scene.collection
-                ]
-                collections[0].objects.link(grp)
-                grp[ASSEMBLY_TAG_ATTR] = True
-                self._created_assembly_uids.append(grp.session_uid)
-
-                # Position at the centroid of member bbox centers, with the
-                # root's world rotation.
-                centroid = np.mean([parts[idx]["center"] for idx in group], axis=0)
-                grp.location = centroid.tolist()
-                grp.rotation_euler = root.matrix_world.to_euler()
-                bpy.context.view_layer.update()
-
-                NodeUtils.set_parent([root] + children, grp, keep_transform=True)
-                used.add(root.session_uid)
-                used.update(c.session_uid for c in children)
-                result.append(grp)
-            except Exception as e:
-                logger.error(f"Error creating assembly for {root.name}: {e}")
-                for idx in group:
-                    obj = parts[idx]["node"]
-                    if obj.session_uid not in used:
-                        result.append(obj)
-                        used.add(obj.session_uid)
-
-        return result
-
-    @staticmethod
-    def _is_assembly_group(obj) -> bool:
-        """True if *obj* is an assembly group Empty created by this tool."""
-        try:
-            return obj.type == "EMPTY" and bool(obj.get(ASSEMBLY_TAG_ATTR))
-        except Exception:
-            return False
-
-    @staticmethod
-    def _is_mesh_object(obj) -> bool:
-        return (
-            _AssemblyReconstructorInternal._alive(obj)
-            and GeometryMatcher._mesh(obj) is not None
-        )
-
-    # ------------------------------------------------------------------
-    # Assembly combining
-    # ------------------------------------------------------------------
-    @CoreUtils._object_mode
-    def combine_reassembled_assemblies(self, objects: List[object]) -> List[object]:
-        """Combine each copy of a repeated assembly type into a single mesh.
-
-        Assembly groups are clustered by their part-signature multiset (the
-        assembly "type"); every copy of a type with >= 2 copies is joined
-        into one mesh so the copies instance at assembly level. Unique
-        (single-copy) assembly types are left as reconstructed groups:
-        combining them gains no instancing, and their parts stay eligible
-        for leaf-level matching.
-        """
+    def group(self, nodes: List[Any], center: Sequence[float]) -> Any:
+        """An empty, which is what Maya's group node is here."""
         import bpy
 
-        if not objects:
-            return []
-        self._combined_assembly_uids = []
+        group = bpy.data.objects.new("Assembly", None)
+        collections = nodes[0].users_collection or [bpy.context.scene.collection]
+        collections[0].objects.link(group)
+        group[ASSEMBLY_TAG_ATTR] = True
+        group.location = center
+        group.rotation_euler = nodes[0].matrix_world.to_euler()
+        bpy.context.view_layer.update()
+        NodeUtils.set_parent(nodes, group, keep_transform=True)
+        return group
 
-        combined_meshes: List[object] = []
-        assembly_groups: List[object] = []
-        for obj in objects:
-            if not _AssemblyReconstructorInternal._alive(obj):
-                continue
-            if self._is_assembly_group(obj):
-                assembly_groups.append(obj)
-            else:
-                combined_meshes.append(obj)
-
-        if not assembly_groups:
-            return combined_meshes
-
-        # Cluster groups by assembly type: the multiset of relaxed
-        # (topology-only) part signatures — the combined results are still
-        # verified by full geometric matching before any instancing happens.
-        grp_children: Dict[int, List[object]] = {}
-        by_type: Dict[frozenset, List[object]] = defaultdict(list)
-        for grp in assembly_groups:
-            mesh_children = [c for c in grp.children if self._is_mesh_object(c)]
-            grp_children[grp.session_uid] = mesh_children
-            sig_counts: Dict[Tuple, int] = defaultdict(int)
-            for c in mesh_children:
-                s = self.matcher.get_mesh_signature(c)
-                if s:
-                    sig_counts[s[:3]] += 1
-            by_type[frozenset(sig_counts.items())].append(grp)
-
-        for type_key, grps in by_type.items():
-            if len(grps) < 2 or not type_key:
-                # Unique type (or no signable parts) — keep the group intact;
-                # its parts stay individually eligible for leaf matching.
-                for grp in grps:
-                    combined_meshes.extend(grp_children[grp.session_uid])
-                continue
-
-            for grp in grps:
-                grp_parts = [
-                    p
-                    for p in grp_children[grp.session_uid]
-                    if _AssemblyReconstructorInternal._alive(p)
-                ]
-                if not grp_parts:
-                    combined_meshes.append(grp)
-                    continue
-                grp_name = grp.name
-                if len(grp_parts) == 1:
-                    core_mesh = grp_parts[0]
-                else:
-                    try:
-                        core_mesh = self._join(grp_parts)
-                        # join mutates parts[0]'s datablock in place.
-                        self.matcher.invalidate(core_mesh.data)
-                    except Exception as e:
-                        logger.warning("Join failed for %s: %s", grp_name, e)
-                        core_mesh = None
-
-                if core_mesh is not None:
-                    try:
-                        core_mesh.name = f"{grp_name}_combined"
-                        self.canonicalize_transform(core_mesh)
-                        if core_mesh.parent is not None:
-                            NodeUtils.set_parent([core_mesh], None, keep_transform=True)
-                    except Exception:
-                        pass
-                    self._combined_assembly_uids.append(core_mesh.session_uid)
-                    combined_meshes.append(core_mesh)
-                else:
-                    # Join failed — keep the group so nothing is lost.
-                    combined_meshes.append(grp)
-                    continue
-
-                try:
-                    if not grp.children:
-                        bpy.data.objects.remove(grp, do_unlink=True)
-                except Exception:
-                    pass
-
-        return combined_meshes
-
-    @staticmethod
-    def _join(parts: List[object]):
-        """Join *parts* into ``parts[0]`` (Maya's polyUnite analog)."""
+    def join(self, nodes: List[Any], name: str) -> Any:
         import bpy
 
-        # join chokes on multi-user data — make each part single-user first.
-        for p in parts:
-            if p.data.users > 1:
-                p.data = p.data.copy()
+        for node in nodes:  # the join refuses a mesh with other users
+            if node.data.users > 1:
+                node.data = node.data.copy()
+        joined = nodes[0]
         with bpy.context.temp_override(
-            active_object=parts[0],
-            selected_objects=list(parts),
-            selected_editable_objects=list(parts),
+            active_object=joined,
+            selected_objects=list(nodes),
+            selected_editable_objects=list(nodes),
         ):
             bpy.ops.object.join()
-        return parts[0]
+        joined.name = name
+        if joined.parent is not None:
+            NodeUtils.set_parent([joined], None, keep_transform=True)
+        return joined
+
+    def belongs(self, node: Any) -> Hashable:
+        """The collections it is in: those of what is joined to another are lost."""
+        return frozenset(node.users_collection)
+
+    def discard_empty(self, nodes: List[Any]) -> None:
+        import bpy
+
+        for node in nodes:
+            if not node.children:
+                bpy.data.objects.remove(node, do_unlink=True)
+
+    # ------------------------------------------------------------------ ties
+    #: The modifiers that draw the same whatever frame the mesh is in: those that go by its
+    #: size do not where the frame is resized.
+    _SIZED = frozenset(("BEVEL", "SOLIDIFY", "WELD", "WIREFRAME"))
+    _FRAMELESS = _SIZED | {"ARMATURE", "EDGE_SPLIT", "SUBSURF", "TRIANGULATE"} | {
+        "WEIGHTED_NORMAL"
+    }
+    #: What a new object has of what says how an object is drawn.
+    _SETTINGS = {
+        "display_type": "TEXTURED", "show_in_front": False, "show_wire": False,
+        "show_all_edges": False, "is_holdout": False, "is_shadow_catcher": False,
+        "visible_camera": True, "visible_diffuse": True, "visible_glossy": True,
+        "visible_transmission": True, "visible_volume_scatter": True,
+        "visible_shadow": True, "pass_index": 0,
+    }  # fmt: skip
+
+    #: What changes what a material reads of its object: to be made one with others, to be
+    #: turned in its frame too, or to be moved there at all.
+    _JOINED, _TURNED, _MOVED = range(3)
+    #: Which of them each such output goes by. An object's box, which Generated goes by, is
+    #: moved and resized along with its points.
+    _READS = {
+        ("ShaderNodeObjectInfo", "Alpha"): _JOINED,
+        ("ShaderNodeObjectInfo", "Color"): _JOINED,
+        ("ShaderNodeObjectInfo", "Location"): _MOVED,
+        ("ShaderNodeObjectInfo", "Object Index"): _JOINED,
+        ("ShaderNodeObjectInfo", "Random"): _JOINED,
+        ("ShaderNodeNewGeometry", "Tangent"): _TURNED,
+        ("ShaderNodeTexCoord", "Generated"): _TURNED,
+        ("ShaderNodeTexCoord", "Normal"): _TURNED,
+        ("ShaderNodeTexCoord", "Object"): _MOVED,
+    }
+    #: The textures that go by the box where they are given nothing to go by.
+    _BOXED = frozenset(
+        f"ShaderNodeTex{kind}"
+        for kind in ("Brick", "Checker", "Gabor", "Gradient", "Magic", "Noise")
+        + ("Voronoi", "Wave")
+    )
+
+    def ties(
+        self, nodes: Sequence[Any], parting: bool = False, turned: bool = True
+    ) -> Dict[Any, str]:
+        import bpy
+
+        read = self._read_by_others(nodes) | GeometryMatcher.HOST.vertex_parents()
+        edit = self._JOINED if parting else self._TURNED if turned else self._MOVED
+        reads: Dict[Any, int] = {}
+        shown: Dict[Any, bool] = {}
+        placed: Set[Any] = set()
+        if parting and nodes:
+            from blendertk.core_utils._core_utils import CoreUtils
+
+            layer = CoreUtils._active_view_layer()
+            shown = {o: o.visible_get(view_layer=layer) for o in layer.objects}
+            for holder in bpy.data.objects:
+                if holder.instance_type == "COLLECTION" and holder.instance_collection:
+                    placed.update(holder.instance_collection.all_objects)
+        found = {}
+        for node in nodes:
+            reason = self._frame_tie(node)
+            if reason is None and node in read:
+                reason = "followed by something"
+            if reason is None:
+                reason = self._texture_tie(node, edit, reads)
+            if reason is None and parting:
+                reason = self._whole_tie(node, shown, placed)
+            if reason:
+                found[node] = reason
+        return found
+
+    @staticmethod
+    def _moves(node: Any) -> bool:
+        """Whether something other than its own channels and its parent places *node*."""
+        held = node.animation_data
+        return bool(
+            node.rigid_body
+            or any(not constraint.mute for constraint in node.constraints)
+            or (held and (held.action or held.drivers or held.nla_tracks))
+        )
+
+    @classmethod
+    def _frame_tie(cls, node: Any) -> Optional[str]:
+        """Why *node*'s frame has to stay, but for what follows it, or ``None``."""
+        if cls._moves(node):
+            return "keyed, driven or constrained"
+        if not node.matrix_world.determinant():
+            return "flattened by its scale"
+        if node.instance_type != "NONE":
+            return "drawing something else too"
+        for modifier in node.modifiers:
+            group = getattr(modifier, "node_group", None)
+            if modifier.type not in cls._FRAMELESS and not (
+                group and group.name.startswith("Smooth by Angle")
+            ):
+                return f"with a modifier that goes by its frame ({modifier.name})"
+        return None
+
+    def _texture_tie(
+        self, node: Any, edit: int, reads: Dict[Any, int]
+    ) -> Optional[str]:
+        """Why *node* would be drawn otherwise after *edit* (:data:`_READS`), or ``None``:
+        by their UVs its textures never are.
+
+        Parameters:
+            reads: What each material goes by, kept from one node to the next.
+        """
+        for material in dict.fromkeys(slot.material for slot in node.material_slots):
+            if material is None:
+                continue
+            if material not in reads:
+                reads[material] = max(self._read_by_material(material), default=-1)
+            if reads[material] >= edit:
+                return f"with a texture that goes by its frame ({material.name})"
+        return None
+
+    @classmethod
+    def _read_by_material(cls, material: Any) -> Iterator[int]:
+        """What each node *material* draws with goes by (:data:`_READS`), those in its
+        groups too."""
+        from blendertk.core_utils._core_utils import CoreUtils
+
+        tree = CoreUtils.node_tree_of(material)
+        nodes = tree.nodes if tree else ()
+        todo = [node for node in nodes if node.type == "OUTPUT_MATERIAL"]
+        seen = set()
+        while todo:
+            node = todo.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            if node.type == "GROUP" and node.node_tree:
+                todo += [n for n in node.node_tree.nodes if n.type == "GROUP_OUTPUT"]
+            for link in (link for socket in node.inputs for link in socket.links):
+                todo.append(link.from_node)
+                kind = link.from_node.bl_idname, link.from_socket.identifier
+                if kind in cls._READS and not getattr(link.from_node, "object", None):
+                    yield cls._READS[kind]
+            vector = node.inputs.get("Vector") if node.bl_idname in cls._BOXED else None
+            if vector and vector.enabled and not vector.is_linked:
+                yield cls._TURNED
+            if node.type == "TANGENT" and node.direction_type == "RADIAL":
+                yield cls._TURNED
+            if node.type == "NORMAL_MAP" and node.space.endswith("OBJECT"):
+                yield cls._TURNED
+            if node.type == "VECT_TRANSFORM":
+                if "OBJECT" in (node.convert_from, node.convert_to):
+                    yield cls._MOVED if node.vector_type == "POINT" else cls._TURNED
+
+    def _whole_tie(
+        self, node: Any, shown: Dict[Any, bool], placed: Set[Any]
+    ) -> Optional[str]:
+        """Why *node* has to stay one and where it is in the tree, or ``None``.
+
+        Parameters:
+            shown: What the view layer holds, and whether it is visible.
+            placed: What an instanced collection draws elsewhere too.
+        """
+        if node not in shown:
+            return "in an excluded collection"
+        if not shown[node] or node.hide_render:
+            return "hidden"
+        if node in placed or len(node.users_scene) > 1:
+            return "standing in several places"
+        if any(getattr(node, n, value) != value for n, value in self._SETTINGS.items()):
+            return "own render settings"
+        if len(node.modifiers):
+            return "own modifiers"
+        own = NodeUtils.given_properties(node.keys()) - self._noted(node)
+        own -= AssemblyReconstructorBase.map_channels(own, node.get)
+        if own:
+            return f"own custom properties: {ptk.StrUtils.listed(sorted(own), 3)}"
+        if node.parent_type != "OBJECT":
+            return "standing beneath what moves"
+        while node.parent is not None:
+            node = node.parent
+            if self._moves(node) or node.type == "ARMATURE":
+                return "standing beneath what moves"
+        return None
+
+    @staticmethod
+    def _noted(node: Any) -> Set[str]:
+        """What this toolkit notes on *node*, where a freeze or this tool moved its frame
+        from, the mark of a group it made, and the settings add-ons register, which
+        Blender before 5.0 keeps among its custom properties."""
+        from blendertk.xform_utils._xform_utils import XformUtils
+
+        keys = XformUtils._bake_keys(), XformUtils._bake_keys(CANONICAL_BAKE_PREFIX)
+        return {ASSEMBLY_TAG_ATTR}.union(*keys, node.bl_rna.properties.keys())
+
+    @staticmethod
+    def _read_by_others(nodes: Iterable[Any]) -> Set[Any]:
+        """Those of *nodes* whose place something reads: a constraint, a driver or a
+        modifier of another object, a material's coordinates. Not the collections that
+        hold them, nor a child that only hangs beneath, nor what holds them for a record
+        (``HeldBlocks``)."""
+        import bpy
+
+        from blendertk.node_utils.held_blocks import HeldBlocks
+
+        holder = bpy.data.speakers.get((HeldBlocks.NAME, None))
+
+        def reads(user: Any, node: Any) -> bool:
+            if user == holder or isinstance(user, (bpy.types.Collection, bpy.types.Scene, bpy.types.Screen)):
+                return False
+            if isinstance(user, (bpy.types.WorkSpace, bpy.types.WindowManager)):
+                return False
+            if getattr(user, "parent", None) != node:
+                return user != node
+            held = user.animation_data
+            return bool(user.constraints or user.modifiers or (held and held.drivers))
+
+        users = bpy.data.user_map(subset=set(nodes))
+        return {n for n in nodes if any(reads(user, n) for user in users.get(n, ()))}
+
+    # ------------------------------------------------------------------ frames
+    @staticmethod
+    def _can_stand(node: Any, world: Any) -> bool:
+        """True when setting ``matrix_world`` places *node*, which nothing :meth:`ties`, at
+        *world*: its own location, rotation and scale make it. They hold no shear, which a
+        turn beneath an uneven scale, a parent's or its own, comes to."""
+        stood = node.matrix_world
+        local = (node.matrix_basis @ stood.inverted() @ world).to_3x3()
+        return ptk.MathUtils.max_axis_skew(local.col) < 1e-4
+
+    def center(self, node: Any, mesh: Any) -> None:
+        from blendertk.xform_utils._xform_utils import XformUtils
+
+        XformUtils.store_transforms(node, prefix=CANONICAL_BAKE_PREFIX)
+        world = node.matrix_world.copy()
+        world.translation = GeometryMatcher.HOST.world_points(node, mesh).mean(axis=0)
+        self._stand(node, mesh, world)
+
+    def turn(self, node: Any, mesh: Any, basis: Any) -> None:
+        """Not where that would shear it (:meth:`_can_stand`)."""
+        from mathutils import Matrix
+
+        stood = node.matrix_world
+        world = Matrix.LocRotScale(
+            stood.to_translation(), basis.to_quaternion(), stood.to_scale()
+        )
+        if not self._can_stand(node, world):
+            return
+        # Custom normals are in the object's own space, and would turn with it.
+        normals = self._custom_normals(node, mesh)
+        self._stand(node, mesh, world)
+        if normals is not None:
+            to_own = self._linear(node).T  # the inverse of what took them to the world
+            mesh.normals_split_custom_set(self._unit(normals @ to_own).tolist())
+
+    @staticmethod
+    def _stand(node: Any, mesh: Any, world: Any) -> None:
+        """Set *node*'s frame at *world*, *mesh* left where it is drawn."""
+        import bpy
+
+        mesh.transform(world.inverted() @ node.matrix_world)
+        node.matrix_world = world
+        bpy.context.view_layer.update()
+
+    @staticmethod
+    def _linear(node: Any) -> np.ndarray:
+        """What takes *node*'s directions to the world, for vectors written as rows."""
+        return GeometryMatcher.HOST.rows(node.matrix_world)[:3, :3]
+
+    @staticmethod
+    def _unit(vectors: np.ndarray) -> np.ndarray:
+        lengths = np.linalg.norm(vectors, axis=1, keepdims=True)
+        return vectors / np.where(lengths > 1e-12, lengths, 1.0)
+
+    def _custom_normals(self, node: Any, mesh: Any) -> Optional[np.ndarray]:
+        """The normal of each corner in the world, or ``None`` where none is set by hand:
+        the rest are worked out from the geometry."""
+        if not mesh.has_custom_normals:
+            return None
+        normals = GeometryMatcher.HOST.corner_normals(mesh)
+        return self._unit(normals @ np.linalg.inv(self._linear(node)).T)
+
+
+class AssemblyReconstructor(AssemblyReconstructorBase):
+    """pythontk's ``AssemblyReconstructorBase`` bound to
+    :class:`BlenderAssemblyReconstructorHost`."""
+
+    HOST = BlenderAssemblyReconstructorHost()

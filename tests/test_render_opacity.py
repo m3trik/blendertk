@@ -349,7 +349,7 @@ try:
     published = ptk.SceneRecords.VISIBILITY.load(DataNodes) or {}
     check(
         "refresh_export_metadata publishes the channel",
-        published.get("version") == RenderEffects.SCHEMA_VERSION == 3,
+        published.get("version") == RenderEffects.SCHEMA_VERSION == 4,
     )
     check(
         "the record holds its curves, no frame and no rate",
@@ -578,7 +578,7 @@ try:
     check(
         "a highlight's track is its color stops",
         t is not None
-        and set(t) <= {"node", "highlight_color", "highlight_color_dim"}
+        and set(t) <= {"node", "node_path", "highlight_color", "highlight_color_dim"}
         and t["highlight_color"] == [1.0, 0.0, 0.0],
         detail=repr(t),
     )
@@ -948,7 +948,7 @@ try:
         ["PreviewPulsed"], channel="opacity", keys=expected, fps=_fps
     )
     _previewed = _ptk.MeshConvert.record_curves(
-        overlay.get(_ptk.SceneRecords.VISIBILITY.key) or {}
+        _ptk.SceneRecords.VISIBILITY.without_ids(overlay.get(_ptk.SceneRecords.VISIBILITY.key) or {})
     ).get("", {})
     _planned = _previewed.get(("PreviewPulsed", "opacity")) or []
     check(
@@ -975,7 +975,7 @@ try:
         detail=f"{_faded}",
     )
 
-    # ---- render_effects v3 on a real export (mirror of mayatk's) -------------
+    # ---- render_effects on a real export (mirror of mayatk's) -------------
     # Two shots, one take each; a box fading out in the first and in again in
     # the second, a sphere pulsing, a cube switched off and on by hide_render.
     # Read back with ptk.FbxFile and in the GLB built from it. Added: 2026-11-05
@@ -1027,13 +1027,13 @@ try:
         detail=repr(_takes),
     )
     check(
-        "the FBX record is v3: its curves, and the highlight's color alone a track",
-        _record.get("version") == 3
+        "the FBX record is v4: its curves, and the highlight's color alone a track",
+        _record.get("version") == 4
         and set(_record) == {"version", "tracks", "curves"}
         and [t["node"] for t in _record["tracks"]] == ["glower"],
         detail=repr({k: v for k, v in _record.items() if k != "curves"}),
     )
-    _curves = ptk.MeshConvert.record_curves(_record)
+    _curves = ptk.MeshConvert.record_curves(ptk.SceneRecords.VISIBILITY.without_ids(_record))
     check(
         "every channel's curve is stated in each take",
         all(
@@ -1094,7 +1094,8 @@ try:
     )
     check(
         "the GLB carries the record verbatim and no transport node",
-        (_gltf.get("extras") or {}).get(ptk.SceneRecords.VISIBILITY.key) == _record
+        ptk.SceneRecords.VISIBILITY.without_ids((_gltf.get("extras") or {}).get(ptk.SceneRecords.VISIBILITY.key))
+        == ptk.SceneRecords.VISIBILITY.without_ids(_record)
         and not [n for n in _names.values() if n and "__" in n],
         detail=repr(sorted(n for n in _names.values() if n)),
     )
@@ -1145,7 +1146,7 @@ try:
     finally:
         _ShotStore.clear_active()
     _seen = _Build.seen
-    _stated = ptk.MeshConvert.record_curves(_seen.get("record") or {})
+    _stated = ptk.MeshConvert.record_curves(ptk.SceneRecords.VISIBILITY.without_ids(_seen.get("record") or {}))
     check(
         "an animation-off push writes no take and its record states each shot's curves",
         _pushed is not None
@@ -1654,7 +1655,7 @@ try:
         interpolation then on ITS point (``set_key`` restyles every point on
         the same rounded frame -- a subframe key's whole-frame neighbor too)."""
         for label, rec in records.items():
-            prop, index = RenderEffects._channel_slot(o, label)
+            prop, index = RenderEffects.channel_slot(o, label)
             if (
                 prop in RenderEffects.CHANNELS
                 or prop in RenderEffects.HIGHLIGHT_COLOR_STOPS.keys
@@ -1779,6 +1780,21 @@ try:
     bpy.context.collection.objects.link(_sub)
     _sub_keys = [[24, 0.0, "linear"], [24.5, 1.0, "step"], [25, 0.5, "smooth"]]
     RenderEffects.apply_channel_records(_sub, {"user_0": {"keys": _sub_keys}})
+    # Fixed 2026-12-22: any row of numbers went as a vector's X, Y and Z: two or four of them
+    # keyed two attributes too many in a .ma, the fourth of four none.
+    _row = bpy.data.objects.new("row", None)
+    bpy.context.scene.collection.objects.link(_row)
+    for _name, _held in (("foot pair", [0.5, 1.5]), ("quad", [1.0, 2.0, 3.0, 4.0]), ("aimed", [1.0, 2.0, 3.0])):
+        _row[_name] = _held
+        _row.keyframe_insert(f'["{_name}"]', index=len(_held) - 1, frame=1)
+    _said = RenderEffects.channel_records([_row])["row"]
+    check(
+        "channel_records: each number of a row is called as a .ma calls it",
+        {k: v["value"] for k, v in _said.items() if not k.startswith(("opacity", "highlight"))}
+        == {"foot_pair0": 0.5, "foot_pair1": 1.5, "quad0": 1.0, "quad1": 2.0, "quad2": 3.0, "quad3": 4.0, "aimedX": 1.0, "aimedY": 2.0, "aimedZ": 3.0}
+        and [RenderEffects.channel_slot(_row, k) for k in ("foot_pair1", "quad3", "aimedZ")] == [("foot pair", 1), ("quad", 3), ("aimed", 2)],
+        f"{_said}",
+    )
     _sub_interps = [
         k.interpolation
         for k in RenderEffects._fcurve(_sub, '["user_0"]').keyframe_points

@@ -169,24 +169,11 @@ try:
         usd_logger.removeHandler(warned)
     options = [m for m in warned.messages if "option" in m]
     check(
-        "usd_export options: another version's spelling unsaid, an unknown name warned once",
+        "usd_export options: an unknown name is warned once, the deliverable's own set never",
         len(options) == 1
         and "not_a_real_usd_option" in options[0]
-        and "export_textures" not in options[0]
-        and "visible_objects_only" not in options[0],
+        and not [name for name in UsdUtils.DELIVERABLE_EXPORT_OPTIONS if name in options[0]],
         options,
-    )
-    from blendertk.env_utils.usd import _UsdUtilsInternal
-
-    spelled = [
-        _UsdUtilsInternal._filter_op_options(bpy.ops.wm.usd_export, {"export_textures": value})
-        for value in (True, False)
-    ]
-    check(
-        "usd_export options: export_textures reaches 5.x as its texture mode",
-        bpy.app.version < (4, 2, 0)
-        or spelled == [{"export_textures_mode": "NEW"}, {"export_textures_mode": "KEEP"}],
-        spelled,
     )
 
     # ---- native .usdz export + spec verification via pythontk ---------------
@@ -271,10 +258,7 @@ try:
         )
     with open(os.path.join(obj_dir, "quad.mtl"), "w") as fh:
         fh.write("newmtl m\nmap_Kd quad_d.png\n")
-    png = bytes.fromhex(
-        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
-        "0000000d4944415478da63fccfc0f01f0005050202b8bcf3ed0000000049454e44ae426082"
-    )
+    png = ptk.ImgUtils.encode_png(bytes((255, 255, 255, 255)), 1, 1)
     with open(os.path.join(obj_dir, "quad_d.png"), "wb") as fh:
         fh.write(png)
 
@@ -737,6 +721,57 @@ try:
         )
     except ImportError:
         pass
+
+    # ---- each skinned mesh's prim, wherever the importer hung it -----------
+    # Red on 5.3: its importer hangs a skinned mesh under its armature, so where it hung no
+    # longer said its prim, and it lost its skinning method and what hid it.
+    def skins_file(path):
+        """Four skinned triangles and one plain, three of one name, each its own size."""
+        from pxr import Gf, Usd, UsdGeom, UsdSkel
+
+        stage = Usd.Stage.CreateNew(path)
+        for prim in ("/w", "/w/sr/geo", "/w/sr/geo/low", "/w/sr/rig"):
+            UsdGeom.Xform.Define(stage, prim)
+        UsdSkel.Root.Define(stage, "/w/sr")
+        rest = [Gf.Matrix4d(1.0)]
+        skeleton = UsdSkel.Skeleton.Define(stage, "/w/sr/rig/skel")
+        skeleton.CreateJointsAttr(["j"])
+        skeleton.CreateBindTransformsAttr(rest)
+        skeleton.CreateRestTransformsAttr(rest)
+        wide = {"/w/sr/geo/arm": 1, "/w/sr/geo/leg": 2, "/w/sr/geo/low/arm": 3, "/w/sr/rig/arm": 4, "/w/plain": 5}
+        for prim, width in wide.items():
+            mesh = UsdGeom.Mesh.Define(stage, prim)
+            mesh.CreatePointsAttr([(0, 0, 0), (width, 0, 0), (0, 1, 0)])
+            mesh.CreateFaceVertexCountsAttr([3])
+            mesh.CreateFaceVertexIndicesAttr([0, 1, 2])
+            if prim != "/w/plain":
+                binding = UsdSkel.BindingAPI.Apply(mesh.GetPrim())
+                binding.CreateSkeletonRel().SetTargets([skeleton.GetPath()])
+                binding.CreateJointIndicesPrimvar(False, 1).Set([0, 0, 0])
+                binding.CreateJointWeightsPrimvar(False, 1).Set([1.0, 1.0, 1.0])
+        UsdGeom.Imageable(stage.GetPrimAtPath("/w/sr/geo/leg")).MakeInvisible()
+        stage.SetDefaultPrim(stage.GetPrimAtPath("/w"))
+        stage.Save()
+        return wide
+
+    reset()
+    skins_path = os.path.join(tmp, "skins.usda")
+    wide = skins_file(skins_path)
+    landed = UsdUtils.import_scene(skins_path)
+    width_of = {o: round(max(v.co.x for v in o.data.vertices)) for o in landed if o.type == "MESH"}
+    told = UsdUtils.prim_paths(skins_path, landed)
+    check(
+        "each mesh of a USD is told its own prim, a skinned one too",
+        {told[o]: width for o, width in width_of.items()} == wide,
+        str({o.name: (told[o], width) for o, width in width_of.items()}),
+    )
+    check(
+        "...and the one it hides is hidden",
+        {told[o] for o in width_of if o.hide_render} == {"/w/sr/geo/leg"},
+        str([told[o] for o in width_of if o.hide_render]),
+    )
+    for landed_one in landed:
+        bpy.data.objects.remove(landed_one, do_unlink=True)
 
     # ---- a SKINNED, ANIMATED mesh: UV indices and the skinning method -------
     # Both were measured lost on a production module returning from Blender.
@@ -1476,6 +1511,61 @@ try:
         bpy.data.objects.remove(_o, do_unlink=True)
     _bare = _prims(UsdUtils.export(filepath=os.path.join(tmp, "carrier_bare.usda"), selection_only=False))
     check("carrier: the whole scene is written as without one", _whole == _bare, f"{_whole} != {_bare}")
+    # A file saved before the private records moved to the scene keeps them on an
+    # Empty, numbered where an import brought it: no USD holds one (2026-12-25).
+    _private = {_spec.key: "C:/a/private/folder" for _spec in ptk.SceneRecords.private()}
+    for _name in (_DataNodes.INTERNAL, f"{_DataNodes.INTERNAL}.001"):
+        _old = bpy.data.objects.new(_name, None)
+        bpy.context.scene.collection.objects.link(_old)
+        bpy.context.view_layer.update()  # its list holds the one removed until then
+        for _key, _text in _private.items():
+            _old[_key] = _text
+        for _label, _args in (("whole", {"selection_only": False}), ("named", {"objects": [_crate, _old]})):
+            _out = UsdUtils.export(filepath=os.path.join(tmp, "private.usda"), **_args)
+            with open(_out, encoding="utf-8") as _fh:
+                _text = _fh.read()
+            check(
+                f"carrier: no private record is in the USD ({_name}, {_label})",
+                "C:/a/private/folder" not in _text and any(p.endswith("/crate") for p in _prims(_out)),
+                [k for k in _private if k in _text],
+            )
+        # What a person grouped under one is theirs: it ships where it stands,
+        # the Empty with nothing said on it. Bug: it was left out, no word said.
+        _old.location, _old["theirs"] = (0.0, 5.0, 0.0), "said on the Empty"
+        _crate.parent = _old
+        bpy.context.view_layer.update()
+        _at = [round(v, 4) for v in _crate.matrix_world.translation]
+        for _label, _args in (
+            ("whole", {"selection_only": False}),
+            ("named", {"objects": [_crate]}),
+            ("animated", {"objects": [_crate], "export_animation": True, "frame_range": (1, 3)}),
+        ):
+            _out = UsdUtils.export(filepath=os.path.join(tmp, f"grouped_{_label}{_name[13:]}.usda"), **_args)
+            with open(_out, encoding="utf-8") as _fh:
+                _text = _fh.read()
+            _stage = _Usd.Stage.Open(_out)
+            _prim = next((p for p in _stage.Traverse() if p.GetName() == "crate"), None)
+            _to = _prim and _UsdGeom.Xformable(_prim).ComputeLocalToWorldTransform(1).ExtractTranslation()
+            # Y up, in the file: Blender's (x, y, z) is its (x, z, -y).
+            _to = _to and [round(v * _UsdGeom.GetStageMetersPerUnit(_stage), 4) + 0.0 for v in (_to[0], -_to[2], _to[1])]
+            check(
+                f"carrier: what is grouped under {_name} ships where it stands ({_label})",
+                _to == _at and "C:/a/private/folder" not in _text and "said on the Empty" not in _text,
+                (_to, _at, [k for k in _private if k in _text]),
+            )
+        _crate.parent = None
+        del _old["theirs"]
+        check(f"carrier: ...and {_name} is as it was", {k: _old.get(k) for k in _private} == _private)
+        bpy.data.objects.remove(_old, do_unlink=True)
+    # Nor the folder an older bake kept on a marker, which no write takes off a
+    # linked object.
+    _marker = '{"map": "crate.exr", "uv_set": "UVMap", "dir": "C:/a/private/folder"}'
+    _crate["lightmapInfo"] = _marker
+    with open(UsdUtils.export(filepath=os.path.join(tmp, "marker.usda"), selection_only=False), encoding="utf-8") as _fh:
+        _text = _fh.read()
+    check("a bake marker's folder is in no USD, the marker is", "private/folder" not in _text and "crate.exr" in _text)
+    check("...and the scene keeps it", _crate["lightmapInfo"] == _marker)
+    del _crate["lightmapInfo"]
 
     # The stage states the scene's unit and up axis: a box 1 x 1 x 2 m (tall on
     # Blender's Z) is that by extent x metersPerUnit, its tall edge on upAxis.

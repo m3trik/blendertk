@@ -4,6 +4,7 @@
 diagnostics.
 
 - ``CoreUtils``: the cross-cutting decorators and context helpers.
+- ``Fcurves``: an action's curves found, removed, read and written as host-free key curves.
 - ``Units``: Blender's lengths and angles, converted by the kind of value that holds them.
 - ``ScriptJobManager``: Blender's events, subscribed in one place.
 - ``Preview``: the tool panels' live preview.

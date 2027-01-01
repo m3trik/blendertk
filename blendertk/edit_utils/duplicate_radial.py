@@ -15,6 +15,7 @@ import pythontk as ptk
 from blendertk.core_utils._core_utils import CoreUtils
 from blendertk.edit_utils._edit_utils import EditUtils, _AXIS_INDEX
 from blendertk.edit_utils.naming._naming import Naming
+from blendertk.xform_utils._xform_utils import XformUtils
 
 
 class _DuplicateRadialInternal(object):
@@ -40,6 +41,7 @@ class DuplicateRadial(_DuplicateRadialInternal):
     wildcard-scanned onto the flat ``btk.*`` namespace)."""
 
     @staticmethod
+    @CoreUtils.undoable
     @CoreUtils._object_mode
     def duplicate_radial(
         objects,
@@ -54,7 +56,6 @@ class DuplicateRadial(_DuplicateRadialInternal):
         rotate=(0, 0, 0),
         scale=(1, 1, 1),
         pivot="object",
-        keep_original=False,
         instance=False,
         combine=False,
         suffix=True,
@@ -67,8 +68,13 @@ class DuplicateRadial(_DuplicateRadialInternal):
         A full 360° sweep drops the shared endpoint so the last copy doesn't stack on the
         first. The per-copy ``rotate`` / ``scale`` are applied in the source's local frame and
         ``translate`` ramps in world space, like Maya. ``combine`` joins the copies into one
-        mesh; otherwise they're grouped under an Empty (``<name>_array``). ``keep_original``
-        ``False`` removes the source once the pattern is built. ``suffix`` renames the finished
+        mesh; otherwise they're grouped under an Empty (``<name>_array``). The source is the
+        pattern's first position: it is placed there (where it already stands when the start
+        angle and the per-copy rotate, scale and translate leave it as it is) and
+        ``num_copies - 1`` copies fill the rest, so none stands on it and it is never removed,
+        reparented or joined, as ``DuplicateGrid`` takes the source as its first cell. One that a
+        lock, a key, a driver, a constraint or a library holds stays where it is, and is named: a
+        copy takes the first position too. ``suffix`` renames the finished
         copy/copies with a location-based suffix (``Naming.append_location_based_suffix``,
         alphabetical, ordered by distance from the source's origin), mirroring Maya. Returns
         ``{name: [copies]}``.
@@ -123,23 +129,27 @@ class DuplicateRadial(_DuplicateRadialInternal):
                 copies.append(dup)
 
             name = src.name
-            if not copies:  # num_copies <= 0: no-op, don't destroy the source
+            elsewhere = start_angle % 360 or any(rotate) or any(factor != 1 for factor in scale)
+            if copies and elsewhere and not XformUtils._stays_put(src):
+                print(f"[duplicate_radial] {name} is not moved to the first position: something holds it.")
+            elif copies:  # the source is the first position: it takes the first copy's place
+                first = copies.pop(0)
+                if elsewhere:
+                    src.matrix_world = first.matrix_world.copy()
+                data = first.data
+                bpy.data.objects.remove(first, do_unlink=True)
+                if data is not None and data.users == 0:  # don't leak an orphaned datablock
+                    bpy.data.batch_remove([data])
+            if not copies:  # one position (or none): the source's own, nothing to make
                 out[name] = []
                 continue
-            if not keep_original:
-                data = src.data
-                bpy.data.objects.remove(src, do_unlink=True)
-                if (
-                    data is not None and data.users == 0
-                ):  # don't leak an orphaned datablock
-                    bpy.data.batch_remove([data])
-            if combine:
+            if combine and len(copies) > 1:
                 copies = [EditUtils._join_copies(copies, f"{name}_array")]
             else:
                 EditUtils._group_under_empty(copies, f"{name}_array")
             if suffix:
                 Naming.append_location_based_suffix(
-                    copies, first_obj_as_ref=True, alphabetical=True
+                    copies, first_obj_as_ref=src, alphabetical=True
                 )
             out[name] = copies
         bpy.context.view_layer.update()

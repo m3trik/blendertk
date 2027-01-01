@@ -10,9 +10,11 @@ requested editor — the closest Blender-idiomatic match to "open the X editor".
 ``import bpy`` is deferred into the call bodies (no import side effects).
 """
 
+from typing import Callable, Dict
+
 from blendertk.core_utils._core_utils import CoreUtils
 
-# Friendly editor name -> Area.ui_type enum (Blender 4.x/5.x).
+# Friendly editor name -> Area.ui_type enum.
 EDITOR_TYPES = {
     "3D Viewport": "VIEW_3D",
     "Image Editor": "IMAGE_EDITOR",
@@ -720,7 +722,7 @@ class UiUtils(_UiUtilsInternal):
     def get_operator(idname):
         """The ``bpy.ops`` callable for a dotted operator id (``"wm.link"``), or None
         when no such operator is registered in this Blender (an add-on's that is off,
-        one a newer Blender removed: Collada left in 5.0). The operator analog of
+        one a newer Blender removed). The operator analog of
         :func:`menu_exists`.
 
         ``bpy.ops.<group>.<name>`` resolves for ANY name -- the callable fails only
@@ -862,6 +864,24 @@ class UiUtils(_UiUtilsInternal):
             (name for name, (known, _) in cls._TOOLS.items() if known == idname), idname
         )
 
+    #: Link action -> ``handler(params, logger) -> bool``: what a part above
+    #: these utilities adds to :meth:`dispatch_log_link`, registered by the
+    #: composition root (BlenderUiHandler: the WebXR preview's ``preview``), so
+    #: they name none of those parts.
+    _LINK_ACTIONS: Dict[str, Callable] = {}
+
+    @staticmethod
+    def register_link_action(action: str, handler: Callable) -> None:
+        """Have :meth:`dispatch_log_link` hand ``action://<action>`` links to *handler*.
+
+        Parameters:
+            action: The link's verb (its host part).
+            handler: ``handler(params, logger) -> bool``; *params* is the
+                link's query, parsed (``urllib.parse.parse_qs``). Replaces
+                any handler registered for the action before.
+        """
+        UiUtils._LINK_ACTIONS[action] = handler
+
     @staticmethod
     def dispatch_log_link(url, logger=None) -> bool:
         """Handle ``action://`` links emitted by ``logger.log_link()`` in a QTextBrowser.
@@ -872,8 +892,9 @@ class UiUtils(_UiUtilsInternal):
         Supported actions:
             ``open``   — open *path* (file or directory) in the OS shell.
                          Accepts ``?path=`` (canonical) or ``?filepath=`` (legacy).
-            ``preview`` — show the ``.glb`` at *path* in the WebXR preview
-                         (``WebXrPreview.preview_file``: the panel's own server and tab).
+            ``<added>`` — each action :meth:`register_link_action` added
+                         (``preview``: the WebXR preview's, wired by the UI
+                         handler).
             ``select`` — select *node* (an object name, or a hierarchy path such as
                          ``Grp|Child`` -- mayatk's DAG-path form -- whose leaf is one) in
                          the viewport, making it active.
@@ -913,13 +934,9 @@ class UiUtils(_UiUtilsInternal):
                 return False
             return True
 
-        if action == "preview":
-            path = params.get("path", [""])[0]
-            if not path:
-                return False
-            from blendertk.env_utils.webxr_preview import WebXrPreview
-
-            return WebXrPreview().preview_file(path, logger=logger)
+        handler = UiUtils._LINK_ACTIONS.get(action)
+        if handler is not None:
+            return bool(handler(params, logger))
 
         # Node-based actions need bpy; defer the import so the ``open`` branch above stays usable
         # in non-Blender contexts.
@@ -1076,18 +1093,11 @@ class UiUtils(_UiUtilsInternal):
             The new object.
 
         Raises:
-            RuntimeError: This Blender has no Grease Pencil operator, or refused it.
+            RuntimeError: Blender refused it.
         """
-        # Blender 4.3 renamed the operator; the older name stays for 4.2.
-        op = UiUtils.get_operator("object.grease_pencil_add") or UiUtils.get_operator(
-            "object.gpencil_add"
-        )
-        if op is None:
-            raise RuntimeError("Grease Pencil is not available in this Blender version.")
+        import bpy
+
         CoreUtils.ensure_object_mode()
         with CoreUtils.window_context_override():
-            try:
-                op(type="EMPTY")
-            except (RuntimeError, TypeError) as error:
-                raise RuntimeError(str(error)) from error
+            bpy.ops.object.grease_pencil_add(type="EMPTY")
         return CoreUtils.active_object()

@@ -529,10 +529,7 @@ class TextureBaker(ptk.LoggingMixin):
             data = bpy.data.cameras.new("bake_panorama")
             stack.callback(bpy.data.cameras.remove, data)
             data.type = "PANO"
-            if hasattr(data, "panorama_type"):
-                data.panorama_type = "EQUIRECTANGULAR"
-            else:  # Blender < 4.0 kept it on the Cycles settings
-                data.cycles.panorama_type = "EQUIRECTANGULAR"
+            data.panorama_type = "EQUIRECTANGULAR"
             data.clip_start = 0.001
             camera = bpy.data.objects.new("bake_panorama", data)
             stack.callback(bpy.data.objects.remove, camera, do_unlink=True)
@@ -562,9 +559,9 @@ class TextureBaker(ptk.LoggingMixin):
                 use_file_extension=True,
                 filepath=staged,
             )
-            # ``media_type`` leads: Blender 5.x offers only the file formats its
+            # ``media_type`` leads: Blender offers only the file formats its
             # media type allows, so a scene saved with Video or Multi-Layer EXR
-            # output refused OPEN_EXR (4.x has none; skipped).
+            # output refused OPEN_EXR.
             pin(
                 render.image_settings,
                 media_type="IMAGE",
@@ -831,7 +828,7 @@ class TextureBaker(ptk.LoggingMixin):
         scene = bpy.context.scene
         done: Dict[str, str] = {}
         try:
-            with cls._denoise_session(scene, gpu=gpu) as image_node:
+            with cls._denoise_session(scene) as image_node:
                 for path, output in pairs:
                     written = cls._denoise_one(scene, image_node, path, output, gpu=gpu)
                     if written:
@@ -840,18 +837,6 @@ class TextureBaker(ptk.LoggingMixin):
             cls.logger.warning("Denoise unavailable (%s); keeping the raw bake(s).", error)
         return done
 
-    #: Compositor surfaces, newest first. Blender 5.x moved the scene compositor to
-    #: ``scene.compositing_node_group`` -- a real node *group*, terminating in a
-    #: ``NodeGroupOutput`` fed by an interface socket, with ``CompositorNodeComposite``
-    #: gone entirely. 4.x is ``scene.use_nodes`` + ``scene.node_tree`` + a
-    #: ``CompositorNodeComposite``. blendertk supports both, and probing the attribute
-    #: is the only honest test: assigning the 5.x property on 4.x raises, which is how
-    #: the biggest quality lever in this module came to be silently dead there.
-    _COMPOSITOR_GROUP_ATTR: str = "compositing_node_group"
-
-    #: Where the compositor's Denoise node runs (Blender 4.2+; older builds have
-    #: no such setting and the denoise simply stays where the scene left it).
-    _DENOISE_DEVICE_ATTR: str = "compositor_denoise_device"
     #: Smallest map (texels) worth denoising on the GPU. Measured: a 1024 map
     #: takes 0.25 s on the GPU vs 1.3 s on the CPU, but a 135x138 atlas tile
     #: takes 0.09 s on the GPU vs 0.047 s on the CPU -- the GPU pays ~0.085 s per
@@ -860,35 +845,29 @@ class TextureBaker(ptk.LoggingMixin):
 
     @classmethod
     @contextlib.contextmanager
-    def _denoise_session(cls, scene, gpu: Optional[bool] = None):
-        """Own the compositor graph + render settings for a run of denoises.
+    def _denoise_session(cls, scene):
+        """Own the compositor graph + render settings for a run of denoises: a
+        node group of its own, terminating in a ``NodeGroupOutput`` fed by an
+        interface socket, in the place of the scene's.
 
         Yields the graph's ``CompositorNodeImage``, whose ``.image`` each pass
-        swaps; restores every setting it pinned, and removes every node it
-        added, on any exit. *gpu* pins the denoise device (see
-        :meth:`denoise_images`); the compositor itself stays on the CPU -- its
-        GPU path measured a 3 s first-run shader compile for no gain on the
-        denoise, which is the only node in the graph.
+        swaps; restores every setting it pinned, and removes the group, on any
+        exit. The compositor itself stays on the CPU -- its GPU path measured
+        a 3 s first-run shader compile for no gain on the denoise, which is the
+        only node in the graph.
         """
         import bpy
 
-        modern = hasattr(scene, cls._COMPOSITOR_GROUP_ATTR)
-        pin_device = gpu is not None and hasattr(scene.render, cls._DENOISE_DEVICE_ATTR)
         prior = {
-            "denoise_device": getattr(scene.render, cls._DENOISE_DEVICE_ATTR, None)
-            if pin_device
-            else None,
-            "group": getattr(scene, cls._COMPOSITOR_GROUP_ATTR, None)
-            if modern
-            else None,
-            "use_nodes": None if modern else scene.use_nodes,
+            "denoise_device": scene.render.compositor_denoise_device,
+            "group": scene.compositing_node_group,
             "engine": scene.render.engine,
             "filepath": scene.render.filepath,
-            # Pinned before the format and put back before it: Blender 5.x offers
+            # Pinned before the format and put back before it: Blender offers
             # only the file_format values its media type allows, so a scene saved
             # with Video or Multi-Layer EXR output refused OPEN_EXR and every map
-            # kept its raw bake. None on 4.x, which has no media_type.
-            "media_type": getattr(scene.render.image_settings, "media_type", None),
+            # kept its raw bake.
+            "media_type": scene.render.image_settings.media_type,
             "format": scene.render.image_settings.file_format,
             "depth": scene.render.image_settings.color_depth,
             "color_mode": scene.render.image_settings.color_mode,
@@ -905,46 +884,21 @@ class TextureBaker(ptk.LoggingMixin):
             "use_stamp": scene.render.use_stamp,
             "use_border": scene.render.use_border,
         }
-        tree = (
-            bpy.data.node_groups.new("btk_denoise", "CompositorNodeTree")
-            if modern
-            else None
-        )
-        added: List[Any] = []
-        muted: List[Any] = []
+        tree = bpy.data.node_groups.new("btk_denoise", "CompositorNodeTree")
         try:
-            if modern:
-                tree.interface.new_socket(
-                    "Image", in_out="OUTPUT", socket_type="NodeSocketColor"
-                )
-                image_node = tree.nodes.new("CompositorNodeImage")
-                denoise = tree.nodes.new("CompositorNodeDenoise")
-                output_node = tree.nodes.new("NodeGroupOutput")
-                tree.links.new(image_node.outputs["Image"], denoise.inputs["Image"])
-                tree.links.new(denoise.outputs["Image"], output_node.inputs[0])
-                setattr(scene, cls._COMPOSITOR_GROUP_ATTR, tree)
-            else:  # Blender 4.x: the scene's own node tree, terminating in Composite
-                # ADDITIVE, never a clear: this is the user's own compositor
-                # graph, not a scratch group, and wiping it to make room for
-                # three nodes would destroy work a bake has no business
-                # touching. Any existing Composite is muted for the duration so
-                # ours is the one output, and only what we added is removed.
-                scene.use_nodes = True
-                tree = scene.node_tree
-                muted = [n for n in tree.nodes if n.type == "COMPOSITE" and not n.mute]
-                for node in muted:
-                    node.mute = True
-                image_node = tree.nodes.new("CompositorNodeImage")
-                denoise = tree.nodes.new("CompositorNodeDenoise")
-                output_node = tree.nodes.new("CompositorNodeComposite")
-                added = [image_node, denoise, output_node]
-                tree.links.new(image_node.outputs["Image"], denoise.inputs["Image"])
-                tree.links.new(denoise.outputs["Image"], output_node.inputs["Image"])
+            tree.interface.new_socket(
+                "Image", in_out="OUTPUT", socket_type="NodeSocketColor"
+            )
+            image_node = tree.nodes.new("CompositorNodeImage")
+            denoise = tree.nodes.new("CompositorNodeDenoise")
+            output_node = tree.nodes.new("NodeGroupOutput")
+            tree.links.new(image_node.outputs["Image"], denoise.inputs["Image"])
+            tree.links.new(denoise.outputs["Image"], output_node.inputs[0])
+            scene.compositing_node_group = tree
             # Workbench: the compositor is the point, the 3D render is a formality.
             scene.render.engine = "BLENDER_WORKBENCH"
             scene.render.resolution_percentage = 100
-            if prior["media_type"] is not None:
-                scene.render.image_settings.media_type = "IMAGE"
+            scene.render.image_settings.media_type = "IMAGE"
             scene.render.image_settings.file_format = "OPEN_EXR"
             scene.render.image_settings.color_depth = "32"
             scene.render.image_settings.color_mode = "RGBA"
@@ -959,36 +913,12 @@ class TextureBaker(ptk.LoggingMixin):
             scene.view_settings.view_transform = "Standard"
             yield image_node
         finally:
-            if pin_device:
-                try:
-                    setattr(
-                        scene.render, cls._DENOISE_DEVICE_ATTR, prior["denoise_device"]
-                    )
-                except (AttributeError, TypeError):
-                    pass
-            if modern:
-                try:
-                    setattr(scene, cls._COMPOSITOR_GROUP_ATTR, prior["group"])
-                except (AttributeError, TypeError):  # older/newer compositor surface
-                    pass
-                if tree is not None:
-                    bpy.data.node_groups.remove(tree)
-            else:
-                for node in added:
-                    try:
-                        tree.nodes.remove(node)
-                    except (ReferenceError, RuntimeError):
-                        pass
-                for node in muted:
-                    try:
-                        node.mute = False
-                    except (ReferenceError, RuntimeError):
-                        pass
-                scene.use_nodes = prior["use_nodes"]
+            scene.render.compositor_denoise_device = prior["denoise_device"]
+            scene.compositing_node_group = prior["group"]
+            bpy.data.node_groups.remove(tree)
             scene.render.engine = prior["engine"]
             scene.render.filepath = prior["filepath"]
-            if prior["media_type"] is not None:
-                scene.render.image_settings.media_type = prior["media_type"]
+            scene.render.image_settings.media_type = prior["media_type"]
             scene.render.image_settings.file_format = prior["format"]
             scene.render.image_settings.color_depth = prior["depth"]
             scene.render.image_settings.color_mode = prior["color_mode"]
@@ -1025,8 +955,8 @@ class TextureBaker(ptk.LoggingMixin):
             source = bpy.data.images.load(os.path.abspath(path))
             width, height = source.size
             device = cls._denoise_device(gpu, width * height)
-            if device is not None and hasattr(scene.render, cls._DENOISE_DEVICE_ATTR):
-                setattr(scene.render, cls._DENOISE_DEVICE_ATTR, device)
+            if device is not None:
+                scene.render.compositor_denoise_device = device
             image_node.image = source
             scene.render.resolution_x = width
             scene.render.resolution_y = height

@@ -7,6 +7,7 @@ instance instead: pythontk's ``test_session_operation_host.py``). Mirror of maya
 
 Run: blender --background --factory-startup --python blendertk/tests/test_blender_scene_files.py
 """
+import importlib.util
 import os
 import sys
 import traceback
@@ -14,7 +15,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MONO = os.path.dirname(REPO)
-for p in (REPO, os.path.join(MONO, "pythontk")):
+for p in (REPO, os.path.join(MONO, "pythontk"), os.path.join(MONO, "uitk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -29,7 +30,7 @@ try:
     import bpy
     import pythontk as ptk
     import blendertk.operations as declarations
-    from blendertk.env_utils.blender_scene_files import BlenderSceneFiles
+    from blendertk.env_utils.blender_scene_files import BlenderSceneFiles, BlenderWindowSceneFiles
 
     problems = ptk.OperationProvider.problems(declarations.__name__)
     check("the committed catalog is current and within the rules", not problems, problems)
@@ -65,6 +66,67 @@ try:
         "the saved file holds the new name",
         "M_new" in bpy.data.materials and "M_old" not in bpy.data.materials,
     )
+
+    # The same operation, as a program calls it: a value back, an error as text.
+    found = BlenderSceneFiles.find_blender()
+    check("a Blender is found on this computer", bool(found) and os.path.isfile(found), found)
+    here = BlenderSceneFiles.operation_host(bpy.app.binary_path, timeout=300)
+    done = ptk.PythonConsole.run_in(
+        here, "import bpy\nsorted(m.name for m in bpy.data.materials)", [scene], host="blender"
+    )
+    check("code reads the file it is given", done.ok and done.result["value"] == ["M_new"], done.error or done.result)
+    done = ptk.PythonConsole.run_in(here, "raise ValueError('no such part')", host="blender")
+    check(
+        "an error comes back as its traceback, not raised",
+        not done.ok and "ValueError: no such part" in (done.error or ""),
+        done.error,
+    )
+
+    # The whole Blender, window and all, hidden: a viewport drawn and read, nothing of the person's written.
+    shown = BlenderWindowSceneFiles.operation_host(show=True)
+    check("a windowed Blender is hidden unless someone asks to see it",
+          BlenderWindowSceneFiles.operation_host().hidden and not shown.hidden)
+    shot, config = os.path.join(store.dir_path(), "window.png"), bpy.utils.user_resource("CONFIG")
+    code = (
+        "import bpy, os\n"
+        "window = bpy.context.window_manager.windows[0]\n"
+        "with bpy.context.temp_override(window=window):\n"
+        "    bpy.ops.wm.redraw_timer(type='DRAW_WIN_SWAP', iterations=1)\n"
+        f"    bpy.ops.screen.screenshot(filepath={shot!r})\n"
+        "print('drawn')\n"
+        "[bpy.app.background, 'VIEW_3D' in [a.type for a in window.screen.areas], sorted(m.name for m in bpy.data.materials),"
+        " bpy.utils.user_resource('CONFIG'), bpy.app.tempdir]"
+    )
+    heard = []
+    window = BlenderWindowSceneFiles.operation_host(bpy.app.binary_path, timeout=300, on_output=heard.append)
+    if ptk.AppLauncher.can_hide():
+        done = ptk.PythonConsole.run_in(window, code, [scene], host="blender")
+        check("code works in a window that draws", done.ok and os.path.getsize(shot) > 0, done.error)
+        background, view, materials, folder, temp = (done.result or {}).get("value") or [None] * 5
+        check("it is a whole Blender with a viewport, on the file it is given",
+              (background, view, materials) == (False, True, ["M_new"]), done.result)
+        check("its configuration is not the person's", folder and os.path.normcase(folder) != os.path.normcase(config), folder)
+        check("what it prints is heard as it comes", "drawn\n" in heard, heard)
+        check("it leaves no temp folder behind", temp and not os.path.exists(temp), temp)
+        done = ptk.PythonConsole.run_in(window, "raise ValueError('no such part')", host="blender")
+        check("a windowed run's error comes back too", "ValueError: no such part" in (done.error or ""), done.error)
+    else:
+        lines.append("SKIP a windowed Blender: this platform hides no window")
+
+    code = (
+        "from qtpy import QtWidgets\nfrom uitk.testing import PanelStage\n"
+        "with PanelStage.open(lambda: QtWidgets.QPushButton('Go')) as stage:\n"
+        "    stage.click('Go')\n    path = stage.picture()\npath"
+    )
+    if importlib.util.find_spec("qtpy"):  # Blender ships no Qt: its menu installs one
+        done = catalog.run("blender.python.exec", {"code": code}, apply=True)
+        check(
+            "a panel opens in it unseen and hands back its picture",
+            done.ok and os.path.isfile(done.result["value"]),
+            (done.error or "")[-400:].replace("\n", " / "),
+        )
+    else:
+        lines.append("SKIP a panel opens in it unseen: this Blender has no qtpy")
 
     # What a kept instance holds: background Blender's is_dirty is never set by
     # a data-API edit and never cleared by a save once set, so the class keeps it.

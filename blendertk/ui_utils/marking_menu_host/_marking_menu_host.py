@@ -55,6 +55,9 @@ class BlenderMarkingMenuHost(PureMarkingMenuHost, ptk.LoggingMixin):
     #: Blender startup scripts run before the UI has settled; the Qt host needs a beat.
     START_DELAY = 0.5
 
+    #: The oldest Blender blendertk runs in.
+    _MIN_BLENDER = (5, 1, 0)
+
     @property
     def ui_handler(self):
         """``BlenderUiHandler``: wraps Blender's native menus, shows the tool windows."""
@@ -70,9 +73,20 @@ class BlenderMarkingMenuHost(PureMarkingMenuHost, ptk.LoggingMixin):
             app (str): The application it is stood up for (tentacle: ``"tentacle"``), which
                 names its env vars, its qt_deps folder and its messages (:class:`HostedApp`);
                 ``None`` keeps the name already set.
+
+        Raises:
+            ImportError: This Blender is older than blendertk supports. :meth:`defer` shows it.
         """
+        import bpy
+
         if app:
             HostedApp.name = app
+        if bpy.app.version < self._MIN_BLENDER:
+            raise ImportError(
+                f"{HostedApp.label()} needs Blender {self._MIN_BLENDER[0]}."
+                f"{self._MIN_BLENDER[1]} or later. This is Blender "
+                f"{'.'.join(map(str, bpy.app.version))}."
+            )
         QtBootstrap.ensure_qt()
         app = QtRuntime.ensure_qapp()
         QtRuntime.ensure_widget(app)
@@ -330,9 +344,6 @@ class BlenderMarkingMenuHost(PureMarkingMenuHost, ptk.LoggingMixin):
         # ExecutionMonitor spawns the slots' spinner and over-threshold dialog as
         # subprocesses, so the interpreter it uses has to be a real python: hand it
         # Blender's bundled one rather than relying on its ``sys.executable`` fallback.
-        # On 5.1 that fallback happens to be correct (``sys.executable`` is
-        # ``<prefix>/bin/python.exe``), but blendertk supports 4.x, where it was the
-        # Blender binary. Pinning it explicitly costs nothing and cannot regress.
         try:
             from blendertk.env_utils._env_utils import EnvUtils
 

@@ -291,8 +291,8 @@ try:
     # --- the scene-source family has one owner -----------------------------------------------
     # EnvUtils' copies forwarded to DataNodes, except set_scene_source, which also armed the
     # twin's save -- and the flat btk.set_scene_source reached the record-only DataNodes one
-    # by module order. DataNodes owns all six (consolidated 2026-10-25; EnvUtils' retired
-    # doors removed 2026-11-26).
+    # by module order. One owner since 2026-10-25: DataNodes, and since 2026-12-23 the store
+    # base it inherits them from, so no flat name either.
     for name in (
         "set_scene_source",
         "scene_source",
@@ -301,7 +301,11 @@ try:
         "scene_source_images_dir",
         "twin_save_target",
     ):
-        check(f"btk.{name} is DataNodes'", getattr(btk, name) == getattr(btk.DataNodes, name))
+        check(
+            f"DataNodes.{name} is the store base's",
+            getattr(btk.DataNodes, name).__func__ is getattr(ptk.SceneStoreBase, name).__func__,
+        )
+        check(f"btk.{name} is gone", not hasattr(btk, name))
         check(f"EnvUtils.{name} is gone", not hasattr(btk.EnvUtils, name))
 
     # --- bpy-dependent integration (skipped under the .venv) ---------------------------------

@@ -22,11 +22,14 @@ installed)::
     .venv/Scripts/python.exe blendertk/tests/test_run_tests.py
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -272,9 +275,13 @@ class TestChildSettingsSandbox(unittest.TestCase):
     """
 
     PROBE = r"""
-import json, os
+import json, os, sys
 
-report = {"presets": os.environ.get("UITK_PRESETS_ROOT")}
+files = getattr(sys.modules.get("pythontk"), "FileUtils", None)
+report = {
+    "presets": os.environ.get("UITK_PRESETS_ROOT"),
+    "trash": bool(files and files.can_trash(os.path.abspath(__file__))),
+}
 try:
     from qtpy import QtCore
 except ImportError:  # no binding in this host: no QSettings store to reach
@@ -331,6 +338,8 @@ print("===RESULT: PASS=== (1/1)")
             report = self._run(**kwargs)
             with self.subTest(host=label, store="presets"):
                 self._assert_inside_root(report["presets"], "the presets root")
+            with self.subTest(host=label, store="trash"):
+                self.assertFalse(report["trash"], "the machine's own Recycle Bin")
             if report["qt"]:
                 probed_qsettings.append(label)
                 with self.subTest(host=label, store="QSettings"):
@@ -591,13 +600,112 @@ class TestReuseRunsSuitesInAKeptBlender(unittest.TestCase):
         self.assertNotEqual(mine.session, theirs.session)
 
 
+class TestQtOnlyInterpreter(unittest.TestCase):
+    """A Qt-only suite runs in the workspace's ``.venv``, or, where there is none
+    (a machine the repos were sent to), in the Python running this when it has Qt."""
+
+    def _found(self, bindings):
+        with mock.patch.object(run_tests, "PACKAGE_ROOT", Path(HERE, "no_workspace", "blendertk")):
+            with mock.patch.object(
+                run_tests.importlib.util, "find_spec", side_effect=lambda name: bindings.get(name)
+            ):
+                return run_tests.find_venv_python()
+
+    def test_without_a_venv_this_python_runs_them_when_it_has_qt(self):
+        self.assertEqual(self._found({"PySide6": object(), "qtpy": object()}), sys.executable)
+
+    def test_without_either_they_are_skipped(self):
+        self.assertIsNone(self._found({"PySide6": None, "qtpy": object()}))
+
+
+class TestSuiteVerdict(unittest.TestCase):
+    """``report_suite``: a check is a test method, whatever its subtests did."""
+
+    def _verdict(self, **members):
+        """What the runner reads of a suite of one class: (passed, ok, failed, skipped)."""
+        module = types.ModuleType("suite_under_test")
+        module.Suite = type("Suite", (unittest.TestCase,), members)
+        said = io.StringIO()
+        with mock.patch.dict(sys.modules, {module.__name__: module}), mock.patch.object(
+            sys, "argv", ["blender", "--python", "suite.py"]
+        ), contextlib.redirect_stdout(said), contextlib.redirect_stderr(io.StringIO()):
+            passed = run_tests.report_suite(module.__name__)
+            runner = run_tests.BlenderTestRunner(blender="blender.exe")
+            verdict = runner._verdict(Path("suite.py"), said.getvalue().splitlines(), "")
+        self.assertEqual(passed, verdict[0])
+        return verdict
+
+    @staticmethod
+    def _subtests(*does):
+        """A test of one subtest for each of *does*."""
+
+        def test(self):
+            for number, do in enumerate(does):
+                with self.subTest(number=number):
+                    do(self)
+
+        return test
+
+    @staticmethod
+    def _passes(test):
+        test.assertTrue(True)
+
+    @staticmethod
+    def _skips(test):
+        test.skipTest("not here")
+
+    @staticmethod
+    def _fails(test):
+        test.fail("no")
+
+    def test_a_skipped_subtest_leaves_its_test_a_test_that_ran(self):
+        ran = self._subtests(self._skips, self._passes)
+        self.assertEqual(self._verdict(test_a=ran), (True, 1, 0, False))
+
+    def test_a_skipped_test_leaves_the_tally(self):
+        self.assertEqual(
+            self._verdict(test_a=self._skips, test_b=self._passes), (True, 1, 0, False)
+        )
+
+    def test_a_suite_that_skipped_every_test_is_skipped(self):
+        self.assertEqual(self._verdict(test_a=self._skips), (True, 0, 0, True))
+
+    def test_two_failed_subtests_fail_their_test_once(self):
+        failed = self._subtests(self._fails, self._fails, self._passes)
+        self.assertEqual(
+            self._verdict(test_a=failed, test_b=self._passes), (False, 1, 1, False)
+        )
+
+    def test_a_test_that_failed_a_subtest_and_then_skipped_failed(self):
+        def failed(test):
+            with test.subTest():
+                test.fail("no")
+            test.skipTest("the rest")
+
+        self.assertEqual(self._verdict(test_a=failed), (False, 0, 1, False))
+
+    def test_a_class_that_could_not_be_set_up_is_one_failure(self):
+        def broken(cls):
+            raise RuntimeError("no fixture")
+
+        self.assertEqual(
+            self._verdict(setUpClass=classmethod(broken), test_a=self._passes),
+            (False, 0, 1, False),
+        )
+
+    def test_a_suite_that_gives_no_verdict_is_told_so(self):
+        # Two suites printed 179 of 179 OK and no result line: reported as 179/180, the one
+        # that "failed" named nowhere.
+        runner, told = run_tests.BlenderTestRunner(blender="blender.exe"), io.StringIO()
+        with contextlib.redirect_stdout(told):
+            verdict = runner._verdict(Path("suite.py"), ["OK   one", "OK   two"], "")
+        self.assertEqual(verdict, (False, 2, 1, False))
+        self.assertIn("===RESULT", told.getvalue())
+
+    def test_a_test_that_passed_against_its_word_failed(self):
+        against = unittest.expectedFailure(self._subtests(self._passes))
+        self.assertEqual(self._verdict(test_a=against), (False, 0, 1, False))
+
+
 if __name__ == "__main__":
-    argv = [sys.argv[0]] + (
-        sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
-    )
-    result = unittest.main(argv=argv, exit=False, verbosity=2).result
-    passed = result.testsRun - len(result.failures) - len(result.errors)
-    print(
-        f"===RESULT: {'PASS' if result.wasSuccessful() else 'FAIL'}=== ({passed}/{result.testsRun})"
-    )
-    sys.exit(0 if result.wasSuccessful() else 1)
+    sys.exit(not run_tests.report_suite(__name__))

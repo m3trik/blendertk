@@ -2,6 +2,7 @@
 test_lods. Run: blender --background --factory-startup --python blendertk/tests/test_lods.py
 """
 
+import math
 import sys
 import os
 import traceback
@@ -9,7 +10,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MONO = os.path.dirname(REPO)
-for p in (REPO, os.path.join(MONO, "pythontk")):
+for p in (HERE, REPO, os.path.join(MONO, "pythontk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -24,8 +25,10 @@ def check(name, cond, detail=""):
 
 try:
     import bpy
+    import numpy as np
     import blendertk as btk
     import pythontk as ptk
+    from scene_states import gridded_drum, look_off
 
     def reset():
         bpy.ops.object.select_all(action="DESELECT")
@@ -34,6 +37,56 @@ try:
 
     def tris(o):
         return sum(len(p.vertices) - 2 for p in o.data.polygons)
+
+    # every level holds the whole shape check, not the distance alone
+    import bmesh
+
+    reset()
+    box = bmesh.new()
+    bmesh.ops.create_cube(box, size=2)
+    bmesh.ops.subdivide_edges(box, edges=box.edges[:], cuts=11, use_grid_fill=True)
+    data = bpy.data.meshes.new("box")
+    box.to_mesh(data)
+    box.free()
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new("box", data))
+    bpy.ops.mesh.primitive_torus_add(major_segments=30, minor_segments=20)
+    bpy.context.active_object.name = "ring"
+    for name in ("box", "ring"):
+        (group,) = btk.LodUtils.generate([bpy.data.objects[name]])
+        lod0, *lower = sorted(group.children, key=lambda o: o.name)
+        shape = btk.Components.get_shape_check(lod0)
+        issues = [i.message for o in lower for i in btk.Components.compare_shape(o, shape).issues]
+        check(f"every level of the {name} holds the whole check", lower and not issues, issues)
+
+    # a triangle with no width is flipped away, but for a UV seam
+    corners = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0.5, 0.5, 0)]
+    rows = [(0, 4, 2), (0, 2, 3), (0, 1, 4), (1, 2, 4)]
+    square = bpy.data.meshes.new("square")
+    square.from_pydata(corners[:4], [], [(0, 1, 2, 3)])
+    square = bpy.data.objects.new("square", square)
+    bpy.context.scene.collection.objects.link(square)
+    shape = btk.Components.get_shape_check(square)
+    for seam in (False, True):
+        data = bpy.data.meshes.new("cut")
+        data.from_pydata(corners, [], rows)
+        uvs = data.uv_layers.new(name="map")
+        for loop in data.loops:
+            x, y, _z = corners[loop.vertex_index]
+            uvs.data[loop.index].uv = (x + 2 * (seam and loop.index in (3, 4, 5)), y)
+        cut = bpy.data.objects.new("cut", data)
+        bpy.context.scene.collection.objects.link(cut)
+        mended = btk.EditUtils._mend_reduced(cut, shape, 2)
+        report = btk.Components.compare_shape(cut, shape)
+        at = {
+            (loop.vertex_index, tuple(round(c, 4) for c in cut.data.uv_layers[0].data[loop.index].uv))
+            for loop in cut.data.loops
+        }
+        check(
+            f"a triangle with no width goes{', but not at a UV seam' if seam else ''}",
+            (mended, len(report.collapsed), len(cut.data.polygons)) == ((0, 1, 4) if seam else (1, 0, 4))
+            and len(at) == (7 if seam else 5),
+            (mended, len(report.collapsed), len(cut.data.polygons), sorted(at)),
+        )
 
     # generate: a sphere becomes a group Empty with falling levels
     reset()
@@ -128,6 +181,125 @@ try:
     copy = next(o for o in group.children if o.name == "ball_LOD1")
     check("each copy stands where LOD0 does",
           all(abs(a - b) < 1e-5 for ra, rb in zip(world(copy), before) for a, b in zip(ra, rb)), world(copy))
+
+    # under a parent of no size the levels stand where the mesh did, and once it has one: the
+    # group has the mesh's own link there, and no inverse undoes that parent
+    def sized(name, scale, under=None):
+        node = bpy.data.objects.new(name, None)
+        bpy.context.scene.collection.objects.link(node)
+        node.parent, node.location, node.rotation_euler, node.scale = under, (5, 0, 1), (0, 0, 0.7), scale
+        return node
+
+    for said, scale in (("flat", (1, 1, 0)), ("scaled to nothing", (0, 0, 0))):
+        for above in (False, True):
+            for made_by in ("generate", "create_group"):
+                reset()
+                holder = sized("holder", scale)
+                flat, inner = holder, sized("inner", (2, 2, 2), holder) if above else holder
+                balls = []
+                for name, segments in (("ball", 40), ("low", 8), ("plain", 8)):
+                    bpy.ops.mesh.primitive_uv_sphere_add(segments=segments, ring_count=segments, location=(1, 2, 3))
+                    balls.append(bpy.context.active_object)
+                    balls[-1].name, balls[-1].parent = name, inner
+                    balls[-1].matrix_parent_inverse = Matrix.Translation((0.5, 0, 0))
+                ball, low, plain = balls
+                if made_by == "generate":
+                    group = (btk.LodUtils.generate([ball]) or [None])[0]
+                else:
+                    group = btk.LodUtils.create_group([ball, low])
+                levels = list(group.children) if group else []
+                now = [max(abs(a - b) for p, q in zip(world(o), world(plain)) for a, b in zip(p, q)) for o in levels]
+                flat.scale = (1, 1, 1)
+                then = [max(abs(a - b) for p, q in zip(world(o), world(plain)) for a, b in zip(p, q)) for o in levels]
+                check(f"{made_by}: under a parent {said}{', one above it' if above else ''}, the levels stand where the mesh did",
+                      len(levels) >= 2 and max(now + then) < 1e-5, f"off by {now}, then {then}")
+
+    # one parented to a bone, or to vertices: the group follows them in its place, so every
+    # level stands where the mesh did and goes where it would have gone. *plain* is that mesh.
+    def near(one, other):
+        return all(abs(a - b) < 1e-4 for ra, rb in zip(one, other) for a, b in zip(ra, rb))
+
+    def follows(kind, segments, name):
+        """A sphere called *name* on a bone of the rig, or on a vertex of the cage."""
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=segments, ring_count=segments, location=(1, 2, 3), rotation=(0.2, 0.1, 0))
+        ball = bpy.context.active_object
+        ball.name = name
+        if kind == "BONE":
+            ball.parent, ball.parent_type, ball.parent_bone = rig, "BONE", rig.pose.bones[0].name
+        else:
+            ball.parent, ball.parent_type, ball.parent_vertices[0] = cage, "VERTEX", 3
+        ball.matrix_parent_inverse = Matrix.Translation((0.5, 0.25, 0))
+        return ball
+
+    def move(turn, reach):
+        rig.pose.bones[0].rotation_mode, rig.pose.bones[0].rotation_euler = "XYZ", turn
+        rig.pose.bones[0].location = (reach, 0, 0)
+        cage.data.vertices[3].co.x = 1.0 + reach
+        cage.data.update()
+
+    rest, posed = ((0, 0, 0), 0.0), ((0.4, 0.5, 0.6), 2.0)
+    for kind in ("BONE", "VERTEX"):
+        for made_by in ("generate", "create_group"):
+            for first, then in ((rest, posed), (posed, rest)):
+                reset()
+                bpy.ops.object.armature_add(location=(0.5, 0, 0), rotation=(0, 0, 0.3))
+                rig = bpy.context.active_object
+                bpy.ops.mesh.primitive_cube_add()
+                cage = bpy.context.active_object
+                move(*first)
+                ball, plain = follows(kind, 40, "wheel"), follows(kind, 8, "plain")
+                stood = world(plain)
+                if made_by == "generate":
+                    group = (btk.LodUtils.generate([ball]) or [None])[0]
+                else:  # its last level is one that stands in the world, where the others do
+                    bpy.ops.mesh.primitive_cube_add()
+                    loose = bpy.context.active_object
+                    loose.matrix_world = stood
+                    group = btk.LodUtils.create_group([ball, follows(kind, 20, "low"), loose])
+                levels = sorted(group.children, key=lambda o: o.name) if group else []
+                stands = [near(world(level), stood) for level in levels]
+                move(*then)
+                went = [near(world(level), world(plain)) for level in levels]
+                check(f"{made_by}: a mesh on a {kind.lower()}, grouped {'at rest' if first is rest else 'in a pose'}, stands and follows",
+                      len(levels) == 3 and all(stands) and all(went) and not near(world(plain), stood)
+                      and (group.parent, group.parent_type) == (plain.parent, kind)
+                      and {(o.parent_type, o.parent_bone) for o in levels} == {("OBJECT", "")},
+                      f"{group and group.parent_type} {stands} {went}")
+
+    bent = follows("BONE", 40, "bent")
+    bent.parent_type = "ARMATURE"
+    check("a mesh its parent bends needs modeled levels", btk.LodUtils.ineligible(bent) == "skinned or with blend shapes",
+          btk.LodUtils.ineligible(bent))
+
+    # what is written of it: the group on the bone, the levels where the mesh goes as that turns
+    reset()
+    bpy.ops.object.armature_add(location=(0.5, 0, 0), rotation=(0, 0, 0.3))
+    rig = bpy.context.active_object
+    rig.name = "rig"
+    ball, plain = follows("BONE", 40, "wheel"), follows("BONE", 8, "plain")
+    for frame, turn in ((1, 0.0), (10, 0.7)):
+        rig.pose.bones[0].rotation_mode, rig.pose.bones[0].rotation_euler = "XYZ", (turn, 0, 0)
+        rig.pose.bones[0].keyframe_insert("rotation_euler", frame=frame)
+    bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, 10
+    bpy.context.scene.frame_set(1)
+    (group,) = btk.LodUtils.generate([ball])
+    folder = ptk.TempArtifacts("lods_on_a_bone", policy="session")
+    fbx, gltf = folder.path(extension=".fbx"), folder.path(extension=".glb")
+    btk.FbxUtils.export(fbx, objects=[rig, group, *group.children, plain], object_types={"ARMATURE", "EMPTY", "MESH"},
+                        bake_anim=True, add_leaf_bones=False)
+    bpy.ops.export_scene.gltf(filepath=gltf)
+    for said, read in (("FBX", lambda: bpy.ops.import_scene.fbx(filepath=fbx)), ("glTF", lambda: bpy.ops.import_scene.gltf(filepath=gltf))):
+        reset()
+        read()
+        back = [bpy.data.objects.get(name) for name in ("wheel", "plain", "wheel_LOD0", "wheel_LOD1", "wheel_LOD2")]
+        held = all(back) and [(o.parent_type, o.parent_bone) for o in back[:2]] == [("BONE", "Bone")] * 2
+        stands, places = [], []
+        for frame in (1, 10) if held else ():
+            bpy.context.scene.frame_set(frame)
+            places.append(world(back[1]))
+            stands += [near(world(level), places[-1]) for level in back[2:]]
+        check(f"the {said} holds the group on its bone, its levels where the mesh goes",
+              held and all(stands) and not near(*places) and {o.parent for o in back[2:]} == {back[0]}, f"{back} {stands}")
 
     # a modifier stack: a level is what the FBX writes (2026-11-10 review)
     reset()
@@ -451,7 +623,8 @@ try:
     rivets = mesh_of("rivets", pieces)
     total = tris(rivets)
     said = []
-    (group,) = btk.LodUtils.generate([rivets], targets=[total // 2, 40, 20, 8], unit="triangles", note=said.append)
+    may_go = dict(unit="triangles", part_thinning=100, note=said.append)  # what ends it is the reducer's floor alone
+    (group,) = btk.LodUtils.generate([rivets], targets=[total // 2, 40, 20, 8], **may_go)
     (row,) = btk.LodUtils.groups([group])
     counts = row["triangles"]
     check("the chain ends at the first level over its count: no twin level, no issue",
@@ -478,7 +651,8 @@ try:
     (group,) = btk.LodUtils.generate([rivets], targets=[50, 25])
     btk.LodUtils.set_heights(group, [0.6, 0.2, 0.0])
     said = []
-    rebuilt = btk.LodUtils.rebuild([group], targets=[total // 2, 40, 20], unit="triangles", note=said.append)
+    may_go = dict(unit="triangles", part_thinning=100, note=said.append)
+    rebuilt = btk.LodUtils.rebuild([group], targets=[total // 2, 40, 20], **may_go)
     (row,) = btk.LodUtils.groups([group])
     check("a rebuild ends the chain the same way, and as many levels keep their heights",
           rebuilt == [group] and row["issues"] == [] and len(row["triangles"]) == 3
@@ -525,9 +699,9 @@ try:
     size = sum(d * d for d in ball.dimensions) ** 0.5
     check("deviation reads how far one surface stands off another, as a percent of LOD0's size",
           abs(same) < 1e-3 and abs(apart - 100 * 0.1 * (ball.dimensions.x / 2) / size) < 0.2, (same, apart, size))
-    held = btk.Components.get_surface_points([ball], ptk.MeshReduction.DEVIATION_SAMPLES)
-    check("a chain measures many levels against one LOD0: its points, handed in, read the same",
-          btk.Components.get_surface_deviation(twin, ball, reference_points=held) == apart)
+    held = btk.Components.get_shape_check(ball)
+    check("a chain measures many levels against one LOD0: its shape, read once, reads the same",
+          btk.Components.get_surface_deviation(twin, held) == apart)
 
     # A pillar or a rail is little of a mesh's area and all of its outline: a
     # level without it strays by how far the part stood (twin of mayatk's).
@@ -546,7 +720,7 @@ try:
     deck, mast = deck_of("deck", False), deck_of("mast", True)
     lost = btk.Components.get_surface_deviation(deck, mast)
     check("a thin part that is gone is read in full, however little of the area it was",
-          abs(lost - 100 * 3 / 209 ** 0.5) < 2.0 and abs(btk.Components.get_surface_deviation(mast, mast)) < 1e-2,  # the search tree's single precision
+          abs(lost - 100 * 3 / 209 ** 0.5) < 2.0 and abs(btk.Components.get_surface_deviation(mast, mast)) < 1e-2,
           (lost, btk.Components.get_surface_deviation(mast, mast)))
 
     reset()
@@ -700,12 +874,14 @@ try:
     # the levels added below a group's own with the last.
     reset()
     with mock.patch.object(btk.LodUtils, "_drop_broken_parts", return_value=(0, 0)) as dropped:
-        (group,) = btk.LodUtils.generate([ball_of()], targets=[50, 25], deviation=None, part_deviation=[4.0, 16.0])
+        (group,) = btk.LodUtils.generate(
+            [ball_of()], targets=[50, 25], deviation=None, part_deviation=[4.0, 16.0], part_thinning=100
+        )
     parts = [call.args[3] for call in dropped.call_args_list]
     check("each level is held to its own part deviation",
           len(levels_of(group)) == 3 and parts == [4.0, 16.0], parts)
     with mock.patch.object(btk.LodUtils, "_drop_broken_parts", return_value=(0, 0)) as dropped:
-        btk.LodUtils.add_levels(group, 1, deviation=None, part_deviation=[4.0, 16.0])
+        btk.LodUtils.add_levels(group, 1, deviation=None, part_deviation=[4.0, 16.0], part_thinning=100)
     parts = [call.args[3] for call in dropped.call_args_list]
     check("the added levels take the last part deviation", parts == [16.0], parts)
     reset()
@@ -746,6 +922,44 @@ try:
     check("normals that are the mesh's own are left as the reduction carries them",
           not lod1.data.has_custom_normals and not any(item.value for item in (sharp.data if sharp else [])),
           sum(1 for item in (sharp.data if sharp else []) if item.value))
+
+    # an edge of a level is hard where it runs along a hard one of LOD0, and nowhere else: Blender's reducer
+    # drops the marks of the edges it collapses
+    reset()
+    drum = gridded_drum()
+    drum.modifiers.new("shown", "TRIANGULATE")  # LOD0 is what its modifiers make
+    (group,) = btk.LodUtils.generate([drum], levels=4)
+    lod0, *lower = levels_of(group)
+    was = btk.Components.get_surface_check([lod0])
+    for level in lower:
+        off = look_off(level, was)
+        judged = off if tris(level) > 500 else off[2:]  # the few chords left of a rim lie too far off it to be told
+        check(f"{level.name} has the hard edges of LOD0, and no other", max(judged) < 0.5, [round(x, 1) for x in off])
+    check("a drum has levels to look at", len(lower) > 1, len(lower))
+    (group,) = btk.LodUtils.rebuild([group], targets=[20])
+    off = look_off(levels_of(group)[1], was)
+    check("a level made again has them too", max(off) < 0.5, [round(x, 1) for x in off])
+
+    for custom in (False, True):
+        reset()
+        ball = ball_of(48, "ball")
+        ball.data.shade_smooth()
+        height = {vertex.index: abs(vertex.co.z) for vertex in ball.data.vertices}
+        for edge in ball.data.edges:
+            edge.use_edge_sharp = max(height[v] for v in edge.vertices) < 1e-4
+        if custom:
+            ball.data.normals_split_custom_set([tuple(normal.vector) for normal in ball.data.corner_normals])
+        (group,) = btk.LodUtils.generate([ball], targets=[50, 20, 8, 4], deviation=None)
+        for level in levels_of(group)[1:]:
+            hard = [edge for edge in level.data.edges if edge.use_edge_sharp]
+            if custom:  # rebuilt by angle, whatever LOD0 marks
+                level.data.set_sharp_from_angle(angle=math.radians(btk.LodUtils.NORMAL_ANGLE))
+                folds = [edge.index for edge in level.data.edges if edge.use_edge_sharp]
+                check(f"{level.name} of custom normals is hard by angle", [e.index for e in hard] == folds, len(hard))
+                continue
+            ends = [[level.data.vertices[v].co for v in edge.vertices] for edge in hard]
+            off = [(one, two) for one, two in ends if max(abs(one.z), abs(two.z)) > 0.06 * (one - two).length]
+            check(f"{level.name} marks no edge that was soft", not off, f"{len(off)} of {len(hard)}")
 
     # A mesh linked from another file is read-only: left and named, never tried
     # (twin of mayatk's referenced mesh).
@@ -886,7 +1100,8 @@ try:
         said = []
         with fake_reducer(template):
             (group,) = btk.LodUtils.generate(
-                [lod0], targets=[13], unit="triangles", deviation=limit, part_deviation=asked, note=said.append
+                [lod0], targets=[13], unit="triangles", deviation=limit, part_deviation=asked, part_thinning=100,
+                note=said.append,
             )
         results.append((tris(levels_of(group)[1]), said, tris(template)))
     sentence = "truck: parts that no longer held their shape are left out: 1 of LOD1 (1 triangle)."
@@ -897,14 +1112,15 @@ try:
     reset()
     lod0, template = mesh_of("truck", truck), mesh_of("template", worn)
     with fake_reducer(template):
-        (group,) = btk.LodUtils.generate([lod0], targets=[13], unit="triangles", deviation=None)
+        asked = dict(targets=[13], unit="triangles", deviation=None, part_thinning=100)
+        (group,) = btk.LodUtils.generate([lod0], **asked)
         before = tris(levels_of(group)[1])
-        btk.LodUtils.rebuild([group], targets=[13], unit="triangles", deviation=None, part_deviation=8.0)
+        btk.LodUtils.rebuild([group], part_deviation=8.0, **asked)
     check("a rebuild drops them too", (before, tris(levels_of(group)[1])) == (13, 12), (before, tris(levels_of(group)[1])))
 
     # A large part of a combined mesh that a level left past its max deviation,
     # of the part's OWN size, is made again on its own from LOD0 and takes the
-    # place of what the level kept of it (ptk.MeshReduction.strained_parts) -- twin
+    # place of what the level kept of it (ptk.MeshReduction.failing_parts) -- twin
     # of mayatk's TestMendParts. A body twenty units across carries a rail ten long.
     def railed(bm, lift=0.0, cuts=0, ends=True, body_cuts=0):
         """The body (each edge cut *body_cuts* times), and a rail lying on
@@ -1021,14 +1237,14 @@ try:
     def fine(bm):
         railed(bm, body_cuts=3)
 
-    sentence = "truck: large parts that strayed are made again on their own: 1 of LOD1 (4 more triangles)."
+    sentence = "truck: parts that lost their shape are made again on their own: 1 of LOD1 (4 more triangles)."
     results = []
     for limit in (2.0, None):
         reset()
         lod0, template = mesh_of("truck", fine), mesh_of("template", lambda bm: railed(bm, lift=0.5, ends=False))
         said = []
         with fake_part_reducer(template):
-            (group,) = btk.LodUtils.generate([lod0], targets=[20], unit="triangles", deviation=limit, note=said.append)
+            (group,) = btk.LodUtils.generate([lod0], targets=[20], unit="triangles", deviation=limit, part_thinning=None, note=said.append)
         lod1 = levels_of(group)[1]
         results.append((round(top(lod1), 4), said, tris(template), lod1.name))
     check("generate mends each level held to a limit, and says so",
@@ -1040,21 +1256,261 @@ try:
     lod0, template = mesh_of("truck", railed), mesh_of("template", lambda bm: railed(bm, lift=0.5, ends=False))
     said = []
     with fake_part_reducer(template):
-        groups = btk.LodUtils.generate([lod0], targets=[20], unit="triangles", deviation=2.0, note=said.append)
-    twin = "truck: no level made. LOD1 came to 24 triangles with its large parts made again, no lighter than LOD0."
+        groups = btk.LodUtils.generate([lod0], targets=[20], unit="triangles", deviation=2.0, part_thinning=None, note=said.append)
+    twin = "truck: no level made. LOD1 came to 24 triangles with its parts made again, no lighter than LOD0."
     check("a level its remade parts bring up to the one above is no level",
           groups == [] and said == [twin] and lod0.name == "truck" and lod0.parent is None
           and sorted(o.name for o in bpy.data.objects) == ["template", "truck"],
           (groups, said, sorted(o.name for o in bpy.data.objects)))
 
+    # one on a bone goes back on it
+    reset()
+    bpy.ops.object.armature_add(rotation=(0, 0, 0.3))
+    rig = bpy.context.active_object
+    lod0, template = mesh_of("truck", railed), mesh_of("template", lambda bm: railed(bm, lift=0.5, ends=False))
+    lod0.parent, lod0.parent_type, lod0.parent_bone = rig, "BONE", "Bone"
+    lod0.matrix_parent_inverse = Matrix.Translation((0.5, 0.25, 0))
+    stood = world(lod0)
+    with fake_part_reducer(template):
+        groups = btk.LodUtils.generate([lod0], targets=[20], unit="triangles", deviation=2.0, part_thinning=None, note=said.append)
+    check("one that gets no level is back on its bone",
+          groups == [] and (lod0.parent, lod0.parent_type, lod0.parent_bone) == (rig, "BONE", "Bone") and world(lod0) == stood,
+          (groups, lod0.parent_type, lod0.parent_bone, world(lod0), stood))
+
     reset()
     lod0, template = mesh_of("truck", fine), mesh_of("template", lambda bm: railed(bm, lift=0.5, ends=False))
     with fake_part_reducer(template):
-        (group,) = btk.LodUtils.generate([lod0], targets=[20], unit="triangles", deviation=None)
+        (group,) = btk.LodUtils.generate([lod0], targets=[20], unit="triangles", deviation=None, part_thinning=None)
         before = round(top(levels_of(group)[1]), 4)
-        btk.LodUtils.rebuild([group], targets=[20], unit="triangles", deviation=2.0)
+        btk.LodUtils.rebuild([group], targets=[20], unit="triangles", deviation=2.0, part_thinning=None)
     check("a rebuild mends too", (before, round(top(levels_of(group)[1]), 4)) == (11.5, 11.0),
           (before, round(top(levels_of(group)[1]), 4)))
+
+    # Each part judged by what is left of it to see -- twin of mayatk's TestPartsBySight.
+    def shells(obj):
+        """Each separate part of *obj*: its triangles and its box's size."""
+        points, rows, _ = btk.Components.get_world_triangles([obj])
+        label = ptk.MathUtils.connected_components(len(points), rows)
+        found = {}
+        for row in rows:
+            found.setdefault(int(label[row[0]]), []).append(row)
+        return [(len(own), np.ptp(points[np.concatenate(own)], axis=0)) for own in found.values()]
+
+    def cylinder(bm, sides, radius, height, at=(0, 0, 0)):
+        bmesh.ops.create_cone(bm, cap_ends=True, segments=sides, radius1=radius, radius2=radius, depth=height,
+                              matrix=Matrix.Translation(at))
+
+    def globe(bm, segments, radius, at):
+        bmesh.ops.create_uvsphere(bm, u_segments=segments, v_segments=segments, radius=radius, matrix=Matrix.Translation(at))
+
+    def stand(bm):
+        globe(bm, 40, 10, (0, 0, 0))
+        for number in range(6):
+            cylinder(bm, 24, 0.1, 12, (14 + number, 0, 0))
+
+    reset()
+    said = []
+    (group,) = btk.LodUtils.generate([mesh_of("stand", stand)], targets=[8], deviation=None, note=said.append)
+    lod0, lod1 = levels_of(group)
+    alone = ptk.ShapeLimits(*[None] * len(ptk.ShapeLimits._fields))._replace(thinned=25.0)
+    thinned = btk.Components.get_shape_check(lod0).compare(*btk.Components.get_world_triangles([lod1])[:2], limits=alone).thinned
+    rods = [count for count, size in shells(lod1) if size[0] < 1]
+    check("a rod beside a dense part keeps its silhouette at a few triangles",
+          not thinned and len(rods) == 6 and max(rods) <= 24, (thinned, rods, said))
+
+    def pipe(bm, sides, ball):
+        """A pipe of 40 sides, a band of *sides* proud of it by a thirtieth of its radius, and a ball apart."""
+        cylinder(bm, 40, 1.0, 60)
+        rings = [
+            [bm.verts.new((r * np.cos(turn), r * np.sin(turn), z)) for turn in np.arange(sides) * 2 * np.pi / sides]
+            for r, z in ((1.03, 0), (1.03, 1), (1.0, 1), (1.0, 0))
+        ]
+        for ring, following in zip(rings, rings[1:] + rings[:1]):
+            for k in range(sides):
+                bm.faces.new((ring[k], ring[(k + 1) % sides], following[(k + 1) % sides], following[k]))
+        globe(bm, ball, 3, (8, 0, 0))
+
+    reset()
+    (group,) = btk.LodUtils.generate([mesh_of("pipe", lambda bm: pipe(bm, 24, 40))], targets=[4], deviation=None)
+    check("a band that would sink into its pipe is kept", len(shells(levels_of(group)[1])) == 3, shells(levels_of(group)[1]))
+
+    def open_edges(obj):
+        """How many edges of *obj* have one face, those that stand in one place taken as one edge."""
+        points, rows, _ = btk.Components.get_world_triangles([obj])
+        at = np.unique(points.round(4), axis=0, return_inverse=True)[1].reshape(-1)
+        ends = np.sort(at[rows][:, [0, 1, 1, 2, 2, 0]].reshape(-1, 2), axis=1)
+        return int((np.unique(ends, axis=0, return_counts=True)[1] == 1).sum())
+
+    def rod(bm, sides, loops, height, split=False):
+        """A rod of *loops* loops, each cap a fan about its middle or, *split*, one face of its own vertices."""
+        rings = [
+            [bm.verts.new((np.cos(turn), np.sin(turn), z)) for turn in np.arange(sides) * 2 * np.pi / sides]
+            for z in np.linspace(-height / 2, height / 2, loops)
+        ]
+        for low, high in zip(rings, rings[1:]):
+            for k in range(sides):
+                bm.faces.new((low[k], low[(k + 1) % sides], high[(k + 1) % sides], high[k]))
+        ends = [[bm.verts.new(vertex.co) for vertex in ring] if split else ring for ring in (rings[0][::-1], rings[-1])]
+        for ring in ends:
+            if split:
+                bm.faces.new(ring)
+            else:
+                bmesh.ops.poke(bm, faces=[bm.faces.new(ring)])
+        globe(bm, 30, 10, (30, 0, 0))
+
+    # An imported pipe's wall and caps have their own vertices: thinned apart, a gap opened at each rim.
+    reset()
+    split = mesh_of("split", lambda bm: rod(bm, 16, 2, 20, split=True))
+    was = len(shells(split))
+    (group,) = btk.LodUtils.generate([split], targets=[4], deviation=None)
+    lod0, lod1 = levels_of(group)
+    own = [count for count, size in shells(lod1) if size[0] < 3]
+    check("a pipe split at its rims thins whole",
+          was == 4 and (open_edges(lod0), open_edges(lod1)) == (0, 0) and len(own) == 3 and sum(own) <= 28,
+          (was, open_edges(lod0), open_edges(lod1), own))
+
+    # A straight rod's loops are dissolved: not one its UVs kink at, nor one its colors do.
+    def kinked(mesh):
+        layer = mesh.uv_layers.new(name="map")
+        for loop in mesh.loops:
+            x, y, z = mesh.vertices[loop.vertex_index].co
+            layer.data[loop.index].uv = (x / 10, z / 12 + (0.1 if abs(z) < 0.1 else 0.0))
+
+    def painted(mesh):
+        layer = mesh.color_attributes.new(name="paint", type="FLOAT_COLOR", domain="POINT")
+        for vertex, held in zip(mesh.vertices, layer.data):
+            held.color = (1.0 if abs(vertex.co.z) < 0.1 else 0.0, 0, 0, 1)
+
+    found = []
+    for draw in (lambda mesh: None, kinked, painted):
+        reset()
+        straight = mesh_of("straight", lambda bm: rod(bm, 24, 5, 12))
+        draw(straight.data)
+        (group,) = btk.LodUtils.generate([straight], targets=[4], deviation=None)
+        points = btk.Components.get_world_triangles([levels_of(group)[1]])[0]
+        found.append(sorted({round(float(z), 2) for x, _y, z in points if x < 10}))
+    check("a loop what is drawn turns at stays", found[0] == [-6, 6] and 0 in found[1] and found[2] == [-6, -3, 0, 3, 6], found)
+
+    # A level made whole took the number of the one by parts given up for it, which had no part to mend.
+    def descend(base, triangles, goals, *, make, by_parts, discard, finish, **_):
+        discard(by_parts(1, 400, None, None, 25.0)[0])
+        level = make(1, 400)
+        finish(level, 1, None, None, 25.0)
+        return [level]
+
+    reset()
+    with mock.patch.object(ptk.LodChain, "descend", side_effect=descend):
+        with mock.patch.object(btk.LodUtils, "_mend_parts", return_value=(0, 0)) as mend:
+            btk.LodUtils.generate([mesh_of("straight", lambda bm: rod(bm, 24, 5, 12))], targets=[25], deviation=None)
+    check("a level made whole in place of one by parts has its parts mended", mend.call_count == 1, mend.call_count)
+
+    # A mat came down to 4 triangles, and its picture slid by a tenth. Twin of mayatk's.
+    def mat_in_a_tray():
+        """A dense tray, its picture on the first UV layer, and a thin mat over its floor, its own on the second."""
+
+        def slab(bm, cells, size, up):
+            for side, z in ((1, up + size[2] / 2), (-1, up - size[2] / 2)):
+                rows = [
+                    [bm.verts.new((size[0] * (i / cells[0] - 0.5), size[1] * (j / cells[1] - 0.5), z)) for i in range(cells[0] + 1)]
+                    for j in range(cells[1] + 1)
+                ]
+                for low, high in zip(rows, rows[1:]):
+                    for i in range(cells[0]):
+                        bm.faces.new((low[i], low[i + 1], high[i + 1], high[i])[::side])
+            bmesh.ops.bridge_loops(bm, edges=[e for e in bm.edges if e.is_boundary])
+
+        def both(bm):
+            slab(bm, (30, 20), (30, 20, 2), 0)
+            slab(bm, (26, 16), (26, 16, 0.15), 1.1)
+
+        tray = mesh_of("tray", both)
+        layers = [tray.data.uv_layers.new(name=name, do_init=False) for name in ("first", "second")]
+        for polygon in tray.data.polygons:
+            middle = polygon.center
+            mat = middle.z > 1.02
+            for loop in polygon.loop_indices:
+                x, y, z = tray.data.vertices[tray.data.loops[loop].vertex_index].co
+                layers[mat].uv[loop].vector = (x / 40 + 0.5, y / 40 + (0.3 if polygon.normal.z > 0 else 0.7) + z / 100)
+        return tray
+
+    def mats_slip(lod0, level):
+        """How far the mat's picture slips, in percent of its size, and how much of its width is there."""
+
+        def mat(obj):
+            points, rows, _ = btk.Components.get_world_triangles([obj])
+            sets = btk.Components._drawn_on(obj.data, rows)["uvs"]
+            own = np.abs(sets[1]).max(axis=(1, 2)) > 0
+            return points, rows[own], [each[own] for each in sets]
+
+        points, rows, uvs = mat(lod0)
+        made, size = mat(level), float(np.linalg.norm(np.ptp(points[np.unique(rows)], axis=0)))
+        wide = [np.ptp(each[0][np.unique(each[1])], axis=0) for each in ((points, rows), made)]
+        return 100.0 * ptk.UvSlip(points[rows], uvs).of(*made) / size, float((wide[1] / wide[0])[:2].min())
+
+    reset()
+    (group,) = btk.LodUtils.generate([mat_in_a_tray()], targets=[25, 6], deviation=[1, 2])
+    lod0, *levels = levels_of(group)
+    found = [mats_slip(lod0, level) for level in levels]
+    check("a mat in a tray keeps its form and its picture, on any UV layer",
+          found and all(slips < 2.5 and wide > 0.95 for slips, wide in found), found)
+
+    # Each part cut from a copy of the whole, a mesh of a thousand parts was copied a thousand times.
+    def row_of(bm):
+        for number in range(32):
+            bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((2 * number, 0, 0)))
+
+    reset()
+    row, copied, cut = mesh_of("row", row_of), [], btk.LodUtils._cut_part
+    meshes = len(bpy.data.meshes)
+
+    def cut_part(written, *args):
+        copied.append(len(written.polygons))
+        return cut(written, *args)
+
+    asked = [list(range(6 * number, 6 * number + 6)) for number in range(32)][::-1]
+    with mock.patch.object(btk.LodUtils, "_cut_part", side_effect=cut_part):
+        made = list(btk.LodUtils._cut_parts(row.data, asked, "lodPartForm", row.matrix_world.copy(), here))
+    middles = [round(float(btk.Components.get_world_triangles([form])[0][:, 0].mean()), 3) for form in made]
+    check("the parts are cut by halves, in the order asked",
+          middles == [2.0 * number for number in range(32)][::-1] and {len(form.data.polygons) for form in made} == {6}
+          and sum(copied) <= 192 * 12 and len(bpy.data.objects) == 33 and len(bpy.data.meshes) == meshes + 32,
+          (middles, sum(copied), len(bpy.data.objects), len(bpy.data.meshes) - meshes))
+
+    def sheet(bm):
+        """Cards that share their corners' places, and a ball over them."""
+        bmesh.ops.create_grid(bm, x_segments=4, y_segments=4, size=5)
+        bmesh.ops.triangulate(bm, faces=bm.faces[:])
+        bmesh.ops.split_edges(bm, edges=bm.edges[:])
+        globe(bm, 40, 3, (0, 0, 5))
+
+    reset()
+    said = []
+    (group,) = btk.LodUtils.generate([mesh_of("sheet", sheet)], targets=[50], deviation=None, note=said.append)
+    check("a sheet of loose cards loses none, and nothing is said of them",
+          len(shells(levels_of(group)[1])) == 33 and not [line for line in said if "made again" in line],
+          (len(shells(levels_of(group)[1])), said))
+    reset()
+    try:
+        btk.LodUtils.generate([ball_of()], targets=[50, 25, 12], part_thinning=[25, 50])
+        refused = ""
+    except ValueError as error:
+        refused = str(error)
+    check("a part thinning list out of step with the levels is refused",
+          "part_thinning" in btk.LodUtils.GENERATE_OPTIONS and "2 part thinnings for 3 levels" in refused, refused)
+
+    # one with no surface has no shape to hold a level to; those after it get theirs
+    reset()
+    three = []
+    for name in ("first", "flat", "last"):
+        bpy.ops.mesh.primitive_uv_sphere_add(segments=24, ring_count=24)
+        three.append(bpy.context.active_object)
+        three[-1].name = name
+    three[1].scale = (0, 0, 0)
+    bpy.context.view_layer.update()
+    said = []
+    made = {group.name for group in btk.LodUtils.generate(three, targets=[50], deviation=2.0, note=said.append)}
+    check("a mesh with no surface stops no other",
+          {"first", "last"} <= made and len([o for o in bpy.data.objects if o.name.startswith("last_LOD")]) == 2, (made, said))
 
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")

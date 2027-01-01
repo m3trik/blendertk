@@ -6,8 +6,10 @@ lightmap hints the GLB build reads.
 """
 
 import contextlib
-from typing import Any, Dict, List
+import os
+from typing import Any, Dict, Iterator, List
 
+import pythontk as ptk
 
 from blendertk.env_utils.scene_exporter._task_data import _TaskDataMixin
 
@@ -30,6 +32,95 @@ class _TextureTasksMixin(_TaskDataMixin):
         if count:
             self.record_kept_edit("merged duplicate materials")
         self.logger.debug(f"Reassigned {count} duplicate-material slot(s).")
+
+    def _name_materials_apart(self) -> None:
+        """Have two materials that ship under one name be alike
+        (``MaterialRecords.alike``), for the write.
+
+        A delivered file's records know a material by its name, and a library's may have
+        that of the file's own or of another library's: a GLB drew the one's maps on both.
+        The file's own keeps the name, else the first library's. A library's cannot be
+        renamed, so what wears another wears a copy of it named after its library
+        (``Kit_Steel``), and gets its own back after the write.
+        """
+        from blendertk.env_utils.material_records import MaterialRecords
+
+        named: Dict[str, List[Any]] = {}
+        for material in self._get_all_materials():
+            named.setdefault(material.name, []).append(material)
+        taken, copies = set(named), {}
+        for name, materials in named.items():
+            materials.sort(key=lambda m: m.library.filepath if m.library else "")
+            kept = {name: materials[0]}
+            for material in materials[1:]:
+                ships_as = next((k for k, m in kept.items() if MaterialRecords.alike(m, material)), None)
+                if ships_as is None:
+                    kit, _ = os.path.splitext(ptk.FileDependencies.file_name(material.library.filepath))
+                    ships_as, number = f"{kit}_{name}", 1
+                    while ships_as in taken:
+                        number += 1
+                        ships_as = f"{kit}_{number}_{name}"
+                    taken.add(ships_as)
+                    kept[ships_as] = material
+                if ships_as != name:
+                    copies[material] = ships_as
+        if copies:
+            names = sorted(set(copies.values()))
+            self.stage_deferred_context(f"name_materials_apart:{names}", self._wearing_copies(copies))
+            self.logger.info(
+                f"{len(copies)} linked material(s) share a name with a different one; "
+                f"each ships under its own: {', '.join(names)}."
+            )
+
+    @contextlib.contextmanager
+    def _wearing_copies(self, copies: Dict[Any, str]) -> Iterator[None]:
+        """While it is open, what the export ships wears a copy of each material of
+        *copies*, called what that says; materials of one name wear one copy."""
+        import bpy
+
+        from blendertk.env_utils.material_records import MaterialRecords
+
+        made: Dict[str, Any] = {}
+        slots: List[Any] = []
+        try:
+            for obj in MaterialRecords.shown_with(self._live_objects()):
+                for at, slot in enumerate(obj.material_slots):
+                    material = slot.material
+                    name = copies.get(material)
+                    if name is None:
+                        continue
+                    if name not in made:
+                        made[name] = material.copy()
+                        made[name].name = name
+                    slots.append((obj, at, material))
+                    try:
+                        self._wear(obj, at, made[name])
+                    except AttributeError:  # a linked object's own slot takes nothing
+                        slots.pop()
+                        self.logger.warning(
+                            f"{obj.name}: a different material of the export is called "
+                            f"{material.name} too, and the file may show one on both."
+                        )
+            self._cached_materials = None
+            yield
+        finally:
+            self._cached_materials = None
+            for obj, at, material in reversed(slots):
+                with ptk.CoreUtils.teardown_guard(self.logger, "the materials worn"):
+                    self._wear(obj, at, material)
+            for copy in made.values():
+                with ptk.CoreUtils.teardown_guard(self.logger, "the materials worn"):
+                    bpy.data.materials.remove(copy)
+
+    @staticmethod
+    def _wear(obj: Any, at: int, material: Any) -> None:
+        """Put *material* in the slot *at* of *obj*: through its data where the slot is the
+        data's, which takes it of a linked object too."""
+        slot = obj.material_slots[at]
+        if slot.link == "DATA":
+            obj.data.materials[at] = material
+        else:
+            slot.material = material
 
     def convert_to_relative_paths(self):
         """Convert texture paths inside the project to ``//``-relative form.
@@ -57,7 +148,7 @@ class _TextureTasksMixin(_TaskDataMixin):
         external = [
             img.name
             for img in images
-            if not (getattr(img, "filepath", "") or "").startswith("//")
+            if img.library is None and not (img.filepath or "").startswith("//")
         ]
         if external:
             # Not a warning: keeping an external link intact is this task's
@@ -134,7 +225,7 @@ class _TextureTasksMixin(_TaskDataMixin):
         one reader of the file's materials)."""
         from blendertk.env_utils.material_records import MaterialRecords
 
-        return MaterialRecords.entries(self.objects or [])
+        return MaterialRecords.entries(MaterialRecords.shown_with(self._live_objects()))
 
     @staticmethod
     def _texture_user_names(images) -> str:

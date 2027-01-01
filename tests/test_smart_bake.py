@@ -75,6 +75,7 @@ separately during this port's live-Blender verification passes (see ``_smart_bak
 ``bake_session.py`` module docstrings for what was proven).
 """
 
+import json
 import os
 import sys
 
@@ -1839,7 +1840,7 @@ def _run_exporter_bake_restore_checks():
         from blendertk.anim_utils.smart_bake._smart_bake import SmartBake
 
         def reset():
-            for session_id in list(SmartBake.list_sessions()):
+            for session_id in reversed(SmartBake.list_sessions()):
                 SmartBake.restore(session_id)
             if (
                 bpy.context.view_layer.objects.active
@@ -1963,7 +1964,7 @@ def _run_blend_shape_driver_restore_checks():
         from blendertk.anim_utils.smart_bake._smart_bake import SmartBake
 
         def reset():
-            for session_id in list(SmartBake.list_sessions()):
+            for session_id in reversed(SmartBake.list_sessions()):
                 SmartBake.restore(session_id)
             if (
                 bpy.context.view_layer.objects.active
@@ -2138,7 +2139,7 @@ def _run_session_fidelity_checks():
         from blendertk.anim_utils.smart_bake._smart_bake import SmartBake
 
         def reset():
-            for session_id in list(SmartBake.list_sessions()):
+            for session_id in reversed(SmartBake.list_sessions()):
                 SmartBake.restore(session_id)
             if (
                 bpy.context.view_layer.objects.active
@@ -2424,7 +2425,7 @@ def _run_failed_bake_rollback_checks():
         from blendertk.anim_utils.smart_bake._smart_bake import SmartBake
 
         def reset():
-            for session_id in list(SmartBake.list_sessions()):
+            for session_id in reversed(SmartBake.list_sessions()):
                 SmartBake.restore(session_id)
             _reset_smart_bake_regression_scene()
 
@@ -2761,7 +2762,7 @@ def _run_shape_key_stop_checks():
         from blendertk.anim_utils.smart_bake._smart_bake import SmartBake
 
         def reset():
-            for session_id in list(SmartBake.list_sessions()):
+            for session_id in reversed(SmartBake.list_sessions()):
                 SmartBake.restore(session_id)
             _reset_smart_bake_regression_scene()
             bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, 10
@@ -2997,7 +2998,7 @@ def _run_restore_exactness_checks():
         from blendertk.anim_utils.smart_bake._smart_bake import SmartBake
 
         def reset():
-            for session_id in list(SmartBake.list_sessions()):
+            for session_id in reversed(SmartBake.list_sessions()):
                 SmartBake.restore(session_id)
             _reset_smart_bake_regression_scene()
 
@@ -3339,6 +3340,1268 @@ def _run_option_parity_checks():
     return lines
 
 
+def _run_other_channels_checks():
+    """What a bake does not work into the transform it writes plays as it did: a keyed
+    visibility, a keyed property with its steps, a property nothing animates. Bugs:
+    ``nla.bake`` took no keyed visibility into its new action, so what a key hid shipped as
+    shown, and it keyed each still custom property, whose constant ``opacity`` was then
+    stated as a fade in the visibility's place; and it baked no bone of an armature that was
+    baked with an object that has none, whose constraints were muted all the same.
+    Fixed: 2026-12-26. Returns ``"OK ..."``/``"FAIL ..."`` lines (see
+    ``_run_data_internal_export_exclusion_checks``).
+    """
+    lines = []
+
+    def check(name, cond, detail=""):
+        lines.append(
+            f"{'OK  ' if cond else 'FAIL'} {name}{(' | ' + str(detail)) if detail else ''}"
+        )
+
+    try:
+        import bpy
+        from bpy_extras import anim_utils
+
+        from blendertk.anim_utils._anim_utils import AnimUtils
+        from blendertk.anim_utils.smart_bake._smart_bake import SmartBake
+        from blendertk.mat_utils.render_opacity.render_effects import RenderEffects
+
+        def curves(obj):
+            """``{(path, index): [(frame, value, interpolation), ...]}`` of the action *obj* plays."""
+            return {
+                (fc.data_path, fc.array_index): [
+                    (k.co.x, round(k.co.y, 4), k.interpolation) for k in fc.keyframe_points
+                ]
+                for fc in AnimUtils.get_fcurves([obj])
+            }
+
+        def placed(obj, rig):
+            """Where *obj* and the bone of *rig* stand on each frame."""
+            out = []
+            for frame in range(1, 11):
+                bpy.context.scene.frame_set(frame)
+                bpy.context.view_layer.update()
+                stands = (*obj.matrix_world.translation, *rig.pose.bones["Hand"].matrix.translation)
+                out.append([round(v, 4) for v in stands])
+            return out
+
+        def key(owner, path, values, name=None):
+            """Key *path* of *owner* to each of *values* ``{frame: value}``, stepped."""
+            for frame, value in values.items():
+                if path.startswith("["):
+                    owner[path[2:-2]] = value
+                else:
+                    setattr(owner, path, value)
+                owner.keyframe_insert(path, frame=frame)
+            for fc in AnimUtils.get_fcurves([owner.id_data]):
+                if fc.data_path == (name or path):
+                    for point in fc.keyframe_points:
+                        point.interpolation = "CONSTANT"
+
+        def build():
+            """``(a mover, an object that follows it, an armature whose bone does)``."""
+            _reset_smart_bake_regression_scene()
+            scene = bpy.context.scene
+            scene.frame_start, scene.frame_end = 1, 10
+            mover, held = (bpy.data.objects.new(n, None) for n in ("Mover", "Held"))
+            rig = bpy.data.objects.new("Rig", bpy.data.armatures.new("Rig"))
+            for obj in (mover, held, rig):
+                scene.collection.objects.link(obj)
+            for frame, x in ((1, 0.0), (10, 5.0)):
+                mover.location.x = x
+                mover.keyframe_insert("location", index=0, frame=frame)
+            follows = held.constraints.new("COPY_LOCATION")
+            follows.target, follows.use_offset = mover, True
+            for name in ("hide_render", "show_name"):
+                key(held, name, {1: False, 5: True, 10: True})
+            key(held, '["tension"]', {1: 1.0, 4: 0.25})
+            held["opacity"], held["note"], held["reach"] = 1.0, "a", 0.0
+            driver = held.driver_add('["reach"]').driver
+            variable = driver.variables.new()
+            variable.type, variable.targets[0].id = "TRANSFORMS", mover
+            driver.expression = variable.name
+            for frame, y in ((1, 0.0), (10, 2.0)):  # moves it beside its transform
+                held.delta_location.y = y
+                held.keyframe_insert("delta_location", index=1, frame=frame)
+            bpy.context.view_layer.objects.active = rig
+            bpy.ops.object.mode_set(mode="EDIT")
+            bone = rig.data.edit_bones.new("Hand")
+            bone.head, bone.tail = (0, 0, 0), (0, 0, 1)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            hand = rig.pose.bones["Hand"]
+            hand.constraints.new("COPY_LOCATION").target = mover
+            hand["still"] = 2.0
+            key(hand, '["grip"]', {1: 0.0, 6: 1.0}, 'pose.bones["Hand"]["grip"]')
+            scene.frame_set(1)
+            return held, rig
+
+        held, rig = build()
+        was, bones, stated = curves(held), curves(rig), RenderEffects.effect_curves()
+        stood = placed(held, rig)
+        baked = SmartBake(objects=[held, rig]).execute()
+        now, hand = curves(held), curves(rig)
+        check("both are baked", {"Held", "Rig:Hand"} <= set(baked.baked), str(baked.baked))
+        kept = [("hide_render", 0), ("show_name", 0), ('["tension"]', 0)]
+        check(
+            "what the bake writes no transform of keeps its keys, stepped",
+            [now.get(path) for path in kept] == [was[path] for path in kept],
+            {path: now.get(path) for path in kept},
+        )
+        check("a property nothing animates takes no key", not {('["opacity"]', 0), ('["note"]', 0)} & set(now), sorted(now))
+        reach = [value for _frame, value, _kind in now.get(('["reach"]', 0), [])]
+        check("a driven property is sampled", len(reach) == 10 and reach[0] < 0.01 and reach[-1] > 4.99, reach)
+        grip = ('pose.bones["Hand"]["grip"]', 0)
+        check(
+            "nor does a bone's, and its keyed one keeps its keys",
+            hand.get(grip) == bones[grip] and ('pose.bones["Hand"]["still"]', 0) not in hand,
+            sorted(hand),
+        )
+        check(
+            "the record states the hide it stated",
+            stated and RenderEffects.effect_curves() == stated,
+            (stated, RenderEffects.effect_curves()),
+        )
+        stands = placed(held, rig)
+        check(
+            "the object and the bone stand where they stood",
+            stands == stood and stood[-1] == [5.0, 2.0, 0.0, 5.0, 0.0, 0.0],
+            (stood, stands),
+        )
+        SmartBake.restore()
+        check("a restore gives its own keys back", curves(held) == was, curves(held))
+
+        # In place, the keys it had are where they were.
+        held, _rig = build()
+        AnimUtils.bake_keys([held], frame_range=(1, 10))
+        now = curves(held)
+        check(
+            "a bake in place keys no property nothing animates, and drops no key",
+            now.get(("hide_render", 0)) == was[("hide_render", 0)] and ('["opacity"]', 0) not in now,
+            sorted(now),
+        )
+
+        source = next(fc for fc in AnimUtils.get_fcurves([held]) if fc.data_path == "hide_render")
+        source.mute, source.extrapolation = True, "LINEAR"
+        source.group = next(iter(anim_utils.action_get_channelbag_for_slot(held.animation_data.action, held.animation_data.action_slot).groups))
+        action = bpy.data.actions.new("copies")
+        bag = anim_utils.action_ensure_channelbag_for_slot(action, action.slots.new("OBJECT", "Held"))
+        copy = AnimUtils.copy_fcurve(source, bag)
+        read = [[(k.co.x, k.co.y, k.interpolation) for k in fc.keyframe_points] for fc in (source, copy)]
+        check(
+            "a copy of a curve is the curve",
+            read[0] == read[1] and copy.mute and copy.extrapolation == "LINEAR" and copy.group.name == source.group.name,
+            (read, copy.mute, copy.extrapolation, copy.group),
+        )
+        _reset_smart_bake_regression_scene()
+    except Exception as exc:  # noqa: BLE001 -- reported as a FAIL line
+        import traceback
+
+        check("the other channels' checks ran", False, f"{exc!r}\n{traceback.format_exc()}")
+    return lines
+
+
+def _run_left_as_authored_checks():
+    """A bake writes where a thing stands, and its restore puts back where it was authored.
+    Bugs: the transform of an object or a bone that has no key of it stayed at the bake's
+    first frame, so an object that follows with an offset drifted by it at every export with
+    Smart Bake; an object parented with an inverse, or to a bone, was baked in its parent's
+    space, units off; and a bendy bone's keyed scale was baked still. Fixed: 2026-12-26.
+    Returns ``"OK ..."``/``"FAIL ..."`` lines (see
+    ``_run_data_internal_export_exclusion_checks``).
+    """
+    lines = []
+
+    def check(name, cond, detail=""):
+        lines.append(
+            f"{'OK  ' if cond else 'FAIL'} {name}{(' | ' + str(detail)) if detail else ''}"
+        )
+
+    import shutil
+
+    export_dir = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "temp_tests", "left_as_authored"
+    )
+    try:
+        import bpy
+        import pythontk as ptk
+        from mathutils import Euler, Matrix
+
+        from blendertk.anim_utils._anim_utils import AnimUtils
+        from blendertk.anim_utils.smart_bake._smart_bake import SmartBake
+        from blendertk.anim_utils.smart_bake.bake_session import BakeSessionStore
+        from blendertk.core_utils._core_utils import CoreUtils
+        from blendertk.env_utils.scene_exporter._scene_exporter import SceneExporter
+
+        scene = bpy.context.scene
+        held = ("rotation_mode", "location", "rotation_euler", "rotation_quaternion", "rotation_axis_angle", "scale")
+
+        def owners():
+            for obj in bpy.data.objects:
+                yield obj.name, obj
+                for bone in obj.pose.bones if obj.pose else ():
+                    yield f"{obj.name}:{bone.name}", bone
+
+        def authored():
+            """What each object and bone holds of its own transform."""
+            return {
+                (name, prop): value if isinstance(value, str) else [round(v, 5) for v in value]
+                for name, owner in owners()
+                for prop in held
+                for value in (getattr(owner, prop),)
+            }
+
+        def stands():
+            """Where each stands on each frame."""
+            out = {}
+            go = CoreUtils.frame_player(scene)
+            for frame in range(1, 11):
+                go(frame)
+                bpy.context.view_layer.update()
+                for name, owner in owners():
+                    matrix = owner.matrix_world if ":" not in name else owner.matrix
+                    out[name, frame] = [round(v, 3) for row in matrix for v in row]
+            scene.frame_set(1)
+            bpy.context.view_layer.update()
+            return out
+
+        def changed(before, now):
+            return {key: (value, now.get(key)) for key, value in before.items() if now.get(key) != value}
+
+        def new(name, data=None, **values):
+            obj = bpy.data.objects.new(name, data)
+            scene.collection.objects.link(obj)
+            for prop, value in values.items():
+                setattr(obj, prop, value)
+            return obj
+
+        def armature(name, *bones):
+            rig = new(name, bpy.data.armatures.new(name))
+            bpy.context.view_layer.objects.active = rig
+            bpy.ops.object.mode_set(mode="EDIT")
+            for at, bone in enumerate(bones):
+                made = rig.data.edit_bones.new(bone)
+                made.head, made.tail = (at, 0, 0), (at, 0, 1)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            return rig
+
+        def mesh(name):
+            data = bpy.data.meshes.new(name)
+            data.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+            return data
+
+        def moving(name="Mover"):
+            mover = new(name)
+            for frame, place, turn in ((1, (5, 0, 1), 0.3), (10, (9, 2, 0), 1.2)):
+                mover.location, mover.rotation_euler = place, (0, turn, turn)
+                mover.keyframe_insert("location", frame=frame)
+                mover.keyframe_insert("rotation_euler", frame=frame)
+            return mover
+
+        def build():
+            """An object that follows with an offset, and a rig beside its skin."""
+            _reset_smart_bake_regression_scene()
+            scene.frame_start, scene.frame_end = 1, 10
+            mover = moving()
+            off = new("Off", mesh("Off"), location=(1, 2, 3), rotation_mode="AXIS_ANGLE")
+            off.rotation_axis_angle = (0.5, 1, 0, 0)
+            follows = off.constraints.new("COPY_LOCATION")
+            follows.target, follows.use_offset = mover, True
+            rig = armature("Rig", "Hand", "Posed", "Rest", "Keyed")
+            bones = rig.pose.bones
+            carried = bones["Hand"].constraints.new("CHILD_OF")
+            carried.target, carried.set_inverse_pending = mover, False
+            bones["Hand"].location, bones["Hand"].scale = (0, 0.5, 0), (1, 2, 1)
+            bones["Posed"].rotation_mode, bones["Posed"].rotation_euler = "ZXY", (0.1, 0.2, 0.3)
+            for frame, x in ((1, 0.25), (10, 2.0)):
+                bones["Keyed"].location.x = x
+                bones["Keyed"].keyframe_insert("location", index=0, frame=frame)
+            skin = new("Skin", mesh("Skin"), parent=rig)
+            skin.vertex_groups.new(name="Posed").add([0, 1, 2], 1, "REPLACE")
+            skin.modifiers.new("Armature", "ARMATURE").object = rig
+            scene.frame_set(1)
+            bpy.context.view_layer.update()
+            return [off, rig, skin, mover]
+
+        exported = build()
+        before, stood = authored(), stands()
+        os.makedirs(export_dir, exist_ok=True)
+        for turn in ("once", "twice"):
+            done = SceneExporter(log_level="ERROR").perform_export(
+                export_dir, objects=exported, output_name="left", tasks={"smart_bake": True}
+            )
+            now = stands()
+            check(
+                f"a scene exported {turn} with Smart Bake holds what was authored",
+                done is True and not changed(before, authored()) and not changed(stood, now),
+                (done, changed(before, authored()), list(changed(stood, now))[:6]),
+            )
+
+        # ---- a bake stopped part-way ----
+        build()
+        try:
+            SmartBake(objects=[bpy.data.objects[n] for n in ("Off", "Rig", "Skin")], sample_by=1).bake(progress_callback=lambda at, *_: at < 1)
+            stopped = False
+        except ptk.OperationCancelled:
+            stopped = True
+        check(
+            "a bake stopped after it wrote leaves what was authored",
+            stopped and not changed(before, authored()) and not changed(stood, stands()),
+            (stopped, changed(before, authored())),
+        )
+
+        # ---- a session of an older version, and a rig edited since ----
+        build()
+        result = SmartBake(objects=[bpy.data.objects[n] for n in ("Off", "Rig", "Skin")], sample_by=1).execute()
+        sessions = BakeSessionStore.load()
+        size = len(json.dumps(sessions))
+        for entry in sessions[-1]["baked_objects"]:
+            entry.pop("transforms", None)
+        BakeSessionStore.save(sessions)
+        back = SmartBake.restore(result.session_id)
+        rig = bpy.data.objects["Rig"]
+        check(
+            "a session with no transforms in it restores the rest",
+            back.success and not back.warnings and not rig.pose.bones["Hand"].constraints[0].mute,
+            (back.warnings, size),
+        )
+        build()
+        result = SmartBake(objects=[bpy.data.objects[n] for n in ("Off", "Rig", "Skin")], sample_by=1).execute()
+        rig = bpy.data.objects["Rig"]
+        bpy.context.view_layer.objects.active = rig
+        bpy.ops.object.mode_set(mode="EDIT")
+        rig.data.edit_bones.remove(rig.data.edit_bones["Rest"])
+        bpy.ops.object.mode_set(mode="OBJECT")
+        back = SmartBake.restore(result.session_id)
+        check(
+            "a bone removed since the bake stops no restore",
+            back.success and tuple(round(v, 4) for v in rig.pose.bones["Hand"].location) == (0, 0.5, 0),
+            back.warnings,
+        )
+
+        # ---- what the person did since ----
+        # Bug: an object made again under the name, or freed of the baked keys and placed,
+        # was moved to where the old one stood. Fixed: 2026-12-26
+        for name in ("made again", "cleared and placed", "emptied by the key tasks"):
+            build()
+            scene.objects["Mover"].animation_data_clear()  # it holds still, and so does what follows it
+            bpy.context.view_layer.update()
+            result = SmartBake(
+                objects=[bpy.data.objects["Off"]], sample_by=1, optimize_keys=name.startswith("emptied")
+            ).execute()
+            off = bpy.data.objects["Off"]
+            wanted = (20, 20, 20)
+            if name == "made again":
+                bpy.data.objects.remove(off)
+                off = new("Off", mesh("Off"), location=wanted)
+            elif name == "cleared and placed":
+                off.animation_data_clear()
+                off.location = wanted
+            else:
+                wanted = (1, 2, 3)
+                check("...a bake of what holds still leaves no key", off.animation_data is None, off.animation_data)
+            SmartBake.restore(result.session_id)
+            check(f"a restore leaves an object where it is the person's ({name})", tuple(off.location) == wanted, tuple(off.location))
+
+        # Bug: with the bake's action taken off and nothing placed, the object stayed where the
+        # bake left it; a bake restored before a later one of the same object took its action
+        # away. Fixed: 2026-12-27
+        for name in ("pushed down", "unassigned", "copied", "baked again", "baked again, the first restored first"):
+            build()
+
+            def bake():
+                scene.frame_set(1)
+                result = SmartBake(objects=[bpy.data.objects[n] for n in ("Off", "Rig")], sample_by=3).execute()
+                scene.frame_set(5)  # between two keys
+                return result.session_id
+
+            ids = [bake()]
+            for obj in (bpy.data.objects["Off"], bpy.data.objects["Rig"]):
+                ad = obj.animation_data
+                action = ad.action
+                if name == "copied":
+                    ad.action = action.copy()
+                elif name.startswith("baked again"):
+                    for owner in (obj, *(obj.pose.bones if obj.pose else ())):
+                        for constraint in owner.constraints:
+                            constraint.mute = False
+                    if obj.name == "Off" and name == "baked again":
+                        ad.action = None
+                else:
+                    ad.action = None
+                    if name == "pushed down":
+                        ad.nla_tracks.new().strips.new("baked", 1, action)
+            if name.startswith("baked again"):
+                ids.append(bake())
+            said = []
+            if name.endswith("first"):
+                # Newest first: out of turn, one restored the other's pose and keys.
+                state = authored(), [(o.name, o.animation_data.action, o.animation_data.action.users) for o in map(bpy.data.objects.get, ("Off", "Rig"))]
+                back = SmartBake.restore(ids[0])
+                now = authored(), [(o.name, o.animation_data.action, o.animation_data.action.users) for o in map(bpy.data.objects.get, ("Off", "Rig"))]
+                check(
+                    "a bake is not restored before a later one of the same object, and names it",
+                    not back.success and state == now and BakeSessionStore.list_ids() == ids and len(back.warnings) == 1 and ids[1] in back.warnings[0] and "'Off'" in back.warnings[0],
+                    (back, BakeSessionStore.list_ids()),
+                )
+            for session_id in reversed(ids):
+                back = SmartBake.restore(session_id)
+                said.append((back.success, back.warnings))
+            moved = changed(stood, stands())  # goes back to the first frame
+            check("...no session is left", not BakeSessionStore.list_ids(), BakeSessionStore.list_ids())
+            check(
+                f"a restore puts back what was authored where the bake is off the object ({name})",
+                not moved and not changed(before, authored()),
+                (said, changed(before, authored()), list(moved)[:6]),
+            )
+
+        # Bug: of two objects of one mesh, only each object was asked after, and the shapes both play went
+        # back to the first bake's. Fixed: 2026-12-27
+        build()
+        face = new("Face", mesh("Face"))
+        twin = new("Twin", face.data)
+        face.shape_key_add(name="Basis")
+        smile = face.shape_key_add(name="Smile")
+        for frame, value in ((1, 0.0), (10, 1.0)):
+            smile.value = value
+            smile.keyframe_insert("value", frame=frame)
+        shapes = face.data.shape_keys
+        frown = face.shape_key_add(name="Frown").driver_add("value").driver
+        frown.expression = "frame / 20"
+        ids = []
+        for one in (face, twin):
+            for fc in shapes.animation_data.drivers:
+                fc.mute = False
+            ids.append(SmartBake(objects=[one], sample_by=1).execute().session_id)
+        played = shapes.animation_data.action
+        back = SmartBake.restore(ids[0])
+        check(
+            "a bake of shape keys is not restored before a later one of another object on the same mesh",
+            None not in ids and not back.success and shapes.animation_data.action == played and BakeSessionStore.list_ids() == ids and ids[1] in back.warnings[0],
+            (ids, back, shapes.animation_data.action, played),
+        )
+        said = [SmartBake.restore(session_id).success for session_id in reversed(ids)]
+        curves = AnimUtils._slot_fcurves(shapes.animation_data.action)
+        check("...and both, newest first, leave the authored keys", all(said) and [len(fc.keyframe_points) for fc in curves] == [2], (said, [(fc.data_path, len(fc.keyframe_points)) for fc in curves]))
+
+        # Bug: Restore raised where the bake was pushed down and its strip was being tweaked, and
+        # left half of it done: Blender lets no action be given then. Fixed: 2026-12-27
+        build()
+        result = SmartBake(objects=[bpy.data.objects[n] for n in ("Rig", "Off")], sample_by=3).execute()
+        ad = bpy.data.objects["Off"].animation_data
+        track, action = ad.nla_tracks.new(), ad.action
+        ad.action = None
+        strip = track.strips.new("baked", 1, action)
+        ad.nla_tracks.active, track.select, strip.select = track, True, True
+        ad.use_tweak_mode = True
+        rigged = bpy.data.objects["Rig"].animation_data.action
+        back = SmartBake.restore(result.session_id)
+        check(
+            "a bake whose strip is being tweaked is not restored, and why is said",
+            not back.success and ad.use_tweak_mode and bpy.data.objects["Rig"].animation_data.action == rigged
+            and BakeSessionStore.list_ids() == [result.session_id] and len(back.warnings) == 1 and "'Off'" in back.warnings[0] and "Tweak" in back.warnings[0],
+            back,
+        )
+        ad.use_tweak_mode = False
+        back = SmartBake.restore(result.session_id)
+        check("...and is once that is left", back.success and not changed(before, authored()), (back, changed(before, authored())))
+
+        # A later bake of another object is in nobody's way.
+        build()
+        ids = [SmartBake(objects=[bpy.data.objects[n]], sample_by=3).execute().session_id for n in ("Off", "Rig")]
+        said = [SmartBake.restore(session_id) for session_id in ids]
+        check("a bake is restored before a later one of another object", all(back.success and not back.warnings for back in said) and not changed(before, authored()), said)
+
+        # Bug: an action given to the object since was taken off it, and gone at the next save.
+        build()
+        result = SmartBake(objects=[bpy.data.objects["Off"]], sample_by=1).execute()
+        off = bpy.data.objects["Off"]
+        off.animation_data.action, off.location = None, (20, 20, 20)
+        off.keyframe_insert("location", frame=1)
+        mine = off.animation_data.action
+        mine.name = "Mine"
+        back = SmartBake.restore(result.session_id)
+        check(
+            "a restore keeps the action a person gave the object since, and says so",
+            back.success and mine.use_fake_user and "Mine" in " ".join(back.warnings)
+            and off.animation_data.action is None and tuple(off.location) == (20, 20, 20),
+            (mine.users, mine.use_fake_user, back.warnings, tuple(off.location)),
+        )
+
+        # Bug: a restore deleted the bake a person had kept: cleaned up and renamed, given a fake
+        # user, or played by another object too. Fixed: 2026-12-27
+        def count(action):
+            return sum(len(fc.keyframe_points) for fc in AnimUtils._slot_fcurves(action))
+
+        for name in ("renamed", "renamed and pushed down", "given a fake user", "played by another", "pushed down"):
+            build()
+            result = SmartBake(objects=[bpy.data.objects["Off"]], sample_by=1).execute()
+            off = bpy.data.objects["Off"]
+            bake = off.animation_data.action
+            keys = count(bake)
+            if name.startswith("renamed"):
+                bake.name = "MyWalk"
+            if name.endswith("pushed down"):
+                off.animation_data.nla_tracks.new().strips.new("baked", 1, bake)
+                off.animation_data.action = None
+            elif name == "given a fake user":
+                bake.use_fake_user = True
+            elif name == "played by another":
+                new("Other").animation_data_create().action = bake
+            called = bake.name
+            back = SmartBake.restore(result.session_id)
+            bake, kept = bpy.data.actions.get(called), name != "pushed down"
+            check(
+                f"a restore {'keeps' if kept else 'removes'} the bake ({name})",
+                (bake is not None and bake.use_fake_user and count(bake) == keys and any(called in w for w in back.warnings)) if kept else (bake is None and not back.warnings),
+                (called, list(bpy.data.actions), back.warnings),
+            )
+            strips = [s for t in off.animation_data.nla_tracks for s in t.strips] if off.animation_data else []
+            check(f"...which the object plays no more ({name})", back.success and not strips and not changed(before, authored()) and not changed(stood, stands()), (strips, changed(before, authored())))
+            if name == "played by another":
+                check("...and the other does", bpy.data.objects["Other"].animation_data.action == bake)
+
+        # The bake is all that is left of the motion once the object's own action is deleted.
+        build()
+        scene.frame_set(1)
+        off = bpy.data.objects["Off"]
+        for frame in (1, 10):
+            off.scale.x = frame
+            off.keyframe_insert("scale", index=0, frame=frame)
+        off.animation_data.action.name = "Own"
+        result = SmartBake(objects=[off], sample_by=1).execute()
+        bake = off.animation_data.action
+        bpy.data.actions.remove(bpy.data.actions["Own"])
+        played = []
+        for _ in range(2):
+            played.append([])
+            for frame in (1, 4, 10):
+                scene.frame_set(frame)
+                bpy.context.view_layer.update()
+                played[-1].append([round(v, 4) for row in off.matrix_world for v in row])
+            back = SmartBake.restore(result.session_id) if len(played) == 1 else back
+        told = [w for w in back.warnings if "'Off'" in w and "'Own'" in w and f"'{bake.name}'" in w]
+        check(
+            "a bake whose object's own action was deleted since stays and plays, and is said",
+            not back.success and off.animation_data.action == bake and played[0] == played[1] and off.constraints[0].mute and len(told) == 1,
+            (off.animation_data.action, played[0] == played[1], back.warnings),
+        )
+
+        # The same of a shape key's bake, which only drivers moved before.
+        for name in ("nothing done", "on a mesh two objects share", "renamed", "given a fake user"):
+            build()
+            face = new("Face", mesh("Face"))
+            faces = [face] + ([new("Twin", face.data)] if name.startswith("on") else [])
+            face.shape_key_add(name="Basis")
+            driver = face.shape_key_add(name="Smile").driver_add("value").driver
+            variable = driver.variables.new()
+            variable.targets[0].id, variable.targets[0].data_path = bpy.data.objects["Mover"], "location.x"
+            driver.expression = f"{variable.name} / 10"
+            result = SmartBake(objects=faces, sample_by=1).execute()
+            bake = face.data.shape_keys.animation_data.action
+            if name == "renamed":
+                bake.name = "MySmile"
+            bake.use_fake_user = name == "given a fake user"
+            called, kept = bake.name, name in ("renamed", "given a fake user")
+            back = SmartBake.restore(result.session_id)
+            moved, bake = face.data.shape_keys.animation_data, bpy.data.actions.get(called)
+            check(
+                f"a restore {'keeps' if kept else 'removes'} a shape key's bake ({name})",
+                (bake is not None and bake.use_fake_user and any(called in w for w in back.warnings)) if kept else (bake is None and not any(called in w for w in back.warnings)),
+                (called, list(bpy.data.actions), back.warnings),
+            )
+            check(f"...which it plays no more ({name})", back.success and moved.action is None and len(moved.drivers) == 1, (moved.action, len(moved.drivers)))
+
+        # ---- a child of a parent inverse, or of a bone ----
+        for scaled in (1.0, 2.0):
+            _reset_smart_bake_regression_scene()
+            scene.frame_start, scene.frame_end = 1, 10
+            mover = moving()
+            top = moving("Top")
+            top.scale = (scaled,) * 3
+            rig = armature("Rig", "Arm")
+            rig.location, rig.pose.bones["Arm"].rotation_mode = (1, 2, 3), "XYZ"
+            for frame, turn in ((1, 0.0), (10, 1.0)):
+                rig.pose.bones["Arm"].rotation_euler.x = turn
+                rig.pose.bones["Arm"].keyframe_insert("rotation_euler", frame=frame)
+            inverse = Matrix.LocRotScale((1, 2, -1), Euler((0.4, 0.1, 0.8)), (1, 1, 1))
+            kept, driven, on_bone, mirrored = (new(n, location=(4, 1, 0)) for n in ("Kept", "Driven", "OnBone", "Mirrored"))
+            mirrored.scale.x = -1
+            for child, parent in ((kept, top), (driven, top), (on_bone, rig), (mirrored, top)):
+                child.parent, child.matrix_parent_inverse = parent, inverse
+            on_bone.parent_type, on_bone.parent_bone = "BONE", "Arm"
+            for child in (kept, on_bone, mirrored):
+                child.constraints.new("COPY_ROTATION").target = mover
+            mirrored.constraints[0].mix_mode = "AFTER"
+            driver = driven.driver_add("location", 1).driver
+            variable = driver.variables.new()
+            variable.type, variable.targets[0].id = "TRANSFORMS", mover
+            driver.expression = variable.name
+            scene.frame_set(1)
+            bpy.context.view_layer.update()
+            stood = stands()
+            AnimUtils.bake_keys([kept, driven, on_bone, mirrored], use_current_action=False)
+            for child in (kept, on_bone, mirrored):
+                child.constraints[0].mute = True
+            driven.animation_data.drivers[0].mute = True
+            now = stands()
+            worst = {}
+            for (name, frame), matrix in stood.items():
+                gap = max(abs(a - b) for a, b in zip(matrix, now[name, frame]))
+                worst[name] = max(worst.get(name, 0), gap)
+            check(
+                f"a child of a parent inverse, or of a bone, is baked where it stands (parent's size {scaled:g})",
+                max(worst.values()) < 0.005,
+                worst,
+            )
+
+        # ---- a child of a mesh's points, or of a curve's path ----
+        # Bug: it was baked units from where it stood. Fixed: 2026-12-26
+        _reset_smart_bake_regression_scene()
+        scene.frame_start, scene.frame_end = 1, 10
+        mover, top = moving(), moving("Top")
+        cage = new("Cage", mesh("Cage"), parent=top)
+        path = bpy.data.curves.new("Path", "CURVE")
+        path.dimensions, path.use_path, path.path_duration = "3D", True, 10
+        spline = path.splines.new("POLY")
+        spline.points.add(2)
+        for point, place in zip(spline.points, ((0, 0, 0), (3, 1, 0), (5, 3, 2))):
+            point.co = (*place, 1)
+        for frame, along in ((1, 0.0), (10, 10.0)):
+            path.eval_time = along
+            path.keyframe_insert("eval_time", frame=frame)
+        rail = new("Rail", path)
+        inverse = Matrix.LocRotScale((1, 2, -1), Euler((0.4, 0.1, 0.8)), (1, 1, 1))
+        riders = []
+        for name, parent, values in (
+            ("OnPoint", cage, {"parent_type": "VERTEX", "parent_vertices": (2, 0, 0)}),
+            ("OnThree", cage, {"parent_type": "VERTEX_3", "parent_vertices": (0, 1, 2)}),
+            ("OnPath", rail, {}),
+        ):
+            rider = new(name, location=(4, 1, 0), parent=parent, **values)
+            rider.matrix_parent_inverse = inverse
+            rider.constraints.new("COPY_ROTATION").target = mover
+            riders.append(rider)
+        scene.frame_set(1)
+        bpy.context.view_layer.update()
+        stood = stands()
+        AnimUtils.bake_keys(riders, use_current_action=False)
+        for rider in riders:
+            rider.constraints[0].mute = True
+        now = stands()
+        worst = {
+            rider.name: max(
+                abs(a - b) for f in range(1, 11) for a, b in zip(stood[rider.name, f], now[rider.name, f])
+            )
+            for rider in riders
+        }
+        check("a child of points, or of a path, is baked where it stands", max(worst.values()) < 0.005, worst)
+
+        # ---- a bendy bone's own keys ----
+        for in_place in (False, True):
+            _reset_smart_bake_regression_scene()
+            scene.frame_start, scene.frame_end = 1, 10
+            rig = armature("Rig", "Bent")
+            rig.data.bones["Bent"].bbone_segments = 8
+            bone = rig.pose.bones["Bent"]
+            for prop, values in {"bbone_scaleout": ((1, 1, 1), (2, 1, 0.5)), "bbone_curveinx": (0.0, 0.5)}.items():
+                for frame, value in zip((1, 10), values):
+                    setattr(bone, prop, value)
+                    bone.keyframe_insert(prop, frame=frame)
+            bone.constraints.new("COPY_LOCATION").target = moving()
+
+            def bends():
+                return {
+                    (fc.data_path, fc.array_index): [tuple(k.co) for k in fc.keyframe_points]
+                    for fc in AnimUtils.get_fcurves([rig])
+                    if "bbone_" in fc.data_path
+                }
+
+            keyed = bends()
+            AnimUtils.bake_keys([rig], use_current_action=in_place)
+            check(
+                f"a bendy bone's keys are left as they are ({'in place' if in_place else 'a new action'})",
+                len(keyed) == 4 and bends() == keyed,
+                {key: values[:3] for key, values in bends().items()},
+            )
+
+        # Bug: the size a driver gives a bendy bone was baked still. Fixed: 2026-12-26
+        _reset_smart_bake_regression_scene()
+        scene.frame_start, scene.frame_end = 1, 10
+        mover = moving()
+        rig = armature("Rig", "Bent")
+        rig.data.bones["Bent"].bbone_segments = 8
+        bone = rig.pose.bones["Bent"]
+        bone.bbone_scalein = (1, 3, 1)
+        for prop, axis in (("bbone_scaleout", 0), ("bbone_scaleout", 2), ("bbone_scalein", 0)):
+            driver = bone.driver_add(prop, axis).driver
+            variable = driver.variables.new()
+            variable.type, variable.targets[0].id = "TRANSFORMS", mover
+            driver.expression = f"{variable.name} * {axis + 1}"
+        driven = {}
+        for frame in range(1, 11):
+            scene.frame_set(frame)
+            driven[frame] = [round(v, 3) for end in ("in", "out") for v in getattr(bone, f"bbone_scale{end}")]
+        AnimUtils.bake_keys([rig], use_current_action=False)
+        curves = {(fc.data_path.rpartition(".")[2], fc.array_index): fc for fc in AnimUtils.get_fcurves([rig])}
+        baked = {
+            frame: [
+                round(curves[f"bbone_scale{end}", axis].evaluate(frame), 3) if (f"bbone_scale{end}", axis) in curves else None
+                for end in ("in", "out")
+                for axis in range(3)
+            ]
+            for frame in driven
+        }
+        check("the size a driver gives a bendy bone is baked as it goes", baked == driven, (driven, baked))
+
+        # Bug: beside a driver, the size the bone's own keys give was baked still, in place.
+        # Fixed: 2026-12-27
+        for in_place in (False, True):
+            _reset_smart_bake_regression_scene()
+            scene.frame_start, scene.frame_end = 1, 10
+            rig = armature("Rig", "Bent")
+            rig.data.bones["Bent"].bbone_segments = 8
+            bone = rig.pose.bones["Bent"]
+            for frame, size in ((1, (1, 1, 1)), (10, (2, 1, 0.5))):
+                bone.bbone_scaleout = size
+                bone.keyframe_insert("bbone_scaleout", frame=frame)
+            bone.driver_add("bbone_curveinx").driver.expression = "frame * 0.1"
+
+            def bent():
+                played = {}
+                for frame in range(1, 11):
+                    scene.frame_set(frame)
+                    played[frame] = [round(v, 3) for v in (*bone.bbone_scaleout, bone.bbone_curveinx)]
+                return played
+
+            played = bent()
+            AnimUtils.bake_keys([rig], use_current_action=in_place)
+            for driver in rig.animation_data.drivers:
+                driver.mute = True
+            check(
+                f"a bendy bone's keys beside a driver of it are baked as they go ({'in place' if in_place else 'a new action'})",
+                bent() == played,
+                (played, bent()),
+            )
+        _reset_smart_bake_regression_scene()
+    except Exception as exc:  # noqa: BLE001 -- reported as a FAIL line
+        import traceback
+
+        check("the checks of what a bake leaves ran", False, f"{exc!r}\n{traceback.format_exc()}")
+    finally:
+        shutil.rmtree(export_dir, ignore_errors=True)
+    return lines
+
+
+def _run_renamed_since_checks():
+    """A restore finds what the bake changed by itself, whatever it is called by then.
+    Bug: it looked by name, so with the object's own action renamed since the bake it took the
+    object's animation away and said nothing, and a renamed object stayed muted, or another that
+    had taken its name was changed in its place. Fixed: 2026-12-27.
+    Returns ``"OK ..."``/``"FAIL ..."`` lines (see
+    ``_run_data_internal_export_exclusion_checks``).
+    """
+    lines = []
+
+    def check(name, cond, detail=""):
+        lines.append(
+            f"{'OK  ' if cond else 'FAIL'} {name}{(' | ' + str(detail)) if detail else ''}"
+        )
+
+    import shutil
+    import tempfile
+
+    folder = tempfile.mkdtemp(prefix="btk_renamed_since_")
+    try:
+        import bpy
+
+        from blendertk.anim_utils.smart_bake._smart_bake import SmartBake
+        from blendertk.anim_utils.smart_bake.bake_session import BakeSessionStore
+
+        data = bpy.data
+
+        def new(name, **places):
+            obj = data.objects.new(name, data.meshes.new(name))
+            bpy.context.scene.collection.objects.link(obj)
+            for prop, values in places.items():
+                for frame, value in zip((1, 10), values):
+                    setattr(obj, prop, value)
+                    obj.keyframe_insert(prop, frame=frame)
+            return obj
+
+        def baked():
+            """An object with keys of its own, a constraint and a driver, baked."""
+            _reset_smart_bake_regression_scene()
+            scene = bpy.context.scene
+            scene.frame_start, scene.frame_end = 1, 10
+            lead = new("Lead", location=((0, 0, 1), (9, 2, 0)))
+            obj = new("Off", rotation_euler=((0, 0, 0), (1, 0, 2)))
+            obj.constraints.new("COPY_LOCATION").target = lead
+            driver = obj.driver_add("scale", 0).driver
+            variable = driver.variables.new()
+            variable.type, variable.targets[0].id, driver.expression = "TRANSFORMS", lead, f"1 + {variable.name}"
+            obj.animation_data.action.name = "Own"
+            result = SmartBake(objects=[obj], sample_by=1).execute()
+            return obj, result.session_id
+
+        def authored(obj, action="Own"):
+            anim = obj.animation_data
+            return (getattr(anim.action, "name", None), obj.constraints[0].mute, anim.drivers[0].mute) == (action, False, False)
+
+        def said(obj, back):
+            anim = obj.animation_data
+            return (getattr(anim and anim.action, "name", None), [c.mute for c in obj.constraints], back.warnings)
+
+        # ---- renamed, one or both, and the name taken ----
+        for name in ("nothing", "the object", "its action", "both", "both, and the names taken", "both, saved and opened again"):
+            obj, session_id = baked()
+            action = "Own"
+            if name.startswith(("its", "both")):
+                data.actions["Own"].name = action = "Mine"
+            if name.startswith(("the", "both")):
+                obj.name = "Crate"
+            if name.endswith("taken"):
+                other = new("Off", location=((1, 1, 1), (2, 2, 2)))
+                other.constraints.new("COPY_LOCATION").mute = True
+                other.animation_data.action.name = "Own"
+            if name.endswith("again"):
+                path = os.path.join(folder, "renamed.blend")
+                bpy.ops.wm.save_as_mainfile(filepath=path)
+                bpy.ops.wm.open_mainfile(filepath=path)
+                obj = data.objects["Crate"]
+            back = SmartBake.restore(session_id)
+            check(f"a restore finds what it baked, renamed since: {name}", back.success and not back.warnings and authored(obj, action), said(obj, back))
+            if name.endswith("taken"):
+                check("...and leaves the others by those names", other.constraints[0].mute and other.animation_data.action.name == "Own" and other.location.x == 2, said(other, back))
+            check("...then the file holds nothing for it", not data.speakers and not BakeSessionStore.load(), list(data.speakers))
+
+        # ---- deleted, and another made by the name ----
+        obj, session_id = baked()
+        data.objects.remove(obj)
+        made = new("Off")
+        made.constraints.new("COPY_LOCATION").mute = True
+        back = SmartBake.restore(session_id)
+        check(
+            "one deleted since is said by the name it had, one made by that name is left",
+            not back.success and made.constraints[0].mute and "Baked object 'Off' not found: it was deleted since the bake." in back.warnings,
+            said(made, back),
+        )
+        obj, session_id = baked()
+        data.actions.remove(data.actions["Own"])
+        back = SmartBake.restore(session_id)
+        check("an own action deleted since is said, by the name it had", not back.success and any("'Own' not found: it was deleted since the bake" in w for w in back.warnings), said(obj, back))
+
+        # ---- in no collection, and another by the name of an emptied bake ----
+        obj, session_id = baked()
+        obj.use_fake_user = True
+        bpy.context.scene.collection.objects.unlink(obj)
+        back = SmartBake.restore(session_id)
+        check("an object taken out of its collection is restored", back.success and not back.warnings and authored(obj), said(obj, back))
+        obj, session_id = baked()
+        called = obj.animation_data.action.name
+        sessions = BakeSessionStore.load()
+        for ref in BakeSessionStore._refs(sessions):
+            if ref["name"] == called:
+                ref["held"] = None  # as the key tasks leave a bake of what holds still: gone when recorded
+        BakeSessionStore.save(sessions)
+        data.actions.remove(obj.animation_data.action)
+        other = new("Other")
+        other.animation_data_create().action = data.actions.new(called)
+        back = SmartBake.restore(session_id)
+        check("an action by the name of a bake that was gone is left alone", back.success and not back.warnings and not data.actions[called].use_fake_user and authored(obj), said(obj, back))
+
+        # ---- a scene copy: a restore in one leaves the other's record good ----
+        obj, session_id = baked()
+        first = bpy.context.scene
+        bpy.ops.scene.new(type="LINK_COPY")
+        copy = bpy.context.scene
+        back = [SmartBake.restore(session_id)]
+        bpy.context.window.scene = first
+        back.append(SmartBake.restore(session_id))
+        check("a scene copy's restore leaves the first scene's record good", all(b.success and not b.warnings for b in back) and authored(obj), [b.warnings for b in back])
+        check("...then the file holds nothing for either", not data.speakers, list(data.speakers))
+        data.scenes.remove(copy)
+
+        # ---- a scene whose record states another's keys: a copy, or one appended ----
+        # Bug (2026-12-29): a restore in a full copy of a baked scene, or in one appended from an
+        # earlier version of the file, undid the bake of this file's own scene, left the one at hand
+        # baked, and said nothing. A bake is restored where it was made, or where its very objects are.
+        def followed(names=("Off",), own=False):
+            """A scene with an object of each name that follows another, baked; *own*: over keys of
+            its own. The session's id, and the scene."""
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            scene = bpy.context.scene
+            scene.name, scene.frame_start, scene.frame_end = "Here", 1, 10
+            lead = new("Lead", location=((0, 0, 1), (9, 2, 0)))
+            for name in names:
+                obj = new(name, **({"rotation_euler": ((0, 0, 0), (1, 0, 2))} if own else {}))
+                obj.constraints.new("COPY_LOCATION").target = lead
+            return SmartBake(objects=[data.objects[name] for name in names], sample_by=1).execute().session_id, scene
+
+        def bakes(scene):
+            """What each object of *scene* that follows another plays, and whether it follows."""
+            return {o.name: (getattr(o.animation_data and o.animation_data.action, "name", None), not o.constraints[0].mute) for o in scene.objects if o.constraints}
+
+        def copied(kind="FULL_COPY"):
+            bpy.ops.scene.new(type=kind)
+            return bpy.context.scene
+
+        def beside(change=None, link=False):
+            """The scene of the file as it is, brought into a later version of it that *change* made."""
+            paths = [os.path.join(folder, f"{name}_{len(os.listdir(folder))}.blend") for name in ("earlier", "now")]
+            for path in paths:
+                bpy.ops.wm.save_as_mainfile(filepath=path)
+            if change:
+                change()
+            with data.libraries.load(paths[0], link=link) as (_, into):
+                into.scenes = ["Here"]
+            bpy.context.window.scene = into.scenes[0]
+            return into.scenes[0]
+
+        def elsewhere(there=None):
+            """The scene of the file as it is, appended to an empty one that *there* put something in."""
+            path = os.path.join(folder, f"other_{len(os.listdir(folder))}.blend")
+            bpy.ops.wm.save_as_mainfile(filepath=path)
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            if there:
+                there()
+            with data.libraries.load(path) as (_, into):
+                into.scenes = ["Here"]
+            bpy.context.window.scene = into.scenes[0]
+            return into.scenes[0]
+
+        def refused(ids, where="'Here'"):
+            """Whether a restore in the scene at hand changes nothing, keeps its sessions *ids* and
+            says once where to restore instead; with what it did."""
+            was = [bakes(scene) for scene in data.scenes], sorted((a.name, a.users) for a in data.actions)
+            back = SmartBake.restore()
+            now = [bakes(scene) for scene in data.scenes], sorted((a.name, a.users) for a in data.actions)
+            said_so = len(back.warnings) == 1 and "in another scene" in back.warnings[0] and back.warnings[0].endswith(f"Restore it in {where}.")
+            return now == was and not back.success and said_so and BakeSessionStore.list_ids() == ids, (was, now, back.warnings, BakeSessionStore.list_ids())
+
+        came_from, gone = "the file it came from", "the scene it was made in, deleted since"
+        crate = lambda: setattr(data.objects["Off"], "name", "Crate")  # noqa: E731
+        for name, bring in (
+            ("a full copy", copied),
+            ("an earlier version, appended beside an object of the name", beside),
+            ("an earlier version, appended, the object here renamed since", lambda: beside(crate)),
+            ("a library's scene", lambda: beside(link=True)),
+        ):
+            for own in (False, True):
+                session_id, _ = followed(own=own)
+                bring()
+                here = next(s for s in data.scenes if s.name == "Here" and not s.library)
+                check(f"{name}{', keys of its own' if own else ''}: a restore changes nothing, and says where to", *refused([session_id]))
+                copy = bpy.context.scene
+                bpy.context.window.scene = here
+                back = SmartBake.restore()
+                check("...where it is restored", back.success and not back.warnings and list(bakes(here).values()) == [("OffAction" if own else None, True)], (bakes(here), back.warnings))
+                bpy.context.window.scene = copy
+                check("...and the copy is as it was", refused([session_id])[0], bakes(copy))
+
+        for own in (False, True):
+            for name, there in (
+                ("none of its names", None),
+                ("a name of its object", lambda: data.objects.new("Off", None)),
+                ("a name of its bake", lambda: data.actions.new("Action")),
+            ):
+                session_id, _ = followed(own=own)
+                elsewhere(there)
+                check(f"a scene{' with keys of its own' if own else ''} appended to a file that has {name}: a restore changes nothing, and says where to", *refused([session_id], came_from))
+        for name, where in (("appended", came_from), ("a full copy, the first deleted", gone)):
+            session_id, here = followed()
+            if where == came_from:
+                scene = elsewhere()
+                data.actions.remove(data.actions["Action"])
+            else:
+                scene = copied()
+                data.scenes.remove(here)
+                data.batch_remove([data.objects["Off"], data.actions["Action"], data.actions["Action.001"]])
+                data.objects["Off.001"].name = "Off"
+            hand, obj = data.actions.new("Action"), data.objects["Off"]
+            obj.animation_data.action = hand
+            obj.keyframe_insert("location", frame=3)
+            check(f"{name}: an action a person made there since, by the name the bake had, is theirs", *refused([session_id], where))
+            check("...and plays", obj.animation_data.action == data.actions.get("Action") and scene.objects.get("Off") == obj, list(data.actions))
+
+        for deleted in (False, True):
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            obj, session_id = baked()
+            first = bpy.context.scene
+            copied("LINK_COPY")
+            obj.name, data.actions["Own"].name = "Crate", "Mine"
+            if deleted:
+                data.scenes.remove(first)
+            back = SmartBake.restore(session_id)
+            check(f"a linked copy of a baked scene has its very objects, and restores them, renamed since{', the first deleted' if deleted else ''}", back.success and not back.warnings and authored(obj, "Mine"), said(obj, back))
+        session_id, here = followed(("Off", "Nut"))
+        scene = copied("LINK_COPY")
+        data.scenes.remove(here)
+        data.objects.remove(data.objects["Nut"])
+        back = SmartBake.restore()
+        check(
+            "...one that lost the first scene and an object since restores the others",
+            back.success and bakes(scene) == {"Off": (None, True)} and all("'Nut' not found: it was deleted" in w for w in back.warnings) and not BakeSessionStore.load(),
+            (bakes(scene), back.warnings),
+        )
+        session_id, _ = followed(("Off", "Nut"))
+        scene, obj = copied("LINK_COPY"), data.objects["Off"]
+        scene.collection.objects.unlink(obj)
+        scene.collection.objects.link(obj.copy())
+        check("...not one where an object was made its own", *refused([session_id]))
+        session_id, here = followed()
+        copied()
+        data.scenes.remove(here)
+        check("a full copy whose first scene was deleted says so much", *refused([session_id], gone))
+
+        # Bug (2026-12-29): a bake refused here stood before the older ones that are not
+        for deleted in (False, True):
+            for over in (False, True):
+                first_id, here = followed(("Nut",))
+                off, nut = new("Off"), data.objects["Nut"]
+                off.constraints.new("COPY_LOCATION").target = data.objects["Lead"]
+                nut.constraints.new("LIMIT_LOCATION")
+                later_id = SmartBake(objects=[off, nut] if over else [off], sample_by=1).execute().session_id
+                scene = copied("LINK_COPY")
+                scene.collection.objects.unlink(off)
+                scene.collection.objects.link(off.copy())
+                if deleted:
+                    data.scenes.remove(here)
+                where, lost = (gone, ", the first scene deleted") if deleted else ("'Here'", "")
+                if over:
+                    check(f"a bake under one that is not to be restored here is not, either{lost}", *refused([first_id, later_id], where))
+                    continue
+                back = SmartBake.restore()
+                check(
+                    f"a restore passes over a later bake that is not to be restored here{lost}",
+                    back.success and not back.warnings and back.session_id == first_id and bakes(scene) == {"Nut": (None, True), "Off.001": ("Action.001", False)},
+                    (bakes(scene), back.warnings),
+                )
+                check("...which stays, and is said once it is the last", *refused([later_id], where))
+
+        followed()
+        SmartBake.restore()
+        SmartBake(objects=[data.objects["Off"]], sample_by=1, delete_inputs=True, use_override_layer=False).execute()
+        copied()
+        back = SmartBake.restore()
+        check("...one whose sources the bake deleted says that anywhere, and its session goes", not back.success and "destructive" in back.warnings[0] and not BakeSessionStore.load(), back.warnings)
+
+        for kind in ("FULL_COPY", "LINK_COPY"):
+            ids, here = [followed()[0]], bpy.context.scene
+            obj = data.objects["Off"]
+            obj.constraints.new("LIMIT_LOCATION").use_max_x = True
+            ids.append(SmartBake(objects=[obj], sample_by=1).execute().session_id)
+            copied(kind)
+            if kind == "FULL_COPY":
+                check("a copy of a scene baked twice: neither bake is touched", *refused(ids))
+                bpy.context.window.scene = here
+            back = [SmartBake.restore(), SmartBake.restore()]
+            check(
+                f"...and both are restored, newest first, {'in the first' if kind == 'FULL_COPY' else 'in a linked copy'}",
+                all(b.success and not b.warnings for b in back) and obj.animation_data.action is None and not any(c.mute for c in obj.constraints) and not BakeSessionStore.load(),
+                said(obj, back[1]),
+            )
+
+        session_id, here = followed()
+        scene = copied()
+        obj = data.objects["Off.001"]
+        obj.constraints[0].mute = False
+        SmartBake(objects=[obj], sample_by=1).execute()
+        back = SmartBake.restore()
+        check("one baked again in the copy: that bake is restored there", back.success and not back.warnings and bakes(scene) == {"Off.001": ("Action.001", True)}, (bakes(scene), back.warnings))
+        check("...and the one it was copied with is not", *refused([session_id]))
+
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        obj, session_id = baked()
+        aside = data.scenes.new("Aside")
+        aside.collection.objects.link(obj)
+        bpy.context.scene.collection.objects.unlink(obj)
+        bpy.context.scene.name, obj.name = "Renamed", "Crate"
+        path = os.path.join(folder, "renamed.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        bpy.ops.wm.open_mainfile(filepath=path)
+        obj = data.objects["Crate"]
+        back = SmartBake.restore(session_id)
+        check("a baked scene renamed, its object in another scene by then, is restored", back.success and not back.warnings and authored(obj), said(obj, back))
+
+        # shape keys: a driver's bake is an action of its own, keys of its own are baked in place
+        from blendertk.anim_utils._anim_utils import AnimUtils
+
+        def morphed(own):
+            """Two objects of one mesh, a shape of it driven, baked; *own*: another keyed as well."""
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            here = bpy.context.scene
+            here.name, here.frame_start, here.frame_end = "Here", 1, 10
+            lead, face = new("Lead", location=((0, 0, 0), (1, 0, 0))), new("Face")
+            face.data.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+            for shape in ("Basis", "Smile", "Own"):
+                face.shape_key_add(name=shape)
+            shapes = face.data.shape_keys.key_blocks
+            fcurve = shapes["Smile"].driver_add("value")
+            fcurve.driver.type, fcurve.driver.expression = "SCRIPTED", "var"
+            variable = fcurve.driver.variables.new()
+            variable.name, variable.targets[0].id, variable.targets[0].data_path = "var", lead, "location.x"
+            for frame, shapes["Own"].value in ((1, 0), (10, 1)) if own else ():
+                shapes["Own"].keyframe_insert("value", frame=frame)
+            twin = face.copy()
+            here.collection.objects.link(twin)
+            return SmartBake(objects=[face, twin], sample_by=1).execute().session_id, here
+
+        def morph(scene):
+            """How many keys the shapes of *scene* have, and what drives them."""
+            anim = next(o for o in scene.objects if o.type == "MESH" and o.data.shape_keys).data.shape_keys.animation_data
+            return sum(len(fc.keyframe_points) for fc in AnimUtils._slot_fcurves(anim.action)) if anim.action else 0, [v.targets[0].id for d in anim.drivers for v in d.driver.variables]
+
+        for own in (False, True):
+            keyed = ", another of them keyed," if own else ""
+            session_id, here = morphed(own)
+            scene = copied()
+            was = morph(here), morph(scene)
+            check(f"a full copy's shapes{keyed} are left, and the first's", *refused([session_id]))
+            check("...as they were", (morph(here), morph(scene)) == was and was[0][0] > 2, (morph(here), morph(scene)))
+            bpy.context.window.scene = here
+            back = SmartBake.restore(session_id)
+            check("...where they were baked they have their driver again; that two objects share them is no news", back.success and not back.warnings and morph(here) == (2 if own else 0, [data.objects["Lead"]]), (morph(here), back.warnings))
+            session_id, _ = morphed(own)
+            scene = copied("LINK_COPY")
+            back = SmartBake.restore()
+            check(f"shapes{keyed} of a linked copy are restored", back.success and not back.warnings and morph(scene) == (2 if own else 0, [data.objects["Lead"]]), (morph(scene), back.warnings))
+            session_id, _ = morphed(own)
+            elsewhere()
+            check(f"shapes{keyed} appended to another file are left", *refused([session_id], came_from))
+            session_id, _ = morphed(own)
+            data.objects["Face"].shape_key_clear()
+            back = SmartBake.restore()
+            check(f"shapes{keyed} deleted since: a restore says it did none, and its session goes", not back.success and "'Smile' on 'Face' not found" in back.warnings[0] and not BakeSessionStore.load(), back.warnings)
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+
+        # ---- undo ----
+        bpy.ops.ed.undo_push(message="before")
+        obj, session_id = baked()  # the bake is a step of its own
+        bpy.ops.ed.undo()
+        got = BakeSessionStore.list_ids(), len(data.speakers)
+        bpy.ops.ed.redo()
+        obj = data.objects["Off"]
+        back = SmartBake.restore(session_id)
+        check("a bake undone leaves no session and no hold, redone it is restored", got == ([], 0) and not back.warnings and authored(obj), (got, said(obj, back)))
+        obj, session_id = baked()
+        bpy.ops.ed.undo_push(message="baked")
+        obj.name = "Crate"
+        bpy.ops.ed.undo_push(message="renamed")
+        SmartBake.restore(session_id)  # one undo step
+        bpy.ops.ed.undo()
+        obj = data.objects["Crate"]
+        check("an undo of the restore brings the session and what it holds back", obj.constraints[0].mute and BakeSessionStore.list_ids() == [session_id], obj.constraints[0].mute)
+        back = SmartBake.restore(session_id)
+        check("...to be restored again", back.success and not back.warnings and authored(obj), said(obj, back))
+
+        # ---- a baked scene deleted, something else written, the deletion undone ----
+        # Bug (2026-12-29): a save of another scene's shots, or a base's notes, let go of its holds
+        # outside any undo step, so the undo brought the bake back with nothing to restore it by.
+        from blendertk import BlendshapeAnimator, ShotStore
+
+        for wrote in ("the file saved", "a base of an older version read"):
+            ShotStore.clear_active()
+            _obj, session_id = baked()
+            bpy.context.scene.name = "Baked"
+            bpy.context.window.scene = data.scenes.new("Looked at")
+            base, target = new("Base"), new("Target")
+            for one, z in ((base, 0), (target, 1)):
+                one.data.from_pydata([(0, 0, z), (1, 0, z), (0, 1, z)], [], [(0, 1, 2)])
+            BlendshapeAnimator().create(base, target, 1, 101, "morph")
+            base.data.shape_keys.pop("blendshape_animator_held")
+            with ShotStore.active().scene_edit("S0"):
+                ShotStore.active().define_shot("S0", 0, 20, objects=["Base"])
+            bpy.ops.ed.undo_push(message="looked")
+            data.scenes.remove(data.scenes["Baked"])
+            bpy.ops.ed.undo_push(message="deleted")
+            if wrote == "the file saved":
+                bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "deleted.blend"))
+            else:
+                BlendshapeAnimator.from_existing(data.objects["Base"])
+            bpy.ops.ed.undo()
+            bpy.context.window.scene = data.scenes["Baked"]
+            obj = data.objects["Off"]
+            back = SmartBake.restore(session_id)
+            check(f"a baked scene deleted, {wrote}, the deletion undone: the bake is restored", back.success and not back.warnings and authored(obj), said(obj, back))
+        ShotStore.clear_active()
+
+        # ---- the record of an older version, and one of another file ----
+        # Bug (2026-12-29): a restore in a copy, or in another scene, undid the first scene's bake
+        for released in (False, True):
+            for kind in ("FULL_COPY", "EMPTY", "LINK_COPY"):
+                session_id, here = followed()
+                sessions = BakeSessionStore.load()
+                sessions[0].pop("scene")
+                for ref in BakeSessionStore._refs(sessions) if released else ():
+                    ref.pop("held")
+                BakeSessionStore.save(sessions)
+                copied(kind)
+                name = f"a record of {'the released version' if released else 'one that held no scene'}, in a scene made {kind}"
+                if kind != "LINK_COPY":
+                    check(f"{name}: a restore changes nothing, and says where to", *refused([session_id]))
+                    bpy.context.window.scene = here
+                back = SmartBake.restore()
+                check(f"{name}: restored where its objects are", back.success and not back.warnings and bakes(here) == {"Off": (None, True)}, (bakes(here), back.warnings))
+        obj, session_id = baked()
+        sessions = BakeSessionStore.load()
+        sessions[0].pop("scene")
+        for ref in BakeSessionStore._refs(sessions):
+            ref.pop("held")
+        BakeSessionStore.save(sessions)
+        back = SmartBake.restore(session_id)
+        check("a record of the released version is read by name", back.success and not back.warnings and authored(obj), said(obj, back))
+        for elsewhere in (False, True):  # a record from before a session held its scene
+            obj, session_id = baked()
+            sessions = BakeSessionStore.load()
+            sessions[0].pop("scene")
+            BakeSessionStore.save(sessions)
+            obj.name = "Crate"
+            if elsewhere:
+                data.speakers.remove(data.speakers[0])  # as a scene brought from another file has none
+            back = SmartBake.restore(session_id)
+            if elsewhere:
+                check(
+                    "a record of another file that holds no scene is not guessed at by name, and says so",
+                    obj.constraints[0].mute and any("'Off' not found: its record came from another file" in w for w in back.warnings),
+                    said(obj, back),
+                )
+            else:
+                check("a record that holds no scene goes by the keys it has", back.success and not back.warnings and authored(obj), said(obj, back))
+
+        # ---- a bone, which has no pointer: by its name in its armature ----
+        for renamed in (False, True):
+            _reset_smart_bake_regression_scene()
+            bpy.context.scene.frame_end = 10
+            lead = new("Lead", location=((0, 0, 1), (9, 2, 0)))
+            rig = data.objects.new("Rig", data.armatures.new("Rig"))
+            bpy.context.scene.collection.objects.link(rig)
+            bpy.context.view_layer.objects.active = rig
+            bpy.ops.object.mode_set(mode="EDIT")
+            for at, bone in enumerate(("Hand", "Foot")):
+                made = rig.data.edit_bones.new(bone)
+                made.head, made.tail = (at, 0, 0), (at, 0, 1)
+            bpy.ops.object.mode_set(mode="OBJECT")
+            for bone in rig.pose.bones:
+                bone.location = (0, 0.5, 0)
+                bone.constraints.new("COPY_LOCATION").target = lead
+            session_id = SmartBake(objects=[rig], sample_by=1).execute().session_id
+            if renamed:
+                rig.data.bones["Hand"].name = "Paw"
+            back = SmartBake.restore(session_id)
+            hand, foot = rig.pose.bones[0], rig.pose.bones["Foot"]
+            check(f"...the other bones are put back (one renamed: {renamed})", not foot.constraints[0].mute and tuple(foot.location) == (0, 0.5, 0), back.warnings)
+            told = [w for w in back.warnings if "'Hand'" in w]
+            check(f"...with what becomes of its own keys (renamed: {renamed})", any("play only under that name" in w for w in told) == renamed, told)
+            check(f"a bone's name is what it is found by, and one not found is said (renamed: {renamed})", (hand.constraints[0].mute, len(told)) == (renamed, 2 * renamed), (hand.constraints[0].mute, back.warnings))
+        _reset_smart_bake_regression_scene()
+    except Exception as exc:  # noqa: BLE001 -- reported as a FAIL line
+        import traceback
+
+        check("the checks of what is renamed since a bake ran", False, f"{exc!r}\n{traceback.format_exc()}")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    return lines
+
+
 if __name__ == "__main__":
     import importlib
 
@@ -3363,6 +4626,9 @@ if __name__ == "__main__":
         result_lines += _run_shape_key_stop_checks()
         result_lines += _run_skip_reason_checks()
         result_lines += _run_option_parity_checks()
+        result_lines += _run_other_channels_checks()
+        result_lines += _run_left_as_authored_checks()
+        result_lines += _run_renamed_since_checks()
         # Saves a REAL .blend under temp_tests/ — run last so its bpy.data.filepath side
         # effect (persists for the rest of this process) can't affect any earlier check.
         result_lines += _run_backup_mode_checks()

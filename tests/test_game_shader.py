@@ -86,21 +86,12 @@ try:
         and os.path.basename(upstream.image.filepath) == "model_Opacity.png",
         f"upstream={getattr(upstream, 'type', None)}",
     )
-    # Blender < 4.2 keeps CLIP as its own mode; 4.2+ folds CLIP and HASHED into
-    # the dithered surface method (both render in the opaque pass -- the cutout
-    # semantics), and reads the legacy enum back as HASHED.
-    if hasattr(masked, "surface_render_method"):
-        check(
-            "masked: dithered surface method (opaque pass), never blended",
-            masked.surface_render_method == "DITHERED",
-            masked.surface_render_method,
-        )
-    elif hasattr(masked, "blend_method"):
-        check(
-            "masked: blend_method is CLIP (or its 4.2+ alias HASHED)",
-            masked.blend_method in ("CLIP", "HASHED"),
-            masked.blend_method,
-        )
+    # The dithered surface method renders in the opaque pass: the cutout semantics.
+    check(
+        "masked: dithered surface method (opaque pass), never blended",
+        masked.surface_render_method == "DITHERED",
+        masked.surface_render_method,
+    )
 
     # --- auto (default): alpha straight from the image, blended ----------------
     auto = MatUtils.create_pbr_material([base, opacity], name="gs_auto")

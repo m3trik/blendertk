@@ -195,10 +195,6 @@ class ImageToPlane(ptk.LoggingMixin):
                 bsdf.inputs["Roughness"].default_value = roughness
             if has_alpha:
                 nt.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
-        if has_alpha and hasattr(
-            mat, "blend_method"
-        ):  # pre-4.2 EEVEE; 4.2+ derives it from alpha
-            mat.blend_method = "HASHED"
         return mat
 
     @staticmethod

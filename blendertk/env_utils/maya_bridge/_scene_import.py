@@ -29,18 +29,23 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Mapping
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from contextlib import contextmanager, nullcontext
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 import pythontk as ptk
 
+from blendertk.core_utils._core_utils import CoreUtils
+from blendertk.core_utils.units import Units
+from blendertk.env_utils.ma_file._markers import Markers
+from blendertk.env_utils.ma_file._settings import Settings
 from blendertk.env_utils.maya_bridge._landed_names import _LandedNames
 from blendertk.env_utils.maya_bridge._light_landing import _LightLanding
-from blendertk.env_utils.maya_bridge._look_landing import _LookLanding
 from blendertk.env_utils.maya_bridge._material_landing import _MaterialLanding
 from blendertk.env_utils.maya_bridge._maya_bridge import MayaBridge
 from blendertk.env_utils.maya_bridge._apparatus_landing import _ApparatusLanding
-from blendertk.env_utils.blender_connection import BlenderConnection
+from blendertk.env_utils.blender_scene_files import BlenderSceneFiles
 from blendertk.env_utils.scene_import import SceneImport
+from blendertk.rig_utils._rig_root import RigRoot
 
 _IMPORT_TEMPLATE = MayaBridge.TEMPLATE_DIR / "_import_scene.py"
 _BAKE_TEMPLATE = MayaBridge.TEMPLATE_DIR / "_bake_scene.py"
@@ -66,10 +71,6 @@ GLTF_EXTENSIONS = SceneImport.GLTF_EXTENSIONS
 # Sources that ARE the bake's own input: a .ma, an .fbx or a USD layer needs no conversion
 # -- the bake reads it itself.
 _DIRECT_BAKE_EXTENSIONS = (".ma", ".fbx", *USD_EXTENSIONS)
-
-# Sources bake_scene turns into a linkable .blend. A .mb is converted first; the
-# rest are baked as they are (_DIRECT_BAKE_EXTENSIONS).
-BAKE_SOURCE_EXTENSIONS = tuple(dict.fromkeys(SUPPORTED_EXTENSIONS + _DIRECT_BAKE_EXTENSIONS))
 
 # The FBX importer options, the neutral importer's: a ``.ma``'s bones are oriented as an
 # ``.fbx``'s are (``automatic_bone_orientation``).
@@ -106,12 +107,6 @@ class _SceneHost(ptk.PureForeignSceneHost):
         from blendertk.node_utils.data_nodes import DataNodes
 
         return DataNodes.scene_project_root()
-
-    @staticmethod
-    def land_channels(section: Mapping[str, Any], resolve: Callable[[str], Optional[str]]) -> int:
-        from blendertk.anim_utils.shots._shots import ShotStore
-
-        return ShotStore.land_channels(section, resolve=resolve)
 
     @staticmethod
     def receive_sections(manifest: Any, **adapters: Any) -> Any:
@@ -189,6 +184,8 @@ class MayaSceneImport(ptk.ForeignSceneImport):
     IMPORT_TEMPLATE = _IMPORT_TEMPLATE
     BAKE_TEMPLATE = _BAKE_TEMPLATE
     READER_SHAPES = True
+    #: Every choice but those of a scene this one writes.
+    OPTIONS = tuple(name for name in ptk.TransferOptions.names() if name not in ("shader_type", "unit_scale"))
     CONVERSION_STORE = "maya_to_btk"
     BAKE_EXTENSION = ".blend"
     #: Its slots are ``<project>/cache/bridge/btk_bake_cache_<source stem>_<hash8>.blend``.
@@ -259,12 +256,12 @@ class MayaSceneImport(ptk.ForeignSceneImport):
         use_cache: bool = True,
         timeout: Optional[float] = None,
         fbx_options: Optional[Dict[str, Any]] = None,
-        rig_mode: str = "auto",
+        rig_mode: str = "rig",
         scene_settings: Union[bool, str] = "auto",
         reduce_keys: Union[bool, str, None] = REDUCE_KEYS_DEFAULT,
         scene_data: bool = True,
         progress: Optional[Callable[..., Optional[bool]]] = None,
-        **script_opts: Any,
+        **options: Any,
     ) -> List[Any]:
         """Import the Maya scene at *src_path*; return the objects created.
 
@@ -294,10 +291,9 @@ class MayaSceneImport(ptk.ForeignSceneImport):
             fbx_options: :meth:`FbxUtils.import_fbx` options over
                 :data:`FBX_IMPORT_OPTIONS`.
             rig_mode: How the rig logic driving the scene travels
-                (:data:`pythontk.RIG_MODES`). ``"auto"`` (default) and ``"bake"``
-                bring the motion it makes, as keys, and drop its apparatus;
-                ``"raw"`` keeps the apparatus, as objects; ``"rig"`` also brings the
-                rig (the manifest's ``rig`` section), which :meth:`import_payload`
+                (:data:`pythontk.RIG_MODES`). ``"bake"`` brings the motion it makes,
+                as keys, and drops its apparatus; ``"raw"`` keeps the apparatus, as
+                objects; ``"rig"`` (default) also brings the rig (``ptk.MaReading.apparatus``), which :meth:`import_payload`
                 builds as Blender's own constraints and drivers, each checked
                 against the source's motion and left to its keys on a miss.
             scene_settings: Adopt the source scene's time setup — fps, playback
@@ -310,8 +306,8 @@ class MayaSceneImport(ptk.ForeignSceneImport):
                 what comes in keeps its speed, each key at the second it had);
                 ``True`` always, ``False`` never.
             reduce_keys: How the imported (baked, per-frame) animation is reduced
-                -- see :meth:`import_payload`. ``"extremes"`` by default; a falsy
-                value keeps every key.
+                -- see :meth:`import_payload`. A falsy value, the default, keeps
+                every key.
             progress: ``progress(current, total, message) -> bool`` -- the shape
                 uitk's ``progress_adapter`` gives a footer bar. Fed by
                 :class:`pythontk.ProgressRelay` over every stage; returning
@@ -319,9 +315,11 @@ class MayaSceneImport(ptk.ForeignSceneImport):
                 before its payload lands, with :class:`pythontk.OperationCancelled`;
                 once it has landed, the import finishes and the request is logged
                 (:meth:`import_payload`).
-            **script_opts: ``include_animation`` (its motion, on by default).
+            **options: Any other of the transfer's (:attr:`OPTIONS`, ``ptk.TransferOptions``),
+                of a ``.ma`` / ``.mb``: ``include_animation``, ``materials``, ``lights``,
+                ``triangulate``. One there is not raises before anything runs.
         """
-        self._rig_mode_opts(script_opts, rig_mode)
+        options = self._options(rig_mode=rig_mode, reduce_keys=reduce_keys, scene_data=scene_data, **options)
 
         src = self._absolute(src_path)
         ext = os.path.splitext(src)[1].lower()
@@ -345,10 +343,8 @@ class MayaSceneImport(ptk.ForeignSceneImport):
                 src,
                 fbx_options=fbx_options,
                 scene_settings=scene_settings,
-                reduce_keys=reduce_keys,
-                scene_data=scene_data,
                 progress=self._stage_progress(relay, 0, "Blender"),
-                **{name: script_opts[name] for name in ("rig_mode", "include_animation") if ext == ".ma" and name in script_opts},
+                **options,
             )
             if ext == ".ma":  # the neutral importer says its own
                 self.logger.info(f"Imported {len(imported)} object(s) from {src_path}.")
@@ -359,7 +355,7 @@ class MayaSceneImport(ptk.ForeignSceneImport):
             src,
             use_cache=use_cache,
             timeout=timeout,
-            script_opts=script_opts,
+            options=options,
             on_output=relay.reader(0, by),
         )
         imported = self._import_converted(
@@ -369,9 +365,7 @@ class MayaSceneImport(ptk.ForeignSceneImport):
             cleanup=cleanup,
             fbx_options=fbx_options,
             scene_settings=scene_settings,
-            reduce_keys=reduce_keys,
-            scene_data=scene_data,
-            **script_opts,
+            **options,
         )
         self.logger.info(f"Imported {len(imported)} object(s) from {src_path}.")
         return imported
@@ -386,39 +380,34 @@ class MayaSceneImport(ptk.ForeignSceneImport):
         reduce_keys: Union[bool, str, None] = REDUCE_KEYS_DEFAULT,
         scene_data: bool = True,
         progress: Optional[Callable[[int, int, str], Optional[bool]]] = None,
-        rig_mode: str = "auto",
+        rig_mode: str = "rig",
         include_animation: bool = True,
         lights: bool = True,
         materials: bool = True,
         triangulate: bool = False,
         scale: float = 1.0,
+        name: Optional[str] = None,
     ) -> List[Any]:
         """Bring a Maya scene, or a file Blender reads itself, into the open scene.
 
         The ONE Blender-side consumer of a Maya scene: a ``.ma`` is read here
-        (``ptk.MaReading``) and made here (:class:`MaMaking`), and what it says beside
-        its nodes (``MaReading.manifest``, the sections of ``ptk.HandoffManifest``) is
-        landed on them. An ``.fbx``, a USD or a glTF file is the neutral importer's
+        (``ptk.MaReading``) and each node made whole of it here (:class:`MaMaking`: what
+        it is, how it is drawn, what the screen shows of it), its rig built or its baked
+        apparatus removed as the file states it (``MaReading.apparatus``), and what the
+        transfer's document says beside its nodes (``MaReading.manifest``) is landed on
+        them. An ``.fbx``, a USD or a glTF file is the neutral importer's
         whole (:class:`blendertk.SceneImport`): no document, no step of the transfer.
         :meth:`import_scene` runs it in this scene, the ``.blend`` bake template in a
         child Blender, and mayatk's receiving templates in the Blender they launch, so a
         scene lands the same way through every door. Of a ``.ma``:
 
-        * ``transforms`` -- Maya group / locator identity on the Empties
-          (``_LookLanding.tag``).
         * ``materials`` -- textures rebuilt natively (``_MaterialLanding.rebuild``).
-        * ``visibility`` -- hides what Maya's screen does not show for another reason
-          than its own switch, a display layer's say
-          (``_LookLanding.hide``). A node's switch and its curves land
-          with it.
         * ``lights`` -- each light's statement built on the node made of it
           (:meth:`build_lights`).
         * ``scene`` -- the source's clock, when *scene_settings* asks
           (:meth:`_apply_scene_manifest`), before the rig, which is built and
           checked on it. A scene that keeps its own has the whole file told at its
           rate.
-        * ``shots`` -- its custom attributes' keys first, before the rig, which
-          may read them (:meth:`_key_custom_attributes`).
         * ``shots`` / ``records`` -- the source's scene records (its shot store,
           its emissive groups), landed 1:1 in this scene's when *scene_data*
           allows (:meth:`_apply_scene_data`; after every other step, because
@@ -459,7 +448,10 @@ class MayaSceneImport(ptk.ForeignSceneImport):
             materials: Rebuild a ``.ma``'s materials with their maps; without, each is its
                 plain colors.
             triangulate: Cut a ``.ma``'s faces into triangles.
-            scale: The import's own scale, of a ``.ma``'s nodes.
+            scale: What each length of a ``.ma`` is multiplied by as it lands: its nodes', its
+                lights' and its rig's alike.
+            name: What a ``.ma``'s landing is called, its collection and its root: the
+                file's own name by default. A sender whose file is scratch gives its scene's.
 
         Returns:
             The objects the import created (a rebuilt light included).
@@ -486,8 +478,13 @@ class MayaSceneImport(ptk.ForeignSceneImport):
                 fbx_options=fbx_options,
                 usd_options=usd_options,
             )
+        from blendertk.env_utils.ma_file._clips import LandedClips
+        from blendertk.env_utils.ma_file.ma_making import MaMaking
+
         # "No content" is the scene the person had, not the one the import fills.
-        adopt_scene = self._adopts(scene_settings)
+        import bpy
+
+        adopt_scene, its_place = self._adopts(scene_settings), self._takes_place(scene_settings)
         # A scene that keeps its clock has the file told in it: each time the same second.
         own_fps = None if adopt_scene else EnvUtils.scene_settings()["fps"]
         # Resolved first: an unknown level is a configuration error, and it must fail
@@ -498,53 +495,154 @@ class MayaSceneImport(ptk.ForeignSceneImport):
             if progress is not None and progress(0, 1, text) is False:
                 raise ptk.OperationCancelled("Import stopped while reading the Maya scene.")
 
+        def working(tell: Callable[[str], None]) -> Callable[[int, int], Any]:
+            return lambda done, of: done % 10 or tell(f"Working out its motion: {done} of {of} frames")
+
         told("Reading the Maya scene")
         reading = ptk.MaReading(src, animation=include_animation, fps=own_fps)
-        reading.nodes.tick = lambda done, of: done % 10 or told(f"Working out its motion: {done} of {of} frames")
-        reading.nodes.curves()
+        # The World is the scene's own, as its clock is: a scene that keeps one keeps both.
+        own_world = None if adopt_scene else bpy.context.scene.world
+        sky = reading.sky() if lights and own_world is None else None
+        dome = reading.world() if lights and own_world is not None else {}
+        if dome and not dome.get("hidden"):
+            self.logger.warning(f"The sky dome {dome['name']} lights nothing here: the scene keeps its own World, {own_world.name}.")
+        reading.nodes.tick = working(told)
         told("Reading its rigs and materials")
-        manifest = reading.manifest(rig_mode=rig_mode, lights=lights, materials=materials, records=scene_data)
+        manifest = reading.manifest(lights=lights, materials=materials, records=scene_data)
+        if scene_data and include_animation:
+            reading.nodes.parked = reading.parked()
+        said_clips = reading.clips() if include_animation else {}  # what waits of them, as takes
+        replays = reading.replays(lights=lights, materials=materials)
+        rig, apparatus = reading.apparatus(rig_mode)
         for said in reading.unread():
             self.logger.warning(said)
         fbx_opts = dict(FBX_IMPORT_OPTIONS, **(fbx_options or {}))
         # Which object each name of the document means: what the maker made of that node.
         names = _LandedNames(reading.spell)
 
-        def scene(landing: Any) -> None:
-            from blendertk.env_utils.ma_file.ma_making import MaMaking
+        rests: List[Any] = []  # each constrained node's own channels, given once its rig is built
+        solves: List[Any] = []  # what keys the nodes a rig plays, where that is not built
+        parked: Dict[str, Dict[str, Any]] = {}  # each clip's keys, by its take
+        layers: List[Callable[[], Any]] = []  # tells what each animation layer gives a channel
+        limits: List[Callable[[], Any]] = []  # holds each node within its limits, and the switches nothing plays, once nothing keys it anew
+        resting: List[Any] = []  # the armatures the file leaves at rest, posed until all has landed
+        turns: List[Any] = []  # what is keyed by no angles, turned so once its rig is built on them
+        waiting: Dict[str, Dict[Any, Any]] = {}  # the keys of each clip that waits, by its take
+        tops: List[str] = []  # what stands at the top of the file and holds its up axis and unit itself
+        lamps: List[Callable[..., None]] = []  # gives each light, once it is built, what its shape holds
+        landed_clips = LandedClips()
 
+        def scene(landing: Any) -> None:
+            owed: List[Any] = []
+            # What a record took in stands as what the record is built as (15.32).
+            taken = {
+                node.id
+                for record in _ApparatusLanding.records(rig)
+                for name in ptk.MaReading.taken_in(record)
+                for node in reading.text.find(name)
+            }
             landing.objects = MaMaking.land(
                 reading.nodes,
-                # The shots' channels key the attributes themselves.
-                noted=not (scene_data and manifest.carries(ptk.HandoffManifest.SHOTS)),
                 align_bones=fbx_opts["automatic_bone_orientation"],
-                scale=scale,
                 triangulate=triangulate,
                 made=names.made,
                 logger=self.logger,
+                # A node lands as the kind it is; only a rig built here that reads a node
+                # while it moves what holds it is one armature's bones (RIG_GRAPH_SCHEMA 15.26).
+                rigged=reading.rigs(carried=True) if rig else (),
+                owed=owed,
+                taken=taken,
+                rests=rests,
+                solves=solves,
+                parked=parked,
+                layers=layers,
+                resting=resting,
+                shaders=names.shaders,
+                turns=turns,
+                clips=waiting,
+                tops=tops,
+                lights=lamps,
+                limits=limits,
             )
+            # A link to a node that became no object waits for the step that makes
+            # something of it (the materials, the rig), under the name the reading
+            # tells that node by (RIG_GRAPH_SCHEMA 15.32).
+            names.owed.extend((reading.name_of(node), point) for node, point in owed)
+
+        def clock(landing: Any) -> None:
+            import bpy
+
+            self._apply_scene_manifest(landing.manifest)
+            Markers.land(bpy.context.scene, reading.bookmarks(), lambda node: bpy.data.objects.get(names.landed(reading.name_of(node))[0]))
+            # Maya renders every camera that is Renderable, Blender the scene's one.
+            seen = [names.landed(reading.name_of(node))[0] for node in reading.cameras()]
+            if len(seen) == 1:
+                bpy.context.scene.camera = bpy.data.objects.get(seen[0])
+            elif seen:
+                self.logger.info(f"Maya renders {len(seen)} cameras ({', '.join(seen)}): the scene has none of them as its own yet.")
 
         def lights(landing: Any) -> None:
-            built, notices = self.build_lights(landing.manifest, landing.objects, names.paths())
-            for notice in notices:
-                self.logger.warning(notice)
+            built, notices = _LightLanding.build(
+                landing.manifest, landing.objects, names.paths(), replays.get(ptk.HandoffManifest.LIGHTS), whole=True
+            )
             if built:
                 self.logger.info(f"Built {len(built)} light(s) from their statements.")
-            # An empty a light was built on is replaced by a light object, so the
-            # list is re-read: dead references out, the new lights in.
-            live = []
-            for obj in landing.objects:
-                try:
-                    obj.name
-                except ReferenceError:
-                    continue
-                live.append(obj)
-            landing.objects = live + [obj for obj in built if obj not in live]
+            # An empty a light was built on is replaced by a light object.
+            landing.objects = self._living(landing.objects, built)
+            found = {uid: bpy.data.objects.get(names.made[held.path][0]) for uid, held in reading.nodes.nodes.items() if held.light is not None and held.path in names.made}
+            found = {uid: obj for uid, obj in found.items() if obj in built}
+            alone = {obj for uid, obj in found.items() if reading.nodes.sizes_itself(uid)}
+            for notice in (*notices, *_LightLanding.even(found.values(), alone.__contains__)):
+                self.logger.warning(notice)
+            for name, uids in reading.nodes.shared().items():  # first: what is one plays, and is driven, once
+                Settings.share(name, [found[uid] for uid in uids if uid in found])
+            areas: Dict[Any, List[int]] = {}
+            for uid, obj in found.items():
+                if obj.data.type == "AREA":
+                    areas.setdefault(obj.data, []).append(uid)
+            for uids in areas.values():
+                if all(reading.nodes.sizes_alone(uid) for uid in uids):
+                    _LightLanding.plate([found[uid] for uid in uids])
+            for give in lamps:
+                give(found)
+
+        def lit(landing: Any) -> None:
+            from blendertk.env_utils.ma_file._skies import Skies
+
+            seat = names.landed(reading.name_of(sky.seat)) if sky.seat else ("", "")
+            world = Skies.land(sky, reading.values.up, *seat)
+            self.logger.info(f"The sky dome {sky.said['name']} lights the scene as its World {world.name}.")
+
+        def records(landing: Any) -> None:
+            resolve, stand_in = names.standing(landing.objects)
+            ctx = self._apply_scene_data(landing.manifest, landing.objects, resolve, stand_in, place=its_place)
+            landing.kept["shots"] = ctx.remaps.get("shot_id") or {}
+
+        def park(landing: Any) -> None:
+            # After the shots landed: a clip follows the one it was parked from.
+            self._park(reading.nodes.parked, parked, landing.kept.get("shots") or {})
+
+        def layer(landing: Any) -> None:
+            landing.kept["layers"] = MaMaking.layer(reading.nodes, layers)
+
+        def clips(landing: Any) -> None:
+            for said in landed_clips.land(reading, lambda name: names.landed(name)[0], landing.objects, said_clips, waiting, landing.kept.get("layers") or {}):
+                self.logger.warning(said)
+
+        def rigged(landing: Any) -> None:
+            import bpy
+
+            # A curve the rig makes anew takes the place of the one that landed, and its name.
+            was = [obj.name for obj in landing.objects]
+            _ApparatusLanding(self.logger).build(rig, landing.objects, names.made, names=names, rests=rests, solves=solves)
+            landing.objects = self._living(landing.objects, map(bpy.data.objects.get, was))
 
         def machinery(landing: Any) -> None:
             # Before the key reduction, which then has ~1100 fewer objects to walk.
-            landing.objects = _ApparatusLanding(self.logger).strip(landing.manifest, landing.objects)
+            landing.objects = _ApparatusLanding(self.logger).strip(apparatus, landing.objects, names.made)
 
+        # What stands for the file's world (``RigRoot``): a rig's, or a top's that counts from a frame of its own.
+        rooted = bool(_ApparatusLanding.records(rig)) or any(held.within is not None and held.parent is None and not held.is_joint for held in reading.nodes.nodes.values())
         # The landing: the steps, their order, their gates and what a failure costs are
         # ``ptk.SceneLanding.STEPS`` (mayatk's importer registers its parts on the same
         # rows); here is only what does each step in Blender.
@@ -552,40 +650,62 @@ class MayaSceneImport(ptk.ForeignSceneImport):
             manifest,
             parts={
                 "scene": scene,
-                "types": lambda landing: _LookLanding(self.logger).tag(landing.manifest, landing.objects, names),
-                "curves": lambda landing: _LookLanding(self.logger).draw(
-                    landing.manifest, landing.objects, own_scene=adopt_scene, names=names
-                ),
                 "materials": lambda landing: _MaterialLanding(self.logger).rebuild(
-                    landing.manifest, landing.objects, names=names
+                    landing.manifest, landing.objects, names=names, replays=replays.get(ptk.HandoffManifest.MATERIALS)
                 ),
-                "clock": lambda landing: self._apply_scene_manifest(landing.manifest),
-                "visibility": lambda landing: _LookLanding(self.logger).hide(landing.manifest, landing.objects, names),
+                "clock": clock,
                 "lights": lights,
-                # In place of the file's own curves of them (``noted``, above).
-                "channels": lambda landing: self._key_custom_attributes(
-                    landing.manifest, landing.objects, names.resolve
-                ),
-                "rig": lambda landing: _ApparatusLanding(self.logger).build(
-                    landing.manifest, landing.objects, names.made
-                ),
+                "sky": lit,
+                "rig": rigged,
                 "machinery": machinery,
+                **({"root": lambda landing: _ApparatusLanding.hang(home, landing.objects, tops, name)} if rooted else {}),
                 "keys": lambda landing: SceneImport.thin_keys(landing.objects, reduce_keys, self.logger),
+                "turns": lambda landing: MaMaking.turn([one for turned in turns for one in turned()]),
                 # After the baked rig's controls went: a record names only what is left.
-                "records": lambda landing: self._apply_scene_data(
-                    landing.manifest, landing.objects, *names.standing(landing.objects)
-                ),
+                "records": records,
+                "parked": park,
+                "layers": layer,
+                "limits": lambda landing: [hold() for hold in limits],
+                "clips": clips,
+                **({"settle": lambda landing: MaMaking.rest(resting)} if MaMaking.rests(reading.nodes) else {}),
             },
             options={
                 "adopt_clock": adopt_scene,
+                "sky": sky is not None,
                 "scene_data": scene_data,
-                "channels": scene_data
-                and bool((manifest.get(ptk.HandoffManifest.SHOTS) or {}).get(ptk.ShotTransfer.CHANNELS_KEY)),
+                "parked": bool(reading.nodes.parked),
+                "layers": include_animation and bool(reading.nodes.anim_layers.held),
+                "turns": any(reading.nodes.turn_mode(uid) for uid in reading.nodes.nodes),
+                "limits": any(reading.nodes.limits(uid) or reading.nodes.still(uid) != (None, None) for uid in reading.nodes.nodes),
+                "clips": include_animation and bool(reading.nodes.span or reading.nodes.clips),
                 "reduce_keys": reduction,
+                "rig": bool(rig),
+                "machinery": bool(apparatus),
             },
+            labels={"settle": "Settling the rigs"},
             logger=self.logger,
         )
-        SceneImport.land_as_one_step(landing, "Import Maya scene", progress)
+        reading.nodes.tick = working(landing.tell)  # a step asks for motion too: whether a stop is obeyed is the landing's to say
+        name = name or os.path.splitext(os.path.basename(src))[0]
+        home = None
+
+        @contextmanager
+        def housed() -> Iterator[None]:
+            """What lands selects nothing, so a person who edits goes on in the mode they were in;
+            what stands for the file's world gets a collection of its own. What landed hidden, which Blender
+            works out only once it is shown, stands where the file has it."""
+            nonlocal home
+            with CoreUtils._in_object_mode(), RigRoot.home(name) if rooted else nullcontext() as home, CoreUtils.drivers_kept():
+                yield
+                hidden = [obj for obj in self._living(landing.objects, ()) if not obj.visible_get()]
+                if hidden:
+                    CoreUtils.evaluate(hidden)
+
+        with Units.at_scale(scale):
+            SceneImport.land_as_one_step(landing, "Import Maya scene", progress, within=housed())
+        left = sorted({name for name, _point in names.owed})
+        if left:  # a link to a node no step made anything of (a controller tag, Maya's own)
+            self.logger.info(f"{len(names.owed)} link(s) left out, to what became nothing here: {', '.join(left[:8])}{' ...' if len(left) > 8 else ''}")
         self.hide_relationship_lines()
         return landing.objects
 
@@ -594,52 +714,86 @@ class MayaSceneImport(ptk.ForeignSceneImport):
         rebuild its materials: the scene a lightmap bake lights. The steps are
         :meth:`import_payload`'s own, and only the ones a still scene needs.
 
-        Its lights and its world are the sender's word, read from the file's own
-        document, and are left for the caller to build (:meth:`build_lights`,
-        :meth:`apply_world`): a bake places them among its own.
+        Its lights and its sky dome's world are read as every scene's are, and are left
+        for the caller to build (:meth:`build_lights`, :meth:`apply_world`): a bake
+        places them among its own.
 
         Parameters:
             payload_path: The Maya scene, a ``.ma``.
-            scale: What each length is multiplied by as it lands.
+            scale: What each length is multiplied by as it lands: what :meth:`build_lights`
+                is then given too.
             ambient_occlusion: Multiply a material's occlusion map into its color; a
                 bake that traces occlusion passes False.
 
         Returns:
-            ``{"objects", "manifest", "nodes"}``: what was made, what the file says of
-            it (``ptk.HandoffManifest``, with the sender's ``lights``, ``world`` and
-            ``lightmap`` sections), and ``{object name: the Maya node it was made
-            of, by its long name there}``.
+            ``{"objects", "manifest", "world", "nodes", "notices"}``: what was made,
+            what the file says of it (``ptk.HandoffManifest``, its ``lights``
+            included), its sky dome as the world it lights (``ptk.MaReading.world``),
+            ``{object name: the Maya node it was made of, by its long name there}``,
+            and what of its lights and its world could not be read, a sentence each
+            (``ptk.MaReading.notices``), for a caller that says them again.
         """
         from blendertk.env_utils.ma_file.ma_making import MaMaking
 
-        said = ptk.HandoffManifest
         reading = ptk.MaReading(payload_path, animation=False)
         for line in reading.unread():
             self.logger.warning(line)
-        own = reading.manifest(rig_mode="raw", lights=False, records=False)
-        sent = {name: reading.said[name] for name in (said.LIGHTS, said.WORLD, said.LIGHTMAP) if reading.said.carries(name)}
-        manifest = said.build(**{**own, **sent})
+        manifest = reading.manifest(records=False)
         names = _LandedNames(reading.spell)
 
         def scene(landing: Any) -> None:
-            landing.objects = MaMaking.land(reading.nodes, scale=scale, made=names.made, logger=self.logger)
+            landing.objects = MaMaking.land(reading.nodes, made=names.made, shaders=names.shaders, logger=self.logger)
 
-        objects = ptk.SceneLanding(
+        landing = ptk.SceneLanding(
             manifest,
             parts={
                 "scene": scene,
-                "types": lambda landing: _LookLanding(self.logger).tag(landing.manifest, landing.objects, names),
                 "materials": lambda landing: _MaterialLanding(self.logger).rebuild(
                     landing.manifest, landing.objects, ambient_occlusion=ambient_occlusion, names=names
                 ),
             },
             logger=self.logger,
-        ).run(done_label=None)
+        )
+        with Units.at_scale(scale):
+            objects = landing.run(done_label=None)
         return {
             "objects": objects,
             "manifest": manifest,
+            "world": reading.world(),
             "nodes": names.paths(),
+            "notices": list(reading.notices),
         }
+
+    @staticmethod
+    def _living(objects: Iterable[Any], made: Iterable[Any]) -> List[Any]:
+        """*objects* without those a step removed, and with what it *made* in their place."""
+        live = []
+        for obj in objects:
+            try:
+                obj.name
+            except ReferenceError:
+                continue
+            live.append(obj)
+        held = set(live)
+        return live + [obj for obj in made if obj is not None and obj not in held]
+
+    def _park(self, clips: Mapping[str, Any], keyed: Mapping[str, Mapping[str, Any]], shots: Mapping[int, int]) -> None:
+        """Keep each of *clips*, by its take, in this scene's Key Stash, as the file's keeps
+        it: *keyed*, the actions that hold its keys by the name of what they move; *shots*,
+        what each of the file's shots is numbered here."""
+        import bpy
+
+        from blendertk.anim_utils.key_stash._key_stash import KeyStash
+
+        store = KeyStash.active()
+        for take, clip in clips.items():
+            actions = keyed.get(take) or {}
+            here = {bpy.data.objects[name]: action for name, action in actions.items() if name in bpy.data.objects}
+            for name in actions.keys() - {obj.name for obj in here}:  # removed since (a baked rig's control)
+                bpy.data.actions.remove(actions[name])
+            shot = shots.get(clip.source_shot_id)
+            if here and store.park(here, clip.label, dict(clip.metadata), clip.created, shot) is not None:
+                self.logger.info(f"Parked the keys of {clip.label!r} in this scene's Key Stash.")
 
     @classmethod
     def hide_relationship_lines(cls) -> bool:
@@ -711,16 +865,15 @@ class MayaSceneImport(ptk.ForeignSceneImport):
 
     @classmethod
     def build_lights(
-        cls, manifest: Any, objects: Sequence[Any], nodes: Optional[Mapping[str, str]] = None
+        cls, manifest: Any, objects: Sequence[Any], nodes: Optional[Mapping[str, str]] = None, scale: float = 1.0
     ) -> Tuple[List[Any], List[str]]:
         """Build the manifest's ``lights`` on the nodes that arrived, each light once.
 
         Each statement (``ptk.LightTransfer``) meets the object made of the node on its
         path, and ``btk.LightStatements.build`` makes that object the light.
 
-        The node is at unit scale then (``_LightLanding._unscale``). A ``hidden`` entry is built
-        hidden in the viewport and the render: it contributes nothing, and a bake that
-        skips it renders the same.
+        A ``hidden`` entry is built hidden in the viewport and the render: it contributes
+        nothing, and a bake that skips it renders the same.
 
         Lives beside the other sections' appliers: both the bake round trip and the
         plain import need it, and the bake template calls it on what it imported.
@@ -732,6 +885,7 @@ class MayaSceneImport(ptk.ForeignSceneImport):
             nodes: ``{an object's name: the path of the node it was made of}``, as
                 :meth:`land_still` returns it; without it each object is the node of
                 its own name, under its parents.
+            scale: The scale the objects were landed at (:meth:`land_still`'s).
 
         Returns:
             tuple: ``(lights, notices)``: the light objects built, and a notice
@@ -739,22 +893,25 @@ class MayaSceneImport(ptk.ForeignSceneImport):
             refused it), each light that arrived with no statement, and what each
             build reported.
         """
-        return _LightLanding.build(manifest, objects, nodes)
+        with Units.at_scale(scale):
+            return _LightLanding.build(manifest, objects, nodes)
 
     @staticmethod
     def apply_world(
-        manifest: Any, hdri: str = "", strength: float = 1.0
+        world: Optional[Mapping[str, Any]], hdri: str = "", strength: float = 1.0, include_hidden: bool = False
     ) -> Dict[str, str]:
         """Light the world: an explicit *hdri*, else the scene's sky dome, else ambient.
 
-        The bake's world, beside :meth:`build_lights` for the same reason: the
-        manifest's ``world`` record is this module's schema. The explicit HDRI wins
+        The bake's world, beside :meth:`build_lights`: *world* is the scene's sky dome as
+        its file states it (``ptk.MaReading.world``, :meth:`land_still`'s ``world``). The explicit HDRI wins
         because it is the artist's override of what the scene says -- the reverse
         would make it a control that silently does nothing whenever a dome is
         present. *strength* scales an explicit HDRI or the ambient; a dome brings
-        its own, the level Arnold renders it at.
+        its own, the level Arnold renders it at. A dome hidden in the scene lights
+        nothing there, and here only with *include_hidden* (a bake's Include
+        Hidden Lights).
 
-        The record states where the image's centre FACES (``center``, in the
+        *world* states where the image's center FACES (``center``, in the
         sender's axes per ``axis_up``) rather than a renderer's rotation, so each
         side converts with the convention it owns. Blender's equirect centre faces
         +X and a positive world Z rotation turns it clockwise seen from above
@@ -767,7 +924,7 @@ class MayaSceneImport(ptk.ForeignSceneImport):
             HDRI's file name, and the dome that lit the world (with its image when
             it had one); ``""`` for a source that did not apply.
         """
-        return _LightLanding.world(manifest, hdri=hdri, strength=strength)
+        return _LightLanding.world(world, hdri=hdri, strength=strength, include_hidden=include_hidden)
 
     # ------------------------------------------------------------------ bake
     @property
@@ -777,7 +934,7 @@ class MayaSceneImport(ptk.ForeignSceneImport):
         Unlike :attr:`maya_path` (a foreign app, discovered through an ``AppSpec``), the
         bake runs the SAME Blender the panel runs in, so the binary is already known:
         ``bpy.app.binary_path``. With none around it (a command line), the one installed
-        (``BlenderConnection.find_blender``).
+        (``BlenderSceneFiles.find_blender``).
         """
         if not self._blender_path:
             try:
@@ -787,7 +944,7 @@ class MayaSceneImport(ptk.ForeignSceneImport):
             except Exception:
                 self._blender_path = None
             if not self._blender_path:
-                self._blender_path = BlenderConnection.find_blender()
+                self._blender_path = BlenderSceneFiles.find_blender()
         return self._blender_path
 
     @blender_path.setter
@@ -808,21 +965,16 @@ class MayaSceneImport(ptk.ForeignSceneImport):
         self,
         src_path: str,
         out_path: str,
-        reduce_keys: Union[bool, str, None] = None,
         info: Optional[Mapping[str, str]] = None,
-        rig_mode: str = "auto",
-        include_animation: bool = True,
+        **options: Any,
     ) -> str:
         """Render the Blender-side script that bakes *src_path* to a .blend (exposed for
-        tests/preview): a ``.ma``, read as *rig_mode* and *include_animation* say
-        (:meth:`import_scene`), an FBX or a USD file. *reduce_keys* is resolved to its
-        level's name here, so an unknown level fails in this process rather than minutes
-        into the child.
+        tests/preview): a ``.ma``, read as *options* say (:attr:`OPTIONS`), an FBX or a USD
+        file. A key reduction is resolved to its level's name here, so an unknown level fails
+        in this process rather than minutes into the child.
         *info* is set on the bake's scene as custom properties
         (:data:`BAKE_INFO_SOURCE` / :data:`BAKE_INFO_KEY`) in its record
         (:data:`BAKE_INFO_TEXT`)."""
-        from blendertk.anim_utils._anim_utils import AnimUtils
-
         return ptk.ScriptTemplate.render_template(
             _BAKE_TEMPLATE,
             {
@@ -849,9 +1001,7 @@ class MayaSceneImport(ptk.ForeignSceneImport):
                     ptk.HandoffBridge.import_roots("blendertk", "pythontk")
                     + ptk.HandoffBridge.child_sys_path()
                 ),
-                "REDUCE_KEYS": repr(AnimUtils.normalize_optimize_level(reduce_keys)),
-                "RIG_MODE": repr(rig_mode),
-                "INCLUDE_ANIMATION": repr(bool(include_animation)),
+                "OPTIONS": repr(self._options(**options)),
             },
         )
 

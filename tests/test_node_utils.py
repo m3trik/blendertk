@@ -400,6 +400,55 @@ try:
     delta.keyframe_insert("delta_location", frame=1)
     check("a keyed delta transform IS driven", btk.NodeUtils._transforms_driven(delta))
 
+    # ---- _hang_under: under another parent, an object keeps its place and its own transform,
+    # and still does once a parent of no size above them has one (no inverse undoes such a one)
+    from mathutils import Matrix
+
+    from blendertk.node_utils._node_utils import NodeUtils as _Nodes
+
+    def hung(name, under=None, scale=(1, 1, 1), inverse=(0, 0, 0)):
+        node = bpy.data.objects.new(name, None)
+        bpy.context.scene.collection.objects.link(node)
+        node.parent, node.matrix_parent_inverse = under, Matrix.Translation(inverse)
+        node.location, node.rotation_euler, node.scale = (1, 2, 3), (0.1, 0.2, 0.3), scale
+        return node
+
+    def place(obj):
+        bpy.context.view_layer.update()
+        return obj.matrix_world.copy()
+
+    def off(one, other):
+        return max(abs(a - b) for p, q in zip(one, other) for a, b in zip(p, q))
+
+    for said, flat in (("sized", (2, 1, 0.5)), ("flat", (1, 1, 0)), ("scaled to nothing", (0, 0, 0))):
+        for moved in ("up to its parent's parent", "down beside it", "across", "to where it is"):
+            reset()
+            top = hung("top", scale=flat)
+            one, other = hung("one", top, inverse=(1, 0, 0)), hung("other", top, (2, 2, 2), (0, 4, 0))
+            obj = hung("obj", top if moved == "down beside it" else one, inverse=(0, 0, 5))
+            to = {"up to its parent's parent": top, "to where it is": one}.get(moved, other)
+            stood, own = place(obj), obj.matrix_basis.copy()
+            answer = _Nodes._hang_under(obj, to)
+            now = off(place(obj), stood)
+            top.scale = (1, 1, 1)
+            moved_on, obj_there = place(obj), obj.parent is to and obj.matrix_basis == own
+            obj.parent, obj.matrix_parent_inverse = top if moved == "down beside it" else one, Matrix.Translation((0, 0, 5))
+            then = off(moved_on, place(obj))
+            check(f"_hang_under: {moved}, under a parent {said}, keeps its place and its transform",
+                  answer is True and obj_there and now < 1e-5 and then < 1e-5, f"{answer} off by {now}, then {then}")
+    reset()
+    flat = hung("flat", scale=(1, 0, 1))
+    obj = hung("obj")
+    check("_hang_under: a new parent that has no size itself is said", _Nodes._hang_under(obj, flat) is False and obj.parent is flat)
+    reset()
+    bpy.ops.object.armature_add(location=(0.5, 0, 0), rotation=(0, 0, 0.3))
+    rig, obj, to = bpy.context.active_object, hung("obj"), hung("to", scale=(2, 2, 2))
+    obj.parent, obj.parent_type, obj.parent_bone = rig, "BONE", "Bone"
+    stood, own = place(obj), obj.matrix_basis.copy()
+    answer = _Nodes._hang_under(obj, to)
+    check("_hang_under: off a bone, it keeps its place and its transform",
+          answer is True and off(place(obj), stood) < 1e-5 and obj.matrix_basis == own and obj.parent_type == "OBJECT", off(place(obj), stood))
+
     # ---- is_locator / is_group / set_maya_node_type: the Maya node an Empty stands for --
     # Maya has a locator SHAPE; Blender only the Empty. So the node type is read off the
     # bridge's ``maya_node_type`` stamp when one is there, and off the hierarchy when not
@@ -556,6 +605,32 @@ try:
         "lock_nodes(None) locking with nothing selected is []",
         btk.NodeUtils.lock_nodes(None, lock=True) == [],
     )
+
+    # Bug, fixed 2026-12-30: Blender's own frame of no roll is not square a few degrees from -Y (2e-5), and a
+    # rest read by it carried that home, so a group sized unevenly over it was bound smaller from trip to trip.
+    import numpy as np
+    from mathutils import Matrix
+
+    arm = bpy.data.objects.new("rests", bpy.data.armatures.new("rests"))
+    bpy.context.collection.objects.link(arm)
+    bpy.context.view_layer.objects.active = arm
+    set_to = {}
+    bpy.ops.object.mode_set(mode="EDIT")
+    for at, tilt in enumerate((0.0001, 0.01, 0.0806, 0.3, 2.0)):
+        y = np.array((0.0, -np.cos(tilt), np.sin(tilt)))
+        turned = np.stack([np.cross(y, (1.0, 0.0, 0.0)), y, np.array((1.0, 0.0, 0.0))], axis=1)
+        bone = arm.data.edit_bones.new(f"b{at}")
+        bone.tail = (0.0, 1.0, 0.0)
+        whole = np.eye(4)
+        whole[:3, :3] = turned
+        bone.matrix = Matrix(whole.tolist())
+        set_to[bone.name] = turned
+    bpy.ops.object.mode_set(mode="OBJECT")
+    rests = {name: btk.NodeUtils.bone_rest(arm.data.bones[name], square=True)[:3, :3] for name in set_to}
+    off = {name: float(np.abs(rest.T @ rest - np.eye(3)).max()) for name, rest in rests.items()}
+    check("bone_rest is square, however near -Y the bone points", max(off.values()) < 1e-9, off)
+    off = {name: float(np.abs(rest - set_to[name]).max()) for name, rest in rests.items()}
+    check("and it is the rest the bone was set to", max(off.values()) < 2e-6, off)
 
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")

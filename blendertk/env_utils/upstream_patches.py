@@ -1,14 +1,14 @@
 # !/usr/bin/python
 # coding=utf-8
-"""Defects in Blender's own readers and writers that blendertk corrects, each with
-the probe that retires it.
+"""Defects in Blender's own readers, writers and frame evaluation that blendertk
+corrects, each with the probe that retires it.
 
 ONE home, so "what do we patch, and does it still need patching?" is a file to
 read rather than a search for ``setattr``. Every entry is a
 :class:`pythontk.UpstreamPatch`: the target, the finding that justifies it, the
 replacement (a **stand-in**, for a compiled reader, names the code of ours that
 fills the gap instead), and a probe that reproduces the defect against the STOCK
-code. ``test_fbx_utils`` sweeps them and asserts each is still needed, so the release
+code. ``test_fbx_utils`` sweeps them and asserts no patch has a verdict, so the release
 that fixes one upstream makes that test fail and name the patch to delete.
 
 Nothing here is applied at import. A patch is a ``with`` block at the one call
@@ -18,6 +18,7 @@ patched frame comes from a module whose source is right here.
 """
 
 import contextlib
+import logging
 from types import SimpleNamespace
 
 import pythontk as ptk
@@ -25,6 +26,13 @@ import pythontk as ptk
 __all__ = [
     "FBX_NODES",
     "FBX_OPACITY",
+    "BENT_BEFORE_PLACED",
+    "DRIVEN_APART",
+    "KEYED_AND_DRIVEN",
+    "LINKED_MEDIA",
+    "LINKED_NAMES",
+    "LINKED_NODES",
+    "LINKED_PICTURES",
     "ORTHO_WRITTEN",
     "PROPERTY_REPRS",
     "PUNCTUAL_SPEC",
@@ -63,8 +71,11 @@ class _FbxSheet:
     #: value, and an ease whose tangents the key holds.
     LINE, STEP, STEP_AHEAD, EASE = 0x4, 0x2, 0x102, 0x408
 
-    def __init__(self, fps: float = 30.0, creator: str = "fixture"):
-        self.fps, self.creator = fps, creator
+    def __init__(self, fps: float = 30.0, creator: str = "fixture", original_up: int = 1):
+        #: The up axis the scene stood on, as its writer says (``OriginalUpAxis``): Y, the
+        #: file's own, as Maya writes one of its scenes; -1 as Blender's writer does, which
+        #: turns each root of its Z-up scene into the file's axes.
+        self.fps, self.creator, self.original_up = fps, creator, original_up
         self.objects, self.links = ptk.FbxNode("Objects"), ptk.FbxNode("Connections")
         self.ids, self.points, self.weights = {}, {}, {}
         self._last, self._layers = 1000, {}
@@ -151,7 +162,8 @@ class _FbxSheet:
         settings = ptk.FbxNode("GlobalSettings")
         held = settings.add("Properties70")
         for name, value in (("UpAxis", 1), ("UpAxisSign", 1), ("FrontAxis", 2), ("FrontAxisSign", 1),
-                            ("CoordAxis", 0), ("CoordAxisSign", 1), ("TimeMode", 14)):  # fmt: skip
+                            ("CoordAxis", 0), ("CoordAxisSign", 1), ("OriginalUpAxis", self.original_up),
+                            ("OriginalUpAxisSign", 1), ("TimeMode", 14)):  # fmt: skip
             held.p(name, "int", "Integer", "", value)
         held.p("UnitScaleFactor", "double", "Number", "", 1.0)
         held.p("CustomFrameRate", "double", "Number", "", float(self.fps))
@@ -184,7 +196,7 @@ class _FbxSheet:
                         places[uid][:3, :3] = place(above)[:3, :3] / sizes[above] @ here[:3, :3]
                 return places[uid]
 
-            scene.frame_set(frame)
+            CoreUtils.frame_player(scene)(frame)
             graph = CoreUtils._evaluated_depsgraph()
             for uid, points in self.points.items():
                 points = np.hstack([np.array(points), np.ones((len(points), 1))])
@@ -404,6 +416,224 @@ def _coverage_still_glass() -> bool:
         [d for held in (bpy.data.objects, bpy.data.meshes, bpy.data.materials, bpy.data.images) for d in held if d not in kept]
     )
     return still
+
+
+def _blender_version() -> str:
+    import bpy
+
+    return ".".join(map(str, bpy.app.version))
+
+
+#: What dates a patch of Blender itself: the version that runs, and the oldest supported.
+BLENDER = {"version": _blender_version, "oldest": "5.1.0"}
+
+KEYED_AND_DRIVEN = ptk.UpstreamPatch(
+    name="Scene.frame_set: what has keys and a driver may keep the value of the frame before",
+    target="bpy:app.handlers.frame_change_pre",
+    reason=(
+        "Where a property has a driver, muted or not, the dependency graph reads the value its "
+        "evaluated copy holds and writes it back (DRIVER_UNSHARE), and no relation orders that against "
+        "the step that plays the property's keys. On several threads the old value may land over the new "
+        "one, and what reads the frame reads the frame before: a sampler, and each of Blender's exporters "
+        "(5.1.2: up to 1.4 of a hundred reads; 87 of the 450 channels of one FBX had a frame out of "
+        "step). It is compiled, so nothing is replaced: CoreUtils.frame_player and "
+        "CoreUtils.frames_settled give each such property its curve's value before the frame is "
+        "evaluated, in every version: what NLA strips play was not measured in 5.3. 5.3.1 has the fix (none "
+        "of 2.3 million reads late), 5.3.0 was not asked. Delete CoreUtils._set_ahead and "
+        "_number_at, what _settler does with them, and this entry when no supported Blender needs them."
+    ),
+    tracker="https://projects.blender.org/blender/blender/issues (dependency graph)",
+    fixed_in="5.3.1",
+    **BLENDER,
+)
+
+DRIVEN_APART = ptk.UpstreamPatch(
+    name="Scene.frame_set: a driven bone or custom property may keep the value of the frame before",
+    target="bpy:app.handlers.frame_change_pre",
+    reason=(
+        "Where a data-block has a driver that must wait for the step that writes the held values back "
+        "(DRIVER_UNSHARE), muted or not, that step writes back what every driver of it plays. The drivers of "
+        "custom properties and of pose bones are known not to need it, so no relation orders them against "
+        "it: the old value may land over the new one (5.3.1: a rig of 100 driven bones, its object's place "
+        "driven too, had some 23 bones a frame behind in a hundred frames; 7 of a hundred custom properties). "
+        "It is compiled, so nothing is replaced: CoreUtils.frame_player and CoreUtils.frames_settled evaluate "
+        "the frame again. Delete CoreUtils.SETTLED_CUSTOM and _evaluations, what _settler does with them, and "
+        "this entry when a frame reads as itself."
+    ),
+    tracker="https://projects.blender.org/blender/blender/issues (dependency graph)",
+    **BLENDER,
+)
+
+BENT_BEFORE_PLACED = ptk.UpstreamPatch(
+    name="Scene.frame_set: a mesh is bent by the lattice it hangs under from where it stood a frame before",
+    target="bpy:app.handlers.frame_change_post",
+    reason=(
+        "What hangs under a lattice by the parent type that bends it (Lattice) is bent as a Lattice modifier "
+        "would, from its own place; no relation has its geometry wait for that place, where a modifier's has. "
+        "One that moves through its lattice is drawn, and sampled, as its place of the frame before gives it "
+        "(5.1.2: each of 1,600 frames stepped), and one that is still in it now and then on a file's first "
+        "frame. It is compiled, so nothing is replaced: CoreUtils.frame_player and CoreUtils.frames_settled "
+        "have its geometry worked out again once the frame is. Delete CoreUtils._bent_again and this entry "
+        "when a frame reads as itself."
+    ),
+    tracker="https://projects.blender.org/blender/blender/issues (dependency graph)",
+    **BLENDER,
+)
+
+
+def _raced(scene, count: int = 300, last: int = 40, live: bool = False) -> list:
+    """*count* empties in *scene*, each at ``_raced_at`` of every frame from 1 to *last* by straight
+    keys, with a driver on its Y that is muted, or *live* (and says frame 0's). A fixture, not surface."""
+    import bpy
+
+    from blendertk.core_utils._core_utils import CoreUtils
+    from blendertk.rig_utils._rig_utils import RigUtils
+
+    made = []
+    for i in range(count):
+        obj = bpy.data.objects.new(f"raced{i:03}", None)
+        scene.collection.objects.link(obj)
+        for frame in (1, last):
+            obj.location = _raced_at(i, frame)
+            obj.keyframe_insert("location", frame=frame)
+        for curve in CoreUtils.animating_fcurves(obj):
+            for key in curve.keyframe_points:
+                key.interpolation = "LINEAR"
+        driver = RigUtils._driver_add(obj, "location", 1)
+        driver.driver.expression, driver.mute = str(_raced_at(i, 0)[1]), not live
+        made.append(obj)
+    return made
+
+
+def _raced_at(index: int, frame: float) -> tuple:
+    """Where the empty *index* of :func:`_raced` stands at *frame*."""
+    return tuple(rate * frame + index * 0.01 for rate in (1.0, 2.0, 3.0))
+
+
+def _late_reads(objects, frame: float, graph) -> int:
+    """How many of the numbers :func:`_raced` keyed on *objects* say another frame than *frame* in *graph*,
+    each driven one aside."""
+    late = 0
+    for index, obj in enumerate(objects):
+        live = [curve.array_index for curve in obj.animation_data.drivers if not curve.mute]
+        read = obj.evaluated_get(graph).location
+        late += sum(abs(a - b) > 1e-3 for axis, (a, b) in enumerate(zip(read, _raced_at(index, frame))) if axis not in live)
+    return late
+
+
+@KEYED_AND_DRIVEN.detects
+def _frames_still_late() -> bool:
+    """Whether plain ``Scene.frame_set`` still leaves a number of :func:`_raced` at another frame, in up to
+    twenty passes over it: each finds some (``test_upstream_patches`` says how surely), so none in as many is a
+    Blender that orders the two."""
+    import bpy
+
+    scene = bpy.data.scenes.new("raced")
+    objects = _raced(scene)
+    try:
+        for _ in range(20):
+            for frame in range(1, 41):
+                scene.frame_set(frame)
+                if _late_reads(objects, frame, scene.view_layers[0].depsgraph):
+                    return True
+        return False
+    finally:
+        actions = [obj.animation_data.action for obj in objects]
+        bpy.data.batch_remove([*objects, *actions])
+        bpy.data.scenes.remove(scene)
+
+
+def _driven_apart(scene, count: int = 200) -> list:
+    """*count* empties in *scene*, each with a custom property ``own`` that a driver gives the frame, and a
+    muted driver on its Y. A fixture, not surface."""
+    import bpy
+
+    from blendertk.rig_utils._rig_utils import RigUtils
+
+    made = []
+    for i in range(count):
+        obj = bpy.data.objects.new(f"apart{i:03}", None)
+        scene.collection.objects.link(obj)
+        obj["own"] = 0.0
+        RigUtils._driver_add(obj, '["own"]').driver.expression = "frame"
+        RigUtils._driver_add(obj, "location", 1).mute = True
+        made.append(obj)
+    return made
+
+
+@DRIVEN_APART.detects
+def _driven_still_late() -> bool:
+    """Whether plain ``Scene.frame_set`` still leaves a number of :func:`_driven_apart` at another frame, in up
+    to a hundred passes over it (5.1.2: some 20 reads of each pass late, 5.3.1: 500)."""
+    import bpy
+
+    scene = bpy.data.scenes.new("apart")
+    objects = _driven_apart(scene)
+    try:
+        for _ in range(100):
+            for frame in range(1, 41):
+                scene.frame_set(frame)
+                graph = scene.view_layers[0].depsgraph
+                if any(abs(obj.evaluated_get(graph)["own"] - frame) > 1e-3 for obj in objects):
+                    return True
+        return False
+    finally:
+        bpy.data.batch_remove(objects)
+        bpy.data.scenes.remove(scene)
+
+
+def _caged(scene):
+    """A mesh in *scene* that is keyed through a bent, keyed lattice, which it hangs under by the parent type
+    that bends it. A fixture, not surface."""
+    import bpy
+
+    cage = bpy.data.objects.new("cage", bpy.data.lattices.new("cage"))
+    for point in (0, 5):
+        cage.data.points[point].co_deform.x -= 0.5
+    mesh = bpy.data.meshes.new("caged")
+    mesh.from_pydata([(x / 4 - 0.5, y / 4 - 0.5, 0) for y in range(5) for x in range(5)], [], [])
+    caged = bpy.data.objects.new("caged", mesh)
+    caged.parent = cage
+    caged.parent_type = "LATTICE"
+    for obj, last in ((cage, 0.3), (caged, 0.6)):
+        scene.collection.objects.link(obj)
+        for frame, along in ((1, 0.0), (40, last)):
+            obj.location.y = along  # the lattice bends by where across it a point is, not by its X
+            obj.keyframe_insert("location", frame=frame)
+    return caged
+
+
+def _bent_late(caged, layer) -> bool:
+    """Whether *caged*, by :func:`_caged`, is drawn elsewhere in the view layer *layer* than once its geometry is
+    worked out again."""
+
+    def drawn():
+        return [tuple(vert.co) for vert in caged.evaluated_get(layer.depsgraph).data.vertices]
+
+    now = drawn()
+    caged.update_tag(refresh={"DATA"})
+    layer.update()
+    return any(abs(a - b) > 1e-4 for one, other in zip(now, drawn()) for a, b in zip(one, other))
+
+
+@BENT_BEFORE_PLACED.detects
+def _bent_still_late() -> bool:
+    """Whether plain ``Scene.frame_set`` still bends the mesh of :func:`_caged` from another frame's place."""
+    import bpy
+
+    scene = bpy.data.scenes.new("caged")
+    caged = _caged(scene)
+    objects = [caged, caged.parent]
+    data = [held for obj in objects for held in (obj.data, obj.animation_data.action)]
+    try:
+        for frame in range(1, 41):
+            scene.frame_set(frame)
+            if _bent_late(caged, scene.view_layers[0]):
+                return True
+        return False
+    finally:
+        bpy.data.batch_remove([*objects, *data])
+        bpy.data.scenes.remove(scene)
 
 
 TURNED_PARENTS = ptk.UpstreamPatch(
@@ -736,6 +966,253 @@ def _written_zoom(width: int = 1920, height: int = 1080) -> float:
 def _scale_still_written_as_zoom() -> bool:
     """Whether the STOCK writer still states that camera's zoom as its scale."""
     return abs(_written_zoom() - 5.0) > 1e-4
+
+
+LINKED_MEDIA = ptk.UpstreamPatch(
+    name="io_scene_fbx: the texture of a linked file is embedded from this one's folder",
+    target="io_scene_fbx.export_fbx_bin:fbx_data_video_elements",
+    reason=(
+        "It names an image by the library it is in and then opens it by its path "
+        "alone, so a relative path of a linked file is read beside the open one: "
+        "the FBX holds no image, with a line in the console, or, where that folder "
+        "has a file of the name, another image (measured on 5.1.2)."
+    ),
+    tracker="https://projects.blender.org/blender/blender/issues (io_scene_fbx)",
+)
+
+
+@LINKED_MEDIA.replaces
+def _write_video(original, root, vid, scene_data) -> None:
+    """Write the image as upstream does, a linked file's embedded from where that
+    file has it."""
+    import bpy
+    from io_scene_fbx.fbx_utils import elem_data_single_bytes
+
+    settings = scene_data.settings
+    media = settings.media_settings
+    if not media.embed_textures or vid.library is None or vid.packed_file is not None:
+        return original(root, vid, scene_data)
+    settings = settings._replace(media_settings=media._replace(embed_textures=False))
+    original(root, vid, scene_data._replace(settings=settings))
+    path = bpy.path.abspath(vid.filepath, library=vid.library)
+    if path in media.embedded_set:  # upstream embeds a file once
+        return
+    try:
+        with open(path, "rb") as file:
+            elem_data_single_bytes(root.elems[-1], b"Content", file.read())
+    except OSError as error:
+        logging.getLogger(__name__).warning("FBX: %s is not in the file (%s).", vid.name, error)
+        return
+    media.embedded_set.add(path)
+
+
+@contextlib.contextmanager
+def _linked_picture():
+    """``(folder, picture)``: a folder to write in and the image, in it, that a linked
+    object's material samples, named relative to the file it is linked from. In the block
+    a scene of its own holds that object alone; both go after it.
+
+    The image holds a comment, so its bytes are told from the same picture written again.
+    """
+    import os
+    import struct
+    import zlib
+    import tempfile
+
+    import bpy
+    from blendertk.core_utils._core_utils import CoreUtils
+
+    scene, made, library = bpy.data.scenes.new("linked_media"), [], None
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            picture, source = os.path.join(folder, "linked_media.png"), os.path.join(folder, "source.blend")
+            image = bpy.data.images.new("linked_media", 4, 4)
+            image.filepath_raw, image.file_format = picture, "PNG"
+            image.save()
+            with open(picture, "rb") as file:
+                data = file.read()
+            said = b"tEXtComment\0the file's own"
+            chunk = struct.pack(">I", len(said) - 4) + said + struct.pack(">I", zlib.crc32(said))
+            with open(picture, "wb") as file:
+                file.write(data[:-12] + chunk + data[-12:])  # before the end chunk
+            image.filepath = "//linked_media.png"
+            material = bpy.data.materials.new("linked_media")
+            tree = CoreUtils.node_tree_of(material, create=True)
+            nodes, links = tree.nodes, tree.links
+            texture = nodes.new("ShaderNodeTexImage")
+            texture.image = image
+            shader = next(n for n in nodes if n.type == "BSDF_PRINCIPLED")
+            links.new(texture.outputs["Color"], shader.inputs["Base Color"])
+            mesh = bpy.data.meshes.new("linked_media")
+            mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+            mesh.uv_layers.new(name="UVMap")
+            mesh.materials.append(material)
+            obj = bpy.data.objects.new("linked_media", mesh)
+            made += [obj, mesh, material, image]
+            bpy.data.libraries.write(source, {obj}, path_remap="NONE")
+            bpy.data.batch_remove(made)
+            made.clear()
+            with bpy.data.libraries.load(source, link=True) as (_have, want):
+                want.objects = ["linked_media"]
+            library = want.objects[0].library
+            scene.collection.objects.link(want.objects[0])
+            with bpy.context.temp_override(scene=scene, view_layer=scene.view_layers[0]):
+                yield folder, picture
+    finally:
+        bpy.data.scenes.remove(scene)
+        bpy.data.batch_remove(made)
+        if library is not None:
+            bpy.data.libraries.remove(library)
+
+
+def _embedded_from_a_library() -> bool:
+    """Whether the FBX writer, as it stands (the stock writer, or the replacement
+    inside :meth:`~pythontk.UpstreamPatch.applied`), embeds the image of
+    :func:`_linked_picture`.
+
+    Shared by the probe below and by ``test_fbx_utils`` (internal: a fixture, not
+    surface), so both measure one file.
+    """
+    import os
+
+    import bpy
+
+    with _linked_picture() as (folder, _picture):
+        path = os.path.join(folder, "linked.fbx")
+        bpy.ops.export_scene.fbx(filepath=path, bake_anim=False, path_mode="COPY", embed_textures=True)
+        return [e["name"] for e in ptk.FbxMedia.embedded(path) if e["bytes"]] == ["linked_media.png"]
+
+
+@LINKED_MEDIA.detects
+def _linked_media_still_lost() -> bool:
+    """Whether the STOCK writer still looks for a linked image beside this file."""
+    return not _embedded_from_a_library()
+
+
+LINKED_NAMES = ptk.UpstreamPatch(
+    name="io_scene_fbx: a linked object and its material are written under other names",
+    target="io_scene_fbx.fbx_utils:get_bid_name",
+    reason=(
+        "It names every linked data-block after its library too "
+        "(Crate_L_module.blend), and nothing else does: not the scene, not a GLB, "
+        "and not the records the file states, so an engine found no node for a "
+        "linked object's lightmap, shadow or rig (measured on 5.1.2). One whose name "
+        "another of its kind has keeps upstream's, which tells the two apart."
+    ),
+    tracker="https://projects.blender.org/blender/blender/issues (io_scene_fbx)",
+)
+
+
+@LINKED_NAMES.replaces
+def _name_linked(original, bid) -> str:
+    """The name the scene's records give *bid*."""
+    from blendertk.node_utils.data_nodes import DataNodes
+
+    return original(bid) if getattr(bid, "library", None) is None else DataNodes.written_name(bid)
+
+
+@LINKED_NAMES.detects
+def _linked_names_still_made() -> bool:
+    """Whether the STOCK writer still adds the library to a linked block's name."""
+    from io_scene_fbx.fbx_utils import get_bid_name
+
+    linked = SimpleNamespace(name="Crate", library=SimpleNamespace(name="module.blend"))
+    return get_bid_name(linked) != "Crate"
+
+
+LINKED_NODES = ptk.UpstreamPatch(
+    name="io_scene_gltf2: a linked object and another of its name are one name in the file",
+    target="io_scene_gltf2.blender.exp.nodes:__gather_name",
+    reason=(
+        "It names a node after its object alone, and a linked one may share that name "
+        "with one of the open file: a reader then lit both with the lightmap of either. "
+        "The FBX writer tells them apart (LINKED_NAMES); measured on 5.1.2."
+    ),
+    tracker="https://github.com/KhronosGroup/glTF-Blender-IO/issues",
+)
+
+
+@LINKED_NODES.replaces
+def _name_linked_node(original, blender_object, export_settings) -> str:
+    """The name the scene's records give *blender_object*."""
+    from blendertk.node_utils.data_nodes import DataNodes
+
+    linked = getattr(blender_object, "library", None) is not None
+    name = DataNodes.written_name(blender_object) if linked else None
+    return name if linked and name != blender_object.name else original(blender_object, export_settings)
+
+
+@LINKED_NODES.detects
+def _linked_nodes_still_alike() -> bool:
+    """Whether the STOCK writer still gives a linked object the name another has."""
+    from io_scene_gltf2.blender.exp import nodes
+
+    name_of, settings = getattr(nodes, "__gather_name"), {"gltf_user_extensions": []}
+    twins = [SimpleNamespace(name="Crate", library=lib) for lib in (None, SimpleNamespace(name="module.blend"))]
+    return len({name_of(twin, settings) for twin in twins}) == 1
+
+
+LINKED_PICTURES = ptk.UpstreamPatch(
+    name="io_scene_gltf2: the image of a linked file is read from this one's folder",
+    target="io_scene_gltf2.blender.exp.material.encode_image:ExportImage.encode",
+    reason=(
+        "It opens an image by its path alone, so a relative path of a linked file is "
+        "read beside the open one: where that folder has a file of the name, the GLB "
+        "holds another image, and where it has none the image is encoded again "
+        "(measured on 5.1.2 and 5.3.1)."
+    ),
+    tracker="https://github.com/KhronosGroup/glTF-Blender-IO/issues",
+)
+
+
+class _WhereItIs:
+    """An image of a linked file whose path is a full one, else that image."""
+
+    def __init__(self, image):
+        import bpy
+
+        self._image = image
+        self.filepath_raw = bpy.path.abspath(image.filepath_raw, library=image.library)
+
+    def __getattr__(self, name):
+        return getattr(self._image, name)
+
+
+@LINKED_PICTURES.replaces
+def _encode_picture(original, self, mime_type, export_settings):
+    """Encode as upstream does, each image of a linked file read from where that file
+    has it."""
+    fills = [fill for fill in self.fills.values() if getattr(getattr(fill, "image", None), "library", None)]
+    placed = {fill.image.as_pointer(): _WhereItIs(fill.image) for fill in fills}
+    kept = [(fill, fill.image) for fill in fills]
+    try:
+        for fill, image in kept:
+            fill.image = placed[image.as_pointer()]
+        return original(self, mime_type, export_settings)
+    finally:
+        for fill, image in kept:
+            fill.image = image
+
+
+def _carried_from_a_library() -> bool:
+    """Whether the glTF writer, as it stands, carries the image of :func:`_linked_picture`
+    as that file is. Shared by the probe below and by ``test_fbx_utils``, as
+    :func:`_embedded_from_a_library` is."""
+    import os
+
+    import bpy
+
+    with _linked_picture() as (folder, picture):
+        path = os.path.join(folder, "linked.glb")
+        bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", use_active_scene=True)
+        with open(path, "rb") as glb, open(picture, "rb") as image:
+            return image.read() in glb.read()
+
+
+@LINKED_PICTURES.detects
+def _linked_pictures_still_lost() -> bool:
+    """Whether the STOCK writer still looks for a linked image beside this file."""
+    return not _carried_from_a_library()
 
 
 PUNCTUAL_SPEC = ptk.UpstreamPatch(

@@ -9,7 +9,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MONO = os.path.dirname(REPO)
-for p in (REPO, os.path.join(MONO, "pythontk")):
+for p in (HERE, REPO, os.path.join(MONO, "pythontk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -24,6 +24,7 @@ def check(name, cond, detail=""):
 
 try:
     import bpy
+    from scene_states import linked, put_away, tried
     import bmesh
     import pythontk as ptk
     import blendertk as btk
@@ -162,10 +163,10 @@ try:
     btk.move_uvs(src, du=3.0)  # distinctive source UVs (u 3..4)
     bpy.ops.mesh.primitive_plane_add(location=(3, 0, 0))
     twin = bpy.context.active_object  # similar (same plane) -> receives
-    linked = bpy.data.objects.new(
+    duplicate = bpy.data.objects.new(
         "uvsrc_linked", src.data
     )  # shares datablock -> skipped
-    bpy.context.collection.objects.link(linked)
+    bpy.context.collection.objects.link(duplicate)
     bpy.ops.mesh.primitive_ico_sphere_add(location=(9, 9, 9))  # dissimilar -> rejected
     ball = bpy.context.active_object
     targets = btk.transfer_uvs_to_similar(src, tolerance=0.9)
@@ -1253,13 +1254,15 @@ try:
             self.uv_layers = _SeenLayers(real.uv_layers, seen)
             self.loop_triangles = _Seen(real.loop_triangles, seen)
             self.vertices = _Seen(real.vertices, seen)
-            self.loops = real.loops
+            self.loops, self.polygons = real.loops, real.polygons
 
         def calc_loop_triangles(self):
             self._real.calc_loop_triangles()
 
     seen = {}
-    seen_cube = type("_SeenObj", (), {"data": _SeenMesh(cube.data, seen)})()
+    seen_cube = type(
+        "_SeenObj", (), {"data": _SeenMesh(cube.data, seen), "matrix_world": cube.matrix_world}
+    )()
     tris = _UvUtils.get_uv_triangles(seen_cube, lm)
     check(
         "get_uv_triangles: reads the UVs through a float32 buffer",
@@ -1400,7 +1403,7 @@ try:
         key = _np.column_stack([vert, _np.round(uv * 1e6).astype(_np.int64)])
         _, first, ids = _np.unique(key, axis=0, return_index=True, return_inverse=True)
         tris = ids.reshape(-1)[_np.array([t.loops[:] for t in mesh.loop_triangles])]
-        return ptk.UvPack.island_overlaps([(uv[first], tris)], 1024)
+        return ptk.UvPack.island_overlaps([(uv[first], tris)])
 
     stacked = _islands_on_islands(o)
     _Uv.pack_uvs(o, udim=1001)
@@ -1445,8 +1448,8 @@ try:
     bpy.context.scene.collection.objects.link(twin)
     check(
         "pack_uvs: linked duplicates are one layout to the check",
-        _Uv._island_overlaps([o, twin], 256) == 0,
-        _Uv._island_overlaps([o, twin], 256),
+        _Uv._island_overlaps([o, twin]) == 0,
+        _Uv._island_overlaps([o, twin]),
     )
     packed = _Uv.pack_uvs([o, twin], udim=1001)
     check(
@@ -1606,7 +1609,7 @@ try:
         bpy.ops.wm.read_factory_settings(use_empty=True)
         folder = os.path.join(_footprint_tmp, label)
         os.makedirs(folder, exist_ok=True)
-        source, other = _write(folder, "tools_BaseColor.png"), _write(folder, "crate_BaseColor.png")
+        source, _ = _write(folder, "tools_BaseColor.png"), _write(folder, "crate_BaseColor.png")
         tools, crate_mat = btk.create_mat("standard", name="tools_MAT"), btk.create_mat("standard", name="crate_MAT")
         node = tools.node_tree.nodes.new("ShaderNodeTexImage")
         node.image = _image("tools_BaseColor.png", folder, "tools_BaseColor.png")
@@ -1815,6 +1818,49 @@ try:
     import shutil
 
     shutil.rmtree(_footprint_tmp, ignore_errors=True)
+
+    # ---- a mesh in an excluded collection takes the UVs of one of another topology
+    reset()
+    bpy.ops.mesh.primitive_plane_add(size=2)
+    src = bpy.context.view_layer.objects.active
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=3, y_subdivisions=3, size=2, calc_uvs=False)
+    dst = bpy.context.view_layer.objects.active
+    put_away(dst)
+    try:
+        btk.UvUtils.transfer_uvs(src, dst, match_by_similarity=False)
+        got = len({tuple(round(v, 3) for v in uv.uv) for uv in dst.data.uv_layers.active.data})
+    except Exception as e:
+        got = f"raised {type(e).__name__}: {e}"
+    check("transfer_uvs: onto a mesh in an excluded collection", got == 16, got)
+
+    # ---- a library's mesh gives its UVs, and takes none: a change to it would be lost
+    def flat(name, n):
+        """A plane of *n* x *n* faces, every corner of its UVs at one point."""
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=n, y_subdivisions=n, size=2)
+        o = bpy.context.view_layer.objects.active
+        o.name = name
+        return o
+
+    def uvs(o):
+        return [tuple(round(v, 3) for v in uv.uv) for uv in o.data.uv_layers.active.data]
+
+    def collapsed(o):
+        for uv in o.data.uv_layers.active.data:
+            uv.uv = (0.5, 0.5)
+        return o
+
+    for n in (3, 5):  # as many corners as the source; more, which is another road
+        reset()
+        src, dst = linked(flat("theirs", 3)), collapsed(flat("ours", n))
+        got = btk.UvUtils.transfer_uvs(src, dst, match_by_similarity=False)
+        check(f"transfer_uvs: from a linked mesh, onto {n * n} faces", len(got) == 1 and len(set(uvs(dst))) == (n + 1) ** 2, got)
+
+        reset()
+        src, dst = flat("ours", 3), linked(collapsed(flat("theirs", n)))
+        got = []
+        said = tried(lambda: got.extend(btk.UvUtils.transfer_uvs(src, dst, match_by_similarity=False)))
+        check(f"transfer_uvs: a linked mesh of {n * n} faces is left as it is, and said",
+              not got and len(set(uvs(dst))) == 1 and "theirs" in said and "raised" not in said, (got, said))
 
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")

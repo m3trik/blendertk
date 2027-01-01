@@ -136,6 +136,24 @@ def landed():
         lengths,
     )
 
+    # A joint with a turn past its own (Maya's *Rotate Axis* is an FBX's *PostRotation*): what the
+    # landing asks of a rig there an FBX's nodes had no answer to, and no file with one came in
+    # (2026-12-30).
+    tilted = fixtures._FbxSheet()
+    upper = tilted.node(
+        "upper", "LimbNode", tilted.node("arm"), RotationActive=1, PostRotation=(20.0, 0.0, 40.0), Lcl_Rotation=(0.0, 30.0, 0.0)
+    )
+    tilted.node("lower", "LimbNode", upper, Lcl_Translation=(10.0, 0.0, 0.0))
+    made = imported(tilted, "tilted")
+    bpy.context.view_layer.update()
+    stood = ptk.FbxNodes.load(os.path.join(tmp, "tilted.fbx"))
+    by_name = {node.name: uid for uid, node in stood.nodes.items()}
+    gap = max(
+        math.dist((made["arm"].matrix_world @ made["arm"].pose.bones[name].matrix).translation, (stood.upright @ stood.world(by_name[name]))[:3, 3])
+        for name in ("upper", "lower")
+    )
+    check("a joint its file turns about axes of its own stands where the file says, what hangs on it too", gap < 1e-6, gap)
+
     # A solver chain no skin reads, stretched where the file stands (a Tube Rig's
     # proxy chain, sent as a still): its stretch is its scale, not its rest length,
     # which Spline IK multiplied by it again, 9 cm off (2026-12-15).
@@ -178,6 +196,34 @@ def landed():
         spun.rotation_mode == "ZXY" and turns == {0: [1.0, 20.0, 40.0], 2: [5.0, 30.0]}
         and abs(whole + 4.0 * math.pi) < 1e-4,
         (spun.rotation_mode, turns, whole),
+    )
+
+    # ---- a root stands up in its own slot where the file's axes are its scene's own (one
+    # of Maya's): its rotation is as it was set there. Where its writer turned the scene
+    # into the file's axes (Blender's), the root holds that turn, and returns as the scene
+    # had it. Added: 2026-12-19 ------------------------------------------------
+    stands = {}
+    for original, rest in ((1, 0.0), (-1, -90.0)):
+        stood = fixtures._FbxSheet(original_up=original)
+        root = stood.mesh("root", Lcl_Rotation=(rest, 0.0, 0.0))
+        stood.key(root, "Lcl Rotation", "Y", ((1, 0.0), (30, 720.0)), stood.EASE)
+        root = imported(stood, f"stood_{original + 1}")["root"]
+        stands[original] = (
+            root.rotation_mode,
+            [round(a, 4) for a in root.rotation_euler],
+            [round(a, 4) for a in root.delta_rotation_euler],
+            {index: (keyed_at(fc), round(fc.evaluate(30.0), 4)) for (path, index), fc in channels(root).items() if path == "rotation_euler"},
+        )
+    quarter, whole = round(math.pi / 2, 4), round(4.0 * math.pi, 4)
+    check(
+        "a root of a file in its scene's own axes stands up in its delta rotation, its turn as it was set",
+        stands[1] == ("XYZ", [0.0, 0.0, 0.0], [quarter, 0.0, 0.0], {1: ([1.0, 30.0], whole)}),
+        stands[1],
+    )
+    check(
+        "one its writer turned into the file's axes returns as its scene had it, whole turns whole",
+        stands[-1] == ("XYZ", [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], {2: ([1.0, 30.0], whole)}),
+        stands[-1],
     )
 
     # ---- takes, at the file's own rate --------------------------------------
@@ -295,7 +341,7 @@ def landed():
     )
 
     owned = fixtures._FbxSheet()
-    part = owned.node("part")
+    owned.node("part")
     owned.objects.children[0].children[0].p("owner", "KString", "", "U", "a person")
     made = imported(owned, "owned")
     check("a person's property arrives, and nothing this import marked", set(made["part"].keys()) == {"owner"}, list(made["part"].keys()))

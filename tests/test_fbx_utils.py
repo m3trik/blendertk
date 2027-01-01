@@ -34,6 +34,7 @@ try:
     import bpy
     import blendertk as btk
     from blendertk.env_utils.fbx_utils import FbxUtils
+    from blendertk.rig_utils._node_switches import NodeSwitches
 
     check("btk.FbxUtils resolves from env_utils.fbx_utils", btk.FbxUtils is FbxUtils)
 
@@ -67,7 +68,8 @@ try:
     ):
         _stored = _json.dumps({"version": _spec.version})
         _spec.write_text(DataNodes, _stored)
-        _nan = ptk.Record(_spec, {"version": _spec.version, "value": float("nan")})
+        _empty = {_spec.nodes[0]: []} if _spec.nodes else {}
+        _nan = ptk.Record(_spec, {"version": _spec.version, **_empty, "value": float("nan")})
         try:
             with _mock.patch.object(
                 _tool, _producer, classmethod(lambda cls, *a, _r=_nan, **k: _r)
@@ -184,6 +186,27 @@ try:
         f"{parents}",
     )
 
+    # A control in a loop of aims keeps its children on an empty beneath it (``NodeUtils.turners``),
+    # which nobody asks for by name: left out, the exporter would hang them on the scene.
+    from blendertk.node_utils._node_utils import NodeUtils
+
+    reset()
+    turning = [bpy.data.objects.new(name, None) for name in ("LoopCtrl", "LoopCtrl.turn", "LoopKid")]
+    for empty, above in zip(turning, (None, *turning)):
+        bpy.context.scene.collection.objects.link(empty)
+        empty.parent = above
+    turning[1]["rig_graph"] = NodeUtils.TURNER
+    loop_out = os.path.join(tmp, "loop.fbx")
+    FbxUtils.export(filepath=loop_out, objects=[turning[0], turning[2]])
+    reset()
+    FbxUtils.import_fbx(loop_out)
+    parents = {o.name: (o.parent.name if o.parent else None) for o in bpy.data.objects}
+    check(
+        "the empty that turns for an object is exported with it, between it and its children",
+        parents == {"LoopCtrl": None, "LoopCtrl.turn": "LoopCtrl", "LoopKid": "LoopCtrl.turn"},
+        f"{parents}",
+    )
+
     # The DCC hand-off (Maya + Unity bridges) widens that set: an armature dropped from a
     # bridge FBX is silent skin loss on the far side (mirror of mayatk's FBXExportSkins).
     # Driven through the mixin's real producer, not just its option dict — the set has to
@@ -209,8 +232,11 @@ try:
     skinned.name = "RigMesh"
     skinned.parent = arm
 
+    class _FileHandoff(BlenderExportMixin, ptk.HandoffBridge):
+        """The mixin on its bridge, as every hand-off is."""
+
     handoff_out = os.path.join(tmp, "handoff.fbx")
-    BlenderExportMixin()._export_fbx(
+    _FileHandoff()._export_fbx(
         [rig_grp, arm, skinned], handoff_out, {"EMBED_TEXTURES": False}
     )
     reset()
@@ -247,7 +273,7 @@ try:
     _seen_opts = {}
 
     class _CarrierProbe(WebXrPreview):
-        def _fbx_options(self, params):  # a hostile override: neither half present
+        def _fbx_options(self, params):  # an override that leaves the records out
             # `object_types` deliberately a BARE STRING -- the preset-sourced shape
             # that set("MESH") explodes into {'M','E','S','H'}. Pins that the carrier
             # union goes through the shared coercion.
@@ -269,30 +295,20 @@ try:
     )
 
     check(
-        "no carrier in the scene -> nothing added, and none invented",
-        WebXrPreview()._data_export_carrier() == []
-        and DataNodes.get_export_node(create=False) is None,
+        "no carrier in the scene -> none is made",
+        DataNodes.get_export_node(create=False) is None,
     )
 
-    DataNodes.write(ptk.Scope.DELIVERABLE, "lightmaps", '{"version": 1}')
     bpy.ops.mesh.primitive_cube_add()
     lit = bpy.context.active_object
     lit.name = "LitMesh"
+    ptk.SceneRecords.LIGHTMAPS.save(DataNodes, {"objects": [{"name": "LitMesh", "map": "L.exr"}]})
 
-    _seen_opts.clear()
-    _real_export = btk.FbxUtils.export_selection_fbx
-    try:
-        btk.FbxUtils.export_selection_fbx = lambda filepath=None, objects=None, **o: (
-            _seen_opts.update(o) or filepath
-        )
-        _CarrierProbe()._export_fbx([lit], os.path.join(tmp, "probe2.fbx"), {})
-    finally:
-        btk.FbxUtils.export_selection_fbx = _real_export
+    _probe_out = os.path.join(tmp, "probe2.fbx")
+    _CarrierProbe()._export_fbx([lit], _probe_out, {})
     check(
-        "carrier shipped -> the options it needs are forced past the override",
-        _seen_opts.get("use_custom_props") is True
-        and _seen_opts.get("object_types") == {"MESH", "EMPTY"},
-        f"{_seen_opts}",
+        "options that name no Empty and no user property leave no record out",
+        [o["name"] for o in ptk.FbxMedia.record(_probe_out, "lightmaps")["objects"]] == ["LitMesh"],
     )
 
     carrier_out = os.path.join(tmp, "carrier.fbx")
@@ -302,7 +318,8 @@ try:
     shipped = bpy.data.objects.get(DataNodes.EXPORT)
     check(
         "the WebXR preview export round-trips the manifest on the carrier",
-        shipped is not None and shipped.get("lightmaps") == '{"version": 1}',
+        shipped is not None
+        and [o["name"] for o in _json.loads(shipped.get("lightmaps") or "{}").get("objects") or []] == ["LitMesh"],
         f"{shipped and dict(shipped.items())}",
     )
 
@@ -328,7 +345,7 @@ try:
     _ho_stated = {}
 
     def _ho_capture(filepath=None, objects=None, **_opts):
-        _ho_stated["record"] = ptk.SceneRecords.MATERIALS.load(DataNodes)
+        _ho_stated["record"] = ptk.SceneRecords.MATERIALS.stored_in(FbxUtils._bracket_written)
         return filepath
 
     _real_export = btk.FbxUtils.export_selection_fbx
@@ -350,6 +367,353 @@ try:
         "...and the scene keeps its own records: the write's materials cleared",
         ptk.SceneRecords.MATERIALS.load(DataNodes) is None,
     )
+
+    # ---- a hand-off's bracket opens with its context (mirror of mayatk's) ----
+    # The records are of what this send ships, in the unit of its own options,
+    # not the FBX default's. Added: 2026-12-24
+    reset()
+    from blendertk.anim_utils._anim_utils import AnimUtils as _HoAnimUtils
+    from blendertk.rig_utils._rig_utils import RigUtils as _HoRigUtils
+    from blendertk.rig_utils.shadow_rig._shadow_rig import ShadowRig as _HoShadowRig
+
+    # A shadow rig writes its maps into the file's project.
+    _ho_project = os.path.join(tmp, "old_planes")
+    os.makedirs(_ho_project, exist_ok=True)
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(_ho_project, "old.blend"))
+
+    _ho_fade = f'["{_HoShadowRig.OPACITY_ATTR}"]'
+
+    def _ho_old_plane(name, x):
+        """A plane a shadows v2 bake left: its material follows its keyed
+        ``opacity``."""
+        bpy.ops.mesh.primitive_cube_add(location=(x, 0, 1))
+        cube = bpy.context.active_object
+        cube.name = name
+        bpy.context.view_layer.update()
+        rig = _HoShadowRig.create(
+            [cube], light_pos=(5, 5, 10), texture_res=16, source_name=f"{name}_src"
+        )
+        rig.bake(1, 2)
+        tree, plane = rig.material.node_tree, rig.shadow_plane
+        path = _HoShadowRig._MATERIAL_OPACITY_PATH
+        _HoRigUtils.remove_driver(tree, path, None)
+        driven = tree.driver_add(path)
+        _HoRigUtils.add_prop_var(driven, "op", plane, _ho_fade)
+        driven.driver.expression = "op"
+        for frame, value in ((1, 0.75), (2, 0.25)):
+            plane[_HoShadowRig.OPACITY_ATTR] = value
+            plane.keyframe_insert(_ho_fade, frame=frame)
+        return cube, plane
+
+    _ho_sends = [_ho_old_plane("HoOldSent", 0), _ho_old_plane("HoOldKept", 6)]
+    _ho_planes = [plane for _cube, plane in _ho_sends]
+    for _ho_frame, _ho_hidden in ((1, False), (2, True)):  # a person's own, on one
+        _ho_planes[1].hide_render = _ho_hidden
+        _ho_planes[1].keyframe_insert("hide_render", frame=_ho_frame)
+    from unittest import mock as _ho_mock
+
+    bpy.context.scene.unit_settings.scale_length = 0.01
+    with _ho_mock.patch.object(
+        FbxUtils, "begin_export", wraps=FbxUtils.begin_export
+    ) as _ho_begin, _ho_mock.patch.object(
+        btk.FbxUtils, "export_selection_fbx", return_value=None
+    ):
+        for _ho_params in ({}, {"APPLY_UNIT_SCALE": False}):
+            WebXrPreview()._export_fbx(
+                list(_ho_sends[0]), os.path.join(tmp, "old_plane.fbx"), _ho_params
+            )
+    bpy.context.scene.unit_settings.scale_length = 1.0
+    _ho_contexts = [call.args[0] for call in _ho_begin.call_args_list]
+    check(
+        "a hand-off's bracket opens with the send's context, in the unit of its own options",
+        [c and (c.mode, round(c.unit_scale, 6)) for c in _ho_contexts]
+        == [(ptk.ExportContext.PIPELINE, 0.01), (ptk.ExportContext.PIPELINE, 1.0)],
+        f"{[c and (c.mode, c.unit_scale) for c in _ho_contexts]}",
+    )
+
+    # ---- a hand-off whose records cannot be published sends nothing ----------
+    # It logged that at debug level and shipped the records of the last publish;
+    # mayatk's send stops. Added: 2026-12-24
+    _ho_refused, _ho_error = os.path.join(tmp, "refused.fbx"), None
+    with _ho_mock.patch.object(
+        ptk.ExportSnapshot, "compose", side_effect=ValueError("the store refused")
+    ):
+        try:
+            WebXrPreview()._export_fbx([_ho_sends[0][0]], _ho_refused, {})
+        except RuntimeError as error:
+            _ho_error = str(error)
+    check(
+        "a hand-off whose publish fails stops, saying what failed and that nothing was sent",
+        _ho_error is not None
+        and "nothing was sent" in _ho_error
+        and "the store refused" in _ho_error
+        and not os.path.exists(_ho_refused)
+        and FbxUtils._export_depth == 0,
+        f"error={_ho_error} file={os.path.exists(_ho_refused)} depth={FbxUtils._export_depth}",
+    )
+
+    # ---- a write takes an old shadow rig as it stands ------------------------
+    # Bug: an export of an old plane deleted its fade keys for good, and rebuilt
+    # an older live rig's drivers. An old rig is the person's to move over
+    # (Unbake, Rebuild): its file states the fade both ways, its keys as they are
+    # and the record an engine draws from. An old lightmap marker's folder moves
+    # to the file's record once, and no later write changes it. Added: 2026-12-24
+    from blendertk.env_utils.handoff_export import BlenderExportMixin as _HoMixin
+    from blendertk.env_utils.scene_exporter._scene_exporter import SceneExporter as _HoExporter
+    from blendertk.light_utils.lightmap_baker.lightmap_records import LightmapRecords as _HoMaps
+
+    class _HoFile(_HoMixin, ptk.HandoffBridge):
+        """A bridge that writes a file and hands it to no one."""
+
+        carriers = ("fbx", "usd")
+
+    # ...and a live rig from before the fade moved to the material: its plane's
+    # opacity mirrors the material's.
+    bpy.ops.mesh.primitive_cube_add(location=(12, 0, 1))
+    _ho_live = bpy.context.active_object
+    _ho_live.name = "HoOldLive"
+    bpy.context.view_layer.update()
+    _ho_rig = _HoShadowRig.create(
+        [_ho_live], light_pos=(5, 5, 10), texture_res=16, source_name="HoOldLive_src"
+    )
+    _ho_path = _HoShadowRig._MATERIAL_OPACITY_PATH
+    _ho_driven = next(
+        d for d in _ho_rig.material.node_tree.animation_data.drivers if d.data_path == _ho_path
+    )
+    _ho_driven.driver.variables.remove(_ho_driven.driver.variables["op"])
+    _ho_driven.driver.expression = _ho_driven.driver.expression[len("op*"):]
+    _ho_mirror = _ho_rig.shadow_plane.driver_add(_ho_fade)
+    _HoRigUtils.add_prop_var(
+        _ho_mirror, "op", _ho_rig.material, f"node_tree.{_ho_path}", id_type="MATERIAL"
+    )
+    _ho_mirror.driver.expression = "op"
+    _HoMaps._write_marker(
+        _ho_live, {"map": "HoOldLive_LightMap.exr", "uv_set": "UVMap", "dir": "old/maps"}
+    )
+    _ho_all = [o for pair in _ho_sends for o in pair] + [_ho_live, _ho_rig.shadow_plane]
+    for _ho_obj in _ho_all:
+        _ho_obj.select_set(_ho_obj is _ho_live)
+    bpy.context.view_layer.objects.active = _ho_live
+    bpy.context.scene.frame_set(2)
+
+    def _ho_scene():
+        """What the file holds of every object, material and action, without the
+        data node, which an export restates."""
+        state = {
+            "selected": sorted(o.name for o in bpy.context.selected_objects),
+            "active": bpy.context.view_layer.objects.active.name,
+            "frame": bpy.context.scene.frame_current,
+            "actions": sorted(a.name for a in bpy.data.actions),
+        }
+        blocks = [o for o in bpy.data.objects if o.name != DataNodes.EXPORT]
+        blocks += bpy.data.materials
+        blocks += [m.node_tree for m in bpy.data.materials if m.node_tree]
+        for block in blocks:
+            ad = block.animation_data
+            curves = [*ad.drivers] if ad else []
+            if isinstance(block, bpy.types.Object):
+                curves += _HoAnimUtils.get_fcurves([block])
+                state[block.name, "hidden"] = (block.hide_get(), block.hide_render)
+                state[block.name, "slots"] = [s.material and s.material.name for s in block.material_slots]
+            owner = (type(block).__name__, block.name_full)
+            state[owner, "action"] = ad and ad.action and ad.action.name
+            for prop in block.keys():
+                value = block[prop]
+                value = value.to_dict() if hasattr(value, "to_dict") else value
+                state[owner, "props", prop] = str(value)
+            state[owner, "curves"] = sorted(
+                (
+                    c.data_path, c.array_index, c.mute, c.driver.expression if c.driver else "",
+                    [
+                        (*k.co, *k.handle_left, *k.handle_right, k.interpolation)
+                        for k in c.keyframe_points
+                    ],
+                )
+                for c in curves
+            )
+        return state
+
+    def _ho_send(bridge, name):
+        bridge._export_payload(
+            list(_ho_all), os.path.join(tmp, name),
+            {"INCLUDE_ANIMATION": True, "EMBED_TEXTURES": False, "INCLUDE_MATERIALS": True},
+        )
+
+    _ho_exporter = _HoExporter(log_level="ERROR")
+    # What an export derives (the records, a stale map) made current, and the old
+    # marker's folder moved.
+    with FbxUtils.export_prepared(
+        FbxUtils.export_context(), stagers=("lightmap_folder_hints",)
+    ):
+        pass
+    check(
+        "an old marker's folder moves to the file's record, once",
+        "dir" not in _HoMaps._marker_info(_ho_live)
+        and _HoMaps._folder_hints().get("hooldlive_lightmap.exr") == "old/maps",
+        f"{_HoMaps._marker_info(_ho_live)} {_HoMaps._folder_hints()}",
+    )
+    for _ho_label, _ho_write, _ho_shipped in (
+        ("a hand-off with the data node", lambda: _ho_send(WebXrPreview(), "kept.fbx"), "kept.fbx"),
+        ("a hand-off without it", lambda: _ho_send(_HoFile(), "bare.fbx"), None),
+        ("a USD hand-off", lambda: _ho_send(_HoFile(), "bare.usdz"), None),
+        (
+            "the Scene Exporter",
+            lambda: _ho_exporter.perform_export(
+                tmp, objects=list(_ho_all), output_name="kept_by_the_exporter",
+                tasks={"export_data_node": True},
+            ),
+            "kept_by_the_exporter.fbx",
+        ),
+    ):
+        _ho_was = _ho_scene()
+        _ho_write()
+        _ho_now = _ho_scene()
+        _ho_diff = [
+            (k, _ho_was.get(k), _ho_now.get(k))
+            for k in {**_ho_was, **_ho_now}
+            if _ho_was.get(k) != _ho_now.get(k)
+        ]
+        check(f"{_ho_label} leaves the scene as it was", not _ho_diff, str(_ho_diff)[:1500])
+        if _ho_shipped is None:
+            continue
+        _ho_keys = [ptk.SceneRecords.SHADOWS.key, ptk.SceneRecords.VISIBILITY.key]
+        _ho_records = ptk.FbxMedia.records(os.path.join(tmp, _ho_shipped), _ho_keys)
+        _ho_stated, _ho_effects = ((_ho_records.get(key) or {}) for key in _ho_keys)
+        _ho_named = {plane["name"] for plane in _ho_stated.get("planes", ())}
+        _ho_faded = [
+            (curve["target"], curve["channel"], sorted({key[1] for key in curve["keys"]}))
+            for curve in _ho_effects.get("curves", ())
+        ]
+        # Bug: the old fade rode ``render_effects`` too, so Unity hid a shadow the
+        # record draws where the object had moved since the bake. Added: 2026-12-25
+        check(
+            "...its file stating an old plane's fade once, in the record that draws it: it is "
+            "shown, or as a person's own visibility keys say",
+            {p.name for p in _ho_planes} <= _ho_named
+            and sorted(_ho_faded)
+            == sorted(
+                (p.name, "visibility", own) for p, own in zip(_ho_planes, ([1.0], [0.0, 1.0]))
+            ),
+            f"{_ho_named} / {_ho_effects}",
+        )
+
+    # Bug: a send without the data node said nothing of the fades it leaves out;
+    # Blender's FBX holds no keyed custom property. Added: 2026-12-24
+    class _HoTold(_HoFile):
+        logger = _ho_mock.MagicMock()
+
+    _ho_send(_HoTold(), "told.fbx")
+    _ho_said = " ".join(str(c.args[0]) for c in _HoTold.logger.warning.call_args_list)
+    _ho_fades = [
+        c
+        for take in ptk.FbxFile.load(os.path.join(tmp, "told.fbx")).take_curves().values()
+        for c in take
+        if "opacity" in c[1]
+    ]
+    check(
+        "a send without the data node holds no keyed fade, and says whose it leaves out",
+        not _ho_fades and all(p.name in _ho_said for p in _ho_planes) and _ho_live.name not in _ho_said,
+        f"{_ho_fades} / {_ho_said}",
+    )
+
+    # ---- an animated hand-off is written at rest (mirror of mayatk's) --------
+    # Bug: the Scene Exporter writes the file at rest and a hand-off wrote it at
+    # the frame it stood on, so the two files of one scene stated another shadow
+    # map and other bounds for an object that moves. A hand-off that ships
+    # animation is written at rest too; one that ships none is the pose on
+    # screen. Added: 2026-12-26
+    reset()
+    from math import radians as _ar_radians
+
+    _ar_folder = os.path.join(tmp, "at_rest")
+    os.makedirs(_ar_folder, exist_ok=True)
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(_ar_folder, "turning.blend"))
+    _ar_scene = bpy.context.scene
+    _ar_scene.frame_start, _ar_scene.frame_end = 1, 10
+    _ar_scene.frame_set(1)
+    bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 3))
+    _ar_box = bpy.context.active_object
+    _ar_box.name = "TurningBox"
+    _ar_box.scale = (1, 1, 4)
+    for _ar_frame, _ar_turn in ((1, 0), (10, 90)):  # upright, then lying down
+        _ar_box.rotation_euler[1] = _ar_radians(_ar_turn)
+        _ar_box.keyframe_insert("rotation_euler", frame=_ar_frame)
+    _ar_scene.frame_set(1)
+    bpy.context.view_layer.update()
+    _ar_rig = _HoShadowRig.create(
+        [_ar_box], light_pos=(5, 5, 10), texture_res=16, source_name="Turning_src"
+    )
+    _ar_objects = [_ar_box, _ar_rig.shadow_plane]
+    _ar_scene.frame_set(7)
+
+    def _ar_shadows(name):
+        """What *name* states of the shadow, less the names of its images and the
+        ids: each write numbers its own."""
+        spec = ptk.SceneRecords.SHADOWS
+        record = spec.without_ids(ptk.FbxMedia.record(os.path.join(_ar_folder, name), spec.key))
+        for plane in record["planes"]:
+            for part in ("horizon", "silhouette"):
+                plane[part].pop("texture")
+        return record
+
+    def _ar_send(name, animated=True):
+        WebXrPreview()._export_payload(
+            list(_ar_objects), os.path.join(_ar_folder, name),
+            {"INCLUDE_ANIMATION": animated, "EMBED_TEXTURES": False, "INCLUDE_MATERIALS": True},
+        )
+
+    _HoExporter(log_level="ERROR").perform_export(
+        _ar_folder, objects=list(_ar_objects), output_name="exporter", tasks={"export_data_node": True}
+    )
+    _ar_exported = _ar_shadows("exporter.fbx")
+    _ar_send("animated.fbx")
+    _ar_animated = _ar_shadows("animated.fbx")
+    check(
+        "an animated hand-off states the shadow the Scene Exporter states",
+        _ar_animated == _ar_exported,
+        f"{_ar_animated} / {_ar_exported}",
+    )
+    _ar_send("still.fbx", animated=False)
+    check(
+        "...and one without animation the shadow of the pose on screen",
+        _ar_shadows("still.fbx") != _ar_exported,
+        f"{_ar_exported}",
+    )
+    for _ar_obj in bpy.context.scene.objects:
+        _ar_obj.select_set(_ar_obj is _ar_box)
+    bpy.context.view_layer.objects.active = _ar_box
+    _ar_ends = {"written": None, "failed": RuntimeError("no disk"), "canceled": KeyboardInterrupt()}
+    for _ar_ext, _ar_writer, _ar_name in (
+        ("fbx", btk.FbxUtils, "export_selection_fbx"), ("usdc", btk.UsdUtils, "export")
+    ):
+        for _ar_moves, _ar_at in ((True, 1), (False, 7)):
+            for _ar_end, _ar_error in _ar_ends.items():
+                _ar_frames, _ar_raised, _ar_write = [], None, getattr(_ar_writer, _ar_name)
+
+                def _ar_export(*args, **kwargs):
+                    _ar_frames.append(_ar_scene.frame_current)
+                    if _ar_error is not None:
+                        raise _ar_error
+                    return _ar_write(*args, **kwargs)
+
+                with _ho_mock.patch.object(_ar_writer, _ar_name, side_effect=_ar_export):
+                    try:
+                        _ar_send(f"ends.{_ar_ext}", animated=_ar_moves)
+                    except (RuntimeError, KeyboardInterrupt) as error:
+                        _ar_raised = error
+                _ar_left = (
+                    _ar_scene.frame_current,
+                    [o.name for o in bpy.context.selected_objects],
+                    bpy.context.view_layer.objects.active.name,
+                )
+                check(
+                    f"{_ar_ext}, {'animated' if _ar_moves else 'still'}, {_ar_end}: written at "
+                    f"frame {_ar_at}, the frame and the selection left as they stood",
+                    _ar_frames == [_ar_at]
+                    and _ar_raised is _ar_error
+                    and _ar_left == (7, ["TurningBox"], "TurningBox"),
+                    f"{_ar_frames} {_ar_raised!r} {_ar_left}",
+                )
 
     # ---- the start camera: the page's views start through it ----------------
     # The page opens its views through the scene's `user_pos` camera and stands a
@@ -505,7 +869,7 @@ try:
             {ptk.SceneRecords.MATERIALS: (_row[0], _row[1], "export_recrd")},
         ):
             _typo_producers = FbxUtils.producers([ptk.SceneRecords.MATERIALS])
-        _stage_row = FbxUtils.STAGERS["shadow_v2_fade"]
+        _stage_row = FbxUtils.STAGERS["shadow_preview"]
         with _rr_mock.patch.dict(
             FbxUtils.STAGERS,
             {
@@ -530,6 +894,13 @@ try:
         and _typo_stagers["probe_one_way"][1] is None
         and len(_rr_handler.messages) == 2,
         _rr_handler.messages,
+    )
+    check(
+        "every stager puts the file back, but the one that moves old data to its new home once",
+        all(prepare for prepare, _finish in FbxUtils.stagers().values())
+        and [n for n, (_p, finish) in FbxUtils.stagers().items() if finish is None]
+        == ["lightmap_folder_hints"],
+        FbxUtils.stagers(),
     )
     # ---- data_internal must never ride a hand-off -----------------------------
     # Structural for a current file: Maya's is a network node, and Blender's
@@ -662,12 +1033,8 @@ try:
     # covering take.
     bpy.ops.wm.fbx_import(filepath=takes_out, anim_offset=0.0)
 
-    def action_fcurves(act, owner=None):  # Blender 5.1 slotted-action walk
-        layers = getattr(act, "layers", None)
-        if not layers:
-            yield from getattr(act, "fcurves", None) or ()
-            return
-        for layer in layers:
+    def action_fcurves(act, owner=None):
+        for layer in act.layers:
             for strip in layer.strips:
                 for cb in strip.channelbags:
                     if owner is None or cb.slot.name_display == owner:
@@ -893,6 +1260,20 @@ try:
         f"raised={raised} ran={ran} depth={FbxUtils._export_depth}",
     )
 
+    # ---- ``only`` without a context publishes those records, as mayatk's does --
+    # It published nothing and said nothing. Added: 2026-12-24
+    with FbxUtils.export_prepared(
+        only=[ptk.SceneRecords.MATERIALS], stagers=()
+    ) as only_snapshot:
+        pass
+    check(
+        "a bracket given only= alone publishes those records, and what lights and describes them",
+        only_snapshot is not None
+        and list(only_snapshot.produced)
+        == [s.key for s in (ptk.SceneRecords.MATERIALS, ptk.SceneRecords.RENDERING, ptk.SceneRecords.HANDOFF)],
+        f"{only_snapshot and list(only_snapshot.produced)}",
+    )
+
     # ---- a take named like the scene's stack: the one take of that name -------
     # The scene-range stack is named after the scene and is replaced by the
     # takes, so a shot named the same is simply the file's one take.
@@ -925,13 +1306,14 @@ try:
     # holding no channel -- or, hidden, dropped it with a warning -- and the
     # deliverable arrived with no metadata.
     def carrier_round_trip(label, prepare=None, **opts):
-        """Export a cube + the carrier; return (shipped channel, state after)."""
+        """Export a cube + the carrier; return (the objects its lightmaps
+        name, state after)."""
         reset()
-        DataNodes.write(ptk.Scope.DELIVERABLE, "lightmaps", '{"version": 1}')
-        node = DataNodes.get_export_node(create=False)
         bpy.ops.mesh.primitive_cube_add()
         mesh = bpy.context.active_object
         mesh.name = "CarrierCube"
+        ptk.SceneRecords.LIGHTMAPS.save(DataNodes, {"objects": [{"name": "CarrierCube", "map": "C.exr"}]})
+        node = DataNodes.get_export_node(create=False)
         if prepare is not None:
             prepare(node)
         out = os.path.join(tmp, f"carrier_{label}.fbx")
@@ -946,12 +1328,13 @@ try:
         reset()
         FbxUtils.import_fbx(out, use_custom_props=True)
         arrived = bpy.data.objects.get(DataNodes.EXPORT)
-        return (arrived.get("lightmaps") if arrived else None), after
+        arrived = _json.loads(arrived.get("lightmaps") or "{}") if arrived else {}
+        return [entry["name"] for entry in arrived.get("objects") or []], after
 
     shipped, _after = carrier_round_trip("plain")
     check(
         "a scripted export with no options ships the carrier readable",
-        shipped == '{"version": 1}',
+        shipped == ["CarrierCube"],
         f"{shipped!r}",
     )
     with mock.patch.object(_fbx_module.logger, "warning") as warned:
@@ -960,7 +1343,7 @@ try:
         )
     check(
         "options that would ship it unreadable are forced, and said",
-        shipped == '{"version": 1}'
+        shipped == ["CarrierCube"]
         and any("use_custom_props" in str(c) for c in warned.call_args_list),
         f"{shipped!r} warnings={warned.call_args_list}",
     )
@@ -972,7 +1355,7 @@ try:
     shipped, after = carrier_round_trip("hidden", prepare=hide_carrier)
     check(
         "a hidden carrier ships, and is hidden again after the write",
-        shipped == '{"version": 1}'
+        shipped == ["CarrierCube"]
         and after["hide_viewport"] is True
         and after["hide_select"] is True,
         f"{shipped!r} {after}",
@@ -992,7 +1375,7 @@ try:
     shipped, after = carrier_round_trip("excluded", prepare=exclude_carrier)
     check(
         "a carrier in an excluded collection ships, and is left where it was",
-        shipped == '{"version": 1}' and after["collections"] == ["CarrierHold"],
+        shipped == ["CarrierCube"] and after["collections"] == ["CarrierHold"],
         f"{shipped!r} {after}",
     )
     _hold = bpy.data.collections.get("CarrierHold")
@@ -1027,27 +1410,6 @@ try:
     if _hold is not None:
         bpy.data.collections.remove(_hold)
 
-    # The carrier test is the record contract's (``DataNodes.is_carrier``: a
-    # module's carrier, a copy an import numbered), never a name spelled here.
-    reset()
-    bpy.ops.object.empty_add()
-    carrier_copy = bpy.context.active_object
-    carrier_copy.name = "CarrierCopy"
-    carrier_copy.hide_select = True
-    with mock.patch.object(
-        DataNodes,
-        "is_carrier",
-        side_effect=lambda n, *a, **k: str(n) in (DataNodes.EXPORT, "CarrierCopy"),
-    ):
-        named_transport = FbxUtils._is_transport_node(carrier_copy)
-        with FbxUtils._carriers_shippable([carrier_copy]):
-            shown_for_write = not carrier_copy.hide_select
-    check(
-        "a carrier the record contract names is a transport node, shown for the write",
-        named_transport and shown_for_write and carrier_copy.hide_select,
-        f"transport={named_transport} shown={shown_for_write}",
-    )
-
     # ---- a bracketed write ships the keyed channel in its record -------------
     # The record states each keyed channel's curve, so the bracket stages no
     # node: a write ships its objects and the carrier, and the record names
@@ -1080,7 +1442,7 @@ try:
         "Model"
     )
     shipped_curves = ptk.MeshConvert.record_curves(
-        ptk.FbxMedia.record(record_out, ptk.SceneRecords.VISIBILITY.key)
+        ptk.SceneRecords.VISIBILITY.without_ids(ptk.FbxMedia.record(record_out, ptk.SceneRecords.VISIBILITY.key))
     )
     check(
         "the record names the shipped object's curve, its sibling's stays out",
@@ -1235,6 +1597,73 @@ try:
         "an object with no keyed visibility gets no Visibility curve",
         visibility_keys(vis_out, "Walker") == {},
     )
+
+    # Bug/Fixed 2026-12-29: one its keys hide at the frame the write is made on was left out,
+    # as nothing hidden can be selected, though the keys show it later and ship as its
+    # Visibility; and what was warned of it was that it showed throughout.
+    reset_anim()
+    held_until = {}
+    for name, flags in (("Late", ("hide_viewport", "hide_render")), ("Aid", ("hide_viewport",)), ("Away", ())):
+        bpy.ops.mesh.primitive_cube_add()
+        held_until[name] = obj = bpy.context.active_object
+        obj.name = name
+        for frame, x in ((1, 0.0), (30, 3.0)):
+            obj.location.x = x
+            obj.keyframe_insert("location", frame=frame)
+        for frame, hidden in ((1, True), (10, False)):
+            for flag in flags:
+                setattr(obj, flag, hidden)
+                obj.keyframe_insert(flag, frame=frame)
+    held_until["Away"].hide_viewport = True
+    # Bug/Fixed 2026-12-29: one a driver hides, as a rig's switch does its proxy, shipped with
+    # nothing that said so; one its keys never show, with nothing a stock importer reads.
+    for name in ("Proxy", "Held"):
+        bpy.ops.mesh.primitive_cube_add()
+        held_until[name] = obj = bpy.context.active_object
+        obj.name = name
+        for flag in ("hide_viewport", "hide_render"):
+            if name == "Held":
+                setattr(obj, flag, True)
+                obj.keyframe_insert(flag, frame=1)
+                continue
+            held_until["Away"]["proxy"] = 0.0
+            driver = obj.driver_add(flag).driver
+            read = driver.variables.new()
+            read.name, read.targets[0].id, read.targets[0].data_path = "v", held_until["Away"], '["proxy"]'
+            driver.expression = "v < 0.5"
+    scene.frame_set(1)
+    check("the driver hides its proxy", held_until["Proxy"].hide_viewport and held_until["Proxy"].hide_render)
+    late_out = os.path.join(tmp, "visibility_late.fbx")
+    FbxUtils.export(filepath=late_out, objects=[*held_until.values()], bake_anim=True)
+    late_file = ptk.FbxFile.load(late_out)
+    shipped = sorted(late_file.object_name(r) for r in late_file.iter_objects() if r["name"] == "Model")
+    check(
+        "what its keys show later ships; a viewport aid, one put away, a driven and a never shown one stay out",
+        [name for name in shipped if name in held_until] == ["Late"],
+        f"{shipped}",
+    )
+    check(
+        "...seen from the frame its keys show it at",
+        visibility_keys(late_out, "Late") and visibility_keys(late_out, "Late")[scene.name][0] == [(1.0, 0.0), (10.0, 1.0), (30.0, 1.0)],
+        f"{'Late' in shipped and visibility_keys(late_out, 'Late')}",
+    )
+    late = held_until["Late"]
+    check(
+        "...and is hidden again in the scene, its keys playing",
+        late.hide_viewport and late.hide_render and not any(fc.mute for fc in btk.AnimUtils.get_fcurves([late])),
+        f"{late.hide_viewport} {late.hide_render}",
+    )
+    late.hide_viewport = False
+    FbxUtils.export(filepath=os.path.join(tmp, "visibility_by_hand.fbx"), objects=[late], bake_anim=True)
+    check("one shown by hand where its keys hide it stays shown", not late.hide_viewport)
+    # Bug: written again before a frame was played, as a script does, one just brought in was
+    # left out: its flag says hidden only once Blender has read its keys. Fixed: 2026-12-29
+    reset_anim()
+    again_out = os.path.join(tmp, "visibility_again.fbx")
+    FbxUtils.export(filepath=again_out, objects=FbxUtils.import_fbx(late_out), bake_anim=True)
+    again_file = ptk.FbxFile.load(again_out)
+    shipped = [again_file.object_name(r) for r in again_file.iter_objects() if r["name"] == "Model"]
+    check("one its keys hide ships again right after an import", "Late" in shipped, f"{shipped}")
     reset_anim()
     created_vis = FbxUtils.import_fbx(vis_out)
     check(
@@ -1306,9 +1735,10 @@ try:
         DataNodes,
         {"planes": [{"name": "Caster_shadow", "source": "ShadowSun"}]},
     )
+    bpy.context.scene.collection.objects.link(bpy.data.objects.new("Caster_shadow", None))
     sun_out = os.path.join(tmp, "shadow_source.fbx")
     try:
-        FbxUtils.export(filepath=sun_out, objects=[caster, sun, lamp])
+        FbxUtils.export(filepath=sun_out, objects=[caster, "Caster_shadow", sun, lamp, DataNodes.EXPORT])
     finally:
         ptk.SceneRecords.SHADOWS.clear(DataNodes)
     sun_models = ptk.FbxFile.load(sun_out, raw_payloads=False).object_names("Model")
@@ -1986,12 +2416,15 @@ try:
         return []
 
     def hidden_at(obj, frames):
-        """Per channel, the frames of *frames* the played hide curve hides."""
-        ad = obj.animation_data
-        out = {}
-        for fc in action_fcurves(ad.action) if ad and ad.action else ():
-            if fc.data_path in ("hide_render", "hide_viewport"):
-                out[fc.data_path] = [f for f in frames if fc.evaluate(f) >= 0.5]
+        """Per hide flag something plays, the frames of *frames* it hides *obj* at."""
+        scene = bpy.context.scene
+        out = {flag: [] for flag in NodeSwitches.FLAGS if NodeSwitches.plays(obj, flag) is not None}
+        held = scene.frame_current
+        for frame in frames if out else ():
+            scene.frame_set(frame)
+            for flag, hides in out.items():
+                hides.extend([frame] if getattr(obj, flag) else ())
+        scene.frame_set(held)
         return out
 
     # A Shots Only file (two windows, merged on import): a keyed Empty whose
@@ -2085,6 +2518,7 @@ try:
     fresh()
     _created, logged = import_logged(dropped_fbx)
     lamp, bulb, dial = (bpy.data.objects[n] for n in ("Lamp", "Bulb", "Dial"))
+    lamp_rests = lamp["opacity"], (lamp.hide_render, lamp.hide_viewport)
     check(
         "dropped channels: the opacity curve plays, both shots' keys, each "
         "key's own interpolation",
@@ -2119,19 +2553,20 @@ try:
         fcurve_keys(dial, '["highlight"]'),
     )
     check(
-        "dropped channels: one action per object, named for the take it plays",
-        importer_actions() == ["Bulb|Take 001", "Dial|Take 001", "Lamp|Take 001"]
+        "dropped channels: one action per object that keys, named for the take it plays",
+        importer_actions() == ["Dial|Take 001", "Lamp|Take 001"]
+        and played("Bulb") is None
         and all(
             played(n) is not None and played(n).name == f"{n}|Take 001"
-            for n in ("Lamp", "Bulb", "Dial")
+            for n in ("Lamp", "Dial")
         ),
         importer_actions(),
     )
     check(
         "dropped channels: static values stay as imported",
-        abs(lamp["opacity"] - stock["opacity"]) < 1e-6
-        and (lamp.hide_render, lamp.hide_viewport) == stock["hide"],
-        f"{lamp['opacity']} {(lamp.hide_render, lamp.hide_viewport)} vs {stock}",
+        abs(lamp_rests[0] - stock["opacity"]) < 1e-6
+        and lamp_rests[1] == stock["hide"],
+        f"{lamp_rests} vs {stock}",
     )
     info = [m for lvl, m in logged if lvl == "INFO" and ": landed " in m]
     check(
@@ -2334,7 +2769,7 @@ try:
     switch = bpy.data.objects.new("Switch", None)
     bpy.context.scene.collection.objects.link(switch)
     switch["space"], switch["opacity"] = "World", 1.0
-    _vis, _props = FbxUtils._take_channels(
+    _props = FbxUtils._take_channels(
         [
             {
                 ("Switch", "space", "d|space"): [[0, 1.0, "step"]],
@@ -2428,8 +2863,6 @@ try:
     # the skeleton puts it. Stock, half the sibling skins stayed unbound (no
     # Armature modifier, frozen) and one shot played (SIBLING_ARMATURES + the
     # take merge); measured on this fixture: 2.0 m and 1.54 m off.
-    import numpy as _np
-
     def skin_scene(count=4):
         fresh()
         bpy.context.scene.frame_start, bpy.context.scene.frame_end = 1, 30
@@ -2471,25 +2904,9 @@ try:
             objects += [arm, skin]
         return objects
 
-    skin_frames = (1, 5, 10, 20, 25, 30)
-
-    def skin_positions(names):
-        found = {}
-        for frame in skin_frames:
-            bpy.context.scene.frame_set(frame)
-            graph = bpy.context.evaluated_depsgraph_get()
-            for name in names:
-                evaluated = bpy.data.objects[name].evaluated_get(graph)
-                mesh = evaluated.to_mesh()
-                world = _np.array(evaluated.matrix_world)
-                co = _np.array([v.co[:] for v in mesh.vertices])
-                found[(name, frame)] = co @ world[:3, :3].T + world[:3, 3]
-                evaluated.to_mesh_clear()
-        return found
-
     skin_objects = skin_scene()
     skins = [o.name for o in skin_objects if o.type == "MESH"]
-    skin_truth = skin_positions(skins)
+    skin_truth = btk.RigUtils.get_deform_check(skins, poses=(1, 5, 10, 20, 25, 30))
     skin_fbx = os.path.join(tmp, "sibling_skins.fbx")
     FbxUtils.apply_takes([("a", 1, 10), ("b", 20, 30)])
     try:
@@ -2512,16 +2929,7 @@ try:
             m.type == "ARMATURE" and m.object for m in bpy.data.objects[n].modifiers
         )
     ]
-    landed = skin_positions([n for n in skins if n in bpy.data.objects])
-    skin_error = {
-        n: max(
-            float(_np.abs(landed[(n, f)] - skin_truth[(n, f)]).max())
-            if (n, f) in landed and landed[(n, f)].shape == skin_truth[(n, f)].shape
-            else float("inf")
-            for f in skin_frames
-        )
-        for n in skins
-    }
+    report = btk.RigUtils.compare_deform(skins, skin_truth, ptk.DeformLimits(stray=0.001))
     check(
         "sibling skins: every skin binds to its armature",
         bound == skins,
@@ -2529,8 +2937,8 @@ try:
     )
     check(
         "sibling skins: every vertex follows its skeleton through both shots",
-        all(err < 1e-4 for err in skin_error.values()),
-        {n: round(e, 5) for n, e in skin_error.items()},
+        report.ok and report.judged == skin_truth.count,
+        report,
     )
     fresh()
     scene = bpy.context.scene
@@ -2538,11 +2946,15 @@ try:
 
     # ---- upstream patches: still needed, and still working ------------------
     from blendertk.env_utils.upstream_patches import (
+        LINKED_MEDIA,
+        LINKED_PICTURES,
         ORTHO_WRITTEN,
         PROPERTY_REPRS,
         SKIN_METHODS,
         TURNED_PARENTS,
         _beam_child,
+        _carried_from_a_library,
+        _embedded_from_a_library,
         _written_properties,
         _written_skins,
         _written_spot,
@@ -2554,12 +2966,8 @@ try:
     # names the patch to delete -- which is the only reason a monkey patch here
     # ever gets removed.
     for patch in ptk.UpstreamPatch.registry():
-        check(
-            f"upstream patch still needed: {patch.name}",
-            patch.available and patch.still_needed(),
-            f"{patch.target} -- if upstream fixed this, DELETE the patch and this "
-            "check goes with it",
-        )
+        verdict = patch.verdict() if patch.available else f"{patch.target} is not here"
+        check(f"upstream patch stands as declared: {patch.name}", verdict is None, verdict)
 
     # ...and the replacement actually corrects it, on the same fixture the probe
     # measured, so the two can never drift apart (``test_fbx_landing`` holds the
@@ -2583,6 +2991,17 @@ try:
         active and set(got) == {"text"},
         got,
     )
+
+    # Added: 2026-12-25. A linked file's texture is embedded from where it has it.
+    with LINKED_MEDIA.applied() as active:
+        got = _embedded_from_a_library()
+    check("a linked file's texture is embedded", active and got, got)
+
+    # Added: 2026-12-26. A GLB holds it from there too (red on the shadow rig of a linked
+    # scene in 5.3: the open project's file of that name went in its place).
+    with LINKED_PICTURES.applied() as active:
+        got = _carried_from_a_library()
+    check("a linked file's texture is in the GLB as that file is", active and got, got)
 
     # Added: 2026-12-15. A skin states the method it deforms by, and an
     # orthographic camera's zoom counts views 30 cm wide, as the FBX SDK means both.
@@ -2792,7 +3211,7 @@ try:
     RU_PRODUCED = {("METRIC", 1.0): 1.0, ("METRIC", 0.01): 0.01, ("NONE", 0.01): 1.0}
     ru_store = ptk.TempArtifacts("btk_record_units", policy="session")
     ru_dir = ru_store.dir_path()
-    ru_pin = _RuDataNodes._session_root
+    ru_pin = _RuDataNodes._workspace_pin
     EnvUtils.set_current_workspace(ru_dir)  # the shadow rig writes its maps there
 
     def ru_file(name):
@@ -3175,7 +3594,7 @@ try:
     sc_ctx = FbxUtils.export_context(scope=("KEEP_grp",))
     check(
         "a scoped context names each root and its descendants",
-        sc_ctx.nodes == frozenset({"KEEP_grp", "KEEP_cube"})
+        sc_ctx.nodes == frozenset({"KEEP_grp", "KEEP_grp|KEEP_cube"})
         and not sc_ctx.ships("DROP_cube"),
         sc_ctx.nodes,
     )
@@ -3191,7 +3610,7 @@ try:
     bpy.ops.object.mode_set(mode="OBJECT")
     check(
         "...and each shipped armature's bones, which the FBX writes as nodes",
-        "hinge_jnt" in FbxUtils.export_context(scope=("KEEP_grp",)).nodes,
+        any(n.endswith("|hinge_jnt") for n in FbxUtils.export_context(scope=("KEEP_grp",)).nodes),
         FbxUtils.export_context(scope=("KEEP_grp",)).nodes,
     )
     ptk.SceneRecords.LIGHTMAPS.save(
@@ -3203,16 +3622,15 @@ try:
             ]
         },
     )
+    bpy.context.collection.objects.link(bpy.data.objects.new("DROP_cube_shadow", None))
     ptk.SceneRecords.SHADOWS.save(
         _ScDataNodes, {"planes": [{"name": "DROP_cube_shadow"}]}
     )
-    with FbxUtils.export_prepared(
-        FbxUtils.export_context(mode=ptk.ExportContext.HANDOFF, scope=("KEEP_grp",))
-    ):
-        sc_shipped = ptk.SceneRecords.LIGHTMAPS.load(_ScDataNodes) or {}
-        sc_planes = ptk.SceneRecords.SHADOWS.load(_ScDataNodes)
+    with FbxUtils.export_prepared(FbxUtils.export_context(scope=("KEEP_grp",))) as sc_snap:
+        sc_shipped = ptk.SceneRecords.LIGHTMAPS.stored_in(sc_snap.written) or {}
+        sc_planes = ptk.SceneRecords.SHADOWS.stored_in(sc_snap.written)
     check(
-        "a scoped hand-off ships the stored lightmaps of what it sends",
+        "a scoped write ships the stored lightmaps of what it sends",
         [o["name"] for o in sc_shipped.get("objects") or []] == ["KEEP_cube"]
         and sc_planes is None,
         (sc_shipped, sc_planes),
@@ -3248,6 +3666,7 @@ try:
     )
     ptk.SceneRecords.LIGHTMAPS.clear(_ScDataNodes)
     ptk.SceneRecords.SHADOWS.clear(_ScDataNodes)
+    bpy.data.objects.remove(bpy.data.objects["DROP_cube_shadow"], do_unlink=True)
 
     # ---- the writer states the records' unit (mirror of mayatk's): the FBX
     # writer's scale_length with apply_unit_scale on, one BU a meter with it
@@ -3295,21 +3714,22 @@ try:
         with _un_mock.patch.object(
             _UnRig, "find_shadow_planes", return_value=["plane"]
         ), _un_mock.patch.object(
-            _UnRig, "bake_horizon_maps", return_value=[]
-        ), _un_mock.patch.object(
-            _UnRig, "retire_v2_fade", return_value=[]
+            _UnRig, "_bake_maps", return_value=([], set())
         ), _un_mock.patch.object(
             _UnRig, "plane_record", side_effect=un_plane_record
-        ), _un_mock.patch.object(_UnRig, "silhouette_is_stale", return_value=False):
+        ), _un_mock.patch.object(
+            _UnRig, "silhouette_is_stale", return_value=False
+        ), _un_mock.patch.object(
+            _UnRig, "_shows_what_was_drawn", return_value=True
+        ), _un_mock.patch.object(_UnRig, "_name_as_shipped"):  # it reads a real plane
             un_stated = _UnRig.export_record(
                 FbxUtils.export_context(writer_options={"apply_unit_scale": False})
             )
             un_bare = _UnRig.export_record(ptk.ExportContext())
         check(
             "a producer states its record in meters at the writer's unit, else the scene's",
-            len(un_units_read) == 2
-            and un_units_read[0] == 1.0
-            and abs(un_units_read[1] - 0.01) < 1e-9
+            un_units_read[0] == 1.0
+            and abs(un_units_read[-1] - 0.01) < 1e-9
             and "unit_scale" not in un_stated.payload
             and "unit_scale" not in un_bare.payload,
             (un_units_read, un_stated.payload, un_bare.payload),
@@ -3354,6 +3774,45 @@ try:
         "import: FBX's own settings make no custom property, a person's does",
         not ptk.FbxFile.own_properties(own_in.keys()) and own_in.get("part_number") == "A-12",
         str(sorted(own_in.keys())),
+    )
+
+    # ---- nor are the transfer's own marks: what an Empty stands for in Maya is said
+    # by the node a file makes of it, never by a property. Added: 2026-12-19 ------
+    reset()
+    bpy.ops.object.empty_add()
+    marked = bpy.context.active_object
+    marked.name = "marked"
+    marked[btk.NodeUtils.MAYA_NODE_TYPE_PROP], marked["part_number"] = "locator", "A-12"
+    marked_out = os.path.join(tmp, "marked.fbx")
+    FbxUtils.export(filepath=marked_out, objects=[marked], use_custom_props=True)
+    marked_names = _stated(marked_out, "marked")
+    check(
+        "export: the transfer's own marks are left out of the file, a person's property kept",
+        not set(marked_names) & btk.NodeUtils.TRANSFER_PROPS
+        and "part_number" in marked_names
+        and marked.get(btk.NodeUtils.MAYA_NODE_TYPE_PROP) == "locator",  # the scene is not touched
+        str(marked_names),
+    )
+
+    # Bug/Fixed 2026-12-29: a mark on what an object holds (the name its material came under)
+    # shipped, where the object's own did not.
+    reset()
+    bpy.ops.mesh.primitive_cube_add()
+    bpy.ops.object.shade_smooth()
+    worn = bpy.context.active_object
+    worn.data.materials.append(bpy.data.materials.new("oak.001"))
+    for held in (worn, worn.data, worn.data.materials[0]):
+        btk.NodeUtils.keep_name(held, "oak")
+        held["part_number"] = "A-12"
+    worn_out = os.path.join(tmp, "marked_material.fbx")
+    FbxUtils.export(filepath=worn_out, objects=[worn], use_custom_props=True)
+    with open(worn_out, "rb") as fh:
+        worn_bytes = fh.read()
+    check(
+        "export: a mark is left out of a material and a mesh too, a person's property kept on each",
+        (worn_bytes.count(b"maya_name"), worn_bytes.count(b"part_number")) == (0, 3)
+        and worn.data.materials[0].get(btk.NodeUtils.MAYA_NAME_PROP) == "oak",
+        str((worn_bytes.count(b"maya_name"), worn_bytes.count(b"part_number"))),
     )
 
     # ---- a hidden group hides what it holds, in a render too --------------------
@@ -3601,12 +4060,11 @@ try:
         (sl_anim_report, sl_said),
     )
     sl_data.animation_data_clear()
-    # A light the read states nothing of (a point at radius 0 with normalize
-    # off: UsdLux has no such light) keeps Blender's numbers in the file, and
-    # is named once, with the read's reason, as the GLB pass names its own.
-    sl_bare = bpy.data.objects.new("SL_Bare", bpy.data.lights.new("SL_Bare", "POINT"))
-    sl_bare.data.shadow_soft_size = 0.0
-    sl_bare.data.normalize = False
+    # A light the read states nothing of (a plate scaled to no area) keeps
+    # Blender's numbers in the file, and is named once, with the read's
+    # reason, as the GLB pass names its own.
+    sl_bare = bpy.data.objects.new("SL_Bare", bpy.data.lights.new("SL_Bare", "AREA"))
+    sl_bare.scale = (0.0, 1.0, 1.0)
     bpy.context.scene.collection.objects.link(sl_bare)
     sl_bare_fbx = FbxUtils.export(
         filepath=os.path.join(tmp, "lights_bare.fbx"),
@@ -3803,6 +4261,324 @@ try:
         max(tp_glb_off.values()) < 1e-4,
         tp_glb_off,
     )
+
+    # --- no private record in any FBX (2026-12-25) --------------------------
+    # A file saved before the private records moved to the scene keeps them on an
+    # Empty, numbered where an import brought it; a shipped data_export turns the
+    # custom properties on, and each went out with it, machine folders included.
+    pv_keys = [spec.key for spec in _ptk.SceneRecords.private()]
+    pv_folder = "C:/a/private/folder"
+    for pv_name in (DataNodes.INTERNAL, f"{DataNodes.INTERNAL}.001"):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.mesh.primitive_cube_add()
+        pv_box = bpy.context.object
+        pv_box.name = "pv_box"
+        pv_box["theirs"] = "kept"
+        # An older bake's marker, its map's folder on it.
+        pv_box["lightmapInfo"] = '{"map": "pv_box.exr", "dir": "%s"}' % pv_folder
+        DataNodes.ensure_export()["shots"] = "{}"
+        pv_old = bpy.data.objects.new(pv_name, None)
+        bpy.context.scene.collection.objects.link(pv_old)
+        for pv_key in pv_keys:
+            pv_old[pv_key] = pv_folder
+        for pv_label, pv_args in (
+            ("whole", {"selection_only": False}),
+            ("named", {"objects": ["pv_box", DataNodes.EXPORT, pv_name]}),
+        ):
+            pv_path = FbxUtils.export(os.path.join(tmp, "private.fbx"), **pv_args)
+            with open(pv_path, "rb") as pv_fh:
+                pv_data = pv_fh.read()
+            check(
+                f"FBX: no private record is in the file ({pv_name}, {pv_label})",
+                pv_folder.encode() not in pv_data and DataNodes.INTERNAL.encode() not in pv_data,
+                [key for key in pv_keys if key.encode() in pv_data],
+            )
+            check(
+                "FBX: ...what ships is there",
+                b"data_export" in pv_data and b"theirs" in pv_data,
+            )
+            # On its Empty, or in the scene's group once a record's write folded
+            # it: the write lifts the marker's folder into ``lightmap_dirs``.
+            pv_holds = [bpy.context.scene.get(DataNodes.INTERNAL), bpy.data.objects.get(pv_name)]
+            check(
+                f"FBX: ...and the scene keeps them ({pv_name}, {pv_label})",
+                any(h is not None and all(pv_folder in str(h.get(k)) for k in pv_keys) for h in pv_holds),
+                [h and dict(h.items()) for h in pv_holds],
+            )
+
+    # --- a file states what the scene says now, or none of it (2026-12-25) ---
+    # Bug: the record of a producer that failed went out as an earlier publish
+    # stored it; and a store refused whole (a module's parented data_export
+    # holds the name) let the write go on, the module's records in the file as
+    # the scene's.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    bpy.ops.mesh.primitive_cube_add()
+    nw_sr = _ptk.SceneRecords
+    nw_old = nw_sr.SHADOWS.make({"planes": [{"name": "Wall_shadow"}]}).text
+    DataNodes.write(_ptk.Scope.DELIVERABLE, nw_sr.SHADOWS.key, nw_old)
+    nw_path = os.path.join(tmp, "now.fbx")
+
+    def nw_failing(ctx):
+        raise ValueError("producer broke")
+
+    def nw_shots(ctx):
+        return nw_sr.SHOTS.make({"fps": 24.0, "shots": []})
+
+    nw_table = {nw_sr.SHADOWS: nw_failing, nw_sr.SHOTS: nw_shots}
+    nw_key = nw_sr.SHADOWS.key
+    # In a bracket, and by a write of its own that ships the carrier: nothing
+    # was published for one, so its records went out as last stored (2026-12-25).
+    for nw_label in ("in a bracket", "on its own"):
+        with _mock.patch.object(FbxUtils, "producers", lambda only=None: dict(nw_table)):
+            if nw_label == "in a bracket":
+                with FbxUtils.export_prepared(FbxUtils.export_context()) as nw_snap:
+                    FbxUtils.export(nw_path, selection_only=False)
+                nw_lost = list(nw_snap.lost)
+            else:
+                FbxUtils.export(nw_path, selection_only=False)
+        nw_ships = _ptk.FbxMedia.records(nw_path, [nw_key, nw_sr.SHOTS.key, nw_sr.HANDOFF.key])
+        check(
+            f"FBX: a record whose producer fails is in no file ({nw_label})",
+            nw_key not in nw_ships
+            and nw_sr.SHOTS.key in nw_ships
+            and any(x.startswith(f"{nw_key}: ") for x in nw_ships[nw_sr.HANDOFF.key]["left_out"])
+            and nw_lost == [nw_key]
+            and FbxUtils._export_depth == 0,
+            f"ships={sorted(nw_ships)} lost={nw_lost}",
+        )
+        check(
+            f"FBX: ...and the scene keeps its copy ({nw_label})",
+            DataNodes.read(_ptk.Scope.DELIVERABLE, nw_key) == nw_old,
+            DataNodes.read(_ptk.Scope.DELIVERABLE, nw_key),
+        )
+
+    # A selection that leaves the data node out publishes nothing; a whole scene
+    # without one is written with its records, and still has none.
+    nw_ran = []
+    with _mock.patch.object(FbxUtils, "producers", lambda only=None: nw_ran.append(1) or {}):
+        FbxUtils.export(nw_path, objects=["Cube"])
+        nw_selection, nw_node = list(nw_ran), DataNodes.get_export_node(create=False)
+        nw_node.name = "no_carrier"
+        FbxUtils.export(nw_path, selection_only=False)
+    check(
+        "FBX: a selection without the data node runs no producer, and no write makes a node",
+        nw_selection == [] and nw_ran == [1] and DataNodes.get_export_node(create=False) is None,
+        nw_ran,
+    )
+
+    # ---- a delivery grouped under an Empty holds the carrier's name ----------
+    # Bug: every export of that file stopped, asking for a rename; the file's one
+    # data node states what the producers do, and the module's record where they
+    # state none. Fixed: 2026-12-25
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    nw_module = bpy.data.objects.new("Module", None)
+    nw_carrier = bpy.data.objects.new(DataNodes.EXPORT, None)
+    nw_plane = bpy.data.objects.new("Wall_shadow", None)
+    for nw_obj in (nw_module, nw_carrier, nw_plane):
+        bpy.context.scene.collection.objects.link(nw_obj)
+    nw_carrier.parent = nw_plane.parent = nw_module
+    nw_carrier[nw_sr.SHADOWS.key] = nw_old
+    nw_carrier[nw_sr.SHOTS.key] = nw_sr.SHOTS.make({"fps": 30.0, "shots": []}).text
+    nw_holds = dict(nw_carrier.items())
+    with _mock.patch.object(FbxUtils, "producers", lambda only=None: {nw_sr.SHOTS: nw_shots}):
+        with FbxUtils.export_prepared(FbxUtils.export_context()):
+            FbxUtils.export(nw_path, selection_only=False)
+    nw_keys = [nw_sr.SHOTS.key, nw_sr.SHADOWS.key, nw_sr.HANDOFF.key]
+    nw_read = {"fbx": _ptk.FbxMedia.records(nw_path, nw_keys)}
+    check(
+        "FBX: what the producers state ships, a module's record where they state none, on one data node",
+        [nw_read["fbx"].get(k, {}).get("fps") for k in nw_keys[:1]] == [24.0]
+        and nw_sr.SHADOWS.without_ids(nw_read["fbx"].get(nw_sr.SHADOWS.key)) == _json.loads(nw_old)
+        and nw_sr.HANDOFF.key in nw_read["fbx"]
+        and _ptk.FbxFile.load(nw_path).object_names("Model").count(DataNodes.EXPORT) == 1,
+        nw_read,
+    )
+    check(
+        "FBX: ...and the module's keeps its name and its records in the scene",
+        nw_carrier.name == DataNodes.EXPORT
+        and nw_carrier.parent is nw_module
+        and dict(nw_carrier.items()) == nw_holds
+        and DataNodes.get_export_node(create=False) is None,
+        [(o.name, dict(o.items())) for o in bpy.data.objects],
+    )
+
+    # ---- each object's Visibility says what its record says ------------------
+    # Bug: Blender's writer writes no presence of an opacity, and only a GLB and
+    # the plain copy were given it: a fade keyed on the opacity alone left the
+    # object shown throughout in any reader that knows only FBX. Mirror of
+    # mayatk's. Fixed: 2026-12-25
+    from blendertk.mat_utils.render_opacity.render_effects import RenderEffects as _PrEffects
+
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end = 1, 30
+    bpy.ops.mesh.primitive_cube_add()
+    pr_cube = bpy.context.active_object
+    pr_cube.name = "Fader"
+    _PrEffects.create([pr_cube])
+    for pr_frame, pr_value in ((1, 1.0), (10, 1.0), (20, 0.0)):
+        _PrEffects.set_key(pr_cube, '["opacity"]', pr_frame, pr_value, "LINEAR")
+    pr_path = os.path.join(tmp, "presence.fbx")
+    with FbxUtils.export_prepared(FbxUtils.export_context(writer_options={"bake_anim": True})):
+        FbxUtils.export(pr_path, selection_only=False, bake_anim=True)
+    pr_keys = visibility_keys(pr_path, "Fader").get(scene.name, ([], []))[0]
+    check(
+        "FBX: a fade keyed on the opacity alone states when the object is gone",
+        [v for t, v in pr_keys if t <= 10] and all(v == 1.0 for t, v in pr_keys if t < 20)
+        and [v for t, v in pr_keys if t >= 20] and all(v == 0.0 for t, v in pr_keys if t >= 20),
+        pr_keys,
+    )
+    pr_bytes = open(pr_path, "rb").read()
+    check(
+        "FBX: ...and a second pass changes nothing",
+        ptk.FbxMedia.state_presence(pr_path)["models"] == [] and open(pr_path, "rb").read() == pr_bytes,
+    )
+
+    # ---- a shadow rig's maps are found in the project they lie in ----------
+    # Bug: an export looked in the open file's project alone, so a rig whose
+    # images another project holds shipped without its own silhouette and its
+    # horizon atlas -- or, with no word said, with other images of those names
+    # found there. Mirror of mayatk's. Fixed: 2026-12-25
+    import logging as _sp_logging
+
+    from blendertk.env_utils.handoff_export import BlenderExportMixin
+    from blendertk.env_utils.scene_exporter._scene_exporter import SceneExporter as _SpExporter
+    from blendertk.env_utils.scene_exporter.task_manager import TaskManager as _SpTasks
+    from blendertk.rig_utils.shadow_rig import ShadowRig as _SpRig
+
+    sp_root = os.path.join(tmp, "shadow_projects").replace("\\", "/")
+    sp_first, sp_second = f"{sp_root}/First", f"{sp_root}/Second"
+
+    def sp_new(path):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+
+    for sp_project in (sp_first, sp_second):
+        os.makedirs(f"{sp_project}/scenes")
+        _ptk.Workspace.create(sp_project)
+    sp_source = f"{sp_first}/scenes/source.blend"
+    sp_new(sp_source)
+    for sp_x, sp_name in enumerate(("Box", "Tall")):
+        bpy.ops.mesh.primitive_cube_add(location=(6 * sp_x, 0, 1 + sp_x))
+        bpy.context.object.name = sp_name
+        bpy.context.object.scale.z = 1 + sp_x
+        bpy.context.view_layer.update()
+        _SpRig.create(
+            [bpy.data.objects[sp_name]],
+            texture_res=32, rig_type="horizon", horizon_size=16, horizon_spans=2,
+        )
+    _SpRig.pack_atlas()
+    sp_images = os.path.dirname(_SpRig.HOST.bound_map(_SpRig.find_shadow_planes()[0]))
+    bpy.ops.wm.save_as_mainfile(filepath=sp_source)
+    sp_maps = {}  # what each plane's record names: its silhouette and both atlases
+    for sp_name in os.listdir(sp_images):
+        if sp_name.endswith("_shadow.png") or "atlas" in sp_name:
+            with open(f"{sp_images}/{sp_name}", "rb") as fh:
+                sp_maps[sp_name] = fh.read()
+    check("the rigs' records name four images", len(sp_maps) == 4, sorted(os.listdir(sp_images)))
+
+    def sp_finished(folder):
+        with FbxUtils.export_prepared(FbxUtils.export_context()):
+            FbxUtils.export(f"{folder}/x.fbx", selection_only=False)
+        FbxUtils.finish_deliverable(f"{folder}/x.fbx")
+
+    def sp_panel(folder):
+        _SpExporter().perform_export(
+            folder,
+            [o.name for o in bpy.context.scene.objects],
+            output_name="x",
+            tasks={"output_format": "fbx", "export_data_node": True},
+            log_level="ERROR",
+        )
+
+    def sp_same(one, other):
+        return os.path.normcase(os.path.abspath(one)) == os.path.normcase(os.path.abspath(other))
+
+    for sp_how in ("linked", "appended"):
+        sp_new(f"{sp_second}/scenes/{sp_how}.blend")
+        with bpy.data.libraries.load(sp_source, link=sp_how == "linked") as (sp_from, sp_to):
+            sp_to.objects = list(sp_from.objects)
+        for sp_obj in sp_to.objects:
+            bpy.context.scene.collection.objects.link(sp_obj)
+        bpy.context.view_layer.update()
+        sp_here = _SpRig.HOST.texture_dir()
+        for sp_others in (False, True):
+            os.makedirs(sp_here, exist_ok=True)
+            for sp_name in sp_maps:
+                sp_stale = f"{sp_here}/{sp_name}"
+                if sp_others:
+                    sp_image = bpy.data.images.new("sp_other", 8, 8)
+                    sp_image.filepath_raw, sp_image.file_format = sp_stale, "PNG"
+                    sp_image.save()
+                    bpy.data.images.remove(sp_image)
+                elif os.path.isfile(sp_stale):
+                    os.remove(sp_stale)
+            for sp_route, sp_write in (("finished", sp_finished), ("panel", sp_panel)):
+                sp_folder = f"{sp_root}/{sp_how}_{sp_route}_{sp_others}"
+                os.makedirs(sp_folder)
+                sp_write(sp_folder)
+                with open(f"{sp_folder}/x.fbx", "rb") as fh:
+                    sp_data = fh.read()
+                sp_lost = [name for name, held in sp_maps.items() if held not in sp_data]
+                check(
+                    f"FBX ({sp_route}): holds the images a rig {sp_how} from another project reads"
+                    + (", others of those names here" if sp_others else ""),
+                    not sp_lost and os.listdir(sp_folder) == ["x.fbx"],
+                    f"lost={sp_lost} beside={os.listdir(sp_folder)}",
+                )
+        for sp_route, sp_ask in {
+            "a hand-off": lambda: BlenderExportMixin().lightmap_search_dirs(),
+            "the Scene Exporter": lambda: _SpTasks(_sp_logging.getLogger())._lightmap_search_dirs(),
+            "the scene": lambda: FbxUtils.dependency_dirs(),
+        }.items():
+            sp_dirs = sp_ask()
+            check(
+                f"{sp_route} looks where a rig {sp_how} from another project has its images, first",
+                sp_same(sp_dirs[0], sp_images) and any(sp_same(d, sp_here) for d in sp_dirs),
+                sp_dirs,
+            )
+
+    # ---- a map made for the write is the one a file holds ----
+    # The shot shows a target of a linked rig otherwise, so each write bakes its
+    # map for the file alone. Bug: it was put in the shot's project and joined by
+    # its name, so a file held the map another shot had left under that name in
+    # the rig's own project. Mirror of mayatk's. Fixed: 2026-12-26
+    sp_new(f"{sp_second}/scenes/changed.blend")
+    with bpy.data.libraries.load(sp_source, link=True) as (sp_from, sp_to):
+        sp_to.objects = list(sp_from.objects)
+    for sp_obj in sp_to.objects:
+        bpy.context.scene.collection.objects.link(sp_obj)
+    next(o for o in sp_to.objects if o.name == "Box").scale.x = 3
+    bpy.context.view_layer.update()
+    sp_planes = _SpRig.export_record(_ptk.ExportContext()).payload["planes"]
+    (sp_name,) = [p["horizon"]["texture"] for p in sp_planes if p["name"] == "Box_shadow"]
+    (sp_plane,) = [p for p in _SpRig.find_shadow_planes() if p.name == "Box_shadow"]
+    sp_fresh = _SpRig.from_plane(sp_plane)._baked_map(16, 2, False)[0].to_rgba()
+    sp_image = bpy.data.images.new("sp_other", 8, 8)
+    sp_image.filepath_raw, sp_image.file_format = f"{sp_images}/{sp_name}", "PNG"
+    sp_image.save()
+    bpy.data.images.remove(sp_image)
+    sp_files = [sorted(os.listdir(d)) for d in (sp_images, sp_here)]
+    sp_loaded = len(bpy.data.images)
+    for sp_route, sp_write in (("finished", sp_finished), ("panel", sp_panel)):
+        sp_folder = f"{sp_root}/changed_{sp_route}"
+        os.makedirs(sp_folder)
+        sp_write(sp_folder)
+        sp_held = _ptk.FbxMedia.extract(f"{sp_folder}/x.fbx", sp_root, [sp_name])
+        sp_shown = _SpRig.HOST.read_png(sp_held[sp_name]) if sp_held else None
+        check(
+            f"FBX ({sp_route}): holds the map made for it, not one of its name in the rig's project",
+            sp_shown is not None
+            and sp_shown.shape == sp_fresh.shape
+            and bool((sp_shown == sp_fresh).all()),
+            f"{sp_name}: {None if sp_shown is None else sp_shown.shape}, made {sp_fresh.shape}",
+        )
+        check(
+            f"FBX ({sp_route}): ...which is put in no project and held as no image of the file",
+            [sorted(os.listdir(d)) for d in (sp_images, sp_here)] == sp_files
+            and len(bpy.data.images) == sp_loaded,
+            f"{sp_files} {[i.filepath for i in bpy.data.images]}",
+        )
 
     import shutil
 

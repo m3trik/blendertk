@@ -75,24 +75,12 @@ class _CamUtilsInternal(object):
 
     @staticmethod
     def _active_view3d(space=None):
-        """``(space, region_3d)`` of the 3D viewport to act on — the active area when the caller is
-        already in one (like Maya's focused panel), else the first 3D viewport. Pass an explicit
-        ``space`` to pin a specific viewport. ``(None, None)`` when there is no 3D view."""
-        import bpy
-
+        """``(space, region_3d)`` of the 3D viewport to act on — the one in use
+        (:meth:`CoreUtils.get_view3d_context`). Pass an explicit ``space`` to pin a
+        specific viewport. ``(None, None)`` when there is no 3D view."""
         if space is None:
-            ctx = bpy.context
-            area = getattr(ctx, "area", None)
-            if area is not None and area.type == "VIEW_3D":
-                space = area.spaces.active
-            else:
-                for win in ctx.window_manager.windows:
-                    for a in win.screen.areas:
-                        if a.type == "VIEW_3D":
-                            space = a.spaces.active
-                            break
-                    if space is not None:
-                        break
+            view = CoreUtils.get_view3d_context()
+            space = view and view["area"].spaces.active
         if space is None:
             return None, None
         return space, getattr(space, "region_3d", None)
@@ -368,6 +356,28 @@ class CamUtils(_CamUtilsInternal):
                     data.clip_end = val
 
     @staticmethod
+    def stated(camera):
+        """``{a property of the camera data *camera*, by its path: (the word ``UsdGeomCamera``
+        has for it, what its number is times there)}`` of each that is that word's alone, an
+        aperture in millimeters and a length in meters: what a rig graph calls it
+        (``ptk.RigNode.STATED``), so that what drives it drives another app's. An aperture is
+        no such number where the view is shifted, by a part of it."""
+        import bpy
+
+        from blendertk.core_utils.units import Units
+
+        meters, image = Units.metres_per("internal"), bpy.context.scene.render
+        held = {"lens": ("focalLength", 1.0), "dof.aperture_fstop": ("fStop", 1.0), "dof.focus_distance": ("focusDistance", meters)}
+        held.update(clip_start=("clippingRange.x", meters), clip_end=("clippingRange.y", meters))
+        if not (camera.shift_x or camera.shift_y):  # one fitted to the longer side stands with an upright image
+            upright = camera.sensor_fit == "AUTO" and image.resolution_x * image.pixel_aspect_x < image.resolution_y * image.pixel_aspect_y
+            wide, high = ("sensor_height", "sensor_width") if upright else ("sensor_width", "sensor_height")
+            held.update({wide: ("horizontalAperture", 1.0), high: ("verticalAperture", 1.0)})
+        if camera.type == "ORTHO":
+            held["ortho_scale"] = "orthographicWidth", meters
+        return held
+
+    @staticmethod
     def get_view_state(space=None):
         """Snapshot the 3D viewport's placement and clipping, for a later restore.
 
@@ -554,12 +564,14 @@ class CamUtils(_CamUtilsInternal):
     }
 
     @staticmethod
-    def get_cameras():
+    def get_cameras(default=False):
         """The names of the scene's camera objects: what a camera picker lists.
-        Mirror of mayatk's ``CamUtils.get_cameras`` (which leaves out Maya's
-        startup cameras; Blender has none)."""
+        Mirror of mayatk's ``CamUtils.get_cameras``, whose *default* asks for
+        Maya's startup and view cameras instead: none here, a view is no camera."""
         import bpy
 
+        if default:
+            return []
         with CoreUtils.window_context_override():
             scene = bpy.context.scene
         return [o.name for o in scene.objects if o.type == "CAMERA"]

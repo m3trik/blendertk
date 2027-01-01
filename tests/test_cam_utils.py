@@ -335,6 +335,10 @@ try:
         sorted(btk.CamUtils.get_cameras()) == sorted([made.name, other.name]),
         f"{btk.CamUtils.get_cameras()}",
     )
+    check(
+        "get_cameras(default=True): Blender has no cameras of its own",
+        btk.CamUtils.get_cameras(default=True) == [],
+    )
     got = btk.CamUtils.look_through(made.name, select=True)
     check(
         "look_through(name, select=True): the scene camera, selected",
@@ -403,6 +407,23 @@ try:
     except ValueError as exc:
         error = exc
     check("capture_view: an unknown object raises (as Maya's select does)", error is not None, error)
+
+    # --- a camera's own numbers, as what drives one tells it. Added: 2026-12-22
+    told_cam = bpy.data.cameras.new("told")
+    render = bpy.context.scene.render
+    render.resolution_x, render.resolution_y = 1920, 1080
+    said = btk.CamUtils.stated(told_cam)
+    words = {word: path for path, (word, _times) in said.items()}
+    check("stated: each is a property of the camera", all(isinstance(told_cam.path_resolve(path), float) for path in said), said)
+    check("stated: a wide image's width is the sensor's", (words["horizontalAperture"], words["verticalAperture"]) == ("sensor_width", "sensor_height"), words)
+    render.resolution_x, render.resolution_y = 1080, 1920
+    words = {word: path for path, (word, _times) in btk.CamUtils.stated(told_cam).items()}
+    check("stated: an upright one's is its height", (words["horizontalAperture"], words["verticalAperture"]) == ("sensor_height", "sensor_width"), words)
+    told_cam.shift_x = 0.1
+    words = {word for word, _times in btk.CamUtils.stated(told_cam).values()}
+    check("stated: under a shift, a part of it, an aperture is no one number", "horizontalAperture" not in words and "focalLength" in words, words)
+    told_cam.type = "ORTHO"
+    check("stated: a flat view states its width", "orthographicWidth" in {word for word, _times in btk.CamUtils.stated(told_cam).values()})
 
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")

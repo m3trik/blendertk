@@ -39,6 +39,7 @@ def _count(path, prefix):
 try:
     import bpy
     import blendertk as btk
+    import pythontk as ptk
 
     tmp = tempfile.mkdtemp(prefix="btk_env_obj_")
 
@@ -106,7 +107,15 @@ try:
             "anim_start": 5,
             "anim_end": 100,
             "frame_current": 42,
+            "linear_unit": "in",
+            "angular_unit": "rad",
+            "image_size": "720x480x0.9",
+            "color_management": {"cmEnabled": False, "viewName": "Raw"},
         }
+    )
+    check(
+        "apply_scene_settings: the size of the image, a pixel of it one at least on either side",
+        (scene.render.resolution_x, scene.render.resolution_y, scene.render.pixel_aspect_x, round(scene.render.pixel_aspect_y, 4)) == (720, 480, 1.0, 1.1111),
     )
     check(
         "apply_scene_settings: fractional fps -> integer fps + fps_base",
@@ -131,9 +140,49 @@ try:
         abs(rec["fps"] - 29.97) < 1e-6
         and (rec["frame_start"], rec["frame_end"]) == (10, 90)
         and (rec["anim_start"], rec["anim_end"]) == (5, 100)
-        and rec["frame_current"] == 42,
+        and rec["frame_current"] == 42
+        and (rec["linear_unit"], rec["angular_unit"]) == ("in", "rad")
+        and rec["image_size"] == "720x480x0.9"
+        and rec["color_management"] == {"cmEnabled": False, "viewName": "Raw"},
         f"{rec}",
     )
+    check(
+        "apply_scene_settings: the units are how the scene is shown, its scale as it was",
+        (scene.unit_settings.system, scene.unit_settings.length_unit, scene.unit_settings.system_rotation, scene.unit_settings.scale_length) == ("IMPERIAL", "INCHES", "RADIANS", 1.0),
+    )
+    # A unit crosses to a scene of Maya's and comes back as it was, a new scene's as a new
+    # scene's; one Maya has not, or could not say back, by the name that rides (ptk.SceneUnit).
+    # Added: 2026-12-23
+    _units, _maya = btk.Units, ptk.MaTextScene.LINEAR
+    _back = {}
+    for _name, _pair in _units.SCENE_UNITS.items():
+        scene.unit_settings.system, scene.unit_settings.length_unit = _pair
+        _said = btk.scene_settings()["linear_unit"]
+        _there, _kept = _maya.given(_said), _maya.rides(_said)
+        btk.apply_scene_settings({"linear_unit": None})
+        _new = (scene.unit_settings.system, scene.unit_settings.length_unit)
+        btk.apply_scene_settings({"linear_unit": _maya.says(_there, _kept)})
+        _back[_name] = (_new == ("METRIC", "METERS"), (scene.unit_settings.system, scene.unit_settings.length_unit) == _pair)
+    check("each unit of a scene is itself again after a scene of Maya's", all(map(all, _back.values())), f"{_back}")
+    _back = {}
+    for _name in sorted(_maya.has):
+        btk.apply_scene_settings({"linear_unit": _maya.says(_name)})
+        _back[_name] = _maya.given(btk.scene_settings()["linear_unit"])
+    check("and each unit of Maya's after a scene of Blender's", all(a == b for a, b in _back.items()), f"{_back}")
+    btk.apply_scene_settings({"linear_unit": "yd"})
+    scene.unit_settings.system, scene.unit_settings.length_unit = "IMPERIAL", "FEET"
+    check("a unit a person picks since is the one it has", btk.scene_settings()["linear_unit"] == "ft")
+    # A unit system of None makes a Blender unit a meter whatever the Unit Scale beside it says.
+    _sizes = {}
+    for _system, _scale, _name in (("METRIC", 0.01, "none"), ("NONE", 0.01, "in"), ("NONE", 1.0, "none"), ("IMPERIAL", 0.0254, "cm")):
+        scene.unit_settings.system, scene.unit_settings.scale_length = _system, _scale
+        _held = _units.metres_per()
+        btk.apply_scene_settings({"linear_unit": _name})
+        _sizes[_system, _scale, _name] = (_held, _units.metres_per())
+    check("no unit it is given changes what one of a scene is", all(a == b for a, b in _sizes.values()), f"{_sizes}")
+    scene.unit_settings.scale_length = 1.0
+    btk.apply_scene_settings({"linear_unit": None, "angular_unit": None})
+    check("a record that says of no unit leaves the scene's", not {"linear_unit", "angular_unit"} & set(btk.apply_scene_settings({"fps": 24.0})) and "linearUnit" not in scene)
     # Identical ranges -> no preview range (a single-range scene stays single).
     btk.apply_scene_settings({"frame_start": 1, "frame_end": 48})
     check(
@@ -232,6 +281,23 @@ try:
             == os.path.normcase(os.path.join(_ws_dir, "sourceimages", "baked"))
             and os.path.isdir(_folder),
             _folder,
+        )
+        # texture_search_dirs: the project's texture folder, then the file's own, each
+        # that exists, once (mirror of mayatk's; added 2026-12-23)
+        _maps = os.path.join(_ws_dir, "sourceimages")
+        _told = [btk.EnvUtils.texture_search_dirs(p) for p in (None, _ws_dir, _maps)]
+        check(
+            "texture_search_dirs: the folders that exist, each once, most specific first",
+            [[os.path.normcase(f) for f in found] for found in _told]
+            == [[os.path.normcase(f) for f in found] for found in ([_maps, _ws_dir], [_maps, _ws_dir], [_maps])],
+            str(_told),
+        )
+        shutil.rmtree(_maps)
+        _told = btk.EnvUtils.texture_search_dirs()
+        check(
+            "texture_search_dirs: a texture folder that is not there is not told",
+            [os.path.normcase(f) for f in _told] == [os.path.normcase(_ws_dir)],
+            str(_told),
         )
     finally:
         bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -406,10 +472,11 @@ try:
     from blendertk.env_utils.maya_bridge._scene_import import MayaSceneImport
 
     check(
-        "foreign_scene_bridge / foreign_scene_import: the Maya bridge and its pull engine",
-        btk.EnvUtils.foreign_scene_bridge() is MayaBridge
+        "ForeignSceneBridge and its importer(): the Maya bridge and its pull engine; EnvUtils names neither",
+        btk.ForeignSceneBridge is MayaBridge
         and MayaBridge.spec.app.name == "Maya"
-        and btk.EnvUtils.foreign_scene_import() is MayaSceneImport
+        and MayaBridge.importer() is MayaSceneImport
+        and not hasattr(btk.EnvUtils, "foreign_scene_bridge")
         and MayaSceneImport.SCENE_EXTENSIONS == (".ma", ".mb"),
     )
     check(
@@ -502,7 +569,7 @@ try:
             def emit(self, record):
                 _said.append(record.getMessage())
 
-        from blendertk.light_utils.lightmap_baker.web_export import LightmapWebExport as _Web
+        from blendertk.env_utils.web_export import LightmapWebExport as _Web
 
         _web_log = _Web().logger
         _handler = _Said()
@@ -836,6 +903,163 @@ try:
     except KeyError:
         _raised = True
     check("get_env_info: an unknown key is a KeyError, as mayatk's", _raised)
+
+    # ---- a scene sent to this machine, its files elsewhere than it names them ------------
+    from pathlib import Path
+
+    _home, _away = Path(tmp, "home"), Path(tmp, "away")  # where it was made, and this machine's places
+
+    def _picture(rel):
+        path = _home / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        picture = bpy.data.images.new("made", 4, 4)
+        picture.filepath_raw, picture.file_format = str(path), "PNG"
+        picture.save()
+        return bpy.data.images.load(str(path))
+
+    def _scene(name, link=""):
+        """``<name>/<name>.blend``: a cube, an empty that shows ``<name>tex/<name>.png``, and all of *link*'s."""
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        path = _home / name / f"{name}.blend"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        bpy.ops.mesh.primitive_cube_add()
+        bpy.context.object.name = name
+        held = bpy.data.collections.new(name + "_held")
+        bpy.context.scene.collection.children.link(held)
+        held.objects.link(bpy.context.object)
+        shows = bpy.data.objects.new(name + "_shows", None)
+        shows.empty_display_type, shows.data = "IMAGE", _picture(f"{name}tex/{name}.png")
+        held.objects.link(shows)
+        if link:
+            btk.link_blend_file(str(_home / link / f"{link}.blend"), target_collection=held)
+        if name == "top":
+            (_home / "said.wav").write_bytes(b"RIFF")
+            bpy.data.sounds.load(str(_home / "said.wav")).use_fake_user = True
+            _picture("gone.png").use_fake_user = True
+            bpy.context.scene.collection.objects.link(bpy.data.objects.new("words", bpy.data.curves.new("words", "FONT")))  # in Blender's own font
+            lamp = bpy.data.materials.new("lamp")
+            lamp.use_fake_user = True
+            profile = btk.MatUtils.get_node_tree(lamp, create=True).nodes.new("ShaderNodeTexIES")
+            profile.mode, profile.filepath = "EXTERNAL", str(_home / "toptex" / "lamp.ies")
+            (_home / "toptex" / "lamp.ies").write_text("IESNA:LM-63-1995")
+            cache = bpy.context.object.modifiers.new("Cache", "MESH_CACHE")
+            cache.filepath = str(_home / "toptex" / "moves.pc2")
+            (_home / "toptex" / "moves.pc2").write_bytes(b"POINTCACHE2")
+        bpy.ops.wm.save_as_mainfile(filepath=str(path))
+        bpy.ops.file.make_paths_relative()
+        if name == "top":
+            bpy.data.sounds[0].filepath = str(_home / "said.wav")  # from its root
+        bpy.ops.wm.save_mainfile()
+
+    _scene("deep")
+    _scene("mid", link="deep")
+    _scene("top", link="mid")
+    (_home / "gone.png").unlink()
+    _places = {"top": "in0", "toptex": "media/a", "mid": "media/b/c", "midtex": "media/d", "deep": "media/e", "deeptex": "f/g/h"}
+    for _here, _there in _places.items():
+        shutil.copytree(_home / _here, _away / _there)
+    shutil.copy(_home / "said.wav", _away / "said.wav")
+    _sent = ptk.RemotePaths(
+        [(str(_home / a), (_away / b).as_posix()) for a, b in (*_places.items(), ("said.wav", "said.wav"))]
+    )
+    shutil.move(str(_home), str(_home) + "_kept")
+
+    _opened = str(_away / "in0" / "top.blend")
+    bpy.ops.wm.open_mainfile(filepath=_opened)
+    check("a scene opened where its libraries are not lacks what they hold", "deep" not in bpy.data.objects)
+    check("DataNodes.all_loaded: a library that is not there", not btk.DataNodes.all_loaded())
+    _env.open_sent_files(_sent)
+    check(
+        "open_sent_files: each scene it links, and the one that one links, is read from its place here",
+        {"top", "mid", "deep"} <= set(bpy.data.objects.keys()) and not any(lib.is_missing for lib in bpy.data.libraries),
+        [(lib.filepath, lib.is_missing) for lib in bpy.data.libraries],
+    )
+    _named = {
+        os.path.basename(p): Path(p)
+        for p in (bpy.path.abspath(i.filepath_raw, library=i.library) for i in bpy.data.images if i.filepath_raw)
+    }
+    check(
+        "open_sent_files: so is each texture, a linked scene's too",
+        all(_named[f"{n}.png"] == _away / _places[n + "tex"] / f"{n}.png" for n in ("top", "mid", "deep"))
+        and all(tuple(i.size) == (4, 4) for i in bpy.data.images if i.filepath_raw and "gone" not in i.filepath_raw),
+        _named,
+    )
+    check("open_sent_files: a file that was not sent is named where it was", _named["gone.png"] == _home / "gone.png", _named["gone.png"])
+    check("open_sent_files: a sound named from its root", Path(bpy.data.sounds[0].filepath) == _away / "said.wav", bpy.data.sounds[0].filepath)
+    check(
+        "open_sent_files: what a modifier reads",
+        Path(bpy.data.objects["top"].modifiers["Cache"].filepath) == _away / "media" / "a" / "moves.pc2",
+    )
+    _said = [n.filepath for n in bpy.data.materials["lamp"].node_tree.nodes if hasattr(n, "filepath")]
+    check("open_sent_files: a lamp's profile, which a node reads", list(map(Path, _said)) == [_away / "media" / "a" / "lamp.ies"], _said)
+    check("DataNodes.all_loaded: every library there, one a library links too", btk.DataNodes.all_loaded())
+
+    # A scene made on this machine for another, whose files it names where they are there: on a share, too.
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    for name, said in (("share", "M:/job/a/wood.png"), ("disk", "M:/job/b/wood.png"), ("beside", "//wood.png")):
+        picture = bpy.data.images.new(name, 4, 4)
+        picture.source, picture.filepath_raw = "FILE", said
+        picture["spec"], picture["note"] = said, "from " + said
+    _env.name_files_home(ptk.RemotePaths([("\\\\nas\\proj\\tex", "M:/job/a"), ("C:/proj/tex", "M:/job/b")]))
+    _said = {i.name: (i.filepath_raw, i["spec"]) for i in bpy.data.images}
+    check(
+        "name_files_home: a file on a share, which Blender reads as one beside the scene if told by slashes",
+        _said["share"] == ("\\\\nas\\proj\\tex\\wood.png",) * 2 and "nas/proj/tex/wood.png" in bpy.data.images["share"]["note"],
+        (_said, bpy.data.images["share"]["note"]),
+    )
+    check("name_files_home: any other", _said["disk"] == ("C:/proj/tex/wood.png",) * 2 and _said["beside"] == ("//wood.png",) * 2, _said)
+
+    # A scene linked twice, by the open one and by one of its libraries, each by its path from the root; and names that go
+    # up more folders than there are above their scene's place here.
+    _home, _away = Path(tmp, "h"), Path(tmp, "a")
+    _low = _home.joinpath(*"n" * 14)
+    _up = "//" + "../" * 15 + "far/"  # from a scene in a folder of _low
+    _places = {"deep": _home / "deep", "far": _home / "far", "mid": _low / "mid", "top": _low / "top"}
+
+    def _linking(name, links=(), says=()):
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        _places[name].mkdir(parents=True)
+        bpy.ops.mesh.primitive_cube_add()
+        bpy.context.object.name = name
+        held = bpy.data.collections.new(name + "_held")
+        bpy.context.scene.collection.children.link(held)
+        held.objects.link(bpy.context.object)
+        for each in links:
+            btk.link_blend_file(str(_places[each] / f"{each}.blend"), target_collection=held)
+        for library in bpy.data.libraries:
+            if library.name.startswith("far"):
+                library.filepath = _up + "far.blend"
+        for each in says:
+            picture = bpy.data.images.new(each, 4, 4)
+            picture.source, picture.filepath_raw = "FILE", _up + each
+            held.objects.link(bpy.data.objects.new(each, None))
+            bpy.data.objects[each].empty_display_type, bpy.data.objects[each].data = "IMAGE", picture
+        bpy.ops.wm.save_as_mainfile(filepath=str(_places[name] / f"{name}.blend"), relative_remap=False)
+
+    _linking("deep")
+    _linking("far")
+    _linking("mid", ("deep", "far"), ("m.png",))
+    _linking("top", ("deep", "mid"), ("t.png",))
+    _there = {name: _away / str(at) for at, name in enumerate(_places)}
+    for name, folder in _there.items():
+        shutil.copytree(_places[name], folder)
+    _sent = ptk.RemotePaths([(str(_places[name]), folder.as_posix()) for name, folder in _there.items()])
+    shutil.move(str(_home), str(_home) + "_kept")
+    bpy.ops.wm.open_mainfile(filepath=str(_there["top"] / "top.blend"))
+    _env.open_sent_files(_sent)
+    check(
+        "open_sent_files: a scene linked from two, by its path from the root, is there for both",
+        not any(lib.is_missing for lib in bpy.data.libraries)
+        and all(any(o.name == name and not o.is_missing for o in bpy.data.objects) for name in _places)
+        and all(len(o.instance_collection.objects) for o in bpy.data.objects if o.instance_type == "COLLECTION"),
+        [(lib.name, lib.filepath, lib.is_missing) for lib in bpy.data.libraries],
+    )
+    _said = {i.name: Path(bpy.path.abspath(i.filepath_raw, library=i.library)) for i in bpy.data.images}
+    check(
+        "open_sent_files: a name that goes up past this machine's root is the file it was",
+        all(_said.get(name) == _there["far"] / name for name in ("m.png", "t.png")),
+        _said,
+    )
 
 except Exception as e:
     lines.append(f"FAIL setup: {e!r}")

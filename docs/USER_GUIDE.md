@@ -12,7 +12,7 @@ target = bpy.utils.user_resource("SCRIPTS", path="addons/modules", create=True)
 subprocess.check_call([sys.executable, "-m", "pip", "install", "--target", target, "blendertk"])
 ```
 
-Then restart Blender. That per-user folder is one Blender already reads, so nothing is written into Blender's own install. Blender 4.x and later; reading an FBX needs 4.5 or later.
+Then restart Blender. That per-user folder is one Blender already reads, so nothing is written into Blender's own install. Blender 5.1 or later.
 
 ## Calling it
 
@@ -46,27 +46,26 @@ An FBX, a USD or a glTF is Blender's own to read and needs no bridge: `btk.Scene
 
 A `.mb` is Maya's own binary, so a headless Maya saves it as one, with mayatk where it is found (`btk.MayaSceneImport().toolkit.fetch()` downloads it once, about 6 MB, into a private folder and installs it in neither app); save it as a `.ma` yourself to open it without either.
 
-From a command line, one file in and one out: `python -m blendertk shot.ma shot.blend` (`MayaSceneImport().convert_file`). `--rig-mode rig` keeps its rigs as rigs, and `--fetch` downloads what a `.mb` needs and this computer lacks. mayatk has the same [the other way](https://github.com/m3trik/mayatk/blob/main/docs/USER_GUIDE.md#the-blender-bridge).
+From a command line, one file in and one out: `python -m blendertk shot.ma shot.blend` (`MayaSceneImport().convert_file`). `--rig-mode rig` keeps its rigs as rigs, and `--fetch` downloads what a `.mb` needs and this computer lacks. The File Converter panel lists the same conversion, `.ma` to `.blend`. mayatk has the same [the other way](https://github.com/m3trik/mayatk/blob/main/docs/USER_GUIDE.md#the-blender-bridge).
 
-An FBX is read through Blender's own importer, which needs Blender 4.5 or later.
-
-`rig_mode="rig"` rebuilds the scene's constraints and drivers where Blender can build them, checks them against Maya, and bakes the rest; the default, `"auto"`, bakes what drives the scene. A rebuilt rig's controls arrive drawn at their size, so they can be seen and moved. A baked rig's controls, constraints and IK handles drive nothing once its motion is keys, so they are dropped. An animator's keys arrive as Maya keyed them, tangents, weights, steps and cycles included, and keys set in Blender go back to Maya as they were set; only what a bake keyed on every frame is thinned. The lights arrive as lights, and the scene's units, frame rate and ranges come along. A mesh under a deformer only Maya works out (a wave, a lattice, a simulation) arrives playing as blend shapes where Maya saved the `.ma` for the bridge; one that cannot, such as a deformer after the skin, is named in the log. A group that takes nothing from its parent, under one both turned and scaled unevenly, stands sheared in Maya; Blender's own transform holds no shear, so that group's place comes off while what it carries stays right.
+`rig_mode="rig"`, the default, rebuilds the scene's constraints and drivers where Blender can build them, checks them against Maya, and bakes the rest; `"bake"` bakes what drives the scene, and `"raw"` keeps the rig's own objects with their logic gone. A rebuilt rig's controls, and the groups they hang in, arrive as bones of its armature, each control drawn by its curves, so they are posed as a Blender rig's are (a curve the rig follows, such as a spline's path, stays a curve); they go back to Maya as the transforms and curves they were. A baked rig's controls, constraints and IK handles drive nothing once its motion is keys, so they are dropped. An animator's keys arrive as Maya keyed them, tangents, weights, steps and cycles included, and keys set in Blender go back to Maya as they were set; keys are thinned only where the transfer is asked to optimize a bake. The lights arrive as lights, and the scene's units, frame rate and ranges come along. A mesh under a deformer only Maya works out (a wave, a lattice, a simulation) arrives playing as blend shapes where Maya saved the `.ma` for the bridge; one that cannot, such as a deformer after the skin, is named in the log. A group that takes nothing from its parent, under one both turned and scaled unevenly, stands sheared in Maya; Blender's own transform holds no shear, so that group's place comes off while what it carries stays right.
 
 Each conversion stands alone. A scene that came from Maya goes back as the Blender scene it is: a key as a key, a rig rebuilt where the file can state it, and the rest as keyed joints. Nothing is kept of the Maya scene it came from, so what only Maya holds (construction history, a deformer Blender has no like of) is not in the file that returns.
 
 ## Driving Blender from outside
 
-`BlenderConnection` runs code in a Blender from any Python process:
+`ptk.PythonConsole.run_in` runs code in a Blender from any Python process:
 
 ```python
-from blendertk import BlenderConnection
+import pythontk as ptk
+from blendertk import BlenderSceneFiles
 
-conn = BlenderConnection()   # finds Blender: $BLENDER_EXE, PATH, then the usual install folders
-result = conn.run_code("import bpy; print(len(bpy.data.objects))")
-print(result.stdout)
+blender = BlenderSceneFiles.operation_host()   # finds Blender: $BLENDER_EXE, PATH, then the usual install folders
+done = ptk.PythonConsole.run_in(blender, "import bpy; len(bpy.data.objects)", ["C:/in/shot.blend"], host="blender")
+print(done.result["value"] if done.ok else done.error)   # the last expression's value, or the traceback
 ```
 
-Every run is a fresh `blender --background`, so a session someone has open is never touched.
+Every run is a fresh `blender --background`, so a session someone has open is never touched. Code that changes the file saves it itself.
 
 ## Qt in Blender
 

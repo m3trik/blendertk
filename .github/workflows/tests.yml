@@ -119,10 +119,10 @@ jobs:
           test_blender_window
           test_cancel_provider
           test_click_debugger
-          test_fbx_stage_worker
           test_image_tracer
           test_keymap_bridge
           test_marking_menu_host
+          test_module_imports
           test_qt_dock
           test_qt_runtime
           test_rizom_construction

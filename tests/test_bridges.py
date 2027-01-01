@@ -11,6 +11,7 @@ import os
 import shutil
 import tempfile
 import traceback
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -448,6 +449,9 @@ try:
         ROUND_TRIP as _RT,
         SEND_TO as _ST,
     )
+    from blendertk.mat_utils.marmoset_bridge.marmoset_bake import (
+        MarmosetBake as _MarBake,
+    )
 
     def _request(mode):
         return ptk.HandoffRequest(template="bake", mode=mode, params={}, extras={})
@@ -455,9 +459,9 @@ try:
     # The maps are the roundtrip's ONE durable output and get a destination of
     # their own beside the .blend -- so the hand-off dir is free to be scratch.
     check(
-        "baked_texture_dir is empty while the .blend is unsaved",
-        _MarBridge.baked_texture_dir() == "",
-        repr(_MarBridge.baked_texture_dir()),
+        "a bake has no texture folder while the .blend is unsaved",
+        _MarBake.HOST.texture_dir() == "",
+        repr(_MarBake.HOST.texture_dir()),
     )
     _blend = os.path.join(tmp, "asset.blend")
     bpy.ops.wm.save_as_mainfile(filepath=_blend)
@@ -466,13 +470,12 @@ try:
     from blendertk.node_utils.data_nodes import DataNodes as _DN
 
     check(
-        "baked_texture_dir is <file project texture folder>/baked once saved",
-        _MarBridge.BAKED_TEXTURE_SUBDIR == "baked"
-        and os.path.normcase(os.path.normpath(_MarBridge.baked_texture_dir()))
+        "a bake's texture folder is <file project texture folder>/baked once saved",
+        os.path.normcase(os.path.normpath(_MarBake.HOST.texture_dir()))
         == os.path.normcase(os.path.join(_DN.scene_source_images_dir(), "baked"))
         and _DN.scene_project_root() is not None
         and os.path.normcase(_DN.scene_project_root()) == os.path.normcase(tmp),
-        _MarBridge.baked_texture_dir(),
+        _MarBake.HOST.texture_dir(),
     )
     # A roundtrip's saved Toolbag scene outlives its scratch hand-off: the
     # file project's data/marmoset (mayatk's rule). Added: 2026-10-13
@@ -799,6 +802,18 @@ try:
             _died and not os.path.exists(_out) and os.path.isfile(_part),
             f"{_died} {sorted(os.listdir(_folder))}",
         )
+        if os.name == "nt":  # a reader blocks no rename elsewhere
+            shutil.copy2(_part, _out)
+            with open(_out, "rb") as _reader, mock.patch(
+                "time.sleep", side_effect=lambda _: _reader.close()
+            ):
+                _ns["main"]()
+                _met = _reader.closed
+            check(
+                "_bake_scene.py: a bake over a .blend another program reads waits for it",
+                _met and not os.path.exists(_part),
+                f"{_met} {sorted(os.listdir(_folder))}",
+            )
 
         # Its re-save of a bake from temp into the project's slot, the same way.
         _slot = os.path.join(_folder, "slot.blend")
@@ -1281,15 +1296,13 @@ try:
             _dir = os.path.join(tmp, f"gs_mar_{_template}")
             _bridge = _GsMarmoset(toolbag_path="not-used.exe")
             _bridge.logger.setLevel("CRITICAL")
-            _bridge._produce(
-                [gs_grp],
-                _hp_ptk.HandoffRequest(
-                    template=_template,
-                    mode="send_to",
-                    params=_bridge.merge_params({}),
-                    extras={"output_dir": _dir, "output_name": "scene"},
-                ),
+            _req = _hp_ptk.HandoffRequest(
+                template=_template,
+                mode="send_to",
+                params=_bridge.merge_params({}),
+                extras={"output_dir": _dir, "output_name": "scene"},
             )
+            _bridge._tool(_req).produce([gs_grp], _req)
             _models, _mats = _gs_read(_dir)
             check(
                 f"a Marmoset {_template} send of a group ships its subtree",
@@ -1342,15 +1355,13 @@ try:
         _dir = os.path.join(tmp, "gs_visible")
         _bridge = _GsMarmoset(toolbag_path="not-used.exe")
         _bridge.logger.setLevel("CRITICAL")
-        _bridge._produce(
-            [gs_grp, gs_sub, bpy.data.objects["gs_a"]],
-            _hp_ptk.HandoffRequest(
-                template="bake",
-                mode="send_to",
-                params=_bridge.merge_params({"SCOPE": "visible"}),
-                extras={"output_dir": _dir, "output_name": "scene"},
-            ),
+        _req = _hp_ptk.HandoffRequest(
+            template="bake",
+            mode="send_to",
+            params=_bridge.merge_params({"SCOPE": "visible"}),
+            extras={"output_dir": _dir, "output_name": "scene"},
         )
+        _bridge._tool(_req).produce([gs_grp, gs_sub, bpy.data.objects["gs_a"]], _req)
         _pairs = {}
         _pairs_path = os.path.join(_dir, "scene.bake_pairs.json")
         if os.path.isfile(_pairs_path):
@@ -1408,6 +1419,24 @@ try:
         bpy.ops.wm.open_mainfile(filepath=_sent_file("renamed.blend"))
         check("a renamed file owns the mesh it sent", _owns(_mesh), _said())
 
+        # The archived file's Painter project may still read the mesh: an Update
+        # Mesh asks until one is confirmed (SceneStoreBase.written_here).
+        bpy.ops.wm.save_as_mainfile(filepath=_sent_file("next.blend"))
+        os.rename(_sent_file("renamed.blend"), _sent_file("archived.blend"))
+        for _when in ("archived after a Save As", "archived, and this one saved again"):
+            check(
+                f"the mesh of a file {_when} is still that file's",
+                _same(_sub_bridge.recorded_mesh_conflict(), _sent_file("renamed.blend")),
+                _said(),
+            )
+            bpy.ops.wm.save_as_mainfile(filepath=_sent_file("next.blend"))
+        _Sub._record_export_path(_mesh)  # what a confirmed Update Mesh ends with
+        check("a confirmed Update Mesh makes it this file's", _owns(_mesh), _said())
+        bpy.ops.wm.save_as_mainfile(filepath=_sent_file("next.blend"))
+        check("and it stays so once saved", _owns(_mesh), _said())
+        os.rename(_sent_file("archived.blend"), _sent_file("renamed.blend"))
+        bpy.ops.wm.open_mainfile(filepath=_sent_file("renamed.blend"))
+
         _scene = bpy.context.scene
         _Sub.SENT_MESH.clear(_Sub._scene_store())
         _scene[_Sub.EXPORT_RECORD_KEY] = _mesh
@@ -1434,9 +1463,9 @@ try:
     # ---- a Marmoset bake roundtrip puts the baked maps back ---------------------
     # The panel's Assign Material row did nothing in Blender: the bridge had no
     # ``_deliver``, so a roundtrip left the maps on disk and the scene as it was.
-    # Mirror of mayatk's delivery half (``_assign_baked_materials``, the
-    # re-bake-stable names, the filing aliases, the packed-map staging); the
-    # Toolbag leg is stubbed here and proven live. Added: 2026-09-27
+    # The bake tool's way back on a .blend: a material per texture set, by names
+    # and files a re-bake finds again. The Toolbag leg is stood in for here and
+    # proven live. Added: 2026-09-27
     try:
         import json as _bk_json
         from unittest import mock as _bk_mock
@@ -1446,6 +1475,7 @@ try:
             MarmosetBridge as _BkBridge,
             ROUND_TRIP as _BK_RT,
         )
+        from blendertk.mat_utils.marmoset_bridge.marmoset_bake import MarmosetBake as _BkBake
 
         reset()
         bk_maps = os.path.join(tmp, "bk_maps")
@@ -1485,17 +1515,13 @@ try:
             )
 
         def _bk_deliver(assignments, aliases=None, packing=None, assign=True):
-            """``_deliver`` of a bake roundtrip whose Toolbag leg returns *bk_outputs*."""
+            """What the bake tool makes of a roundtrip that brought back *bk_outputs*."""
             bridge = _BkBridge(toolbag_path="not-used.exe")
             bridge.logger.setLevel("CRITICAL")
             warnings_seen = []
             bridge.logger.warning = lambda msg, *a, **k: warnings_seen.append(
                 str(msg) % a if a else str(msg)
             )
-            bridge.deliverer.deliver = lambda b, p, r: {
-                "outputs": list(bk_outputs),
-                "texture_dir": bk_maps,
-            }
             request = _hp_ptk.HandoffRequest(
                 template="bake",
                 mode=_BK_RT,
@@ -1507,11 +1533,11 @@ try:
                     "source_packing": packing or {},
                 },
             )
-            return bridge._deliver(_hp_ptk.Payload(primary="unused.fbx"), request), (
-                warnings_seen
-            )
+            result = {"outputs": list(bk_outputs), "texture_dir": bk_maps}
+            payload = _hp_ptk.Payload(primary="unused.fbx")
+            return bridge._tool(request).land(result, [], payload, request), warnings_seen
 
-        bk_assign = _BkBridge._material_assignments([bk_tgt])
+        bk_assign = _BkBake.HOST.worn([bk_tgt])
         check(
             "the export records which target meshes wore which material",
             bk_assign == {"BK_A": ["bk_tgt"], "BK_B": ["bk_tgt"]},
@@ -1563,8 +1589,8 @@ try:
         # A re-bake: the meshes now wear <mat>_BAKED, the maps are filed under
         # the source name (the aliases), and the rebuild REPLACES the material.
         first_ptr = first_a.as_pointer()
-        _again = _BkBridge._material_assignments([bk_tgt])
-        _aliases = _BkBridge.texture_set_aliases(_again)
+        _again = _BkBake.HOST.worn([bk_tgt])
+        _aliases = _BkBake.texture_set_aliases(_again)
         _res, _ = _bk_deliver(_again, aliases=_aliases)
         _now = bpy.data.materials.get("BK_A_BAKED")
         check(
@@ -1585,9 +1611,9 @@ try:
         bk_other = bpy.context.active_object
         bk_other.name = "bk_other"
         bk_other.data.materials.append(bpy.data.materials["BK_B_BAKED"])
-        _again = _BkBridge._material_assignments([bk_tgt])
+        _again = _BkBake.HOST.worn([bk_tgt])
         _res, _warned = _bk_deliver(
-            _again, aliases=_BkBridge.texture_set_aliases(_again)
+            _again, aliases=_BkBake.texture_set_aliases(_again)
         )
         check(
             "a partial re-bake keeps the earlier material another mesh still wears",
@@ -1625,7 +1651,7 @@ try:
             params=_bridge.merge_params({"AUTO_CAGE": False}),
             extras={"output_dir": _dir, "output_name": "scene"},
         )
-        _bridge._produce([bk_low, bk_src], _req)
+        _bridge._tool(_req).produce([bk_low, bk_src], _req)
         with open(os.path.join(_dir, "scene.materials.json"), encoding="utf-8") as fh:
             _rough = (
                 (_bk_json.load(fh).get("materials") or {}).get("BK_SRC") or {}
@@ -1649,6 +1675,237 @@ try:
     except Exception as e:  # noqa: BLE001
         check("a Marmoset bake roundtrip puts the baked maps back", False, repr(e))
         lines.append(traceback.format_exc())
+
+    # ---- what a Marmoset bake sends and brings back, whole -----------------------
+    # A bake as a person sees it: the files staged and what they hold, the lines
+    # the panel shows, the maps wired back. Toolbag alone is stood in for, and it
+    # is read through ``send`` only, so the pins hold wherever the bake's steps
+    # are kept. Mirror of mayatk's TestWhatABakeSends. Added: 2026-12-24
+    try:
+        import json as _pn_json
+        import re as _pn_re
+        from pathlib import Path as _PnPath
+        from unittest import mock as _pn_mock
+
+        from blendertk.mat_utils.marmoset_bridge._marmoset_bridge import (
+            MarmosetBridge as _PnBridge,
+            MarmosetEngine as _PnEngine,
+            ROUND_TRIP as _PN_RT,
+            _TEMPLATE_DIR as _PN_TEMPLATES,
+        )
+
+        class _PnSend:
+            """One bake roundtrip of *objects* and all it left: ``files``,
+            ``manifest``, ``staged``, ``script``, ``said``, ``result``."""
+
+            def __init__(self, folder, objects, *maps, **kwargs):
+                self.root = os.path.join(tmp, folder).replace("\\", "/")
+                self.out = f"{self.root}/out"
+                self.maps = maps
+                self.staged, self.script, self.said = {}, "", []
+                os.makedirs(self.root, exist_ok=True)
+                bridge = _PnBridge(toolbag_path="fake_toolbag.exe")
+                listener = logging.Handler(level=logging.INFO)
+                listener.emit = lambda record: self.said.append(self._read(record))
+                level = bridge.logger.level
+                bridge.logger.addHandler(listener)
+                bridge.logger.setLevel("INFO")
+                try:
+                    with _pn_mock.patch(_mm_run_path, side_effect=self._toolbag):
+                        self.result = bridge.send(
+                            objects=objects,
+                            output_dir=self.out,
+                            texture_dir=f"{self.root}/maps",
+                            output_name="scene",
+                            mode=_PN_RT,
+                            **kwargs,
+                        )
+                finally:
+                    bridge.logger.setLevel(level)
+                    bridge.logger.removeHandler(listener)
+                self.files = sorted(os.listdir(self.out))
+
+            def _read(self, record):
+                line = _pn_re.sub(r"<[^>]+>", "", f"{record.levelname}: {record.getMessage()}")
+                line = line.replace("\\", "/").replace(self.root, "PROJECT")
+                return _pn_re.sub(r"\S+/blender_marmoset_bridge_\w+", "SCRATCH", line)
+
+            def _toolbag(self, exe, args=None, **_):
+                self.script = _PnPath(args[-1]).read_text(encoding="utf-8")
+                for slots in self.manifest.values():
+                    for path in slots.values():
+                        folder = os.path.dirname(path)
+                        if "_staging" in folder and os.path.isfile(path):
+                            self.staged[os.path.basename(folder)] = sorted(os.listdir(folder))
+                for name in self.maps:
+                    os.replace(_bk_png(name, (200, 40, 40)), os.path.join(self.stated("OUTPUT_DIR"), name))
+                return _pn_mock.MagicMock(returncode=0, stdout="", stderr="")
+
+            def stated(self, name):
+                line = next(ln for ln in self.script.splitlines() if ln.startswith(f"{name} = "))
+                return ast.literal_eval(line.split(" = ", 1)[1])
+
+            def document(self, name):
+                with open(f"{self.out}/{name}", encoding="utf-8") as fh:
+                    return _pn_json.load(fh)
+
+            @property
+            def manifest(self):
+                return self.document("scene.materials.json")["materials"]
+
+        def _pn_scene():
+            """A target worn by an earlier bake, and a source whose roughness is packed."""
+            reset()
+            made = []
+            for name, material, size in (("pin_tgt", "PIN_BAKED", 2.0), ("pin_src_mesh", "PIN_SRC", 4.0)):
+                bpy.ops.mesh.primitive_cube_add(size=size)
+                bpy.context.active_object.name = name
+                btk.assign_mat([bpy.context.active_object], btk.create_mat("standard", name=material))
+                made.append(bpy.context.active_object)
+            tree = bpy.data.materials["PIN_SRC"].node_tree
+            image = tree.nodes.new("ShaderNodeTexImage")
+            image.image = bpy.data.images.load(_bk_png("PinSrc_ORM.png", (255, 128, 0)))
+            shader = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
+            tree.links.new(image.outputs["Color"], shader.inputs["Roughness"])
+            return made
+
+        _PN_BACK = [
+            "INFO: Auto Maps: baking AO, Normal_OpenGL, Roughness, from the source materials' wired textures; the "
+            "per-map toggles are not read (pass AUTO_MAPS=False to choose the roster by hand).",
+            "INFO: Toolbag script written: PROJECT/out/scene_{template}_round_trip.py",
+            "INFO: Running Toolbag hidden (timeout 1800s) ...",
+            "INFO: \nRoundtrip generated 1 map file(s): PROJECT/maps\n\u258e PIN_Base_Color.png",
+            "INFO: Restoring source texture template 'ORM' for 'PIN_BAKED' (baked components repack on wire).",
+            "INFO: Building 'PIN_BAKED' from 1 baked map(s) ...",
+            "INFO: Replaced the previous bake's 'PIN_BAKED' (re-bakes overwrite rather than accumulate).",
+            "INFO: Assigned 'PIN_BAKED' to 1 mesh(es), 1 slot(s) (was 'PIN_BAKED').",
+            "INFO: Staged hand-off artifacts cleaned up: SCRATCH",
+        ]
+
+        def _pn_check(label, sent, files, before, template="bake"):
+            """*sent* staged *files* beside its model, manifest and script, said *before*
+            and then what every bake says, and put its map back."""
+            check(
+                f"{label}: the files staged",
+                sent.files
+                == sorted(["scene.fbx", "scene.materials.json", f"scene_{template}_round_trip.py", *files]),
+                repr(sent.files),
+            )
+            rough = sent.manifest.get("PIN_SRC", {}).get("roughness", "")
+            check(
+                f"{label}: a packed map is sent as its parts, from the run's scratch",
+                rough.endswith("/scene_staging/0/PinSrc_Roughness.png")
+                and list(sent.manifest) == ["PIN_SRC"]
+                and sent.staged
+                == {"0": ["PinSrc_AO.png", "PinSrc_Metallic.png", "PinSrc_Roughness.png"]},
+                f"{sent.manifest} {sent.staged}",
+            )
+            said = before + [line.format(template=template) for line in _PN_BACK]
+            check(
+                f"{label}: the lines the panel shows",
+                sent.said == said,
+                repr([pair for pair in zip(sent.said, said) if pair[0] != pair[1]] or sent.said),
+            )
+            result = sent.result or {}
+            check(
+                f"{label}: the maps wired back",
+                result.get("materials") == {"PIN_BAKED": "PIN_BAKED"}
+                and [path.replace("\\", "/") for path in result.get("outputs") or []]
+                == [f"{sent.root}/maps/PIN_Base_Color.png"],
+                repr(result),
+            )
+
+        def _pn_cage(sent, source):
+            reach = sent.stated("CAGE_STANDOFFS")
+            return (
+                list(reach) == [source]
+                and abs(reach[source] - 3**0.5) < 1e-5
+                and abs(sent.stated("CAGE_HOST_DIAGONAL") - 12**0.5) < 1e-5
+            )
+
+        def _pn_with_a_set(folder, template="bake"):
+            """A bake with a Bake Source set, through *template*."""
+            target, source = _pn_scene()
+            BakeSourceSet.define([source])
+            sent = _PnSend(folder, [target], "bake_PIN_BAKED_Base_Color.png", template=template)
+            BakeSourceSet.clear()
+            _pn_check(
+                folder,
+                sent,
+                ["scene_source.fbx"],
+                [
+                    "INFO: Exporting FBX ...",
+                    "INFO: FBX written: PROJECT/out/scene.fbx",
+                    "INFO: Exporting bake source (1 mesh(es)) ...",
+                    "INFO: Bake source written: PROJECT/out/scene_source.fbx",
+                    "INFO: Building material manifest ...",
+                    "INFO: Unpacked packed maps: 1 material slot(s) now point at single-channel components.",
+                    "INFO: Manifest written: PROJECT/out/scene.materials.json",
+                    "INFO: Cage measured over 1 source mesh(es): the furthest stands 1.732 off the bake target "
+                    "(pin_src_mesh).",
+                ],
+                template,
+            )
+            check(
+                f"{folder}: the script reads the source's file and the cage, and no pairs",
+                sent.stated("SOURCE_MODEL_FILE").endswith("/out/scene_source.fbx")
+                and sent.stated("PAIRS_FILE") == ""
+                and _pn_cage(sent, "pin_src_mesh"),
+                repr(sent.stated("CAGE_STANDOFFS")),
+            )
+
+        _pn_with_a_set("a bake with a source set")
+
+        _pn_tgt, _pn_src = _pn_scene()
+        _pn_src.name, _pn_tgt.name = "pin_part_source", "pin_part_target"
+        _pn = _PnSend(
+            "a bake paired by name",
+            [_pn_tgt, _pn_src],
+            "bake_PIN_BAKED_Base_Color.png",
+            template="bake",
+            params={"LOW_SUFFIX": "_target"},
+        )
+        _pn_check(
+            "a bake paired by name",
+            _pn,
+            ["scene.bake_pairs.json"],
+            [
+                "INFO: Exporting FBX ...",
+                "INFO: FBX written: PROJECT/out/scene.fbx",
+                "INFO: Building material manifest ...",
+                "INFO: Unpacked packed maps: 1 material slot(s) now point at single-channel components.",
+                "INFO: Manifest written: PROJECT/out/scene.materials.json",
+                "INFO: Bake-pairs sidecar (2 mesh(es) pre-classified) written: PROJECT/out/scene.bake_pairs.json",
+                "INFO: Cage measured over 1 source mesh(es): the furthest stands 1.732 off the bake target "
+                "(pin_part_source).",
+            ],
+        )
+        check(
+            "a bake paired by name: which mesh is which side",
+            _pn.document("scene.bake_pairs.json") == {"pin_part_target": "target", "pin_part_source": "source"}
+            and _pn_cage(_pn, "pin_part_source"),
+            repr(_pn.document("scene.bake_pairs.json")),
+        )
+
+        # A person's own script reaches the bake's steps as the bundled one does:
+        # by its header, or by its name where it is a copy from before the header.
+        _pn_text = (_PnPath(_PN_TEMPLATES) / "bake.py").read_text(encoding="utf-8")
+        _pn_text = "\n".join(line for line in _pn_text.splitlines() if not line.startswith("# Tool:"))
+        for _pn_name, _pn_header, _pn_label in (
+            ("bake", "", "a person's own copy of the bake from before it named its tool"),
+            ("my_bake", "# Tool: bake", "a person's own script that names the bake's tool"),
+        ):
+            _pn_own = _PnPath(tmp) / f"own_{_pn_name}"
+            _pn_own.mkdir()
+            (_pn_own / f"{_pn_name}.py").write_text(f"{_pn_header}\n{_pn_text}\n", encoding="utf-8")
+            _pn_dirs = staticmethod(lambda own=_pn_own: (own, _PnPath(_PN_TEMPLATES)))
+            with _pn_mock.patch.object(_PnEngine, "template_dirs", _pn_dirs):
+                _pn_with_a_set(_pn_label, _pn_name)
+    except Exception as e:  # noqa: BLE001
+        check("what a Marmoset bake sends and brings back", False, repr(e))
+        lines.append(traceback.format_exc())
+    finally:
+        BakeSourceSet.clear()
 
 
     shutil.rmtree(tmp, ignore_errors=True)

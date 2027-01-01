@@ -6,41 +6,23 @@ the pull bridge:
 
     blender --background --factory-startup --python blendertk/tests/scene_import_live_e2e.py
 
-Exercises the full production path: AppSpec maya.exe discovery -> mayapy derivation ->
-template render -> ``pythontk.run_script_to_artifact`` (fresh mayapy: open scene,
-FBXExport) -> ``FbxUtils.import_fbx`` -> temp-payload cleanup. Source-scene generation
-itself dogfoods the runner (mayapy is known to fatal-error in teardown after a
-successful save; judged-by-artifact absorbs it).
+A fresh mayapy makes the scene and saves it; the import reads the ``.ma`` itself, with no Maya
+running. (mayapy is known to fatal-error in teardown after a successful save: the runner judges
+it by the file.)
 
-The generated scene is deliberately parser/FBX-hostile — each object pins one
-fidelity trap the conversion must survive:
+Each object of the scene pins one trap the conversion must survive:
 
-* ``e2e_cube``   — LIVE construction history (un-deleted polyExtrudeFacet) + a phong
-  with an ABSOLUTE-path file texture. History must arrive *evaluated* (16 verts);
-  the classic-model texture must ride the FBX.
-* ``e2e_sphere`` — ``standardSurface`` (Maya 2020+ default shader family) with a file
-  texture on baseColor. FBX only carries the classic Lambert/Phong material model,
-  so the template must translate modern surface shaders before export or the
-  texture silently drops.
-* ``e2e_cone``   — a phong whose file texture uses a PROJECT-RELATIVE path
-  (``sourceimages/...``). Pins project-path resolution: the template opens the
-  scene's Maya project (nearest workspace.mel above it) before converting, so
-  relative texture paths resolve headless (a live production scene showed
-  Maya's bare fallbacks are NOT sufficient in general — pink materials).
-* ``e2e_shared`` — a second object fed by the SAME standardSurface through a
-  second shading group. Pins one-phong-per-material memoization (per-SG
-  translation exploded into "_fbxsafe1..N" duplicates in production).
-* ``e2e_stingray`` — StingrayPBS (ShaderFX game shader, the GameShader tool's
-  output) with a color map. FBX writes these as a ``Maya|TEX_*`` custom-property
-  set Blender's importer ignores ("material link ... ignored" — the live user
-  report), so the template must translate them like the standardSurface family.
-* ``e2e_inst_base`` / ``e2e_inst_b`` — an INSTANCED shape whose two instances
-  carry DIFFERENT materials. Pins the 2026-08-02 user report: with
-  ``exportInstances=True`` a scene holding any instance exported ZERO materials
-  for the WHOLE file (so even the single-object traps above arrived unshaded)
-  and delivered geometry as uneditable collection-instance Empties under a
-  ``prototypes`` collection. Every other trap is single-object, so only an
-  instanced one can catch a scene-wide, instancing-triggered regression.
+* ``e2e_cube``   -- LIVE modeling history (a polyExtrudeFacet not deleted) and a phong whose file
+  texture has an ABSOLUTE path. A closed file holds the mesh as it was before that step (12
+  points), and the log says so; the texture arrives.
+* ``e2e_sphere`` -- ``standardSurface`` (Maya's default since 2020) with a file texture on baseColor.
+* ``e2e_cone``   -- a phong whose file texture has a PROJECT-RELATIVE path (``sourceimages/...``):
+  found by the scene's project, the nearest workspace.mel above it.
+* ``e2e_shared`` -- a second object the SAME standardSurface shades, through a second shading group:
+  one material, not one for each group.
+* ``e2e_stingray`` -- StingrayPBS (ShaderFX, what the GameShader tool makes) with a color map.
+* ``e2e_inst_base`` / ``e2e_inst_b`` -- an INSTANCED shape whose two instances carry DIFFERENT
+  materials: they arrive sharing one mesh, each with its own, and no other object loses its.
 """
 
 import os
@@ -71,25 +53,22 @@ def check(name, cond, detail=""):
 # Generation script run under mayapy. {proj} / {abs_tex} / {ptk_root} substituted
 # via .format.
 _GEN_SCENE = '''
-import os, struct, sys, zlib
+import os, sys
 import maya.standalone
 maya.standalone.initialize(name="python")
 import maya.cmds as cmds
+
+sys.path.insert(0, r"{ptk_root}")
+from pythontk import ImgUtils, ProcessExit
 
 PROJ = r"{proj}"
 ABS_TEX = r"{abs_tex}"
 
 
-def png(path, rgb, size=8):
-    """Minimal valid RGB PNG, stdlib only (mayapy has no PIL)."""
-    def chunk(tag, data):
-        return (struct.pack(">I", len(data)) + tag + data
-                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
-    raw = (b"\\x00" + bytes(rgb) * size) * size
-    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+def png(path, rgb):
+    """A solid 8x8 RGB PNG."""
     with open(path, "wb") as f:
-        f.write(b"\\x89PNG\\r\\n\\x1a\\n" + chunk(b"IHDR", ihdr)
-                + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+        f.write(ImgUtils.encode_png(bytes(rgb) * 64, 8, 8, channels=3))
 
 
 def assign(objs, mat):
@@ -203,11 +182,6 @@ sys.stdout.flush()
 # Skip standalone teardown (known crasher) -- and not with os._exit: on Windows
 # that still runs every DLL's detach, where Maya's destructors fault and file a
 # crash dump plus a [Recovered] scene per run.
-sys.path.insert(0, r"{ptk_root}")
-try:
-    from pythontk import ProcessExit
-except Exception:
-    os._exit(0)
 ProcessExit.hard_exit(0)
 '''
 
@@ -301,10 +275,8 @@ try:
     eng.logger.addHandler(_Capture())
     imported = eng.import_scene(src, timeout=600)
     first_duration = time.time() - t0
-    # Every Maya scene holds a default surface shader nothing wears: it travels
-    # in no FBX, so an entry for it could only warn of a slot it never had
-    # (2026-12-03: "standardSurface1: no matching slot or object found").
-    check("no warning for a material no object wears", not warned, f"{warned}")
+    # Every Maya scene holds a default surface shader nothing wears: nothing is said of it.
+    check("the log names the live modeling step, and nothing else", len(warned) == 1 and "e2e_cube" in warned[0] and "polyExtrudeFace" in warned[0], f"{warned}")
 
     objs = {o.name: o for o in imported}
     names = sorted(objs)
@@ -321,13 +293,8 @@ try:
         f"{sorted(ss_mats)}",
     )
     cube_verts = next((v for n, v in meshes.items() if "cube" in n), None)
-    # 2x1x1-subdiv cube = 12 verts; the LIVE extrude adds 4 -> Maya must have
-    # evaluated the history chain during conversion (a .ma parser never could).
-    check(
-        "live construction history evaluated (12+4 verts)",
-        cube_verts == 16,
-        f"{cube_verts}",
-    )
+    # Only Maya works a modeling step out: a closed file holds the 2x1x1 cube it began as.
+    check("a mesh whose modeling step is live arrives as it was before it", cube_verts == 12, f"{cube_verts}")
 
     for tag, why in (
         ("e2e_cube", "phong + absolute path (classic-model baseline)"),

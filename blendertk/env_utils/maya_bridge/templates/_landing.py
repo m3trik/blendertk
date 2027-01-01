@@ -16,25 +16,26 @@ def scene_import():
     return BlenderSceneImport
 
 
-def import_payload(path, shader_type, media_home):
-    """Import the payload at *path* and apply its manifest; return its transforms.
+def import_payload(path, shader_type, media_home, reduce_keys=None):
+    """Import the payload at *path*; return its transforms.
 
     Through ``mayatk.BlenderSceneImport.import_payload``, the ONE consumer every Blender
     payload goes through -- a send, a save_as and mayatk's own pull -- so each section, and
     each repair of what the importer leaves behind, lands the same way wherever a Blender
     scene enters Maya. Without mayatk the importer runs bare, and a console line says so.
-    *media_home* is asked where a texture read from temp goes, each script's own answer.
+    *media_home* is asked where a texture read from temp goes, each script's own answer;
+    *reduce_keys* thins the keys a rig's motion was baked into (None keeps every key).
     """
     try:
         engine = scene_import()
     except Exception as error:
         print(
-            "mayatk unavailable ({}); importing the payload bare, without the "
-            "manifest's materials and scene data.".format(error)
+            "mayatk unavailable ({}); importing the payload bare: its own nodes alone, no "
+            "material rebuilt as another shader and no texture copied home.".format(error)
         )
         return import_plain(path)
     return engine(log_level="WARNING").import_payload(
-        path, shader_type=shader_type, media_home=media_home()
+        path, shader_type=shader_type, media_home=media_home(), reduce_keys=reduce_keys
     )
 
 

@@ -418,10 +418,9 @@ try:
         btk.LightUtils.world_emits(w) is False,
     )
 
-    # The flat-color fallback is for a TREELESS world. It can't be built on 5.x
-    # (every world ships a tree, and `use_nodes = False` is deprecated and does
-    # not stick -- probed), so the tree's presence, never `use_nodes`, is what
-    # selects the branch. Pinned here so the deprecated attribute can't creep back.
+    # Every world renders through its tree, and `use_nodes = False` is deprecated and
+    # does not stick (probed): the tree is read, never the flag. Pinned here so the
+    # deprecated attribute can't creep back.
     # The flag is probed only where the build still declares it: 6.0 removes it.
     bg.inputs["Strength"].default_value = 1.0
     has_flag = w.bl_rna.properties.get("use_nodes") is not None

@@ -499,6 +499,7 @@ try:
     # TestAudioClipsRealExport): the FBX carries no audio record and embeds
     # no sound, the GLB no data_export.audio, and the scene keeps its strips and the
     # record it stored. Added: 2026-11-25
+    from blendertk.env_utils.fbx_utils import FbxUtils as _FbxUtils
     from blendertk.node_utils.data_nodes import DataNodes
 
     _xa_spec = SceneExporter().task_manager.task_definitions["exclude_audio"]
@@ -510,7 +511,8 @@ try:
     )
     with open(os.path.join(export_dir, "s2.fbx"), "rb") as fh:
         _xa_kept = fh.read().count(b"RIFF")
-    _xa_stored = ptk.SceneRecords.AUDIO.read_text(DataNodes)
+    _FbxUtils.publish(_FbxUtils.export_context(mode=ptk.ExportContext.AUTHORING))
+    _xa_stored = ptk.SceneRecords.AUDIO.read_text(DataNodes)  # the scene's own
     _xa_written = SceneExporter().perform_export(
         export_dir=export_dir,
         objects=[box],
@@ -567,8 +569,6 @@ try:
     # under a 1-120 range -- Maya's writer declares 1-120 over keys 10-100;
     # Blender's bakes 1-120, a key at each end, and declares that. The cue
     # the producer cuts before the write counts from the same start.
-    from blendertk.env_utils.fbx_utils import FbxUtils as _FbxUtils
-
     reset_scene()
     bpy.ops.mesh.primitive_cube_add()
     lone = bpy.context.active_object

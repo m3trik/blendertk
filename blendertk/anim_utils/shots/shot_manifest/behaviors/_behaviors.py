@@ -118,15 +118,16 @@ class _BehaviorsInternal(object):
         Returns ``(data_path, inverted)``.  ``visibility`` / ``opacity`` target
         the :class:`RenderEffects` ``opacity`` custom property (where
         :meth:`Behaviors.apply_behavior` places the smooth keys); ``visibility``
-        on an object with no opacity property falls back to ``hide_render``,
-        whose values are the inverse of Maya's ``visibility``.
+        on an object with no opacity property falls back to the channel its render
+        visibility is keyed on (``RenderEffects.vis_channel``): ``hide_render``'s
+        values are the inverse of Maya's ``visibility``.
         """
         from blendertk.mat_utils.render_opacity.render_effects import RenderEffects
 
         if attr in ("visibility", "opacity"):
             if RenderEffects.ATTR_NAME in obj:
                 return f'["{RenderEffects.ATTR_NAME}"]', False
-            return RenderEffects.VIS_PATH, True
+            return RenderEffects.vis_channel(obj)
         if hasattr(obj, attr):
             return attr, False
         return f'["{attr}"]', False
@@ -234,7 +235,7 @@ class _BehaviorsInternal(object):
             return []
         paths = {_BehaviorsInternal._data_path_for(obj, a)[0] for a in attrs}
         if set(attrs) & {"visibility", "opacity"}:
-            paths.add(RenderEffects.VIS_PATH)
+            paths.add(RenderEffects.vis_channel(obj)[0])
         return sorted(paths)
 
 
@@ -378,8 +379,9 @@ class Behaviors(_PyBehaviors, _BehaviorsInternal):
                 if mirror_to_vis:
                     held = lambda k: "step" if _INTERP.get(str(k["tangent"]).lower()) == "CONSTANT" else "linear"  # noqa: E731
                     ramp = [(k["time"], k["value"], held(k)) for k in keys]
-                    path = BlenderShotsHost.curve_key(node.name, RenderEffects.VIS_PATH)
-                    written.extend((path, frame) for frame in RenderEffects._mirror_visibility(node, ramp))
+                    frames = RenderEffects._mirror_visibility(node, ramp)
+                    path = BlenderShotsHost.curve_key(node.name, RenderEffects.vis_channel(node)[0])
+                    written.extend((path, frame) for frame in frames)
         return written
 
     @staticmethod

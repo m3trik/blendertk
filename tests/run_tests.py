@@ -31,14 +31,16 @@ one: a fresh run is the reference. Qt-only suites run in the ``.venv`` as always
 """
 
 import argparse
+import importlib.util
 import re
 import shutil
 import os
 import subprocess
 import sys
 import time
+import unittest
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Iterable, List, Optional, Set, Tuple
 
 TEST_DIR = Path(__file__).resolve().parent
 PACKAGE_ROOT = TEST_DIR.parent
@@ -49,9 +51,65 @@ SENTINEL = re.compile(
 )
 CHECK = re.compile(r"^(OK|FAIL)\b")
 
+# Suites that legitimately run past --suite-timeout: name -> (seconds, reason). A
+# suite's budget is the larger of its own and the flag's, so a slow suite is not
+# killed as hung and every other suite keeps the short budget a real hang should
+# cost (mayatk's MODULE_TIMEOUTS).
+SUITE_TIMEOUTS = {
+    "test_shadow_rig": (
+        1800,
+        "some twelve hundred checks that draw silhouettes and bake maps, which waits on the machine: 470 s to 890 s beside other work (2026-12-26)",
+    ),
+    "test_rig_graph_character": (
+        1800,
+        "seven HumanIK characters, each solved per frame and built: 720 s headless (2026-12-20), against the 600 s default",
+    ),
+    "test_trial": (
+        1800,
+        "twenty tools over some sixty scenes each, every run undone, which waits on the machine: 420 s to over 600 s beside other work",
+    ),
+    "test_lods": (
+        1800,
+        "some seventy scenes of levels reduced and measured, 87 s of processor time, which waits on the machine: 380 s to 670 s beside other work (2026-12-24)",
+    ),
+    "test_blender_scene_trip": (
+        3000,
+        "every scene goes to Maya's file and back, 2160 checks: 1295 s beside other work (2026-12-30), against the 600 s default",
+    ),
+    "test_maya_scene_trip": (
+        6000,
+        "every scene goes to Blender and back through Maya, 4476 checks: 3188 s beside other work (2026-12-30), against the 600 s default",
+    ),
+    "test_rig_taken_apart": (
+        3600,
+        "rigs taken apart and read back through Maya: 1639 s beside other work (2026-12-30), against the 600 s default",
+    ),
+    "test_rig_root_home": (
+        3000,
+        "rigs go to Maya and home again: 1392 s beside other work (2026-12-30), against the 600 s default",
+    ),
+    "test_texture_combine": (
+        1800,
+        "maps painted and read back, which waits on the machine: 746 s beside other work (2026-12-30), against the 600 s default",
+    ),
+    "test_up_axis_trip": (
+        1800,
+        "files of both up axes there and back through Maya: 720 s beside other work (2026-12-30), against the 600 s default",
+    ),
+    "test_rig_root": (
+        1800,
+        "rigs under a root there and back through Maya: 645 s beside other work (2026-12-30), against the 600 s default",
+    ),
+    "test_ik_trip": (
+        1800,
+        "IK chains there and back through Maya: 628 s beside other work (2026-12-30), against the 600 s default",
+    ),
+}
+
 
 def find_venv_python() -> Optional[str]:
-    """The workspace ``.venv`` interpreter, host for the Qt-only suites.
+    """The interpreter of the Qt-only suites: the workspace's ``.venv``, or this
+    Python when it has Qt itself (a machine the repos were sent to has no ``.venv``).
 
     Headless Blender ships no Qt binding, so every suite that needs one
     (``test_blender_ui_handler``, the panel/slots harnesses, …) self-skips under
@@ -67,6 +125,8 @@ def find_venv_python() -> Optional[str]:
         candidate = workspace.joinpath(".venv", *rel)
         if candidate.exists():
             return str(candidate)
+    if all(importlib.util.find_spec(name) for name in ("PySide6", "qtpy")):
+        return sys.executable
     return None
 
 
@@ -74,7 +134,7 @@ def find_blender(explicit: Optional[str] = None) -> Optional[str]:
     """Locate Blender: arg > BLENDERTK_BLENDER env > newest install > PATH.
 
     Installs are found by the product's own globs
-    (``BlenderConnection._INSTALL_GLOBS``: Windows, macOS and the Linux layouts).
+    (``BlenderSceneFiles.APP``: Windows, macOS and the Linux layouts).
     """
     if explicit:
         if Path(explicit).exists():
@@ -87,17 +147,54 @@ def find_blender(explicit: Optional[str] = None) -> Optional[str]:
         sys.path.insert(0, str(PACKAGE_ROOT))
     try:
         from pythontk import AppLauncher
-        from blendertk.env_utils.blender_connection import BlenderConnection
+        from blendertk.env_utils.blender_scene_files import BlenderSceneFiles
 
         found = AppLauncher.resolve_app_path(
             env_vars=("BLENDERTK_BLENDER",),
-            scan_globs=BlenderConnection._INSTALL_GLOBS,
+            scan_globs=BlenderSceneFiles.APP.scan_globs,
         )
         if found:
             return found
     except ImportError:
         pass
     return shutil.which("blender")
+
+
+def report_suite(name: str = "__main__") -> bool:
+    """Run a module's ``unittest`` tests and print the verdict this runner reads
+    (:data:`SENTINEL`): how such a suite ends. A check is a test method, however many
+    subtests it has, and one that skipped itself is none.
+
+    Parameters:
+        name: The module's name in ``sys.modules``. What follows ``--`` on the command
+            line goes to unittest (a test's name runs that one alone).
+
+    Returns:
+        Whether they passed.
+    """
+    argv = sys.argv[:1]
+    if "--" in sys.argv:
+        argv += sys.argv[sys.argv.index("--") + 1 :]
+    result = unittest.main(module=name, argv=argv, exit=False, verbosity=2).result
+
+    def methods(tests: Iterable[Any]) -> Set[str]:
+        return {getattr(test, "test_case", test).id() for test in tests}
+
+    bad = [test for test, _ in result.failures + result.errors]
+    bad += result.unexpectedSuccesses
+    failed = methods(bad)
+    # What fails outside a test (a class's set-up) is no test that ran: a check more.
+    outside = methods(test for test in bad if not isinstance(test, unittest.TestCase))
+    skipped = methods(
+        test
+        for test, _ in result.skipped
+        if isinstance(test, unittest.TestCase) and not hasattr(test, "test_case")
+    )
+    tried = result.testsRun - len(skipped - failed) + len(outside)
+    passed = result.wasSuccessful()
+    tally = f"{tried - len(failed)}/{tried}" if tried else "skipped"
+    print(f"===RESULT: {'PASS' if passed else 'FAIL'}=== ({tally})")
+    return passed
 
 
 class BlenderTestRunner:
@@ -119,10 +216,12 @@ class BlenderTestRunner:
     #: Then uitk's settings sandbox (:attr:`sandbox_settings`): the presets root
     #: and every ``QSettings(org, app)`` store redirected into the temp root, so
     #: a suite that builds a panel never reaches the developer's live ones
-    #: (``HKCU\\Software\\uitk``). uitk comes from :attr:`_SANDBOX_ROOTS`, the
-    #: checkouts every suite puts first on its own path, and the path is left as
-    #: it was found. Best-effort and never raising: a child without a Qt binding
-    #: has no QSettings to redirect, and one without uitk warns and runs its suite.
+    #: (``HKCU\\Software\\uitk``), and the machine's trash refused, so none
+    #: leaves its files in the developer's Recycle Bin. uitk comes from
+    #: :attr:`_SANDBOX_ROOTS`, the checkouts every suite puts first on its own
+    #: path, and the path is left as it was found. Best-effort and never raising:
+    #: a child without a Qt binding has no QSettings to redirect, and one without
+    #: uitk warns and runs its suite.
     _SANDBOX_SETTINGS = "\n".join(
         (
             "import os, sys",
@@ -131,6 +230,7 @@ class BlenderTestRunner:
             "try:",
             "    from uitk.testing import TestSandbox",
             "    TestSandbox.presets()",
+            "    TestSandbox.trash()",
             "    os.environ.setdefault('QT_API', 'pyside6')  # the suites' own binding",
             "    try:",
             "        TestSandbox.qsettings()",
@@ -314,7 +414,8 @@ class BlenderTestRunner:
         Returns:
             Tuple of (passed, ok_checks, failed_checks, skipped).
         """
-        if self._session is not None and not python:
+        # A suite whose budget is past the kept Blender's timer runs in a fresh child.
+        if self._session is not None and not python and self._budget(suite) <= self.suite_timeout:
             stdout, stderr, timed_out = self._run_kept(suite)
         else:
             stdout, stderr, timed_out = self._run_child(suite, python)
@@ -322,7 +423,7 @@ class BlenderTestRunner:
             # A hung suite must cost a failure, not stall the whole run: with
             # no timeout, one wedged Blender blocked every suite behind it.
             self._print_detail(
-                f"TIMEOUT {suite.name}: no result after {self.suite_timeout}s "
+                f"TIMEOUT {suite.name}: no result after {self._budget(suite)}s "
                 "(process killed)"
             )
             # Where it stopped: what hangs once in a while is found by nothing else.
@@ -330,6 +431,11 @@ class BlenderTestRunner:
                 self._print_detail(f"  last said: {line}")
             return False, 0, 1, False
         return self._verdict(suite, stdout.splitlines(), stderr)
+
+    def _budget(self, suite: Path) -> int:
+        """Seconds *suite* may run before it counts as hung: ``--suite-timeout``,
+        or the suite's own budget when it is larger (:data:`SUITE_TIMEOUTS`)."""
+        return max(self.suite_timeout, SUITE_TIMEOUTS.get(suite.stem, (0, ""))[0])
 
     def _run_child(
         self, suite: Path, python: Optional[str] = None
@@ -364,7 +470,7 @@ class BlenderTestRunner:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=self.suite_timeout,
+                timeout=self._budget(suite),
                 env=env,
             )
         except subprocess.TimeoutExpired as expired:
@@ -531,6 +637,11 @@ class BlenderTestRunner:
             for ln in lines:
                 if ln.startswith("FAIL"):
                     self._print_detail(ln)
+            if len(verdicts) != 1:
+                self._print_detail(
+                    f"-- {len(verdicts)} ===RESULT: PASS|FAIL=== lines, where a suite "
+                    "ends on one: without it a run cut short reads as whole --"
+                )
             # The suite's own FAIL lines say WHAT failed; a traceback printed to
             # stderr -- by the suite's own `except: traceback.print_exc()`, or by
             # Blender -- says WHY. That tail used to be shown only when the suite
@@ -723,4 +834,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    from pythontk import AppLauncher
+
+    AppLauncher.share_cores()  # and with it every Blender it starts
     sys.exit(main())

@@ -10,7 +10,7 @@ import traceback
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 MONO = os.path.dirname(REPO)
-for p in (REPO, os.path.join(MONO, "pythontk")):
+for p in (HERE, REPO, os.path.join(MONO, "pythontk")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -26,6 +26,8 @@ def check(name, cond, detail=""):
 try:
     import bpy
     import blendertk as btk
+    from mathutils import Vector
+    from scene_states import linked, tried
 
     # ---- surface: engines are class-only (not flat on btk), matching mayatk
     check(
@@ -100,69 +102,111 @@ try:
         f"{s_last.x:.3f}",
     )
 
-    # ---- radial: full revolution drops the shared endpoint (4 copies at 0/90/180/270)
+    # ---- radial: the source is the first of N positions (full revolution: 0/90/180/270)
+    def bearing(ob):
+        p = ob.matrix_world.translation
+        return (math.degrees(math.atan2(p.y, p.x)) + 360) % 360
+
+    reset()
+    o = cube_at(x=3.0)
+    name = o.name
+    out = btk.DuplicateRadial.duplicate_radial(o, 4, rotate_axis="z", pivot="world")
+    copies = out[name]
+    check("radial makes the other 3 positions", len(copies) == 3, f"n={len(copies)}")
+    check("radial keeps the source", bpy.data.objects.get(name) is o)
+    check(
+        "radial source stands on the first position",
+        (o.matrix_world.translation - Vector((3.0, 0.0, 0.0))).length < 1e-4,
+    )
+    angles = sorted(bearing(c) for c in [o, *copies])
+    check(
+        "radial full revolution spaces 90 deg",
+        all(abs(a - b) < 1e-3 for a, b in zip(angles, [0.0, 90.0, 180.0, 270.0])),
+        f"{[round(a, 1) for a in angles]}",
+    )
+    radii = [c.matrix_world.translation.length for c in [o, *copies]]
+    check("radial keeps the orbit radius", all(abs(r - 3.0) < 1e-4 for r in radii))
+    check(
+        "radial groups the copies, not the source, under an Empty",
+        o.parent is None and all(c.parent and c.parent.type == "EMPTY" for c in copies),
+    )
+
+    # ---- radial: and is not written where it stands there already
+    reset()
+    o = cube_at(x=3.0)
+    o.rotation_euler = (0.3, 0.2, 0.7)
+    bpy.context.view_layer.update()
+    was = tuple(o.rotation_euler)
+    btk.DuplicateRadial.duplicate_radial(o, 4, rotate_axis="z", pivot="world")
+    check("radial leaves the source's channels as they are", tuple(o.rotation_euler) == was, f"{was} {tuple(o.rotation_euler)}")
+
+    # ---- radial: a start angle past the source's place takes the source there
     reset()
     o = cube_at(x=3.0)
     out = btk.DuplicateRadial.duplicate_radial(
-        o, 4, rotate_axis="z", pivot="world", keep_original=True
+        o, 2, start_angle=90, end_angle=180, rotate_axis="z", pivot="world"
     )
-    copies = out[o.name]
-    check("radial makes 4 copies", len(copies) == 4)
-    angles = sorted(
-        (
-            math.degrees(
-                math.atan2(c.matrix_world.translation.y, c.matrix_world.translation.x)
-            )
-            + 360
-        )
-        % 360
-        for c in copies
-    )
-    expect = [0.0, 90.0, 180.0, 270.0]
     check(
-        "radial full revolution spaces 90 deg",
-        all(abs(a - b) < 1e-3 for a, b in zip(angles, expect)),
-        f"{[round(a, 1) for a in angles]}",
+        "radial source moves to the first position",
+        abs(bearing(o) - 90.0) < 1e-3 and abs(bearing(out[o.name][0]) - 180.0) < 1e-3,
+        f"{bearing(o):.1f} {[round(bearing(c), 1) for c in out[o.name]]}",
     )
-    radii = [c.matrix_world.translation.length for c in copies]
-    check("radial keeps the orbit radius", all(abs(r - 3.0) < 1e-4 for r in radii))
 
-    # ---- radial keep_original=False removes the source; copies grouped under an Empty
+    # ---- radial: a source that something holds stays, and a copy takes the first position too
+    def keyed(o):
+        o.keyframe_insert("location", frame=1)
+        return o
+
+    def driven(o):
+        o.driver_add("rotation_euler", 2).driver.expression = "0"
+        return o
+
+    def constrained(o):
+        o.constraints.new("COPY_LOCATION").target = cube_at(x=3.0)
+        return o
+
+    def locked(o):
+        o.lock_location[0] = True
+        return o
+
+    for held in (keyed, driven, constrained, locked, linked):
+        reset()
+        o = cube_at(x=3.0)
+        o.name = "source"
+        o = held(o)
+        bpy.context.view_layer.update()
+        out = {}
+        said = tried(lambda: out.update(
+            btk.DuplicateRadial.duplicate_radial(o, 4, start_angle=90, rotate_axis="z", pivot="world")))
+        bpy.context.view_layer.update()
+        got = sorted(round(bearing(c)) % 360 for c in out.get("source", ()))
+        check(f"radial: a {held.__name__} source stays, every position has a copy",
+              round(bearing(o)) % 360 == 0 and got == [0, 90, 180, 270], f"{bearing(o)} {got}")
+        check(f"radial: a {held.__name__} source is named", "source is not moved" in said and "raised" not in said, said)
+
+    # ---- radial: the letters run outward from the source
+    reset()
+    o = cube_at(x=3.0)
+    copies = btk.DuplicateRadial.duplicate_radial(o, 6, rotate_axis="z", pivot="world")[o.name]
+    away = {c.name[-1]: round((c.matrix_world.translation - o.matrix_world.translation).length, 3) for c in copies}
+    check("radial: the letters run outward from the source",
+          [away.get(letter) for letter in "ABCDE"] == sorted(away.values()), away)
+
+    # ---- radial arc (not full revolution) keeps both endpoints: 0/90/180
     reset()
     o = cube_at(x=3.0)
     name = o.name
     out = btk.DuplicateRadial.duplicate_radial(
         o, 3, end_angle=180, rotate_axis="z", pivot="world"
     )
-    check(
-        "radial drops the original",
-        name not in bpy.data.objects or bpy.data.objects[name].type == "EMPTY",
-    )
-    empties = [e for e in bpy.data.objects if e.type == "EMPTY"]
-    check(
-        "radial groups copies under an Empty",
-        len(empties) == 1 and all(c.parent is empties[0] for c in out[name]),
-        f"empties={len(empties)}",
-    )
-
-    # ---- radial arc (not full revolution) keeps both endpoints: 3 copies 0/90/180
-    angles = sorted(
-        (
-            math.degrees(
-                math.atan2(c.matrix_world.translation.y, c.matrix_world.translation.x)
-            )
-            + 360
-        )
-        % 360
-        for c in out[name]
-    )
+    angles = sorted(bearing(c) for c in [o, *out[name]])
     check(
         "radial arc keeps endpoints (0/90/180)",
         all(abs(a - b) < 1e-3 for a, b in zip(angles, [0.0, 90.0, 180.0])),
         f"{[round(a, 1) for a in angles]}",
     )
 
-    # ---- radial combine joins into one mesh
+    # ---- radial combine joins the copies into one mesh; the source stays apart
     reset()
     o = cube_at(x=3.0)
     name = o.name
@@ -171,10 +215,11 @@ try:
     )
     res = out[name]
     check(
-        "radial combine yields one mesh of 4 cubes",
-        len(res) == 1 and len(res[0].data.polygons) == 24,
+        "radial combine yields one mesh of the 3 copies",
+        len(res) == 1 and len(res[0].data.polygons) == 18,
         f"n={len(res)} f={len(res[0].data.polygons) if res else 0}",
     )
+    check("radial combine keeps the source", bpy.data.objects.get(name) is o)
 
     # ---- grid: 2x2x1 -> 3 copies (origin cell = the source), correct steps
     reset()
@@ -267,6 +312,24 @@ try:
         check("grid cap raises", False)
     except ValueError:
         check("grid cap raises", True)
+
+    # ---- a copy has no animation: its source's would put it back on its source
+    reset()
+    o = cube_at()
+    for frame in (1, 10):
+        o.keyframe_insert("location", frame=frame)
+    for label, tool in (
+        ("linear", lambda: btk.DuplicateLinear.duplicate_linear(o, 2, translate=(8, 0, 0))[o]),
+        ("radial", lambda: btk.DuplicateRadial.duplicate_radial(o, 3)[o.name]),
+        ("grid", lambda: btk.DuplicateGrid.duplicate_grid(o, dimensions=(2, 1, 1))[o]),
+    ):
+        copies = tool()
+        bpy.context.view_layer.update()
+        was = [c.matrix_world.copy() for c in copies]
+        for frame in (5, 1):
+            bpy.context.scene.frame_set(frame)
+        check(f"{label}: copies of a keyed object stay where they were put as time goes on",
+              copies and [c.matrix_world for c in copies] == was)
 
 except Exception:
     traceback.print_exc()

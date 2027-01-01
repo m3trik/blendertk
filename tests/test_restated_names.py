@@ -43,13 +43,13 @@ try:
 
     manifest = ptk.HandoffManifest
     # ---- the class constants restated so an import stays light (Added: 2026-12-05)
-    # Read in a class body, ``ptk.MeshConvert`` imported numpy (~0.3 s) with
-    # every LightmapRecords import, and ``ptk.HandoffManifest`` cost every
-    # NodeUtils import ~0.08 s: each class states the literal, held here.
+    # Read in a class body, ``ptk.HandoffManifest`` cost every NodeUtils import
+    # ~0.08 s: the class states the literal, held here. (``ptk.MeshConvert`` cost
+    # every LightmapRecords import numpy, ~0.3 s: it reads ``ptk.LightmapRecord``.)
     package = Path(REPO, "blendertk")
     restated = {
-        ("light_utils/lightmap_baker/lightmap_records.py", "LightmapRecords", "LIGHTMAP_INFO_PROP"): ptk.MeshConvert.LIGHTMAP_INFO_KEY,
         ("node_utils/_node_utils.py", "NodeUtils", "MAYA_NODE_TYPE_PROP"): manifest.NODE_TYPE_KEY,
+        ("node_utils/properties.py", "Properties", "ACTION_NODE"): ptk.MaClips.NODE,
     }
     found = {}
     for (rel, cls_name, attr), _want in restated.items():

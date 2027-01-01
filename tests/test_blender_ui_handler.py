@@ -138,6 +138,12 @@ try:
         "BlenderUiHandler registers dispatch_log_link with uitk",
         UiUtils.dispatch_log_link in _ParamPanelSlotsInternal._LOG_LINK_HANDLERS,
     )
+    from blendertk.env_utils.webxr_preview import WebXrPreview
+
+    check(
+        "...and hands the log's preview links to the WebXR preview",
+        UiUtils._LINK_ACTIONS.get("preview") == WebXrPreview.open_link,
+    )
 
     # 0b. ...and point ptk.Deprecation.sink at the console, once: a
     #     DeprecationWarning is hidden outside __main__, so without it no artist
@@ -208,6 +214,7 @@ try:
                 _install_deprecation_sink=_inert,
                 _install_record_path_rebase=_inert,
                 _install_articulated_rig_solve=_inert,
+                _install_shadow_preview=_inert,
                 _install_cancel_provider=_inert,
                 _register_native_menu_proxies=lambda self: None,
             ),
@@ -273,6 +280,7 @@ try:
                 _install_deprecation_sink=_inert,
                 _install_record_path_rebase=_inert,
                 _install_articulated_rig_solve=_inert,
+                _install_shadow_preview=_inert,
                 _register_native_menu_proxies=lambda self: None,
             ),
         ):
@@ -340,9 +348,8 @@ try:
     from blendertk.env_utils.maya_bridge._maya_bridge import MayaBridge
     from blendertk.env_utils.maya_bridge import parameters as _mb_params
 
-    rendered = MayaBridge(maya_path="C:/fake/maya.exe").render_template(
-        "import", r"C:\t\x.fbx", _mb_params.Parameters.defaults()
-    )
+    _bridge = MayaBridge(maya_path="C:/fake/maya.exe")
+    rendered = _bridge.render_template("import", r"C:\t\x.fbx", _bridge.params_defaults())
     check(
         "maya_bridge render_template substitutes path + params",
         "BlenderSceneImport" in rendered
@@ -461,9 +468,13 @@ try:
     import blendertk as _btk
     from blendertk.env_utils.handoff_export import BlenderExportMixin, BridgeHost
 
-    _mesh = _types.SimpleNamespace(type="MESH", name="mesh")
-    _empty = _types.SimpleNamespace(type="EMPTY", name="empty")
+    class _Object(_types.SimpleNamespace):
+        __hash__ = object.__hash__  # as a Blender object has
+
+    _mesh = _Object(type="MESH", name="mesh")
+    _empty = _Object(type="EMPTY", name="empty")
     _fake_bpy = _types.SimpleNamespace(
+        data=_types.SimpleNamespace(collections=[]),  # no reference held in the scene
         context=_types.SimpleNamespace(
             scene=_types.SimpleNamespace(objects=[_mesh, _empty])
         )

@@ -410,7 +410,7 @@ try:
         else:
             models = ptk.FbxFile.load(faded["file"], raw_payloads=False).object_names("Model")
             curves = ptk.MeshConvert.record_curves(
-                ptk.FbxMedia.record(faded["file"], ptk.SceneRecords.VISIBILITY.key)
+                ptk.SceneRecords.VISIBILITY.without_ids(ptk.FbxMedia.record(faded["file"], ptk.SceneRecords.VISIBILITY.key))
             )
             check(
                 "the bridge's FBX carries the fade's curve and the keyed emissive weight's",
@@ -440,7 +440,7 @@ try:
         else:
             sent_takes = ptk.FbxFile.load(sent["file"], raw_payloads=False).take_names()
             fade = ptk.MeshConvert.record_curves(
-                ptk.FbxMedia.record(sent["file"], ptk.SceneRecords.VISIBILITY.key)
+                ptk.SceneRecords.VISIBILITY.without_ids(ptk.FbxMedia.record(sent["file"], ptk.SceneRecords.VISIBILITY.key))
             ).get("", {}).get(("BridgeFader", "opacity")) or []
             check(
                 "a send with the panel's params ships one take, and the fade played on it",

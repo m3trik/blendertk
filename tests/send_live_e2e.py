@@ -33,11 +33,9 @@ gray or mis-wired textures / OCIO error at Maya launch):
 import json
 import os
 import shutil
-import struct
 import sys
 import time
 import traceback
-import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -114,17 +112,13 @@ def cutout_verdicts(leg, got):
     ]
 
 
-def png(path, rgb, size=8, alpha=False):
-    """Minimal valid PNG, stdlib only; *alpha* writes RGBA (a real alpha channel)."""
-    def chunk(tag, data):
-        return (struct.pack(">I", len(data)) + tag + data
-                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
-    px = bytes(rgb) + (b"\x80" if alpha else b"")
-    raw = (b"\x00" + px * size) * size
-    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6 if alpha else 2, 0, 0, 0)
+def png(path, rgb, alpha=False):
+    """A solid 8x8 PNG; *alpha* writes RGBA (a real alpha channel)."""
+    from pythontk import ImgUtils
+
+    pixel = bytes(rgb) + (b"\x80" if alpha else b"")
     with open(path, "wb") as f:
-        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
-                + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+        f.write(ImgUtils.encode_png(pixel * 64, 8, 8, channels=len(pixel)))
 
 
 # Inspection script run under mayapy against the two saved .ma files. {out_dir} /

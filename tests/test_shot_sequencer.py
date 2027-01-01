@@ -26,8 +26,11 @@ puts the sibling repos (uitk) on Blender's path:
 """
 
 import os
+import shutil
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -56,6 +59,9 @@ def _run_sequencer_checks():
 
     ShotStore._prefs_dir_override = tempfile.mkdtemp(prefix="btk_seq_prefs_")
     ShotStore.clear_active()
+
+    def pose(obj_name, frame):
+        return AnimUtils.get_fcurves(bpy.data.objects[obj_name])[0].evaluate(frame)
 
     def key_times(obj_name):
         obj = bpy.data.objects.get(obj_name)
@@ -248,20 +254,22 @@ def _run_sequencer_checks():
     check("reorder: C[20,30]", (c.start, c.end) == (20, 30), f"{(c.start, c.end)}")
     check("reorder: A[40,50]", (a.start, a.end) == (40, 50), f"{(a.start, a.end)}")
     # keys must have followed each shot to its new slot
+    # -- and hold on another shot's bound the pose it played there (2026-12-26)
     check(
-        "reorder: A keys teleported to [40..50]",
-        key_times("A") == [round(40 + i, 3) for i in range(11)],
-        f"{key_times('A')[:3]}..",
+        "reorder: A keys teleported to [40..50], its last pose kept for B and C",
+        key_times("A") == [30, *range(40, 51)] and round(pose("A", 5), 4) == 1.0,
+        f"{key_times('A')[:3]}.. {pose('A', 5)}",
     )
     check(
-        "reorder: B keys landed at [0..10]",
-        key_times("B") == list(range(0, 11)),
-        f"{key_times('B')[:3]}..",
+        "reorder: B keys landed at [0..10], its last pose kept for C, its first for A",
+        key_times("B") == [*range(0, 11), 30, 40]
+        and (round(pose("B", 25), 4), round(pose("B", 45), 4)) == (3.0, 2.0),
+        f"{key_times('B')} {pose('B', 25)} {pose('B', 45)}",
     )
     check(
-        "reorder: C keys landed at [20..30]",
-        key_times("C") == list(range(20, 31)),
-        f"{key_times('C')[:3]}..",
+        "reorder: C keys landed at [20..30], its first pose kept for A",
+        key_times("C") == [*range(20, 31), 40] and round(pose("C", 45), 4) == 4.0,
+        f"{key_times('C')} {pose('C', 45)}",
     )
     # no keys stranded in the park zone (>1e5)
     stranded = [t for n in ("A", "B", "C") for t in key_times(n) if t > 1e5]
@@ -281,8 +289,14 @@ def _run_sequencer_checks():
         == [(c_id, "A"), (store.shot_by_name("B").shot_id, "B"), (a_id, "C")],
         f"{layout}",
     )
-    check("swap: C keys landed at [0..10]", key_times("C") == list(range(0, 11)))
-    check("swap: A keys landed at [40..50]", key_times("A") == list(range(40, 51)))
+    for name, lo in (("C", 0), ("A", 40)):
+        own = [t for t in key_times(name) if lo <= t <= lo + 10]
+        check(f"swap: {name} keys landed at [{lo}..{lo + 10}]", own == list(range(lo, lo + 11)))
+    check(
+        "swap: and B plays what it did of both",
+        (round(pose("C", 25), 4), round(pose("A", 25), 4)) == (4.0, 1.0),
+        f"{pose('C', 25)} {pose('A', 25)}",
+    )
 
     build_scene()
     store = fresh_store()
@@ -1524,9 +1538,11 @@ def _run_sequencer_checks():
     check(
         "Copy to Shot: the copy lands after the destination's content, its "
         "interpolation carried",
-        [pt[1] for pt in landed][:2] == [7.0, 1.0]
-        and landed[0][2] == "CONSTANT"
-        and round(landed[1][0] - landed[0][0], 3) == 30.0,
+        # (S0's own content ends mid-ramp, on a pose of its own.)
+        landed[0][0] == 200.0
+        and [pt[1] for pt in landed][1:3] == [7.0, 1.0]
+        and landed[1][2] == "CONSTANT"
+        and round(landed[2][0] - landed[1][0], 3) == 30.0,
         f"{pts}",
     )
     check(
@@ -1615,7 +1631,8 @@ def _run_sequencer_checks():
     got = [(round(kp.co[0], 3), round(kp.co[1], 3)) for kp in _loc_x(o).keyframe_points]
     check(
         "Move to Shot: a head block owns the seam on a two-key curve too",
-        got == [(200.0, 7.0), (201.0, 5.0)],
+        # (S1's own opening pose, 7, moves on with the content it opened.)
+        got == [(200.0, 7.0), (201.0, 5.0), (212.0, 7.0)],
         f"{got}",
     )
 
@@ -3492,8 +3509,10 @@ def _run_sequencer_checks():
     )
     check(
         "fractional content: Move to Shot's head room clears the whole block",
+        # (S1 opened mid-ramp, on 3: its own content plays on from that pose.)
         hkv
-        == [(200.0, 2), (201.0, 0), (240.4, 5), (290.35, 2), (291.2, 7), (321.0, 1)],
+        == [(200.0, 3), (201.0, 0), (240.4, 5), (290.35, 2)]
+        + [(291.0, 3), (291.2, 7), (321.0, 1)],
         f"keys={hkv}",
     )
     # (A key dragged past the end growing the shot around it is the panel's drag:
@@ -3620,7 +3639,7 @@ def _run_sequencer_checks():
     fc = fc_of(obs["passA"])
     key = _SSI._fc_key("passA", fc)
     sq.ledger.record_step(key, 100.0, "CONSTANT", "CONSTANT")
-    cut = sq._cut_passed_bound_keys([("passA", fc, 100.0)], 0, 100, 0, 50)
+    cut = sq._cut_passed_bound_keys([(key, 100.0)], 0, 100, 0, 50)
     check(
         "a key a bound moved past is cut with every claim on it",
         cut == 1
@@ -3782,6 +3801,112 @@ def _run_sequencer_checks():
         f"{times_of(obs['padG'])}",
     )
 
+    # -- a head removal is a ripple delete (mirror of mayatk's
+    #    TestAHeadRemovalIsARippleDelete): the start holds, nothing before it
+    #    moves, P, Q's content and R play on.  Q has twenty still frames at
+    #    its head; at gap 0 P's closing key sits on Q's start.  Bug: a slide
+    #    whose start was put back took back nothing flush on P, a frame short
+    #    of P across a gap, and the room's pins rode out into that gap.
+    def room_scene(gap, ipo="BEZIER", opens=5, **unlisted):
+        rig = {10: 2, 30: 9, 50: 5, 70 + gap: opens, 90 + gap: 8, 120 + gap: 3}
+        rig[150 + 2 * gap] = 1
+        st, sq, obs = fresh({"roomRig": rig, **unlisted})
+        for ob_name, ob in obs.items():
+            for kp in fc_of(ob).keyframe_points:
+                kp.interpolation = ipo if ob_name == "roomRig" else "LINEAR"
+            fc_of(ob).update()
+        sq.define_shot("P", 0, 50, objects=["roomRig"])
+        q = sq.define_shot("Q", 50 + gap, 120 + gap, objects=["roomRig"])
+        sq.define_shot("R", 120 + 2 * gap, 170 + 2 * gap, objects=["roomRig"])
+        st.gap = float(gap)
+        sq.reconcile_system_edits()  # the gap holds, and their pins
+        return sq, obs, q.shot_id, room_plays(sq, obs)
+
+    def room_plays(sq, obs):
+        """What P, Q's last fifty frames (its content) and R play."""
+        return {
+            (s.name, n): [fc_of(ob).evaluate(s.end - i) for i in range(51)]
+            for s in sq.sorted_shots()
+            for n, ob in obs.items()
+        }
+
+    def room_check(what, sq, obs, was, gap, got, frames, step=None):
+        """*got* is *frames* back (*step*, the last of several), the layout with
+        them, every span playing on and every claim on its bound."""
+        layout = [(s.start, s.end) for s in sq.sorted_shots()]
+        want = [
+            (0, 50),
+            (50 + gap, 120 + gap - frames),
+            (120 + 2 * gap - frames, 170 + 2 * gap - frames),
+        ]
+        now = room_plays(sq, obs)
+        off = {k: max(abs(a - b) for a, b in zip(v, now[k])) for k, v in was.items()}
+        ends = {s.shot_id: {"start": s.start, "end": s.end} for s in sq.sorted_shots()}
+        stray = [
+            (key, t, edge)
+            for key in sq.ledger.keyed_curves()
+            for t, owner, edge in sq.ledger.key_records(key)
+            if abs(t - ends[owner][edge]) > 1e-3
+        ]
+        check(
+            f"head removal: {what} at gap {gap}",
+            got == (0.0, -float(frames if step is None else step))
+            and layout == want
+            and max(off.values()) < 1e-4
+            and not stray,
+            f"{got} layout={layout} worst={off} stray={stray}",
+        )
+
+    for gap in (0, 10):
+        for ipo in ("BEZIER", "LINEAR", "CONSTANT"):
+            sq, obs, q, was = room_scene(gap, ipo)
+            got = sq.add_shot_space(q, -90, edge="leading")
+            room_check(f"all of it goes, poses agreeing ({ipo})", sq, obs, was, gap, got, 20)
+            if gap:
+                check(
+                    f"head removal: nothing rides out into the gap ({ipo})",
+                    not [t for t in times_of(obs["roomRig"]) if 50.5 < t < 59.5],
+                    f"{times_of(obs['roomRig'])}",
+                )
+
+        # The flush-seam rule: the shared frame is P's, never repainted.
+        taken = 20 if gap else 19
+        sq, obs, q, was = room_scene(gap, "CONSTANT", opens=7)
+        got = sq.add_shot_space(q, -90, edge="leading")
+        room_check("a held pose, content opening on another", sq, obs, was, gap, got, taken)
+        got = sq.add_shot_space(q, -90, edge="leading")
+        check(
+            f"head removal: asked again, no more goes at gap {gap}",
+            got == (0.0, 0.0),
+            f"{got}",
+        )
+
+        # Part of it, twice, with a camera running keyless across all three.
+        sq, obs, q, was = room_scene(gap, cam={20: 0, 145 + 2 * gap: 9})
+        for step, frames in ((8, 8), (8, 16), (taken - 16, taken)):
+            got = sq.add_shot_space(q, -8, edge="leading")
+            room_check(f"part of it, {frames} so far", sq, obs, was, gap, got, frames, step)
+
+        # Another object's key in the room is not empty room.
+        at, taken = 58 + gap, (8 if gap else 7)
+        sq, obs, q, was = room_scene(gap, cam={0: 0, at: 5, 170 + 2 * gap: 9})
+        got = sq.add_shot_space(q, -90, edge="leading")
+        room_check("an unlisted object's key ends the room", sq, obs, was, gap, got, taken)
+        check(
+            f"head removal: ...and is kept at gap {gap}",
+            at - taken in times_of(obs["cam"]),
+            f"{times_of(obs['cam'])}",
+        )
+
+        # A proxy baked flat is no obstacle.
+        sq, obs, q, was = room_scene(gap, proxy={t: 3 for t in range(0, 191, 2)})
+        got = sq.add_shot_space(q, -90, edge="leading")
+        room_check("a flat bake is no obstacle", sq, obs, was, gap, got, 20)
+
+    sq, obs, q, was = room_scene(0, "LINEAR", opens=7)
+    got = sq.add_shot_space(q, -90, edge="leading")
+    room_check("motion into the shot leaves no room", sq, obs, was, 0, got, 0)
+
     # -- extend: the reached key stays enclosed, the neighbor ripples ------
     st, sq, obs = fresh({"extA": {0: 0, 40: 5, 55: 6}, "extB": {80: 0, 100: 5}})
     s0 = sq.define_shot("S0", 0, 50, objects=["extA"])
@@ -3877,6 +4002,178 @@ def _run_sequencer_checks():
         f"{(head, tail)} A={times_of(obs['fstA'])}",
     )
 
+    # -- an edge moving in passes only frames nothing plays in ---------------
+    # (mirror of mayatk's TestAShrinkGivesUpOnlyEmptyFrames; the rules are
+    # held in pythontk's)
+    def pose_keys(obj):
+        return {
+            round(float(k.co[0]), 3): round(float(k.co[1]), 3)
+            for k in fc_of(obj).keyframe_points
+        }
+
+    for opens, before in ((4, (20, 70)), (6, (19, 69))):
+        st, sq, obs = fresh({"flR": {10: 0, 50: 4, 70: opens, 80: 9}})
+        constant(obs["flR"], 10, 50, 70, 80)
+        a = sq.define_shot("A", 0, 50, objects=["flR"])
+        b = sq.define_shot("B", 50, 100, objects=["flR"])
+        got = sq.trim_shot_to_content(b.shot_id, edge="leading")
+        check(
+            f"trim leading: a flush shot gives up the frames it only holds (opens on {opens})",
+            got == (20, 0)
+            and bounds(a, b) == (*before, 70, 100)
+            and pose_keys(obs["flR"])
+            == {before[1] - 40: 0, before[1]: 4, 70: opens, 80: 9},
+            f"{got} {bounds(a, b)} {pose_keys(obs['flR'])}",
+        )
+
+    st, sq, obs = fresh(
+        {"unR": {10: 0, 30: 5, 70: 5, 90: 0}, "unL": {50: 1, 53: 3, 80: 5}}
+    )
+    constant(obs["unR"], 10, 30, 70, 90)
+    constant(obs["unL"], 50, 53, 80)
+    a = sq.define_shot("A", 0, 50, objects=["unR"])
+    b = sq.define_shot("B", 60, 130, objects=["unR"])
+    try:
+        sq.resize_shot_bounds(a.shot_id, 0, 47)
+        refused = ""
+    except Exception as exc:  # noqa: BLE001 - the refusal is the bug
+        refused = repr(exc)
+    unl = {t: v for t, v in pose_keys(obs["unL"]).items() if t < 57}
+    check(
+        "shrink: an unlisted object's key on the end opens the gap on the new end",
+        not refused and bounds(a, b) == (0, 47, 57, 127) and unl == {47: 1, 50: 3},
+        f"{refused} {bounds(a, b)} {unl}",
+    )
+
+    st, sq, obs = fresh({"pinR": {10: 0, 40: -3, 56: 8, 78: -5}})
+    for k in fc_of(obs["pinR"]).keyframe_points:
+        k.interpolation = "LINEAR"
+    a = sq.define_shot("A", 0, 40, objects=["pinR"])
+    b = sq.define_shot("B", 50, 90, objects=["pinR"])
+    sq.reconcile_system_edits()
+    pinned = 50 in pose_keys(obs["pinR"])
+    try:
+        sq.resize_shot_bounds(b.shot_id, 62, 90)
+        refused = ""
+    except Exception as exc:  # noqa: BLE001 - the refusal is the bug
+        refused = repr(exc)
+    check(
+        "shrink: the system's sample on a start goes with the frames given up",
+        pinned
+        and not refused
+        and bounds(a, b) == (6, 46, 56, 90)
+        and pose_keys(obs["pinR"]) == {16: 0, 46: -3, 56: 8, 78: -5},
+        f"pinned={pinned} {refused} {bounds(a, b)} {pose_keys(obs['pinR'])}",
+    )
+
+    st, sq, obs = fresh(
+        {
+            "keepR": {10: 0, 30: 5, 70: 5, 90: 0},
+            "keepC": {10: 0, 20: 2, 42: 7, 60: 1, 75: 4},
+        }
+    )
+    constant(obs["keepR"], 10, 30, 70, 90)
+    constant(obs["keepC"], 10, 20, 42, 60, 75)
+    a = sq.define_shot("A", 0, 50, objects=["keepR"])
+    b = sq.define_shot("B", 60, 130, objects=["keepR"])
+    got = sq.trim_shot_to_content(a.shot_id, edge="trailing")
+    check(
+        "trim trailing: stops where an object the shot does not list plays",
+        got == (0, -8)
+        and bounds(a, b) == (0, 42, 52, 122)
+        and pose_keys(obs["keepC"]) == {10: 0, 20: 2, 42: 7, 52: 1, 67: 4},
+        f"{got} {bounds(a, b)} {pose_keys(obs['keepC'])}",
+    )
+
+    # Bug: the key that closed the hold, and stepped on from it, went with the
+    # frames given up, and the shot ramped to the next key left.
+    for keys, steps, spans, edge in (
+        ({30: 0, 70: 0, 140: 5}, 70, ((0, 100), (150, 220)), (0, 0, 50)),
+        ({10: 0, 130: 0, 150: 10}, 130, ((20, 100), (120, 200)), (1, 150, 200)),
+    ):
+        a0 = spans[0][0]
+        st, sq, obs = fresh(
+            {"hoR": {a0 + 5: 0, a0 + 9: 1, 180: 0, 190: 4}, "hoC": keys}
+        )
+        constant(obs["hoR"], a0 + 5, a0 + 9, 180, 190)
+        constant(obs["hoC"], steps)
+        pair = [
+            sq.define_shot(n, *span, objects=["hoR"]) for n, span in zip("AB", spans)
+        ]
+        sq.resize_shot_bounds(pair[edge[0]].shot_id, *edge[1:])
+        a = pair[0]
+        seen = {
+            round(fc_of(obs["hoC"]).evaluate(t), 4)
+            for t in range(int(a.start), int(a.end) + 1)
+        }
+        check(
+            f"shrink: a hold whose last key goes is kept (edge of {'AB'[edge[0]]})",
+            seen == {0.0} and a.end - a.start == (80 if edge[0] else 50),
+            f"{sorted(seen)[:4]} {bounds(*pair)} {pose_keys(obs['hoC'])}",
+        )
+
+    # Bug: a bound keyed inside a linear hold went on as a curve, and took the
+    # next key's handle, which the linear span had ignored.
+    st, sq, obs = fresh(
+        {"liR": {10: 0, 30: 5, 80: 5, 98: 0}, "liC": {40: 2, 70: 2, 95: 2}}
+    )
+    constant(obs["liR"], 10, 30, 80, 98)
+    fc = fc_of(obs["liC"])
+    for kp in fc.keyframe_points[:2]:
+        kp.interpolation = "LINEAR"
+    last = fc.keyframe_points[2]
+    last.handle_left_type = last.handle_right_type = "FREE"
+    last.handle_left = (90, 12)
+    fc.update()
+    a = sq.define_shot("A", 0, 50, objects=["liR"])
+    b = sq.define_shot("B", 60, 100, objects=["liR"])
+    sq.resize_shot_bounds(b.shot_id, 80, 100)
+    seen = {round(fc_of(obs["liC"]).evaluate(t), 4) for t in range(80, 96)}
+    check(
+        "shrink: a bound keyed in a linear hold goes on linear",
+        bounds(a, b) == (20, 70, 80, 100) and seen == {2.0},
+        f"{bounds(a, b)} {sorted(seen)} {pose_keys(obs['liC'])}",
+    )
+
+    # Bug: only the keys' values were compared, so a bounce between equal ones
+    # was cut.
+    st, sq, obs = fresh(
+        {"boR": {10: 0, 30: 5, 130: 5, 150: 0}, "boB": {40: 0, 50: 0, 60: 0}}
+    )
+    constant(obs["boR"], 10, 30, 130, 150)
+    fc = fc_of(obs["boB"])
+    for kp in fc.keyframe_points:
+        kp.handle_left_type = kp.handle_right_type = "FREE"
+        kp.handle_left = (kp.co[0] - 3, 4.0)
+        kp.handle_right = (kp.co[0] + 3, 4.0)
+    fc.update()
+    top = fc.evaluate(55)
+    a = sq.define_shot("A", 0, 100, objects=["boR"])
+    b = sq.define_shot("B", 120, 200, objects=["boR"])
+    sq.trim_shot_to_content(a.shot_id, edge="trailing")
+    check(
+        "trim trailing: a bounce between equal keys is content",
+        top > 1
+        and bounds(a, b) == (0, 60, 80, 160)
+        and abs(fc_of(obs["boB"]).evaluate(55) - top) < 1e-3,
+        f"{top} {bounds(a, b)} {pose_keys(obs['boB'])}",
+    )
+
+    # Bug: the ripple began on the new bound, so a clip the edge passed moved
+    # inside its own shot.
+    st, sq, obs = fresh({"soR": {10: 0, 30: 5, 130: 5, 150: 0}})
+    constant(obs["soR"], 10, 30, 130, 150)
+    a = sq.define_shot("A", 0, 100, objects=["soR"])
+    b = sq.define_shot("B", 120, 200, objects=["soR"])
+    clip = {"kind": "audio", "obj": "vo", "start": 70, "end": 90}
+    sq._collect_audio_sequences = lambda lo, hi: [clip] if lo <= 90 and hi >= 70 else []
+    sq.resize_shot_bounds(a.shot_id, 0, 60)
+    check(
+        "clamp: a plain shrink stops at a sound, as the trim does",
+        bounds(a, b) == (0, 90, 110, 190),
+        f"{bounds(a, b)}",
+    )
+
     # -- what the panel's rows read: content channels and their labels ------------
     # (The widget sync, the key menu's edits, its clipboard and the key selection
     # mirror -- mayatk parity, 2026-10-04 to 10-11 -- are the panel's:
@@ -3910,6 +4207,25 @@ def _run_sequencer_checks():
         f"{landed}",
     )
 
+    # -- keys pushed clear of an arrival keep the shape between them -----------
+    # Bug (2026-12-25): only the arriving run's inside was held.  The block
+    # pushed ahead of it derived its end handles again from the key it had
+    # come nearer to, and its own motion changed (mayatk's always held it).
+    st, sq, obs = fresh({"pbA": {10: 0, 20: 1, 30: 0, 100: 0, 110: 5, 120: 9, 200: 3}})
+    pb_fc = fc_of(obs["pbA"])
+    for kp in pb_fc.keyframe_points:
+        kp.handle_left_type = kp.handle_right_type = "AUTO"
+    pb_fc.update()
+    pb_was = [pb_fc.evaluate(100 + f) for f in range(21)]
+    sq.move_attribute_keys("pbA", None, 85.0, [10.0, 20.0, 30.0])  # onto 95..115
+    pb_fc = fc_of(obs["pbA"])
+    pb_off = max(abs(pb_fc.evaluate(116 + f) - v) for f, v in enumerate(pb_was))
+    check(
+        "move: the keys pushed out of its way play as they did",
+        times_of(obs["pbA"]) == [95, 105, 115, 116, 126, 136, 200] and pb_off < 1e-3,
+        f"{times_of(obs['pbA'])} off={pb_off:.4f}",
+    )
+
     # -- a sparse move onto occupied frames overwrites, never stacks ------------
     st, sq, obs = fresh({"ovA": {0: 1, 10: 2, 20: 3, 30: 4}})
     ShotSequencer.move_curve_keys(fc_of(obs["ovA"]), [0.0, 20.0], 10.0)
@@ -3934,8 +4250,64 @@ def _run_sequencer_checks():
     check(
         "redundancy: a step passes the span test, but a sloped AUTO neighbour keeps the key",
         abs(rd_hl.handle_left[1] - rd_hl.co[1]) > 1e-3
-        and not ShotSequencer._sample_is_redundant(rd_fc, 2),
+        and not ShotSequencer._sample_is_redundant(rd_fc, 10.0),
         f"hl={tuple(rd_hl.handle_left)}",
+    )
+
+    # -- redundancy: a flat last key is no hold where the curve cycles --------
+    # Bug (2026-12-25): the test read the extrapolation alone.  A Cycles
+    # modifier repeats the span between the first and last key, so cutting a
+    # flat last key shortens the cycle and re-times every repeat after it.
+    st, sq, obs = fresh({"cyA": {0: 0, 1: 5, 2: 5}})
+    cy_fc = fc_of(obs["cyA"])
+    for kp in cy_fc.keyframe_points:
+        kp.interpolation = "LINEAR"
+    cy_plain = ShotSequencer._sample_is_redundant(cy_fc, 2)
+    cy_fc.modifiers.new("CYCLES")
+    check(
+        "redundancy: a flat last key is free to cut, but not under a Cycles modifier",
+        cy_plain and not ShotSequencer._sample_is_redundant(cy_fc, 2),
+        f"plain={cy_plain}",
+    )
+
+    # Bug (2026-12-25): any modifier at all kept the shot's end where it was.
+    # Only a live Cycles repeats the keys, on either side: one Noise, Limits or
+    # muted Cycles on one curve and Trim to Content did nothing to the shot.
+    def trimmed_end(kind=None, **settings):
+        st, sq, obs = fresh({"tmA": {1: 0, 20: 5, 40: 5, 60: 5}})
+        tm_fc = fc_of(obs["tmA"])
+        for kp in tm_fc.keyframe_points:
+            kp.interpolation = "LINEAR"
+        if kind:
+            mod = tm_fc.modifiers.new(kind)
+            for name, value in settings.items():
+                setattr(mod, name, value)
+        shot = sq.define_shot("T", 1, 60, objects=["tmA"])
+        sq.trim_shot_to_content(shot.shot_id, edge="trailing")
+        return sq.shot_by_id(shot.shot_id).end
+
+    tm_idle = {
+        "no modifier": trimmed_end(),
+        "a muted Cycles": trimmed_end("CYCLES", mute=True),
+        "an idle Cycles": trimmed_end("CYCLES", mode_before="NONE", mode_after="NONE"),
+        **{
+            kind: trimmed_end(kind)
+            for kind in ("NOISE", "LIMITS", "GENERATOR", "STEPPED")
+        },
+    }
+    check(
+        "trim: a modifier that repeats no keys leaves the shot trimmable",
+        set(tm_idle.values()) == {40.0},
+        f"{tm_idle}",
+    )
+    tm_live = {
+        side: trimmed_end("CYCLES", **{f"mode_{side}": "NONE"})
+        for side in ("before", "after")
+    }
+    check(
+        "trim: a live Cycles on either side keeps the keys it repeats",
+        set(tm_live.values()) == {60.0},
+        f"{tm_live}",
     )
 
     # -- an eased segment previews as the curve plays, not a straight line -----
@@ -4377,6 +4749,19 @@ def _run_sequencer_checks():
         f"{st.shot_by_id(pipe_shot.shot_id).objects} {sq.ledger.to_dict()}",
     )
 
+    # Bug: every claim asked the file for its action by name, a search through all of
+    # them: 345 ms of the pass before each edit at 2,000 claims. Fixed: 2026-12-29
+    asked = []
+    actions = type("Actions", (), {"__contains__": lambda _self, name: asked.append(name) or name == "a|1"})()
+    with mock.patch.dict(sys.modules, bpy=SimpleNamespace(data=SimpleNamespace(actions=actions))):
+        one_way = BlenderShotsHost._key_parts("Walk|12|location|0"), list(asked)
+        two_ways = BlenderShotsHost._key_parts("a|1|2|location|0"), list(asked)
+    check(
+        "a claim that reads one way asks the file for no action, one with '|' in its name does",
+        one_way == (("Walk", "12", "location", 0), []) and two_ways == (("a|1", "2", "location", 0), ["a", "a|1"]),
+        f"{one_way} {two_ways}",
+    )
+
     # An undo's restore point brings back a name from renames ago: every name
     # the object bore this session leads to it, not only the last one seen.
     st, sq, obs = fresh({"rfZero": {0: 0, 10: 5}})
@@ -4395,6 +4780,44 @@ def _run_sequencer_checks():
         and sq.reconcile_all_shots()
         and st.shot_by_id(hist_shot.shot_id).objects == ["rfThird"],
         f"restored={hist_restored} now={st.shot_by_id(hist_shot.shot_id).objects}",
+    )
+
+    # -- a delete that is refused leaves the shot it was asked for -------------
+    # Bug (2026-12-25): "keep its keys" took the record out before the ripple
+    # was refused (C's 9 would land on B's kept 3), so the shot was gone.
+    st, sq, obs = fresh({"kdA": {1: 0, 20: 1, 40: 3, 60: 4, 80: 9, 100: 2}})
+    kd_shots = [
+        sq.define_shot(n, a, b, objects=["kdA"])
+        for n, a, b in (("A", 1, 20), ("B", 40, 60), ("C", 80, 100))
+    ]
+    kd_was, kd_said = st.snapshot_bounds(), []
+    with st.scene_edit("Delete Shot", on_refusal=kd_said.append):
+        sq.delete_shot(kd_shots[1].shot_id, delete_contents=False)
+    check(
+        "delete: refused with its keys kept, the shot stays",
+        len(kd_said) == 1 and st.snapshot_bounds() == kd_was,
+        f"said={len(kd_said)} {[(s['name'], s['start']) for s in st.snapshot_bounds()]}",
+    )
+    # Bug (2026-12-26): one that takes the keys had cut them, and the shot was
+    # gone, when a key it does not own (kdB's 3 at 40) refused the rest.
+    kd_keys = {1: 0, 20: 1, 40: 3, 60: 4, 80: 9, 100: 2}
+    st, sq, obs = fresh({"kdA": kd_keys, "kdB": {40: 3, 80: 9}})
+    kd_shots = [
+        sq.define_shot(n, a, b, objects=["kdA"])
+        for n, a, b in (("A", 1, 20), ("B", 40, 60), ("C", 80, 100))
+    ]
+
+    def kd_state():
+        keys = [[tuple(k.co) for k in fc_of(o).keyframe_points] for o in obs.values()]
+        return keys, st.snapshot_bounds(), sq.ledger.to_dict()
+
+    kd_was, kd_said = kd_state(), []
+    with st.scene_edit("Delete Shot", on_refusal=kd_said.append):
+        sq.delete_shot(kd_shots[1].shot_id)
+    check(
+        "delete: refused, it changed nothing",
+        len(kd_said) == 1 and kd_state() == kd_was,
+        f"said={len(kd_said)} {kd_state()}",
     )
 
     # -- undo pairing: only OUR step consumes a restore point (2026-10-04) --------
@@ -4779,6 +5202,7 @@ def _run_sequencer_checks():
         return SegmentCollector.summary_times(
             [sm_seg],
             lambda fc: sm_sq.ledger.key_times(_SSI._fc_key("sumCube", fc)),
+            SegmentCollector.has_key_at,
         )
 
     sm_runs = [sm_summary()]
@@ -4935,21 +5359,20 @@ def _run_sequencer_checks():
     )
 
     # An ACTION renamed since a claim was made: the claim names the action
-    # now.  One the store never saw is read off Blender's default spelling
-    # (``<object>Action``, its slot named after the object); one it saw, by
-    # session_uid, as an object's rename is.
+    # now, read by session_uid as an object's rename is.
     st, sq, obs = fresh({"arA": {0: 0.0, 10: 5.0}})
     ar_shot = sq.define_shot("AR", 0, 10, objects=["arA"])
-    sq.ledger.record_key(
-        _SSI._fc_key("arA", fc_of(obs["arA"])), 10.0, ar_shot.shot_id, "end"
-    )
+    with st.scene_edit("Claim"):
+        sq.ledger.record_key(
+            _SSI._fc_key("arA", fc_of(obs["arA"])), 10.0, ar_shot.shot_id, "end"
+        )
     ar_follows = []
     for ar_name in ("arWalk", "arRun"):
         obs["arA"].animation_data.action.name = ar_name
         ar_follows.append(st.follow_renames())
     ar_key = _SSI._fc_key("arA", fc_of(obs["arA"]))
     check(
-        "rename follow: a renamed action's claims follow it, unseen or seen",
+        "rename follow: a renamed action's claims follow it, each time",
         ar_follows == [True, True]
         and ar_key.startswith("arRun|")
         and sq.ledger.key_records(ar_key) == [(10.0, ar_shot.shot_id, "end")]
@@ -5067,9 +5490,1437 @@ def _run_sequencer_checks():
     return lines
 
 
+def graph_answer_checks(check):
+    import bpy
+    from blendertk import BlenderShotsHost, SequencerHost
+    from blendertk.anim_utils._anim_utils import AnimUtils
+    from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import ShotSequencer
+
+    for o in list(bpy.data.objects):
+        bpy.data.objects.remove(o)
+    link = bpy.context.scene.collection.objects.link
+    obj = bpy.data.objects.new("gaA", None)
+    link(obj)
+    for t, x in ((0, 0.0), (40, 5.0)):
+        obj.location = (x, 0.0, x * 2)
+        obj.keyframe_insert("location", index=0, frame=t)
+        obj.keyframe_insert("location", index=2, frame=t)
+    obj["prop"] = 1.0
+    obj.keyframe_insert('["prop"]', frame=20)
+
+    # -- attribute_curves
+    name, rows = SequencerHost.attribute_curves("gaA")
+    by_label = {label: (fc, key) for label, fc, key in rows}
+    check("attribute_curves names the object", name == "gaA", name)
+    check("one row per keyed channel, by its label", sorted(by_label) == ["prop", "translateX", "translateZ"], sorted(by_label))
+    found = SequencerHost.curves_by_id([cid for _fc, cid in by_label.values()])
+    check(
+        "each with an id that finds the curve again, and its ledger key",
+        all(
+            found[cid] == (fc, BlenderShotsHost.curve_key("gaA", fc.data_path, fc.array_index))
+            for fc, cid in by_label.values()
+        ),
+    )
+    twin = bpy.data.objects.new("gaB", None)
+    link(twin)
+    twin.animation_data_create().action = obj.animation_data.action
+    twin.animation_data.action_slot = obj.animation_data.action_slot
+    shared = SequencerHost.curves_by_id([i for _l, _f, i in SequencerHost.attribute_curves("gaB")[1]])
+    check("linked duplicates answer one curve under one ledger key", list(shared.values()) == list(found.values()))
+    check("an id whose curve is gone finds none", SequencerHost.curves_by_id(["0|location|0", rows[0][2] + "7"]) == {})
+    check("a missing object answers none", SequencerHost.attribute_curves("gone") == (None, []))
+    bpy.data.objects.remove(twin)
+    fc, key = by_label["translateX"]
+
+    # -- curve_key_spans (AnimUtils)
+    curves = [f for f, _k in by_label.values()]
+    spans = AnimUtils.curve_key_spans(curves, [(0, 40), (1, 39), (None, 10), (21, None), (41, 50)])
+    check("curve_key_spans", spans == [(0, 40), (20, 20), (0, 0), (40, 40), None], spans)
+    check("curve_key_spans of no curve", AnimUtils.curve_key_spans([], [(0, 1)]) == [None])
+
+    # -- watch_curves
+    calls = []
+    watch = SequencerHost.watch_curves(lambda: calls.append(1))
+    check("nothing read, nothing edited", watch.edited() == set())
+    watch.note(key, fc)
+    check("a curve read and left alone is no edit", watch.edited() == set())
+    fc.keyframe_points[1].co[1] += 1.0
+    check("a value edit is told", watch.edited() == {key})
+    check("... once", watch.edited() == set())
+    for what, edit in (
+        ("a handle type", lambda: setattr(fc.keyframe_points[0], "handle_right_type", "FREE")),
+        ("an interpolation", lambda: setattr(fc.keyframe_points[0], "interpolation", "LINEAR")),
+        ("an extrapolation", lambda: setattr(fc, "extrapolation", "LINEAR")),
+        ("a modifier", lambda: fc.modifiers.new("CYCLES")),
+    ):
+        watch.note(key, fc)
+        edit()
+        check(f"{what} is told", watch.edited() == {key})
+    fc.modifiers.remove(fc.modifiers[0])
+    fc.extrapolation = "CONSTANT"
+    watch.note(key, fc)
+    watch.refresh()
+    check("another scene: any may have changed", watch.edited() is None)
+    check("... once", watch.edited() == set())
+    prop_fc, prop_key = by_label["prop"]
+    watch.note(prop_key, prop_fc)
+    obj.keyframe_delete('["prop"]', frame=20)
+    check("a curve that is gone is told", watch.edited() == {prop_key})
+    watch.remove()
+    watch.remove()
+    check("remove twice is safe", True)
+
+    # -- insert_key
+    fc = SequencerHost.curves_by_id([key])[key][0]
+    for kp in fc.keyframe_points:
+        kp.interpolation = "BEZIER"
+        kp.handle_left_type = kp.handle_right_type = "AUTO_CLAMPED"
+    fc.update()
+    played = [fc.evaluate(t) for t in range(41)]
+    SequencerHost.insert_key(fc, 13.0)
+    check("insert_key keys the frame", [kp.co[0] for kp in fc.keyframe_points] == [0, 13, 40])
+    off = max(abs(fc.evaluate(t) - v) for t, v in enumerate(played))
+    check("... and the curve plays as it did", off < 1e-3, off)
+
+    # -- set_curve_settings
+    def now():
+        mods = [(m.mode_before, m.mode_after) for m in fc.modifiers if m.type == "CYCLES"]
+        return fc.extrapolation, mods
+
+    settle = SequencerHost.set_curve_settings
+    settle(fc, weighted=True)
+    check("weighting is nothing here", now() == ("CONSTANT", []) and not SequencerHost.WEIGHTED_TANGENTS, now())
+    settle(fc, post="cycle_offset")
+    check("a cycle leaves the other side", now() == ("CONSTANT", [("NONE", "REPEAT_OFFSET")]), now())
+    settle(fc, pre="oscillate")
+    check("... and joins one modifier", now() == ("CONSTANT", [("MIRROR", "REPEAT_OFFSET")]), now())
+    settle(fc, post="linear")
+    check("an extrapolation stops that side cycling", now() == ("LINEAR", [("MIRROR", "NONE")]), now())
+    settle(fc, pre="constant")
+    check("the last side to stop takes the modifier with it", now() == ("CONSTANT", []), now())
+    # Bug, fixed 2026-12-29: a curve with another modifier (the hold of a landed limit) could not be
+    # made to cycle: Blender takes a Cycles modifier as the first alone.
+    AnimUtils.hold_between(fc, None, 1.5)
+    why = settle(fc, post="cycle")
+    beside = [m.type for m in fc.modifiers]
+    check("a curve another modifier shapes cycles, ahead of it", not why and beside == ["CYCLES", "LIMITS"], (why, beside))
+    check("a setting taken says nothing", settle(fc, post="constant") == "")
+    check("... and the other modifier stays, as it was set", [(m.type, m.use_min_y, m.max_y) for m in fc.modifiers] == [("LIMITS", False, 1.5)])
+    fc.modifiers.remove(fc.modifiers[0])
+
+    # -- preview_values
+    scene = bpy.context.scene
+    scene.frame_set(20, subframe=0.5)
+    was = obj.location.x
+    keys = [tuple(kp.co) for kp in fc.keyframe_points]
+    SequencerHost.preview_values([("gaA", fc, 7.0), ("gone", fc, 1.0)])
+    check("a preview shows on the object", abs(obj.location.x - 7.0) < 1e-6, obj.location.x)
+    check("... and changes no key", [tuple(kp.co) for kp in fc.keyframe_points] == keys)
+    other = bpy.data.objects.new("gaC", None)
+    link(other)
+    other.location.x = 1.0
+    other.keyframe_insert("location", index=0, frame=0)
+    other.location.x = 9.0  # a pose not keyed yet
+    SequencerHost.end_preview([("gaA", fc), ("gone", fc)])
+    check("... until the curve plays again, at its frame", abs(obj.location.x - was) < 1e-6 and scene.frame_current_final == 20.5, (obj.location.x, was, scene.frame_current_final))
+    check("... no other object read again", other.location.x == 9.0, other.location.x)
+
+    # -- a curve linked from another file
+    library = os.path.join(tempfile.mkdtemp(prefix="btk_linked_"), "action.blend")
+    bpy.data.libraries.write(library, {other.animation_data.action})
+    with bpy.data.libraries.load(library, link=True) as (there, taken):
+        taken.actions = list(there.actions)
+    linked = AnimUtils._slot_fcurves(taken.actions[0], taken.actions[0].slots[0])[0]
+    own = AnimUtils.get_fcurves(other)[0]
+    check(
+        "a linked curve keeps its keys, a local one does not",
+        [ShotSequencer._keeps_keys(c) for c in (linked, own)] == [True, False]
+        and not ShotSequencer._cut_keys(linked, 0, 0)
+        and ShotSequencer._cut_keys(own, 0, 0),
+    )
+
+
+def ease_checks(check):
+    """The key a delete puts on the next shot's start, inside an eased segment.
+
+    Bugs (2026-12-26): it took on the ease it stood in, which then started over from
+    there and played the shot differently; and one key's pose was read after another
+    had gone into the same segment."""
+    import bpy
+    from blendertk.anim_utils._anim_utils import AnimUtils
+    from blendertk.anim_utils.shots._shots import ShotStore
+    from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import ShotSequencer
+
+    def curve():
+        return AnimUtils.get_fcurves(bpy.data.objects["easeA"])[0]
+
+    def off(was):
+        return max(abs(v - curve().evaluate(t)) for t, v in was)
+
+    def scene(ease, easing="AUTO", eased=(39, 77), last=100):
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        ShotStore.clear_active()
+        obj = bpy.data.objects.new("easeA", None)
+        bpy.context.scene.collection.objects.link(obj)
+        for t, x in ((-5, 5.0), (eased[0], 2.0), (eased[1], 0.0), (last, 4.0)):
+            obj.location.x = x
+            obj.keyframe_insert("location", index=0, frame=t)
+        for kp in curve().keyframe_points:
+            kp.interpolation = "BEZIER"
+        kp = curve().keyframe_points[1]
+        kp.interpolation, kp.easing = ease, easing
+        curve().update()
+        seq = ShotSequencer()
+        for name, lo, hi in (("S0", 0, 20), ("S1", 21, 41), ("S2", 46, 76), ("S3", 77, 100)):
+            seq.define_shot(name, lo, hi, objects=["easeA"])
+        return seq
+
+    for ease, most in (
+        ("SINE", 0.04),
+        ("QUAD", 0.001),
+        ("EXPO", None),
+        ("BOUNCE", None),
+        ("ELASTIC", None),
+        ("LINEAR", 1e-4),
+        ("CONSTANT", 1e-4),
+    ):
+        seq = scene(ease)
+        was = [(t, curve().evaluate(t)) for t in range(46, 77)]
+        seq.delete_shot(seq.sorted_shots()[1].shot_id, close_gap=False)
+        now = off(was)
+        if most is not None:
+            check(f"a delete leaves the rest of a {ease} segment as it played", now <= most, now)
+            continue
+        pin = next(kp for kp in curve().keyframe_points if abs(kp.co[0] - 46) < 1e-3)
+        pin.interpolation = ease
+        curve().update()
+        again = off(was)
+        check(
+            f"... and of a {ease} one no further off than the ease started over",
+            now <= again + 0.01,
+            f"{now} started over: {again}",
+        )
+
+    def poses(seq):
+        return {
+            s.name: [curve().evaluate(s.start + i) for i in range(int(s.end - s.start) + 1)]
+            for s in seq.sorted_shots()
+        }
+
+    def delete(seq):
+        seq.delete_shot(seq.sorted_shots()[1].shot_id, close_gap=False)
+
+    def reorder(seq):
+        seq.move_shot_to_position(seq.sorted_shots()[2].shot_id, 0)
+
+    def send(seq):
+        shots = seq.sorted_shots()
+        runs = seq.collect_shot_sequences(shots[1].shot_id)
+        seq.move_sequences_to_shot([r for r in runs if r["kind"] == "anim"], shots[3].shot_id)
+
+    late, across = (39, 77), (10, 90)  # cut near its start; run over three shots
+    for edit, ease, easing, eased, shots, most in (
+        (delete, "ELASTIC", "EASE_OUT", late, ("S2",), 0.25),
+        (delete, "CIRC", "EASE_IN_OUT", late, ("S2",), 0.41),
+        (delete, "CIRC", "EASE_OUT", across, ("S0", "S2", "S3"), 0.01),
+        (delete, "SINE", "EASE_IN_OUT", across, ("S0", "S2", "S3"), 0.02),
+        (send, "ELASTIC", "EASE_IN", late, ("S0", "S2"), 0.1),
+        (send, "SINE", "EASE_IN_OUT", late, ("S0", "S2"), 0.04),
+        (reorder, "SINE", "EASE_IN_OUT", across, ("S0", "S1", "S2", "S3"), 0.02),
+        (reorder, "EXPO", "EASE_OUT", across, ("S0", "S1", "S2", "S3"), 0.01),
+    ):
+        seq = scene(ease, easing, eased, last=110)
+        was = poses(seq)
+        edit(seq)
+        now = poses(seq)
+        off = max(abs(a - b) for n in shots for a, b in zip(was[n], now[n]))
+        check(
+            f"{edit.__name__}: the others play a {ease} {easing} segment of {eased} as it was",
+            off <= most,
+            off,
+        )
+    ShotStore.clear_active()
+
+
+def neighbor_checks(check):
+    """A shot plays the poses it played, whatever comes to lie beside it, an object
+    with no key of its own there included (mayatk's
+    ``TestAnEditLeavesWhatOtherShotsPlay``).
+
+    Bugs (2026-12-26): after a reorder a shot with no key on a curve played toward
+    its new neighbors' keys, and one touching the next lost the pose they shared.
+    Bug (2026-12-27): beside a curve's end key that slopes outward the pose kept
+    there swung, and on a curve that goes on in a line it was lost."""
+    import itertools
+
+    import bpy
+    from blendertk.anim_utils._anim_utils import AnimUtils
+    from blendertk.anim_utils.shots._shots import ShotStore
+    from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import ShotSequencer
+
+    # {object: {shot: [(frame in it, value), ...]}}: keyed in some of the shots alone.
+    keyed = {
+        "opens": {1: [(0, 2.0), (20, 7.0)], 3: [(5, 0.0), (25, 3.0)]},
+        "first": {0: [(10, 1.0), (20, 4.0)]},
+        "last": {3: [(0, 5.0), (30, 1.0)]},
+        "ends": {0: [(0, 0.0), (30, 5.0)], 2: [(10, 5.0), (30, 0.0)]},
+        "swings": {1: [(10, 1.0), (20, 4.0)]},  # its end keys slope outward
+        "line": {1: [(10, 1.0), (20, 4.0)]},  # and it goes on along them
+    }
+    edits = {
+        "last first": lambda s, ids: s.move_shot_to_position(ids[3], 1),
+        "first last": lambda s, ids: s.move_shot_to_position(ids[0], 4),
+        "swapped": lambda s, ids: s.swap_shots(ids[1], ids[2]),
+    }
+
+    def curve(name):
+        return AnimUtils.get_fcurves(bpy.data.objects[name])[0]
+
+    def scene(gap, ease):
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        ShotStore.clear_active()
+        for name, shots in keyed.items():
+            obj = bpy.data.objects.new(name, None)
+            bpy.context.scene.collection.objects.link(obj)
+            for i, keys in shots.items():
+                for t, x in keys:
+                    obj.location.x = x
+                    obj.keyframe_insert("location", index=0, frame=i * (30 + gap) + t)
+            for kp in curve(name).keyframe_points:
+                kp.interpolation = ease
+            curve(name).update()
+        for name in ("swings", "line"):
+            first, last = curve(name).keyframe_points
+            for kp in (first, last):
+                kp.handle_left_type = kp.handle_right_type = "FREE"
+            first.handle_left = (first.co[0] - 4, first.co[1] - 0.6)
+            last.handle_right = (last.co[0] + 4, last.co[1] + 0.6)
+            last.interpolation = "BEZIER"
+        curve("line").extrapolation = "LINEAR"
+        for name in ("swings", "line"):
+            curve(name).update()
+        seq = ShotSequencer()
+        seq.store.gap = 10
+        starts = [i * (30 + gap) for i in range(4)]
+        ids = [
+            seq.define_shot(f"S{i}", lo, lo + 30, objects=list(keyed)).shot_id
+            for i, lo in enumerate(starts)
+        ]
+        return seq, ids
+
+    def plays(seq, ids):
+        # Up to an object's last key in the shot: it is held from there on.
+        return {
+            (name, i): [
+                curve(name).evaluate(seq.shot_by_id(sid).start + f)
+                for f in range(shots.get(i, [(30, 0)])[-1][0] + 1)
+            ]
+            for name, shots in keyed.items()
+            for i, sid in enumerate(ids)
+        }
+
+    for gap, ease, what in itertools.product((10, 1, 0), ("BEZIER", "LINEAR"), edits):
+        seq, ids = scene(gap, ease)
+        was = plays(seq, ids)
+        edits[what](seq, ids)
+        now = plays(seq, ids)
+        off = {k: d for k in was if (d := max(abs(a - b) for a, b in zip(was[k], now[k]))) > 1e-3}
+        if what == "swapped":
+            # The hold steps the only pose kept there, S0's end; Blender goes on
+            # level before a key that steps.
+            off.pop(("line", 0), None)
+        check(f"{what}, {gap} apart, {ease}: each shot plays what it did", not off, off)
+
+    seq, ids = scene(10, "LINEAR")
+    first = curve("first")
+    first.keyframe_points.insert(125, 9.0).interpolation = "LINEAR"  # runs over S1, S2
+    first.update()
+    was = plays(seq, ids)
+    run = [{"kind": "anim", "obj": "opens", "start": 40.0, "end": 60.0}]
+    seq.move_sequences_to_shot(run, ids[3])
+    now = plays(seq, ids)
+    off = max(abs(a - b) for a, b in zip(was["first", 2], now["first", 2]))
+    check("a clip sent in front of a shot's content bends no shot before it", off < 1e-3, off)
+    ShotStore.clear_active()
+
+
+def retimed_checks(check):
+    """Bug (2026-12-29): a retime of one shot leaves what the shots it touches play,
+    with no key on a bound: the one that stays put too, and the seam a Shift edge
+    opens (mayatk's ``TestAShotRetimedBetweenOthers``)."""
+    import bpy
+    from blendertk.anim_utils._anim_utils import AnimUtils
+    from blendertk.anim_utils.shots._shots import ShotStore
+    from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import ShotSequencer
+
+    for what, edit in {
+        "longer": lambda s, b: s.resize_shot(b, 30, 70),
+        "opens later": lambda s, b: s.resize_shot(b, 36, 60),
+        "drawn in": lambda s, b: s.resize_shot(b, 32, 52),
+        "shorter alone": lambda s, b: s.set_shot_edge(b, new_end=52, scale=True),
+        "later alone": lambda s, b: s.set_shot_edge(b, new_start=36, scale=True),
+    }.items():
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        ShotStore.clear_active()
+        obj = bpy.data.objects.new("o", None)
+        bpy.context.scene.collection.objects.link(obj)
+        for t, x in {0: 0, 25: 5, 45: -3, 75: 4, 100: 0}.items():
+            obj.location.x = x
+            obj.keyframe_insert("location", index=0, frame=t)
+        curve = AnimUtils.get_fcurves(obj)[0]
+        for kp in curve.keyframe_points:
+            kp.interpolation = "BEZIER"
+        curve.update()
+        seq = ShotSequencer()
+        a, b, c = (
+            seq.define_shot(n, lo, hi, objects=["o"])
+            for n, lo, hi in (("A", 10, 30), ("B", 30, 60), ("C", 60, 90))
+        )
+        plays = lambda: [curve.evaluate(s.start + f) for s, n in ((a, 21), (c, 31)) for f in range(n)]
+        was = plays()
+        edit(seq, b.shot_id)
+        seq.reconcile_system_edits()
+        off = max(abs(x - y) for x, y in zip(was, plays()))
+        check(f"a shot retimed ({what}): the shots beside it play what they did", off < 1e-3, off)
+
+
+def held_gap_checks(check):
+    """An edit beside a held gap leaves what the other shots play (mayatk's
+    ``TestAnEditBesideAHeldGap``).
+
+    Bugs (2026-12-29): a shot deleted whose keys stay let go of the last key of the
+    one before it, which ran on to them; one retimed held the key it shares with the
+    next, which stood still; and the one before a shot deleted lost the pose it ended
+    on, where it had no key of its own there."""
+    import bpy
+    from blendertk.anim_utils._anim_utils import AnimUtils
+    from blendertk.anim_utils.shots._shots import ShotStore
+    from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import ShotSequencer
+
+    left = {0: 0, 10: 2, 21: 5, 35: 1, 50: 5, 60: 0}
+    through = {10: 0, 50: 4}
+    apart, touching = (21, 50, 50, 90), (20, 40, 41, 60)
+    ends_on_no_key, level = {0: 0, 10: 2, 50: 5, 60: 0}, {-7: 0, 40.5: 0, 55: 5, 60: 0}
+    for what, (at, keys, edit, gone) in {
+        "deleted": (apart, left, lambda s, a, b: s.delete_shot(b, False), "B"),
+        "deleted, open": (apart, left, lambda s, a, b: s.delete_shot(b, False, False), "B"),
+        "retimed": (
+            touching,
+            through,
+            lambda s, a, b: s.set_shot_edge(a, new_start=-2, scale=True),
+            "A",
+        ),
+        "deleted, crossed": (
+            (20, 50, 50, 90),
+            ends_on_no_key,
+            lambda s, a, b: s.delete_shot(b, False),
+            "B",
+        ),
+        "deleted with the key a hold ends on": (
+            touching,
+            level,
+            lambda s, a, b: s.delete_shot(b),
+            "B",
+        ),
+    }.items():
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        ShotStore.clear_active()
+        obj = bpy.data.objects.new("o", None)
+        bpy.context.scene.collection.objects.link(obj)
+        for t, x in keys.items():
+            obj.location.x = x
+            obj.keyframe_insert("location", index=0, frame=t)
+        curve = AnimUtils.get_fcurves(obj)[0]
+        for kp in curve.keyframe_points:
+            kp.interpolation = "BEZIER"
+        curve.update()
+        seq = ShotSequencer()
+        spans = (0, 20), at[:2], at[2:]
+        shots = [seq.define_shot(n, *span, objects=["o"]) for n, span in zip("ABC", spans)]
+        seq.reconcile_system_edits()
+        kept = [(s, int(s.end - s.start) + 1) for s in shots if s.name not in gone]
+        plays = lambda: [curve.evaluate(s.start + f) for s, n in kept for f in range(n)]
+        was = plays()
+        edit(seq, shots[0].shot_id, shots[1].shot_id)
+        seq.reconcile_system_edits()
+        off = max(abs(x - y) for x, y in zip(was, plays()))
+        check(f"beside a held gap ({what}): the others play what they did", off < 1e-3, off)
+
+
+def runs_on_checks(check):
+    """The last shot deleted leaves what the one before it plays on a curve that goes
+    on past its last key in a line (mayatk's ``TestTheLastShotDeleted``).
+
+    Bug (2026-12-29): a key it held up to went, or its gap's hold did, and it ran on."""
+    import bpy
+    from blendertk.anim_utils._anim_utils import AnimUtils
+    from blendertk.anim_utils.shots._shots import ShotStore
+    from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import ShotSequencer
+
+    for opens in (40, 50):
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        ShotStore.clear_active()
+        obj = bpy.data.objects.new("o", None)
+        bpy.context.scene.collection.objects.link(obj)
+        for t, x in {20: 3, 30: 0, 50: 0, 60: 5}.items():
+            obj.location.x = x
+            obj.keyframe_insert("location", index=0, frame=t)
+        curve = AnimUtils.get_fcurves(obj)[0]
+        for kp in curve.keyframe_points:
+            kp.interpolation = "LINEAR"
+        curve.extrapolation = "LINEAR"
+        curve.update()
+        seq = ShotSequencer()
+        seq.define_shot("A", 20, 40, objects=["o"])
+        last = seq.define_shot("B", opens, 60, objects=["o"]).shot_id
+        seq.reconcile_system_edits()
+        plays = lambda: [curve.evaluate(t) for t in range(20, 41)]
+        was = plays()
+        seq.delete_shot(last)
+        off = max(abs(x - y) for x, y in zip(was, plays()))
+        check(f"the last shot deleted, from {opens}: the one before plays on", off < 1e-3, off)
+
+
+def first_shot_checks(check):
+    """An edit that moves the first shot leaves what every shot plays, and the keys
+    before it before it (mayatk's ``TestTheFirstShotMoves``).
+
+    Bugs (2026-12-29): a curve that runs in from a key before the first shot, which
+    stays, played on into it at another speed; the shot was laid between such keys,
+    or refused; and a slide moved its ripple before its shot, so a handle beside
+    their seam turned with a segment one of its keys had yet to join."""
+    import bpy
+    from blendertk.anim_utils._anim_utils import AnimUtils
+    from blendertk.anim_utils.shots._shots import ShotStore
+    from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import ShotSequencer
+
+    keyed = {
+        "into": {0: 0, 15: 3, 20: 3, 50: 5},
+        "over": {-20: 1, 0: 4, 7: 0, 8: 2, 10: 1, 25: 4, 45: 9},
+        "seam": {12: 3, 29: 3, 32: -4, 60: -4},
+        "through": {-60: 0, 90: 5},
+    }
+    edits = {
+        "slid right": lambda s, a, b: s.slide_shot(a, 11),
+        "slid alone": lambda s, a, b: s.slide_shot(a, 5, direction=None),
+        "pushed by a new one": lambda s, a, b: s.insert_shot("N", 6, at_position=1, gap=2),
+        "slid left over keys": lambda s, a, b: s.slide_shot(a, 5),
+        "slid left over all": lambda s, a, b: s.slide_shot(a, -30),
+        "pushed left": lambda s, a, b: s.resize_shot_bounds(b, 22, 60),
+        "respaced": lambda s, a, b: s.respace(0, start_frame=4),
+    }
+
+    def curve(name):
+        return AnimUtils.get_fcurves(bpy.data.objects[name])[0]
+
+    def plays(seq, ids):
+        shots = [seq.shot_by_id(i) for i in ids]
+        spans = ((shots[0].start, 21), (shots[1].end - 30, 31))  # B grows at its head
+        return {
+            (name, i): [curve(name).evaluate(lo + f) for f in range(n)]
+            for name in keyed
+            for i, (lo, n) in enumerate(spans)
+        }
+
+    for what, edit in edits.items():
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        ShotStore.clear_active()
+        for name, keys in keyed.items():
+            obj = bpy.data.objects.new(name, None)
+            bpy.context.scene.collection.objects.link(obj)
+            for t, x in keys.items():
+                obj.location.x = x
+                obj.keyframe_insert("location", index=0, frame=t)
+            for kp in curve(name).keyframe_points:
+                kp.interpolation = "BEZIER"
+            curve(name).update()
+        for kp in list(curve("seam").keyframe_points)[1:]:
+            kp.handle_left_type = kp.handle_right_type = "FREE"
+            if kp.co[0] == 32:  # the left half points at the key before, the right follows
+                kp.handle_right = (33, -4 - 7 / 3)
+                kp.handle_left_type, kp.handle_right_type = "VECTOR", "ALIGNED"
+        curve("seam").update()
+        seq = ShotSequencer()
+        ids = [
+            seq.define_shot(n, lo, hi, objects=list(keyed)).shot_id
+            for n, lo, hi in (("A", 10, 30), ("B", 30, 60))
+        ]
+        was = plays(seq, ids)
+        edit(seq, *ids)
+        now = plays(seq, ids)
+        off = {k: d for k in was if (d := max(abs(a - b) for a, b in zip(was[k], now[k]))) > 1e-3}
+        check(f"the first shot {what}: each shot plays what it did", not off, off)
+        lo = seq.shot_by_id(ids[0]).start
+        ahead = [round(kp.co[1], 3) for kp in curve("over").keyframe_points if kp.co[0] < lo - 0.01]
+        check(f"the first shot {what}: the keys before it stay before it", ahead == [1, 4, 0, 2], ahead)
+
+    # A sound goes with the shot it starts in (mayatk's ``TestSequencerAudioShift``).
+    # Bugs (2026-12-29): one on the first frame of a shot that touches the one before
+    # it stayed behind; one in the gap after a shot slid alone landed in the next, and
+    # so did one the next shot was laid over.
+    import wave
+
+    import pythontk as ptk
+    from blendertk.audio_utils._audio_utils import AudioUtils
+
+    with ptk.TempArtifacts(prefix="btk_seq_sound_") as tmp:
+        path = tmp.path(".wav")
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(8000)
+            w.writeframes(b"\0\0" * 800)
+        names = [AudioUtils.add_clip(path, frame_start=t, name=n) for n, t in (("s", 20), ("g", 52))]
+        strips = bpy.context.scene.sequence_editor.strips
+        seq = ShotSequencer()
+        _a, b, c = (
+            seq.define_shot(n, lo, hi).shot_id
+            for n, lo, hi in (("A", 0, 20), ("B", 20, 40), ("C", 60, 80))
+        )
+        starts = lambda: [strips[n].left_handle for n in names]
+        seq.move_shot(b, 25)
+        check("a sound on the seam goes with the shot that starts there", starts() == [25, 57], starts())
+        seq.slide_shot(b, 45, direction=None)  # the next is at 65
+        lo = seq.shot_by_id(b).start
+        check("a sound in the gap stops the slide", starts() == [lo, lo + 32] and lo + 32 < 65, starts())
+        for to in (lo + 24, lo + 20):  # B ends at lo + 20
+            seq.slide_shot(c, to, direction=None)
+            opens = seq.shot_by_id(c).start
+            check("a sound in a gap that narrows stays in it", lo + 20 <= starts()[1] < opens, starts())
+        AudioUtils.remove_all_clips()
+    ShotStore.clear_active()
+
+
+def touching_checks(check):
+    """A shot's animation replaced by another's, or its clips moved or copied into
+    another, beside shots it touches (mayatk's ``TestACopyOverATouchingShot``).
+
+    Bug (2026-12-27): the copy took the frames they share, and those shots played
+    toward it; what the source played from a key outside it was not copied.  The
+    clips sent did the same (2026-12-28)."""
+    import itertools
+
+    import bpy
+    from blendertk.anim_utils._anim_utils import AnimUtils
+    from blendertk.anim_utils.shots._shots import ShotStore
+    from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import ShotSequencer
+
+    layouts = (
+        ((0, 20), (20, 40), (40, 60)),
+        ((0, 20), (20, 40), (50, 70)),
+        ((0, 20), (30, 50), (50, 70)),
+        ((0, 20), (20, 50), (50, 60)),
+        ((0, 30), (30, 60), (70, 90)),
+    )
+    poses = (((0, 3, 7), (2, 6, 1)), ((2, 2, 2), (2, 2, 2)))  # on the seams: apart, one
+    for how, shots, (firsts, lasts), (source, over) in itertools.product(
+        ("replace", "move", "copy"), layouts, poses, list(itertools.permutations(range(3), 2))
+    ):
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        ShotStore.clear_active()
+        names = ("touch", "twin", "hold", "ramp", "ease", "wave", "line")
+        obj, twin, hold, ramp, ease, wave, line = (
+            bpy.data.objects.new(n, None) for n in names
+        )
+
+        def key(o, t, v):
+            o.location[0] = v
+            o.keyframe_insert("location", index=0, frame=t)
+
+        for o in (obj, twin, hold, ramp, ease, wave, line):
+            bpy.context.scene.collection.objects.link(o)
+        for (lo, hi), first, last in zip(shots, firsts, lasts):
+            for t, v in ((lo, first), ((lo + hi) // 2, lo % 11), (hi, last)):
+                key(obj, t, v)
+        # One curve for two objects, and one the later shots only hold.
+        anim = twin.animation_data_create()
+        anim.action = obj.animation_data.action
+        anim.action_slot = obj.animation_data.action_slot
+        key(hold, shots[0][1] // 2, 0)
+        key(hold, shots[0][1], 7)
+        for (lo, hi), v in zip(shots, (1, 9, 4)):  # no key on any bound
+            for o, pose in ((ramp, v), (ease, v), (wave, 3)):
+                key(o, (lo + hi) // 2, pose)
+        for t in (5, 15):  # and none past the first shot, where it runs on
+            key(line, t, t / 10)
+        AnimUtils.get_fcurves(line)[0].extrapolation = "LINEAR"
+        for kp in AnimUtils.get_fcurves(line)[0].keyframe_points:
+            kp.interpolation = "LINEAR"
+        for kp in AnimUtils.get_fcurves(ease)[0].keyframe_points:
+            kp.interpolation = "QUAD"
+        for kp in AnimUtils.get_fcurves(wave)[0].keyframe_points:  # equal keys, no hold
+            kp.handle_left_type = kp.handle_right_type = "FREE"
+            kp.handle_left = (kp.co[0] - 6, 1)
+            kp.handle_right = (kp.co[0] + 6, 5)
+        seq = ShotSequencer(store=ShotStore())
+        ids = [
+            seq.define_shot(name, *span, objects=list(names)).shot_id
+            for name, span in zip("ABC", shots)
+        ]
+        seq.reconcile_system_edits()
+
+        def plays(o):
+            curve = AnimUtils.get_fcurves(o)[0]
+            return [
+                [curve.evaluate(s.start + f) for f in range(int(s.end - s.start) + 1)]
+                for s in map(seq.shot_by_id, ids)
+            ]
+
+        def own_keys(o):  # those of the source: none borrowed stays, none changes
+            s = seq.shot_by_id(ids[source])
+            points = AnimUtils.get_fcurves(o)[0].keyframe_points
+            return [
+                (kp.co[0] - s.start, kp.co[1]) for kp in points if s.start <= kp.co[0] <= s.end
+            ]
+
+        played = (obj, hold, ramp, ease, wave, line)
+        was, keys = {o.name: plays(o) for o in played}, own_keys(ramp)
+        if how != "replace":
+            runs = seq.collect_shot_sequences(ids[source], include_audio=False)
+            frames = next(
+                slice(int(q["start"]) - shots[source][0], int(q["end"]) - shots[source][0] + 1)
+                for q in runs
+                if q["obj"] == "touch"
+            ) if any(q["obj"] == "touch" for q in runs) else slice(0, 1)
+            getattr(seq, how + "_sequences_to_shot")(runs, ids[over])
+            left = [n for n in range(3) if n != over and (how == "copy" or n != source)]
+            off = [
+                (o.name, n)
+                for o in played
+                for n in left
+                if max(abs(a - b) for a, b in zip(plays(o)[n], was[o.name][n])) > 0.005
+            ]
+            clip, there = was["touch"][source][frames], plays(obj)[over]
+            lands = any(
+                max(abs(a - b) for a, b in zip(clip, there[i:])) < 0.005
+                for i in range(len(there) - len(clip) + 1)
+            )
+            check(
+                f"{how} to a touching shot: {source} to {over} in {shots}, {lasts}",
+                not off and lands,
+                f"off: {off}, the clip plays: {lands}",
+            )
+            continue
+        seq.copy_shot_content(ids[source], ids[over])
+        off, long = [], True
+        for o in played:
+            now, then = plays(o), was[o.name]
+            then[over] = then[source]
+            # A shorter one that ends on the next shot's own pose may hold it to there.
+            long = long and len(now[over]) >= len(then[over])
+            off += [
+                (o.name, n)
+                for n in range(3)
+                if max(abs(a - b) for a, b in zip(now[n], then[n])) > 0.005
+                and (n != over or o is not line or source == 0)  # keyed there alone
+            ]
+        stray = [t for t in AnimUtils.key_times(AnimUtils.get_fcurves(obj)[0]) if t % 1]
+        kept = abs(source - over) == 1 or own_keys(ramp) == keys  # beside it: a pin
+        check(
+            f"copy over a touching shot: {source} over {over} in {shots}, {lasts}",
+            long and not off and not stray and kept,
+            f"as long: {long}, off: {off}, stray keys: {stray}, source kept: {kept}",
+        )
+
+
+def kept_keys_checks(check):
+    """The animator's keys a copy into a shot must leave, and what it must take
+    (mayatk's ``TestACopyOverATouchingShot``).
+
+    Bugs (2026-12-28): a copied object lost its keys after the shot replaced; a
+    seam parted and closed again kept the copy of the animator's key, the
+    system's, which the next edge drag deleted; a member with no key of its own
+    in the source was not copied; and a pose was keyed with the F-curve's
+    modifiers in it, which then played twice."""
+    import bpy
+    from blendertk.anim_utils._anim_utils import AnimUtils
+    from blendertk.anim_utils.shots._shots import ShotStore
+    from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import ShotSequencer
+
+    def scene(spans, **curves):
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        ShotStore.clear_active()
+        for name, keys in curves.items():
+            o = bpy.data.objects.new(name, None)
+            bpy.context.scene.collection.objects.link(o)
+            for t, v in keys:
+                o.location[0] = v
+                o.keyframe_insert("location", index=0, frame=t)
+        seq = ShotSequencer(store=ShotStore())
+        members = list(curves)[:1]
+        return seq, [
+            seq.define_shot(name, *span, objects=members).shot_id
+            for name, span in zip("ABCD", spans)
+        ]
+
+    def curve(name="rig"):
+        return AnimUtils.get_fcurves(bpy.data.objects[name])[0]
+
+    def times():
+        return [round(t, 3) for t in AnimUtils.key_times(curve())]
+
+    def plays(seq, shot_id):
+        s = seq.shot_by_id(shot_id)
+        return [curve().evaluate(s.start + f) for f in range(int(s.end - s.start) + 1)]
+
+    def apart(a, b):
+        return max(abs(x - y) for x, y in zip(a, b))
+
+    after = [100, 110, 120]
+    for how in ("replace", "move", "copy"):
+        seq, ids = scene(
+            ((0, 20), (30, 50)),
+            rig=((0, 1), (10, 5), (20, 3), *((t, t % 7) for t in after)),
+            other=((30, 0), (50, 4)),
+        )
+        seq.store.update_shot(ids[1], objects=["other"])
+        if how == "replace":
+            seq.copy_shot_content(*ids)
+        else:
+            runs = seq.collect_shot_sequences(ids[0], include_audio=False)
+            getattr(seq, how + "_sequences_to_shot")(runs, ids[1])
+        check(
+            f"{how}: the animator's keys past the shot stay",
+            [t for t in times() if t > 60] == after and abs(curve().evaluate(40) - 5) < 1e-4,
+            f"keys: {times()}, plays {curve().evaluate(40)} where the source plays 5",
+        )
+
+    keys = ((0, 3), (7, 8), (20, 3), (30, 6), (40, 3), (47, 1), (60, 5), (70, 0), (80, 2))
+    for name, edit in {
+        "a slide there and back": lambda s, i: [s.slide_shot(i[2], t) for t in (50, 40)],
+        "a copy beside it": lambda s, i: s.copy_shot_content(i[0], i[1]),
+    }.items():
+        seq, ids = scene(((0, 20), (20, 40), (40, 60), (60, 80)), rig=keys)
+        edit(seq, ids)
+        was = times()
+        seq.resize_shot_bounds(ids[2], 45, 60)
+        check(
+            f"an animator's key on a seam stays theirs after {name}",
+            {40, 60, 80} <= set(was) and set(was) <= set(times()),
+            f"keys: {was} -> {times()}",
+        )
+
+    seq, ids = scene(((0, 20), (30, 50)), rig=((-10, 0), (35, 9)))
+    was = plays(seq, ids[0])
+    copied = seq.copy_shot_content(*ids)
+    off = [apart(plays(seq, i), was) for i in ids]
+    check(
+        "a member that moves through its source is copied",
+        copied == 1 and max(off) < 0.005,
+        f"copied {copied}, off {off}",
+    )
+
+    seq, ids = scene(((0, 20), (30, 50), (60, 80)), rig=((0, 0), (16, 5), (30, 0)))
+    held = curve().keyframe_points[1]
+    held.handle_left_type = held.handle_right_type = "FREE"
+    held.handle_left, held.handle_right = (12, 3), (20, -4)
+    seq.reconcile_system_edits()  # the gap holds it
+    was = plays(seq, ids[0])
+    seq.copy_shot_content(*ids[:2])
+    off = apart(plays(seq, ids[1]), was)
+    check("a pose the gap holds is held in the copy too", off < 0.005, f"{off} off")
+
+    # What only the shot replaced lists: its keys in the shots after it.
+    keys = ((0, 2), (10, 4), (20, 2), (30, 6), (40, 2), (50, 1))  # one pose on each seam
+    seq, ids = scene(((0, 20), (20, 40), (40, 60)), rig=keys)
+    flag = bpy.data.objects.new("flag", None)
+    bpy.context.scene.collection.objects.link(flag)
+    for t, v in ((30, 1.0), (45, 1.0), (55, 4.0)):
+        flag["marker"] = v
+        flag.keyframe_insert('["marker"]', frame=t)
+    seq.store.update_shot(ids[1], objects=["rig", "flag"])
+    seq.copy_shot_content(*ids[:2])
+    left = AnimUtils.key_times(AnimUtils.get_fcurves(flag)[0])[-2:]
+    check(
+        "a marker of the shot replaced stays in the shots after it",
+        [seq.shot_by_id(i).start for i in ids] == [0, 20, 40] and left == [45, 55],
+        f"keys: {left}, on 45 and 55 before",
+    )
+
+    # No key on a seam, so the edit keys the poses: without the modifier in them.
+    for kind, setup in (
+        ("GENERATOR", dict(use_additive=True, coefficients=(6.0, 0.0))),
+        ("LIMITS", dict(use_max_y=True, max_y=3.0)),
+    ):
+        for name, edit in {
+            "a copy": lambda s, i: s.copy_shot_content(i[0], i[2]),
+            "a reorder": lambda s, i: s.move_shot_to_position(i[2], 0),
+        }.items():
+            seq, ids = scene(
+                ((0, 20), (20, 40), (40, 60)),
+                rig=((5, 1), (12, 6), (25, 0), (35, 3), (45, 5), (55, 2), (70, 4)),
+            )
+            modifier = curve().modifiers.new(kind)
+            for field, value in setup.items():
+                setattr(modifier, field, value)
+            was = plays(seq, ids[1])
+            edit(seq, ids)
+            check(
+                f"{name} keys a pose without the curve's {kind.lower()} modifier",
+                apart(plays(seq, ids[1]), was) < 0.005,
+                f"the shot beside it plays {apart(plays(seq, ids[1]), was)} off",
+            )
+
+
+def baked_checks(check):
+    """An edit over a curve keyed every few frames, the gaps too (mayatk's
+    ``TestAnEditOverABakedCurve``).
+
+    Bug (2026-12-27): a key put in the way of others was pushed, and pushed the
+    next, through every shot on that side: the shots the edit is not about
+    played otherwise."""
+    import itertools
+
+    import bpy
+    from blendertk.anim_utils._anim_utils import AnimUtils
+    from blendertk.anim_utils.shots._shots import ShotStore
+    from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import ShotSequencer
+    from blendertk.anim_utils.shots.shot_sequencer.sequencer_host import SequencerHost
+
+    def curve():
+        return AnimUtils.get_fcurves(bpy.data.objects["baked"])[0]
+
+    def plays(seq):
+        return {
+            s.name: [
+                round(curve().evaluate(s.start + f), 3)
+                for f in range(int(s.end - s.start) + 1)
+            ]
+            for s in seq.sorted_shots()
+        }
+
+    def edited(edit, every=3):
+        """The shots that play otherwise after *edit*, and the keys lost."""
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        ShotStore.clear_active()
+        obj = bpy.data.objects.new("baked", None)
+        bpy.context.scene.collection.objects.link(obj)
+        for t in range(0, 141, every):
+            obj.location[0] = t * 7 % 5
+            obj.keyframe_insert("location", index=0, frame=t)
+        seq = ShotSequencer(store=ShotStore())
+        seq.store.gap = 10
+        ids = [
+            seq.define_shot(*s, objects=["baked"]).shot_id
+            for s in (("A", 0, 30), ("B", 40, 80), ("C", 90, 120))
+        ]
+        seq.reconcile_system_edits()
+        was, count = plays(seq), len(curve().keyframe_points)
+        edit(seq, *ids)
+        now = plays(seq)
+        lost = max(count - len(curve().keyframe_points), 0)
+        return [name for name in was if now[name] != was[name]], lost
+
+    for by, every in itertools.product((2, 5, 8), (2, 3)):
+        got = edited(lambda s, a, b, c: s.slide_shot(c, 90 - by), every)
+        check(f"a shot slid {by} frames into a gap, a key every {every}", got == ([], 0), got)
+
+    picked = [60, 63, 66, 69, 72]
+    edits = {
+        "a clip": lambda s, a, b, c, by: s.move_object_in_shot(b, "baked", 60, 72, 60 + by),
+        "picked keys": lambda s, a, b, c, by: s.move_attribute_keys(
+            "baked", None, by, times=picked
+        ),
+        "a row of the graph": lambda s, a, b, c, by: SequencerHost.commit_curve_moves(
+            {"row": {"curve": curve(), "pairs": [(t, t + by, b) for t in picked]}},
+            sequencer=s,
+        ),
+    }
+    for what, by in itertools.product(edits, (-10, -4, 4, 7)):
+        got = edited(lambda *a: edits[what](*a, by))
+        check(f"{what} moved {by} frames in its shot", got == (["B"], 0), got)
+    ShotStore.clear_active()
+
+
+def followed_checks(check):
+    """A shot keeps the object it was given, and a claim its action, whatever each is called by then.
+
+    Bugs (2026-12-29): with the file renamed in a session the tool never saw, a member was lost where
+    a copy stood beside it, or once it had been renamed before; and where another object bore the name
+    by then, open tool or not, that one was taken."""
+    import json
+    import bpy
+    from blendertk import BlenderShotsHost, ShotStore
+    from blendertk.anim_utils.shots.shot_sequencer._shot_sequencer import ShotSequencer
+    from blendertk.node_utils.held_blocks import HeldBlocks
+
+    folder = tempfile.mkdtemp(prefix="btk_followed_")
+    good = {"S0": ["a"], "S1": ["b"]}
+
+    def keyed(name, start, tag=None):
+        obj = bpy.data.objects.new(name, bpy.data.meshes.new(name))
+        bpy.context.scene.collection.objects.link(obj)
+        for frame, value in ((start, 0), (start + 20, 5)):
+            obj.location.x = value
+            obj.keyframe_insert("location", index=0, frame=frame)
+        obj["is"] = tag or name.lower()  # which one it is, whatever its name
+        return obj
+
+    def scene():
+        ShotStore.clear_active()
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        keyed("A", 0), keyed("B", 40)
+        step("made")
+        seq = ShotSequencer(store=ShotStore.active())
+        for name, start, member in (("S0", 0, "A"), ("S1", 40, "B")):
+            with seq.store.scene_edit(name):
+                shot = seq.define_shot(name, start, start + 20, objects=[member])
+                key = BlenderShotsHost.curve_key(member, "location", 0)
+                seq.ledger.record_key(key, start + 20.0, shot.shot_id, "end")
+        return seq.store
+
+    def step(name):
+        bpy.ops.ed.undo_push(message=name)
+
+    def of(tag):
+        return next(obj for obj in bpy.data.objects if obj.get("is") == tag)
+
+    def which(names):
+        return [bpy.data.objects[n]["is"] if n in bpy.data.objects else f"{n} is gone" for n in names]
+
+    def members():
+        store = ShotStore.active()
+        store.follow_renames()
+        return {shot.name: which(shot.objects) for shot in store.sorted_shots()}
+
+    def reopen(tool=False):
+        """Save and open again; without *tool*, in a session that never sees the shots."""
+        path = os.path.join(folder, "shots.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=path)
+        ShotStore.clear_active()
+        bpy.ops.wm.open_mainfile(filepath=path)
+        if tool:
+            ShotStore.active()
+
+    def older():
+        """As the version before saved it: names alone."""
+        reopen()
+        group = bpy.context.scene["data_internal"]
+        record = json.loads(group["shot_store"])
+        record["member_ids"] = {}
+        group["shot_store"] = json.dumps(record)
+        HeldBlocks.prune()
+        reopen()
+        step("opened")
+
+    def exchange(blocks=None):
+        a, b = blocks or (of("a"), of("b"))
+        one, two = a.name, b.name
+        a.name, b.name, a.name = "between", one, two
+
+    def another_takes_it():
+        of("a").name = "A_old"
+        keyed("A", 100, "new")
+
+    def copy_beside(tag="a"):
+        copy = of(tag).copy()
+        copy.animation_data.action = copy.animation_data.action.copy()
+        copy["is"] = "copy"
+        bpy.context.scene.collection.objects.link(copy)
+
+    def rename(name="X"):
+        of("a").name = name
+
+    def renamed_before():
+        rename("Hero")
+        members()
+
+    for said, before, change in (
+        ("renamed", None, rename),
+        ("renamed with a copy beside it", copy_beside, rename),
+        ("renamed for the second time", renamed_before, rename),
+        ("two that exchange names", None, exchange),
+        ("another takes the name", None, another_takes_it),
+    ):
+        for seen in (True, False):
+            scene()
+            if before:
+                before()
+            if not seen:
+                reopen()
+            change()
+            if not seen:
+                reopen(tool=True)
+            got = members()
+            check(f"{said}, {'the tool open' if seen else 'in a session the tool never saw'}: each shot keeps its own", got == good, got)
+
+    def claims():
+        store = ShotStore.active()
+        store.follow_renames()
+        return [[r[0] for r in store.edit_ledger.key_records(BlenderShotsHost.curve_key(of(tag).name, "location", 0))] for tag in "ab"]
+
+    for seen in (True, False):
+        for said in ("renamed twice", "two that exchange names"):
+            scene()
+            acts = [of(tag).animation_data.action for tag in "ab"]
+            if said == "renamed twice":
+                acts[0].name = "Walk"
+                members()
+            if not seen:
+                reopen()
+                acts = [of(tag).animation_data.action for tag in "ab"]
+            if said == "renamed twice":
+                acts[0].name = "Run"
+            else:
+                exchange(acts)
+            if not seen:
+                reopen(tool=True)
+            got = claims()
+            check(f"actions {said}, {'seen' if seen else 'unseen'}: each claim stays on its own curve", got == [[20.0], [60.0]], got)
+
+    def autosaved(change):
+        """Open what an autosave wrote, *change* it in a session the tool never sees, and open it with the tool."""
+        handlers = list(bpy.app.handlers.save_pre)
+        bpy.app.handlers.save_pre.clear()  # an autosave runs none
+        reopen()
+        bpy.app.handlers.save_pre.clear()
+        change()
+        reopen(tool=True)
+        bpy.app.handlers.save_pre.extend(fn for fn in handlers if fn not in bpy.app.handlers.save_pre[:])
+
+    def edited():
+        with ShotStore.active().scene_edit("S2"):
+            ShotStore.active().define_shot("S2", 80, 100, objects=["A"])
+
+    scene(), reopen(tool=True)
+    edited()
+    autosaved(lambda: setattr(of("a").animation_data.action, "name", "Walk"))
+    got = claims()
+    check("an edit since the last save, then an autosave, the action renamed unseen: its claim stays on its curve", got == [[20.0], [60.0]], got)
+
+    scene(), reopen(tool=True)
+    exchange([of(tag).animation_data.action for tag in "ab"])
+    claims(), edited()
+    ShotStore.clear_active()  # read again from the file as it is, unsaved
+    got = claims()
+    check("actions that exchanged names, an edit, the shots read again: each claim stays on its own curve", got == [[20.0], [60.0]], got)
+
+    scene()
+    of("b").name = of("a").animation_data.action.name + "|"
+    members(), reopen()
+    of("b").name = "B"
+    of("a").animation_data.action.name = "Walk"
+    reopen(tool=True)
+    got = members(), claims()
+    check("a member by the name an action's key would have is told from it", got == (good, [[20.0], [60.0]]), got)
+
+    # ---- what is no rename
+    scene(), copy_beside()
+    bpy.data.objects.remove(of("a"))
+    got = members()
+    check("a deleted member is gone, and no copy of it is taken for it", got == {"S0": ["A is gone"], "S1": ["b"]}, got)
+    keyed("A", 0, "again")
+    got = members()
+    check("one made again by its name is the member", got == {"S0": ["again"], "S1": ["b"]}, got)
+    store = scene()
+    rename("Z")
+    with store.scene_edit("Build"):  # makes an object under a name another had
+        keyed("A", 80, "helper")
+        store.define_shot("S2", 80, 100, objects=["A"])
+    got = members()
+    check("one an edit makes under a name another had is the one its shot was given", got == {**good, "S2": ["helper"]}, got)
+
+    for said, there in (("another", another_takes_it), ("the other of two that exchange names", exchange)):
+        scene(), reopen(tool=True)
+        there(), members()
+        store = ShotStore.active()
+        with store.scene_edit("Build"):
+            store.define_shot("S2", 100, 120, objects=["A"])
+        ShotStore.clear_active()  # read again from the file as it is, unsaved: a recovered one too
+        got, new = members(), "new" if said == "another" else "b"
+        check(f"{said} is given to a shot by a name the last save held: it is that one", got == {**good, "S2": [new]}, got)
+
+    # ---- undo and redo
+    def walk(change, *directions):
+        change()
+        step("changed")
+        out = [members()]
+        for direction in directions:
+            getattr(bpy.ops.ed, direction)()
+            out.append(members())
+        return out
+
+    scene()
+    got = walk(exchange, "undo", "redo")
+    check("two that exchange names, undone and redone", got == [good] * 3, got)
+    scene()
+    got = walk(lambda: of("b").__setattr__("name", "X"), "undo", "undo", "redo", "redo")
+    check("undo past a shot's making and redo it: a rename since is right at each", got == [good, good, {"S0": ["a"]}, good, good], got)
+    store = scene()
+    rename("Z")
+    step("renamed")
+    with store.scene_edit("Build"):
+        keyed("A", 80, "helper")
+        store.define_shot("S2", 80, 100, objects=["A"])
+    got = walk(lambda: None, "undo", "undo", "undo", "redo", "redo", "redo")[-2:]
+    check("a name two objects bear in turn, undone past both and redone", got == [{**good, "S2": ["helper"]}] * 2, got)
+    scene()
+    reopen(tool=True)
+    step("opened")
+    got = walk(rename, "undo", "redo")
+    check("after a reopen, a rename undone and redone", got == [good] * 3, got)
+    older()
+    got = walk(rename, "undo", "redo")
+    check("in an older file, a rename undone and redone", got == [good] * 3, got)
+    store = scene()
+    keyed("C", 80)
+    step("made C")
+    store.follow_renames()  # as the panel does once it is keyed
+    store.set_object_hidden("C")  # no undo step of its own
+    of("c").name = "D"
+    step("renamed")
+    hidden = []
+    for direction in (None, "undo", "redo"):
+        if direction:
+            getattr(bpy.ops.ed, direction)()
+        store.follow_renames()
+        hidden.append(which(store.hidden_objects))
+    check("a hidden track stays its object's, a rename undone and redone", hidden == [["c"]] * 3, hidden)
+
+    # ---- an older file: by the name its action slot has, once
+    scene(), older()
+    rename()
+    reopen(tool=True)
+    got = members()
+    check("an older file's member, renamed unseen, is found by its action slot", got == good, got)
+    reopen()
+    rename("Y")
+    reopen(tool=True)
+    got = members()
+    check("...and held from its next save on", got == good, got)
+
+    scene()
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "library.blend"))
+    scene()
+    with bpy.data.libraries.load(os.path.join(folder, "library.blend"), link=True) as (_, into):
+        into.objects = ["A"]
+    rename()
+    got = members()
+    check("a linked object of its name beside it, one is followed all the same", got == good, got)
+
+    # ---- what a name of no held object means: its action slot says, for each such name
+    def bring(what, link=False):
+        """The *what* of the library file, in a new file."""
+        ShotStore.clear_active()
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        with bpy.data.libraries.load(os.path.join(folder, "library.blend"), link=link) as (_, into):
+            setattr(into, what, ["Shots"] if what == "scenes" else ["A"])
+
+    for seen in (True, False):
+        scene(), reopen(tool=True)
+        bpy.context.scene.name = "Shots"
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "library.blend"))
+        bring("scenes")
+        bpy.context.window.scene = bpy.data.scenes["Shots"]
+        rename("Hero") if seen else (reopen(), rename("Hero"), reopen())
+        got = members()
+        check(f"a scene appended to another file, its member renamed {'before the tool opened' if seen else 'in a session the tool never saw'}: found by its action slot", got == good, got)
+
+    scene(), reopen(tool=True)
+    keyed("C", 80)
+    with ShotStore.active().scene_edit("S2"):
+        ShotStore.active().define_shot("S2", 80, 100, objects=["C"])
+    autosaved(lambda: (rename(), setattr(of("c"), "name", "Hero")))
+    got = members()
+    check("a member given since the last save, found after an autosave by its slot, the held by their keys", got == {**good, "S2": ["c"]}, got)
+
+    for held in (True, False):
+        scene()
+        if held:
+            reopen(tool=True)
+        copy_beside()
+        bpy.data.objects.remove(of("a"))
+        got = []
+        for _ in range(2):
+            reopen(tool=True)
+            got.append(members())
+        check(f"a member deleted {'since' if held else 'before'} the first save stays gone in the sessions after, a copy with its action slot beside it", got == [{"S0": ["A is gone"], "S1": ["b"]}] * 2, got)
+
+    # ---- a linked object goes by its name
+    scene()
+    of("a")["is"] = "theirs"
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "library.blend"))
+    scene(), reopen(tool=True)
+    bpy.data.objects.remove(of("a"))
+    with bpy.data.libraries.load(os.path.join(folder, "library.blend"), link=True) as (_, into):
+        into.objects = ["A"]  # as a tool that compares the scene with a reference does
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "beside.blend"))
+    linked = [key for key, block in HeldBlocks.by_key().items() if block and block.library]
+    reopen(tool=True)
+    got = members(), [lib.name for lib in bpy.data.libraries], linked
+    check("a library's object by the name of a deleted member is not held, and leaves the file with its reference", got == ({"S0": ["A is gone"], "S1": ["b"]}, [], []), got)
+
+    bring("objects", link=True)
+    bpy.context.scene.collection.objects.link(bpy.data.objects["A"])
+    with ShotStore.active().scene_edit("S0"):
+        ShotStore.active().define_shot("S0", 0, 20, objects=["A"])
+    keyed("A", 0, "own")
+    got = [ShotStore.active().follow_renames()]
+    of("own").name = "Q"
+    got += [ShotStore.active().follow_renames(), ShotStore.active().shots[0].objects]
+    check("a linked member stays it, one of the file's own made by its name and renamed", got == [False, False, ["A"]], got)
+
+    scene()
+    step("before the reference")
+    with bpy.data.libraries.load(os.path.join(folder, "library.blend"), link=True) as (_, into):
+        into.objects = ["A"]
+    bpy.context.scene.collection.objects.link(into.objects[0])
+    step("the reference")
+    got = walk(rename, "undo", "redo")
+    rename("Y")
+    got.append(members())
+    check("a member renamed, undone, redone and renamed again beside a linked object of its name is followed", got == [good] * 4, got)
+
+    ShotStore.clear_active()
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    with bpy.data.libraries.load(os.path.join(folder, "library.blend"), link=True) as (_, into):
+        into.objects = ["A"]
+    bpy.context.scene.collection.objects.link(into.objects[0])
+    with ShotStore.active().scene_edit("S0"):
+        ShotStore.active().define_shot("S0", 0, 20, objects=["A"])
+    reopen()
+    keyed("A", 0, "own")
+    reopen(tool=True)  # the first save to see both
+    reopen()
+    of("own").name = "Q"
+    reopen(tool=True)
+    got = members()
+    check("a linked member stays it, one made beside it by its name and renamed, each in a session the tool never saw", got == {"S0": ["theirs"]}, got)
+
+    # ---- a scene of an earlier version of this file states this file's own keys
+    now = {"S0": ["a now"], "S1": ["b now"]}
+    for seen in (True, False):
+        scene(), reopen(tool=True)
+        bpy.context.scene.name = "Now"
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "earlier.blend"))
+        for tag in "ab":
+            obj = of(tag)
+            obj.name, obj["is"] = f"{tag}_now", f"{tag} now"
+        members()
+        reopen(tool=seen)
+        with bpy.data.libraries.load(os.path.join(folder, "earlier.blend")) as (_, into):
+            into.scenes = ["Now"]
+        into.scenes[0].name = "Earlier"
+        got = []
+        for _ in range(2):
+            for name in ("Earlier", "Now"):
+                bpy.context.window.scene = bpy.data.scenes[name]
+                got.append(members())
+            reopen()
+            of("a").name, bpy.data.scenes["Earlier"].name = "Hero", "Earlier"
+            reopen()
+        check(f"a scene appended from an earlier version of this file, its members renamed here since{', the tool open' if seen else ''}: each keeps its own", got == [good, now] * 2, got)
+
+    # ---- several scenes
+    def two_scenes():
+        """The two shots' scene, and a second one in the window with a shot of its own."""
+        scene()
+        first, second = bpy.context.scene, bpy.data.scenes.new("Second")
+        first.name = "First"
+        bpy.context.window.scene = second
+        keyed("C", 80)
+        with ShotStore.active().scene_edit("S2"):
+            ShotStore.active().define_shot("S2", 80, 100, objects=["C"])
+        return first, second
+
+    def each():
+        got = {}
+        for name in ("First", "Second"):
+            bpy.context.window.scene = bpy.data.scenes[name]
+            got[name] = members()
+        return got
+
+    both = {"First": good, "Second": {"S2": ["c"]}}
+    for asked in (True, False):
+        two_scenes()
+        reopen(tool=True)
+        members()
+        bpy.context.window.scene = bpy.data.scenes["First"]
+        if asked:
+            members()
+        reopen()
+        record = {s.name: sorted(n for n in json.loads(s["data_internal"]["shot_store"])["member_ids"] if n[-1] != "\0") for s in bpy.data.scenes}
+        rename("Hero")
+        of("c").name = "Cat"
+        reopen()
+        got = each()
+        check(f"two scenes, saved with the other in the window{'' if asked else ', which the tool was not asked about'}: each record holds its own members", record == {"First": ["A", "B"], "Second": ["C"]}, record)
+        check(f"...and each keeps its own, renamed in a session the tool never saw{'' if asked else ' (not asked)'}", got == both, got)
+
+    first, second = two_scenes()
+    bpy.context.window.scene = first
+    members()
+    copy_beside("c")
+    of("c").name = "Cee"  # of the scene that is out of the window
+    reopen()
+    rename("Hero")
+    of("c").name = "Cat"
+    reopen()
+    got = each()
+    check("two scenes, first saved with the other in the window, a member of the one out of it renamed: each keeps its own", got == both, got)
+
+    scene(), copy_beside()
+    first, second = bpy.context.scene, bpy.data.scenes.new("Second")
+    rename("Hero")
+    step("renamed")
+    with ShotStore.active().scene_edit("Edit"):
+        ShotStore.active().define_shot("S3", 100, 120, objects=["B"])
+    bpy.context.window.scene = second
+    ShotStore.active()
+    bpy.context.window.scene = first
+    ShotStore.active()
+    bpy.ops.ed.undo()
+    got = members()
+    check("an edit undone by a store read since, which it named the member's rename in: the member is kept", got == good, got)
+
+    # ---- what the file holds
+    scene()
+    check("nothing is held before the file is saved", HeldBlocks.by_key() == {})
+    reopen(tool=True)
+    held = HeldBlocks.by_key()
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "again.blend"))
+    check("a save holds each object, each action and the scene once, and the next the same", len(held) == 5 and HeldBlocks.by_key().keys() == held.keys(), (len(held), len(HeldBlocks.by_key())))
+    store = ShotStore.active()
+    for shot in list(store.shots):
+        store.remove_shot(shot.shot_id)
+    for key in list(store.edit_ledger.curves):
+        store.edit_ledger.forget_curve(key)
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(folder, "none.blend"))
+    bpy.ops.wm.open_mainfile(filepath=os.path.join(folder, "none.blend"))
+    check("with no shot left the file holds nothing once it is opened again", HeldBlocks.by_key() == {} and not bpy.data.speakers, HeldBlocks.by_key())
+    ShotStore.clear_active()
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 if __name__ == "__main__":
     try:
         result_lines = _run_sequencer_checks()
+
+        def checked(label, cond, detail=""):
+            tail = f" - {detail}" if detail and not cond else ""
+            result_lines.append(f"{'OK' if cond else 'FAIL'}: {label}{tail}")
+
+        graph_answer_checks(checked)
+        ease_checks(checked)
+        neighbor_checks(checked)
+        first_shot_checks(checked)
+        retimed_checks(checked)
+        held_gap_checks(checked)
+        runs_on_checks(checked)
+        baked_checks(checked)
+        touching_checks(checked)
+        kept_keys_checks(checked)
+        followed_checks(checked)
     except Exception as e:  # pragma: no cover
         import traceback
 

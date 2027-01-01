@@ -7,7 +7,7 @@
 
 import os
 from collections import defaultdict
-from typing import Any, Dict, List
+from typing import Dict, List
 
 import pythontk as ptk
 
@@ -15,6 +15,7 @@ from blendertk.core_utils._core_utils import CoreUtils
 from blendertk.env_utils.scene_exporter._task_data import (
     _TaskDataMixin,
 )
+from blendertk.rig_utils._node_switches import NodeSwitches
 
 
 class _TaskChecksMixin(_TaskDataMixin):
@@ -51,8 +52,7 @@ class _TaskChecksMixin(_TaskDataMixin):
         self._warn_unseen_animation("check_framerate")
         if not self._has_keyframes:
             return True, []
-        scene = self._scene()
-        actual = scene.render.fps / scene.render.fps_base
+        actual = CoreUtils.frame_rate(self._scene())
         if abs(actual - target) > 1e-3:
             return False, [
                 f"Scene FPS ({actual:g}) does not match target ({target:g})."
@@ -72,26 +72,15 @@ class _TaskChecksMixin(_TaskDataMixin):
             ]
         return True, []
 
-    #: Duplicate Names -- how wide the base-name scan casts, narrowest first;
-    #: each tier is a superset of the one above it.  Labels and scope tokens
-    #: are mayatk's verbatim (one dial, one portable preset across both DCCs);
-    #: the mapping is the obvious one -- a Maya locator is an Empty, a Maya
-    #: joint is an armature bone.
+    #: Duplicate Names: each scope token :meth:`check_duplicate_names` resolves
+    #: (how wide the base-name scan casts) -> its combo label, for the failure
+    #: report's header. A locator is an Empty here, a joint an armature bone.
     #:
     #: Blender force-uniques ``bpy.data.objects`` names, so the collision that
     #: actually reaches an FBX is the auto ``.001`` suffix -- stripped before
     #: comparing, which is the name a downstream consumer matches.
-    _duplicate_name_options: Dict[str, Any] = {
-        "OFF": None,
-        "Locators": "locators",
-        "Locators & Joints": "joints",
-        "Connected & Animated": "connected",
-        "All Export Objects": "all",
-    }
-
-    #: Scope token -> its combo label, for the failure report's header.
     _duplicate_name_labels: Dict[str, str] = {
-        v: k for k, v in _duplicate_name_options.items() if v
+        v: k for k, v in ptk.ExportProfile.DUPLICATE_NAME_OPTIONS.items() if v
     }
 
     @staticmethod
@@ -147,7 +136,7 @@ class _TaskChecksMixin(_TaskDataMixin):
         mode can't occur; this catches the case that motivated the check).
 
         Parameters:
-            scope: One of :attr:`_duplicate_name_options`' values --
+            scope: One of ``ptk.ExportProfile.DUPLICATE_NAME_OPTIONS``' values:
                 ``"locators"``, ``"joints"``, ``"connected"`` or ``"all"``.
                 Falsy (or ``"OFF"``) skips the check; ``True`` is read as
                 ``"locators"``, the scope the pre-dial checkbox had.
@@ -213,11 +202,12 @@ class _TaskChecksMixin(_TaskDataMixin):
         # the window's layer -- the one the FBX funnel selects in (windowless, a
         # bare visible_get reads the scene's default layer)
         vl = CoreUtils._active_view_layer()
-        hidden = [
-            o.name
-            for o in self.objects
-            if o.type == "MESH" and not o.visible_get(view_layer=vl)
-        ]
+        with NodeSwitches.showing(self.objects):  # keyed hidden here, it ships
+            hidden = [
+                o.name
+                for o in self.objects
+                if o.type == "MESH" and not o.visible_get(view_layer=vl)
+            ]
         if hidden:
             shown = ", ".join(hidden[:10]) + (" …" if len(hidden) > 10 else "")
             # Opposite consequence to the Maya mirror: the export funnel is
